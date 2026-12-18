@@ -161,3 +161,6 @@ A `Request` identifies the original stream and request number. `Receipt` is `Not
 Handle errors deliberately: `NoOffer` or `Unavailable` means inspect the market again; `UnknownSession` or `Closed` means do not reuse that handle (a closed purchase stays closed, also after a restart); `Insufficient` reports the minimum; `Invalid` means fix the input; `Pending` means an earlier funding action is unresolved. `NoAnswer(Some(request))`, `Failed` and `Transport` are never proof that a submitted operation did not happen. Do not blindly retry paid operations. In manual mode, an uncovered chat request can return `402 not_covered`; decide explicitly whether to fund or stop.
 
 See the [market rules](../../specs/TEE_Market.md) for purchase, funding and settlement semantics.
+
+For read-only incident triage, see
+[how to distinguish buyer receipts, payments and mining credits](docs/payment-evidence.md).
