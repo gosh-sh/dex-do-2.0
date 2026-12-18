@@ -47,6 +47,15 @@ tests:
 ./scripts/test-workspace.sh -p tee-miner
 ```
 
+To check the wrapper itself without Rust or downloads, run:
+
+```sh
+./scripts/test-workspace-smoke.sh
+```
+
+This uses a temporary Cargo stub to check fixture ordering, target paths, argument
+forwarding, and failure handling. It does not run Rust tests.
+
 Each contract is its own Cargo package with its own `Cargo.lock`; it builds and tests from its
 manifest, for example:
 
