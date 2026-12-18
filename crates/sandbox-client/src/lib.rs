@@ -47,6 +47,20 @@ impl Error {
     ///
     /// Use this instead of `Display` when the report should not include
     /// underlying transport details, statuses or other error context.
+    ///
+    /// For example, a public report can show the attempted operation and this
+    /// code without printing the underlying error:
+    ///
+    /// ```
+    /// use sandbox_client::Error;
+    ///
+    /// let error = Error::Unresolved;
+    /// let report = format!("operation=deploy_order diagnostic={}", error.diagnostic_code());
+    /// assert_eq!(report, "operation=deploy_order diagnostic=submission_unresolved");
+    ///
+    /// let error = Error::Transport("private transport context".into());
+    /// assert_eq!(error.diagnostic_code(), "transport");
+    /// ```
     pub const fn diagnostic_code(&self) -> &'static str {
         match self {
             Self::Invalid => "invalid",
