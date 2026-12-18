@@ -26,10 +26,26 @@ cargo build --locked --manifest-path bench/Cargo.toml --bin mock --target-dir "$
 cargo test --workspace --locked
 ```
 
-The seller tests of `tee-miner` start the local HTTPS provider fixture `bench/src/bin/mock.rs` from
-`$CARGO_TARGET_DIR/debug/mock`, so it is built first into the same target directory. Set
-`CARGO_TARGET_DIR` to an absolute path whose parent directory is writable: the tests also create
-their temporary files there.
+## Workspace tests
+
+```sh
+./scripts/test-workspace.sh
+```
+
+This builds the local HTTPS provider fixture first, then runs the locked workspace
+tests. The seller tests of `tee-miner` start that fixture from
+`$CARGO_TARGET_DIR/debug/mock`. No live provider credentials are needed for the
+fixture. The script defaults to `target/` under the repository root; if you set
+`CARGO_TARGET_DIR` to a relative path, it is resolved from the directory you
+invoke the script from. The target directory's parent must be writable: the
+tests also create their temporary files there.
+
+Arguments are forwarded to `cargo test`. For example, to run only the miner's
+tests:
+
+```sh
+./scripts/test-workspace.sh -p tee-miner
+```
 
 Each contract is its own Cargo package with its own `Cargo.lock`; it builds and tests from its
 manifest, for example:
