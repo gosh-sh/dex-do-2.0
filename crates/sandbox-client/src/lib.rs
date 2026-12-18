@@ -37,6 +37,30 @@ pub enum Error {
     Transport(String),
 }
 
+impl Error {
+    /// Stable, payload-free category for support reports and metrics.
+    ///
+    /// The category describes what the client observed. In particular,
+    /// `submission_unresolved` means the outcome is unknown, not that it
+    /// failed. Never resubmit or fund another order on this signal alone;
+    /// reconcile the original submission against authenticated evidence.
+    ///
+    /// Use this instead of `Display` when the report should not include
+    /// underlying transport details, statuses or other error context.
+    pub const fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::Unresolved => "submission_unresolved",
+            Self::Refused => "submission_refused",
+            Self::Failed(_) => "recipient_failed",
+            Self::State(_) => "invalid_state",
+            Self::Unverified(_) => "unverified",
+            Self::Status(_) => "http_status",
+            Self::Transport(_) => "transport",
+        }
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -58,3 +82,41 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::Error;
+
+    #[test]
+    fn diagnostic_codes_distinguish_unknown_submissions_from_refusals() {
+        let cases = [
+            (Error::Invalid, "invalid"),
+            (Error::Unresolved, "submission_unresolved"),
+            (Error::Refused, "submission_refused"),
+            (Error::Failed(621), "recipient_failed"),
+            (Error::State("lease closed"), "invalid_state"),
+            (Error::Unverified("order evidence"), "unverified"),
+            (Error::Status(503), "http_status"),
+            (Error::Transport("fixture".into()), "transport"),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.diagnostic_code(), expected);
+        }
+    }
+
+    #[test]
+    fn diagnostic_codes_do_not_include_variable_error_details() {
+        assert_eq!(
+            Error::Transport("fixture transport detail one".into()).diagnostic_code(),
+            Error::Transport("fixture transport detail two".into()).diagnostic_code(),
+        );
+        assert_eq!(
+            Error::Failed(621).diagnostic_code(),
+            Error::Failed(622).diagnostic_code(),
+        );
+        assert_eq!(
+            Error::Status(401).diagnostic_code(),
+            Error::Status(503).diagnostic_code(),
+        );
+    }
+}
