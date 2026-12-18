@@ -1,0 +1,73 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "faab3b1f25d65b4e993e9fce60625e073bc153f6c083ca1d2e6da53745d10296"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "sandbox_service_state_v3"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "sandbox.configure"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.sandbox.configured"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "enabled"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "min_price_per_minute"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "profile"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "slots"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 1048576
+max_memory_bytes = 8388608

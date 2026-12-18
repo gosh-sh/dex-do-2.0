@@ -1,0 +1,25 @@
+{
+  "requested_name": "order-433ffe1d64bed25316cc52d2f3bc7ca582b48535ca84982f333ad504b9f05738-10001.efi",
+  "label": "433ffe1d64bed25316cc52d2f3bc7ca582b48535ca84982f333ad504b9f05738",
+  "receipt": {
+    "id": 583,
+    "name": "order-433ffe1d64bed2",
+    "size": 128,
+    "in_use": false
+  },
+  "images": [
+    {
+      "id": 583,
+      "name": "order-433ffe1d64bed2",
+      "size": 128,
+      "in_use": false
+    }
+  ],
+  "record_field_types": {
+    "id": "int",
+    "name": "str",
+    "size": "int",
+    "in_use": "bool",
+    "created_at": "str"
+  }
+}

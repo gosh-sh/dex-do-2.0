@@ -1,0 +1,182 @@
+//! The daughter image's input locations and the host's Boot inputs (GOSH Sandbox §3,
+//! §4 Boot; Interfaces §3, §4.2).
+//!
+//! Like the miner's image (T §3.5), the measured image holds its release inputs at
+//! fixed paths. X14 derives module placement and the requested Profile from the
+//! original native order. The selected endpoint, allocation identity and typed
+//! collateral open facts about the actual allocation for independent appraisal.
+
+use sandbox_records::{
+    canon::{self, Origin, Reader},
+    BootKey, Placement, Profile, Record,
+};
+use std::{
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+pub const CONFIG: &str = "/etc/gosh-sandbox";
+
+/// The approved NetworkRelease bytes (Interfaces §3 release input).
+pub const NETWORK_RELEASE: &str = "/etc/gosh-sandbox/network-release.json";
+/// The canonical DaughterManifest of this daughter release (Interfaces §3, Security Protocol S7).
+pub const MANIFEST: &str = "/etc/gosh-sandbox/daughter-manifest.json";
+/// The chain reading's network inputs: the seller program's `network.json` and the
+/// files it names (T §3.5, §15), in this image directory.
+pub const NETWORK: &str = "/etc/gosh-sandbox/network";
+/// The key-file directory of the chain reading, on a memory-only filesystem (T §16).
+pub const KEYS: &str = "/run/gosh-sandbox/keys";
+/// The workload rootfs, a tar archive whose bytes `Artifacts.rootfs_sha256` commits.
+pub const ROOTFS: &str = "/usr/share/gosh-sandbox/rootfs.tar";
+/// The enforcement bytes that `Artifacts.enforcement_sha256` commits.
+pub const ENFORCEMENT: &str = "/usr/share/gosh-sandbox/enforcement";
+/// The reconstructed module inputs, or the direct VLEK route's existing opening.
+pub const HOST: &str = "/run/gosh-sandbox/boot-input.json";
+pub const RUNTIME: &str = "/run/gosh-sandbox";
+pub const R2_LOCATOR: &str = "r2-locator";
+pub const PUBLIC_IP: &str = "public-ip";
+pub const MACHINE_ID: &str = "machine-id";
+/// The runsc state, the OCI bundle and envd's socket directory of the one launch.
+pub const LAUNCH: &str = "/run/gosh-sandbox/launch";
+/// The tar of the measured image, which unpacks the verified rootfs bytes.
+pub const TAR: &str = "/usr/bin/tar";
+
+/// The Boot input representation at the fixed S7 path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Host {
+    pub placement: Placement,
+    pub endpoint: Origin,
+    pub key: BootKey,
+    /// The offered profile, one of the manifest's ProfileEntry profiles.
+    pub profile: Profile,
+    /// The exact verification input of the platform's evidence (Interfaces §4.2).
+    pub collateral: Vec<Vec<u8>>,
+}
+
+impl Host {
+    pub fn to_canonical(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut object = canon::obj(&mut bytes);
+        if let BootKey::AssignmentPubkey(key) = &self.key {
+            canon::hex(object.key("assignment_pubkey"), key);
+        }
+        canon::array(
+            object.key("collateral"),
+            &self.collateral,
+            |out, opening| {
+                canon::hex(out, opening);
+            },
+        );
+        self.endpoint.encode(object.key("endpoint"));
+        if let BootKey::MachineIdSha256(identity) = &self.key {
+            canon::hex(object.key("machine_id_sha256"), identity);
+        }
+        self.placement.encode(object.key("placement"));
+        self.profile.encode(object.key("profile"));
+        object.end();
+        bytes
+    }
+
+    /// Canonical `{assignment_pubkey?,collateral,endpoint,machine_id_sha256?,placement,
+    /// profile}`, with `assignment_pubkey` exactly for VLEK and `machine_id_sha256`
+    /// exactly for module placement (GOSH Sandbox §4 Boot).
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let bad = |_| "invalid host inputs".to_owned();
+        let mut reader = Reader::new(bytes).map_err(bad)?;
+        let mut o = reader.obj().map_err(bad)?;
+        let assignment = if o.has("assignment_pubkey") {
+            Some(
+                o.key("assignment_pubkey")
+                    .and_then(|r| r.hex())
+                    .map_err(bad)?,
+            )
+        } else {
+            None
+        };
+        let collateral = o
+            .key("collateral")
+            .and_then(|r| r.array(|r| r.hex_var()))
+            .map_err(bad)?;
+        let endpoint = o.key("endpoint").and_then(Origin::decode).map_err(bad)?;
+        let machine = if o.has("machine_id_sha256") {
+            Some(
+                o.key("machine_id_sha256")
+                    .and_then(|r| r.hex())
+                    .map_err(bad)?,
+            )
+        } else {
+            None
+        };
+        let placement = o
+            .key("placement")
+            .and_then(Placement::decode)
+            .map_err(bad)?;
+        let profile = o.key("profile").and_then(Profile::decode).map_err(bad)?;
+        o.end().map_err(bad)?;
+        reader.finish().map_err(bad)?;
+        let key = match (&placement, assignment, machine) {
+            (Placement::Vlek { .. }, Some(k), None) => BootKey::AssignmentPubkey(k),
+            (Placement::Module { .. }, None, Some(h)) => BootKey::MachineIdSha256(h),
+            _ => return Err("invalid host inputs".to_owned()),
+        };
+        Ok(Self {
+            placement,
+            endpoint,
+            key,
+            profile,
+            collateral,
+        })
+    }
+}
+
+/// The daughter's actual resources: its vCPUs and `MemTotal` of `/proc/meminfo` in
+/// MiB. The workspace is guest-private memory (GOSH Sandbox §1), so its disk ceiling
+/// is bounded by the same memory.
+pub fn observed(meminfo: &str, vcpu: u64) -> Result<Profile, String> {
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .and_then(|value| value.trim().parse().ok())
+        .ok_or("no MemTotal")?;
+    let ram_mib = kib / 1024;
+    if vcpu == 0 || ram_mib == 0 {
+        return Err("no resources".to_owned());
+    }
+    Ok(Profile {
+        vcpu,
+        ram_mib,
+        disk_mib: ram_mib,
+    })
+}
+
+/// Unpacks exactly the verified `rootfs` bytes into the empty directory `into`.
+pub fn unpack(tar: &Path, rootfs: &[u8], into: &Path) -> Result<(), String> {
+    let mut child = Command::new(tar)
+        .arg("-x")
+        .arg("-f")
+        .arg("-")
+        .arg("-C")
+        .arg(into)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "cannot start tar")?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or("no tar input")
+        .and_then(|mut input| {
+            input
+                .write_all(rootfs)
+                .map_err(|_| "cannot write tar input")
+        });
+    let status = child.wait().map_err(|_| "tar failed")?;
+    written?;
+    if !status.success() {
+        return Err("cannot unpack the rootfs".to_owned());
+    }
+    Ok(())
+}

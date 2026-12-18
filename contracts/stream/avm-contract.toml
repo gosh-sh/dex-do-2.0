@@ -1,0 +1,156 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "d1cd2dacf79c0f144f71e3983cb3da68b04032f8a545a2f5bde3fe34dc16ded0"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "stream_state_v9"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "stream.invoice"
+input_type_id = 5
+
+[[abi.methods]]
+name = "stream.refusal"
+input_type_id = 5
+
+[[abi.methods]]
+name = "stream.close"
+input_type_id = 5
+
+[[abi.methods]]
+name = "stream.fund"
+input_type_id = 5
+
+[[abi.methods]]
+name = "tee.stream.handover"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.stream.handover"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "ciphertext"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "enc"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "miner_sig"
+
+[[abi.events]]
+name = "tee.stream.funded"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events]]
+name = "tee.stream.closing"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "ends_at"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "reason"
+
+[[abi.events]]
+name = "tee.stream.refunded"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events]]
+name = "tee.stream.topped_up"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[[abi.errors]]
+status_code = 1003
+name = "not_active"
+message = "not active"
+
+[[abi.errors]]
+status_code = 1004
+name = "full"
+message = "full"
+
+[[abi.errors]]
+status_code = 1005
+name = "not_ready"
+message = "not ready"
+
+[[abi.errors]]
+status_code = 1006
+name = "closed"
+message = "closed"
+
+[[abi.errors]]
+status_code = 1007
+name = "not_covered"
+message = "not covered"
+
+[[abi.errors]]
+status_code = 1401
+name = "bad_cert"
+message = "bad cert"
+
+[[abi.errors]]
+status_code = 1402
+name = "not_expired"
+message = "not expired"
+
+[[abi.errors]]
+status_code = 1404
+name = "bad_handover"
+message = "bad handover"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 1048576
+max_memory_bytes = 8388608

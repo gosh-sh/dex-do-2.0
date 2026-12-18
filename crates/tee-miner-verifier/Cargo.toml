@@ -1,0 +1,43 @@
+[package]
+name = "tee-miner-verifier"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.93"
+
+[features]
+default = ["snp", "tdx"]
+snp = ["dep:sev", "dep:p384", "dep:rsa", "dep:x509-cert", "dep:der"]
+tdx = ["dep:dstack-types", "dep:ez-hash"]
+# AWS Nitro Enclaves attestation documents (technical specification section 22).
+nitro = ["dep:p384", "dep:x509-cert", "dep:der"]
+wide-arithmetic = ["rsa?/u64_digit"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+hex = "0.4"
+dcap-qvl = { version = "=0.7.0", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+sev = { version = "=8.0.0", default-features = false, features = ["snp", "crypto_nossl"], optional = true }
+getrandom = { version = "0.2", features = ["custom"] }
+anyhow = "1"
+x509-cert = { version = "=0.2.5", optional = true }
+der = { version = "=0.7.10", features = ["derive", "pem", "alloc"], optional = true }
+rsa = { version = "=0.9.10", default-features = false, features = ["std"], optional = true }
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"], optional = true }
+sha2 = { version = "=0.10.9", features = ["oid"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["alloc"] }
+rmp-serde = "1.3"
+cc-eventlog = { git = "https://github.com/Dstack-TEE/dstack.git", rev = "9c1a01e8862ad17453d5f6e0327d0d26aca476e9" }
+dstack-types = { git = "https://github.com/Dstack-TEE/dstack.git", rev = "9c1a01e8862ad17453d5f6e0327d0d26aca476e9", optional = true }
+dstack-mr = { git = "https://github.com/Dstack-TEE/dstack.git", rev = "9c1a01e8862ad17453d5f6e0327d0d26aca476e9" }
+ez-hash = { version = "1.1", optional = true }
+
+[dev-dependencies]
+rustls-pki-types = "=1.15.1"
+
+[[example]]
+name = "runtime-bounds-fixtures"
+path = "../../tests/tee-verifier/runtime/bounds/fixtures.rs"
+required-features = ["snp", "tdx"]

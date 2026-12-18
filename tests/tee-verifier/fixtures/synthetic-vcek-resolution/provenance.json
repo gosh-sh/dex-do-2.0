@@ -1,0 +1,48 @@
+{
+  "notice": "Explicit synthetic test authority, not AMD-issued or hardware evidence.",
+  "valid_at_seconds": 1800000000,
+  "vcek_private_scalar_hex": "747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474747474",
+  "profiles": {
+    "milan": {
+      "product": "Milan",
+      "ark_sha256": "327344ea5923fef0a0632ccd801d652cffc09d814c2840d685cc59cfa042e7f4",
+      "chip_a": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "chip_b": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "base_tcb": {
+        "bootloader": 1,
+        "tee": 2,
+        "snp": 3,
+        "microcode": 4,
+        "fmc": null
+      }
+    },
+    "genoa": {
+      "product": "Genoa",
+      "ark_sha256": "7b7607f9dd61a01beca449acc831bbb62f9bf8c73a7dac9f9dc3c4b4195b96ce",
+      "chip_a": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "chip_b": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "base_tcb": {
+        "bootloader": 1,
+        "tee": 2,
+        "snp": 3,
+        "microcode": 4,
+        "fmc": null
+      }
+    },
+    "turin": {
+      "product": "Turin",
+      "ark_sha256": "b8bb2d199f413185487aa8d81701508d155792e6b39e9eab7fc5d9e926a02321",
+      "chip_a": "a1a1a1a1a1a1a1a10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "chip_b": "b2b2b2b2b2b2b2b20000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "base_tcb": {
+        "bootloader": 1,
+        "tee": 2,
+        "snp": 3,
+        "microcode": 4,
+        "fmc": 5
+      }
+    }
+  },
+  "ca_private_keys": "temporary scratch only; deleted after generation",
+  "boundary_certificate": "synthetic noncritical padding extension; exact DER length 16384"
+}

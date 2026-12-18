@@ -1,0 +1,47 @@
+[package]
+name = "tee-buyer"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Buyer SDK of the DEX.DO market: buy inference from TEE sellers and use the sessions."
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+bytes.workspace = true
+http.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+sandbox-records = { path = "../sandbox-records", features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+hex = "0.4"
+hpke = { version = "0.12", features = ["x25519"] }
+# C1: the exact weights 1/price² of the default choice.
+num-bigint = "0.4.6"
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde_json.workspace = true
+sha2 = "0.10"
+tee-miner-provider-api = { path = "../tee-miner-provider-api" }
+tee-market-api = { path = "../tee-market-api" }
+tee-seller = { path = "../tee-seller" }
+tokio = { version = "1", features = ["sync", "rt", "time", "macros", "net"] }
+x509-parser = "0.16"
+# W1: the network Wallet keeps its key copy zeroized.
+zeroize.workspace = true
+
+[features]
+# Internal test access to the buyer client behind the SDK facade.
+test-access = []
+
+[dev-dependencies]
+# X6: the scoped bridge tests drive the actual reusable provider appraiser.
+tee-confidential-verify = { path = "../tee-confidential-verify" }
+tee-miner-verifier = { path = "../tee-miner-verifier" }
+hyper = { version = "1", features = ["server"] }
+rcgen = "0.13"
+tempfile = "3"

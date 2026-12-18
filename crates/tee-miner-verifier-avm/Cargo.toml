@@ -1,0 +1,20 @@
+[package]
+name = "tee-miner-verifier-avm"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.93"
+
+[features]
+default = ["snp", "tdx"]
+snp = ["tee-miner-verifier/snp"]
+tdx = ["tee-miner-verifier/tdx"]
+nitro = ["tee-miner-verifier/nitro"]
+wide-arithmetic = ["tee-miner-verifier/wide-arithmetic"]
+
+[dependencies]
+avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
+tee-miner-verifier = { path = "../tee-miner-verifier", default-features = false }
+
+[dev-dependencies]
+serde_json.workspace = true

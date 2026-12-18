@@ -1,0 +1,32 @@
+[package]
+name = "tee-confidential-verify"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+dcap-qvl = { version = "=0.7.0", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+data-encoding = "=2.11.1"
+ed25519-dalek = { version = "2", default-features = false, features = ["alloc"] }
+flate2 = "=1.1.10"
+hex = "0.4"
+parity-scale-codec = "3.7"
+ring = "=0.17.14"
+rmp-serde = "1.3"
+serde.workspace = true
+serde_json.workspace = true
+serde_json_canonicalizer = "=0.4.1"
+serde_yaml = "=0.9.34"
+sev = { version = "=8.0.0", default-features = false, features = ["snp", "crypto_nossl"] }
+sha2 = "=0.10.9"
+tee-market-api = { path = "../tee-market-api" }
+tee-miner-verifier = { path = "../tee-miner-verifier", default-features = false, features = ["snp"] }
+thiserror = "2"
+x509-cert = { version = "=0.3.0", default-features = false }
+
+[dev-dependencies]
+sandbox-records = { path = "../sandbox-records" }
+tee-miner-provider-api = { path = "../tee-miner-provider-api" }

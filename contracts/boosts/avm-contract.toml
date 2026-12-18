@@ -1,0 +1,529 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "e3b2392cfeac168e466d4176102ea65cf91a5733fb61b69e2a6cee213381cb93"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "boosts_state_v5"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "boosts.propose"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.initial_vote"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.buy"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.counts"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.withdraw"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.nackl"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.paid"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.get_reward"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.try_commit"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.try_reveal"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.vote"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.vote_reclaim"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.vote_result"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.reclaim_result"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.idle_credit"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.migration_check_key"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.migration_set"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.migration_fund"
+input_type_id = 5
+
+[[abi.methods]]
+name = "boosts.migration_cancel"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.boosts.created"
+
+[[abi.events.fields]]
+id = 1
+type_id = 4
+name = "wallet"
+
+[[abi.events]]
+name = "tee.boosts.counters"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "accrued"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "accruing"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "deals"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "offers"
+
+[[abi.events]]
+name = "tee.boosts.credited"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "balance"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "seconds"
+
+[[abi.events]]
+name = "tee.boosts.level"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "balance"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "level_after"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "level_before"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "price"
+
+[[abi.events.fields]]
+id = 5
+type_id = 2
+name = "root_sent"
+
+[[abi.events]]
+name = "tee.boosts.purchase_replayed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "balance"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "level_after"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "level_before"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "price"
+
+[[abi.events.fields]]
+id = 5
+type_id = 2
+name = "root_sent"
+
+[[abi.events]]
+name = "tee.boosts.attempt_failed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "balance"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "level_after"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "level_before"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "price"
+
+[[abi.events.fields]]
+id = 5
+type_id = 2
+name = "root_sent"
+
+[[abi.events]]
+name = "tee.boosts.key"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "wallet_key"
+
+[[abi.events]]
+name = "tee.boosts.paid"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "cached"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "commission"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "input"
+
+[[abi.events.fields]]
+id = 5
+type_id = 2
+name = "mining_epoch"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "model_hash"
+
+[[abi.events.fields]]
+id = 7
+type_id = 2
+name = "output"
+
+[[abi.events.fields]]
+id = 8
+type_id = 2
+name = "paid_n"
+
+[[abi.events.fields]]
+id = 9
+type_id = 2
+name = "refused_n"
+
+[[abi.events.fields]]
+id = 10
+type_id = 4
+name = "stream"
+
+[[abi.events]]
+name = "tee.boosts.dropped"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "epoch"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "portions"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "reason"
+
+[[abi.events]]
+name = "tee.boosts.synced"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "join"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "level"
+
+[[abi.events]]
+name = "tee.boosts.claim"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "epoch"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "portions"
+
+[[abi.events]]
+name = "tee.boosts.nackl"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "epoch"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "locked"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "portions"
+
+[[abi.events]]
+name = "tee.boosts.withdrawn"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "level_before"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "shell"
+
+[[abi.events]]
+name = "tee.boosts.vote"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "committed"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "id"
+
+[[abi.events]]
+name = "tee.boosts.vote_returned"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "committed"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "id"
+
+[[abi.events]]
+name = "tee.boosts.migration_pending"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "has_record"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "held"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "required"
+
+[[abi.events]]
+name = "tee.boosts.migration_activated"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "boost_count"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "held"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "level"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "required"
+
+[[abi.events]]
+name = "tee.boosts.migration_cancelled"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "held"
+
+[[abi.events]]
+name = "tee.call.failed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "nonce"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "status"
+
+[[abi.events.fields]]
+id = 3
+type_id = 4
+name = "to"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[[abi.errors]]
+status_code = 1004
+name = "full"
+message = "full"
+
+[[abi.errors]]
+status_code = 1006
+name = "closed"
+message = "closed"
+
+[[abi.errors]]
+status_code = 1005
+name = "not_ready"
+message = "not ready"
+
+[[abi.errors]]
+status_code = 1007
+name = "not_covered"
+message = "not covered"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 1048576
+max_memory_bytes = 8388608

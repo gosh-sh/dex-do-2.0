@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d01105d3778685ffb95f72ad52580a9c4201bf9bcea4f598ada2603ac972ea55 # shrinks to p = Prices { input: 0, cached: 0, output: 0 }, ops = [Fund { from_buyer: false, money: 0 }]
+cc f68789f890c48015c968720ea771f9ef277d6470f69f86184ef8fad9e76e07c3 # shrinks to p = Prices { input: 0, cached: 0, output: 0 }, ops = [Invoice { from: 2, n: 6, cert_n: 6, status: 1, tokens: (746, 0, 0) }, Close { from: 3 }, Wait(1000), Fund { from_book: true, money: 0 }]

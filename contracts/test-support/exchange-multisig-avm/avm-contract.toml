@@ -1,0 +1,117 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "a4f04d187d6650ab8e22424b136cdd1b6296ea64191e668bb402048cb7b5fb7a"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "wallet_state_v1"
+
+[[abi.types]]
+id = 2
+kind = "bytes"
+name = "wallet_arguments_v1"
+
+[[abi.types]]
+id = 3
+kind = "u64"
+name = "counter"
+
+[[abi.methods]]
+name = "exchange.submit"
+
+[[abi.methods]]
+name = "exchange.batch"
+
+[[abi.methods]]
+name = "exchange.confirm"
+
+[[abi.methods]]
+name = "exchange.owners"
+
+[[abi.methods]]
+name = "exchange.receive"
+
+[[abi.events]]
+name = "exchange.operation"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "id"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "nonce"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "stage"
+
+[[abi.errors]]
+status_code = 1100
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1102
+name = "request_missing"
+message = "request missing"
+
+[[abi.errors]]
+status_code = 1103
+name = "already_confirmed"
+message = "already confirmed"
+
+[[abi.errors]]
+status_code = 1113
+name = "queue_full"
+message = "queue full"
+
+[[abi.errors]]
+status_code = 1125
+name = "zero_destination"
+message = "zero destination"
+
+[[abi.errors]]
+status_code = 1127
+name = "invalid_nonce"
+message = "invalid nonce"
+
+[[abi.errors]]
+status_code = 1128
+name = "invalid_batch"
+message = "invalid batch"
+
+[[abi.errors]]
+status_code = 1200
+name = "invalid_arguments"
+message = "invalid arguments"
+
+[[abi.errors]]
+status_code = 1201
+name = "invalid_state"
+message = "invalid state"
+
+[[abi.errors]]
+status_code = 1202
+name = "unsupported_operation"
+message = "unsupported operation"
+
+[[abi.errors]]
+status_code = 1203
+name = "insufficient_balance"
+message = "insufficient balance"
+
+[[abi.methods]]
+name = "exchange.snapshot"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 8388608
+max_memory_bytes = 16777216

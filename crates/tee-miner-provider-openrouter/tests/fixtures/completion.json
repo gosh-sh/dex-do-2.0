@@ -1,0 +1,6 @@
+{
+  "id": "gen-synthetic-json",
+  "model": "openai/gpt-oss-120b",
+  "choices": [{"message": {"role": "assistant", "content": "synthetic response"}}],
+  "usage": { "prompt_tokens": 12, "completion_tokens": 7, "cost": 0.000042, "completion_tokens_details": {"reasoning_tokens": 3}, "prompt_tokens_details": {"cached_tokens": 4} }
+}

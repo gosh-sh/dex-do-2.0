@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "sandbox-service"
+license = "Apache-2.0"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
+tee-market-api = { path = "../../crates/tee-market-api" }
+sandbox-records = { path = "../../crates/sandbox-records" }
+common = { path = "../common" }
+
+[dev-dependencies]
+common = { path = "../common", features = ["testing"] }
+ed25519-dalek = { version = "=2.2.0", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

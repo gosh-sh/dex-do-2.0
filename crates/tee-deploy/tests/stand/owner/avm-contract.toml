@@ -1,0 +1,35 @@
+[descriptor]
+execution_mode = "message_isolated"
+owner_key_offset = 0
+state_schema_id = "8383838383838383838383838383838383838383838383838383838383838383"
+
+[abi]
+state_root_type_id = 1
+init_input_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "stand_owner_bytes"
+
+[[abi.methods]]
+name = "stand.upgrade"
+input_type_id = 1
+
+[[abi.methods]]
+name = "stand.relay"
+input_type_id = 1
+
+[[abi.methods]]
+name = "stand.deploy"
+input_type_id = 1
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized stand owner ingress"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed stand owner input"

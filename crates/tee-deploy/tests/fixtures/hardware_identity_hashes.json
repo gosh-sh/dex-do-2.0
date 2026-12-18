@@ -1,0 +1,16 @@
+{
+  "forms": [
+    {
+      "hw_identity": "{\"kind\":\"snp\",\"chip_id\":\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\",\"key_type\":\"vcek\"}",
+      "hash": "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108"
+    },
+    {
+      "hw_identity": "{\"kind\":\"snp\",\"chip_id\":\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\",\"key_type\":\"vlek\"}",
+      "hash": "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108"
+    },
+    {
+      "hw_identity": "{\"kind\":\"tdx\",\"ppid\":\"31313131313131313131313131313131\",\"fmspc\":\"00806f050000\"}",
+      "hash": "807ae5f38db47bff8b09b37ad803cb10ef5147567a89a33a66bb3282df4ad966"
+    }
+  ]
+}

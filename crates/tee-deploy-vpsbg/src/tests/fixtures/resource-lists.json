@@ -1,0 +1,13 @@
+{
+  "servers": {
+    "data": [
+      {"id":123,"hostname":"a0000000000000000000000000000000000000000000000000","status":"active"},
+      {"id":124,"hostname":"unrelated-host","status":"active"}
+    ],
+    "links":{"next":null}
+  },
+  "images": [
+    {"id":456,"name":"o0000000000000000000","size":31,"in_use":false},
+    {"id":457,"name":"unrelated.efi","size":31,"in_use":true}
+  ]
+}

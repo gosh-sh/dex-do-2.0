@@ -1,0 +1,386 @@
+--- dcap-qvl-0.7.0/src/verify.rs
++++ dcap-qvl-0.7.0/src/verify.rs
+@@ -1530,7 +1530,8 @@
+ 
+ /// Earliest issue, latest issue and earliest expiration over a set of dated items.
+ #[cfg(feature = "default-x509")]
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
+ struct DateWindow {
+     earliest_issue: u64,
+     latest_issue: u64,
+@@ -1556,6 +1557,8 @@
+ 
+ /// Collateral time window dates (8 sources + QE Identity subset).
+ #[cfg(feature = "default-x509")]
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
+ struct CollateralDates {
+     all: DateWindow,
+     /// QE Identity-specific dates (sources \[5\] + \[7\] only).
+@@ -1633,6 +1636,348 @@
+     })
+ }
+ 
++/// Authenticated collateral facts for caller-owned persistent storage.
++///
++/// This DTO does not authenticate its own origin. Only restore snapshots loaded
++/// from authenticated state previously populated by `prepare_collateral`.
++#[cfg(feature = "default-x509")]
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct CollateralSnapshot {
++    v: u32,
++    #[serde(with = "serde_bytes")]
++    root_ca_hash: [u8; 32],
++    #[serde(with = "serde_bytes")]
++    root_key_id: [u8; 48],
++    tcb_info: TcbInfo,
++    qe_identity: QeIdentity,
++    #[serde(with = "serde_bytes")]
++    pck_leaf_der: Vec<u8>,
++    pck_identity: PckIdentity,
++    dates: CollateralDates,
++    root_ca_crl_number: u32,
++    pck_crl_number: u32,
++    verified_at: u64,
++    expires_at: u64,
++}
++
++/// Prepared issuer material. This is not a quote verification verdict.
++#[cfg(feature = "default-x509")]
++pub struct VerifiedCollateral {
++    snapshot: CollateralSnapshot,
++}
++
++#[cfg(feature = "default-x509")]
++impl VerifiedCollateral {
++    pub fn snapshot(&self) -> CollateralSnapshot {
++        self.snapshot.clone()
++    }
++
++    pub fn verified_at(&self) -> u64 {
++        self.snapshot.verified_at
++    }
++
++    pub fn expires_at(&self) -> u64 {
++        self.snapshot.expires_at
++    }
++}
++
++#[cfg(feature = "default-x509")]
++fn cached_quote(raw_quote: &[u8]) -> Result<(Quote, crate::quote::AuthDataV3, TeeType)> {
++    let quote = Quote::decode(&mut &raw_quote[..])
++        .map_err(anyhow::Error::msg)
++        .context("Failed to decode quote")?;
++    ensure!(
++        ALLOWED_QUOTE_VERSIONS.contains(&quote.header.version),
++        "Unsupported DCAP quote version"
++    );
++    ensure!(
++        quote.header.qe_vendor_id == INTEL_QE_VENDOR_ID,
++        "Unknown QE vendor ID"
++    );
++    let tee_type = TeeType::from_u32(quote.header.tee_type)?;
++    match tee_type {
++        TeeType::Sgx => ensure!(
++            quote.header.version == 3,
++            "SGX TEE quote must have version 3"
++        ),
++        TeeType::Tdx => ensure!(
++            [4, 5].contains(&quote.header.version),
++            "TDX TEE quote must have version 4 or 5"
++        ),
++    }
++    ensure!(
++        quote.header.attestation_key_type == ATTESTATION_KEY_TYPE_ECDSA256_WITH_P256_CURVE,
++        "Unsupported DCAP attestation key type"
++    );
++    let auth_data = quote.auth_data.clone().into_v3();
++    Ok((quote, auth_data, tee_type))
++}
++
++#[cfg(feature = "default-x509")]
++fn cached_qe_kind(qe_identity: &QeIdentity, tee_type: TeeType) -> Result<()> {
++    let (expected_id, versions): (&str, &[u8]) = match tee_type {
++        TeeType::Sgx => ("QE", &[2]),
++        TeeType::Tdx => ("TD_QE", &[2, 3]),
++    };
++    ensure!(
++        qe_identity.id == expected_id && versions.contains(&qe_identity.version),
++        "Unsupported QE Identity id/version for the quote TEE type"
++    );
++    Ok(())
++}
++
++#[cfg(feature = "default-x509")]
++fn cached_pck_identity(pck: &PckCertChainResult) -> PckIdentity {
++    PckIdentity {
++        ppid: pck.ppid.clone(),
++        cpu_svn: pck.cpu_svn,
++        pce_svn: pck.pce_svn,
++        pce_id: pck.pce_id.clone(),
++        fmspc: pck.fmspc,
++        sgx_type: pck.sgx_type,
++        platform_instance_id: pck.platform_instance_id,
++        dynamic_platform: pck.dynamic_platform,
++        cached_keys: pck.cached_keys,
++        smt_enabled: pck.smt_enabled,
++        platform_provider_id: None,
++    }
++}
++
++#[cfg(feature = "default-x509")]
++impl<C: Config> QuoteVerifier<C> {
++    /// Authenticate issuer collateral using the original certificate/CRL/JSON
++    /// helpers. The carrier quote's report and signatures are not verified.
++    pub fn prepare_collateral(
++        &self,
++        raw_quote: &[u8],
++        collateral: &QuoteCollateralV3,
++        now_secs: u64,
++    ) -> Result<VerifiedCollateral> {
++        let backend = backend_for::<C>();
++        let root_ca = CertificateDer::from_slice(&self.root_ca_der);
++        let trust_anchor = webpki::anchor_from_trusted_cert(&root_ca)
++            .map_err(anyhow::Error::msg)
++            .context("Failed to load root ca")?;
++        let now = UnixTime::since_unix_epoch(Duration::from_secs(now_secs));
++        let crls = parse_crls(
++            &collateral.root_ca_crl,
++            &collateral.pck_crl,
++            &trust_anchor.subject_public_key_info,
++            backend.sig_algo,
++        )?;
++        webpki::check_single_cert_revocation(
++            &self.root_ca_der,
++            &crls.each_ref(),
++            &[backend.sig_algo],
++            now,
++        )
++        .map_err(anyhow::Error::msg)?;
++        let (_, auth_data, tee_type) = cached_quote(raw_quote)?;
++        let tcb_info_chain = extract_certs(collateral.tcb_info_issuer_chain.as_bytes())?;
++        let (mut tcb_info, tcb_info_path) = verify_tcb_info_signature(
++            collateral,
++            &tcb_info_chain,
++            now,
++            &crls,
++            trust_anchor.clone(),
++            &backend,
++        )?;
++        tcb_info.canonicalize_tcb_levels();
++        let qe_identity_chain = extract_certs(collateral.qe_identity_issuer_chain.as_bytes())?;
++        let (qe_identity, qe_identity_path) = verify_qe_identity_signature(
++            collateral,
++            &qe_identity_chain,
++            &tcb_info_chain,
++            now,
++            &crls,
++            trust_anchor.clone(),
++            &backend,
++        )?;
++        cached_qe_kind(&qe_identity, tee_type)?;
++        // Preserve the original external-chain-first selection exactly.
++        let pck = verify_pck_cert_chain(
++            collateral,
++            &auth_data.certification_data,
++            now,
++            &crls,
++            trust_anchor,
++            &backend,
++        )?;
++        let qe_identity_path = qe_identity_path.unwrap_or_else(|| tcb_info_path.clone());
++        let root_ca_crl = parse_crl_info(&collateral.root_ca_crl)?;
++        let pck_crl = parse_crl_info(&collateral.pck_crl)?;
++        let dates = compute_collateral_time_window(
++            &tcb_info,
++            &qe_identity,
++            &[&root_ca_crl, &pck_crl],
++            pck.pck_cert_chain_der
++                .iter()
++                .map(|cert| &cert[..])
++                .chain(tcb_info_path.iter().map(|cert| &cert[..])),
++            qe_identity_path
++                .iter()
++                .map(|cert| &cert[..])
++                .chain([&self.root_ca_der[..]]),
++        )?;
++        let root_cert: x509_cert::Certificate = der::Decode::from_der(&self.root_ca_der)
++            .context("Failed to parse root CA certificate")?;
++        let raw_key = root_cert
++            .tbs_certificate()
++            .subject_public_key_info()
++            .subject_public_key
++            .raw_bytes();
++        let snapshot = CollateralSnapshot {
++            v: 1,
++            root_ca_hash: (backend.sha256)(&self.root_ca_der),
++            root_key_id: (backend.sha384)(raw_key),
++            tcb_info,
++            qe_identity,
++            pck_identity: cached_pck_identity(&pck),
++            pck_leaf_der: pck.pck_leaf_der,
++            expires_at: dates.all.earliest_expiration,
++            dates,
++            root_ca_crl_number: root_ca_crl.number,
++            pck_crl_number: pck_crl.number,
++            verified_at: now_secs,
++        };
++        self.restore_collateral_from_trusted_snapshot(snapshot, now_secs)
++    }
++
++    /// Restore only from caller-selected authenticated state. This function
++    /// checks consistency and current root/time, not the DTO's provenance.
++    pub fn restore_collateral_from_trusted_snapshot(
++        &self,
++        snapshot: CollateralSnapshot,
++        now_secs: u64,
++    ) -> Result<VerifiedCollateral> {
++        let prepared = VerifiedCollateral { snapshot };
++        self.check_cached_material(&prepared, now_secs)?;
++        let leaf = CertificateDer::from_slice(&prepared.snapshot.pck_leaf_der);
++        webpki::EndEntityCert::try_from(&leaf).map_err(anyhow::Error::msg)?;
++        Ok(prepared)
++    }
++
++    fn check_cached_material(&self, prepared: &VerifiedCollateral, now_secs: u64) -> Result<()> {
++        let snapshot = &prepared.snapshot;
++        ensure!(snapshot.v == 1, "Unsupported collateral snapshot version");
++        ensure!(
++            snapshot.root_ca_hash == C::Crypto::sha256(&self.root_ca_der),
++            "Cached root differs from current root"
++        );
++        ensure!(
++            snapshot.verified_at <= now_secs && now_secs < snapshot.expires_at,
++            "Cached collateral is outside its validity interval"
++        );
++        ensure!(
++            snapshot.expires_at == snapshot.dates.all.earliest_expiration,
++            "Inconsistent cached expiration"
++        );
++        ensure!(
++            snapshot.dates.all.earliest_issue <= snapshot.dates.all.latest_issue
++                && snapshot.dates.all.latest_issue <= snapshot.verified_at,
++            "Inconsistent cached collateral dates"
++        );
++        ensure!(
++            snapshot.dates.qe_identity.earliest_issue <= snapshot.dates.qe_identity.latest_issue
++                && snapshot.dates.qe_identity.latest_issue <= snapshot.verified_at
++                && snapshot.expires_at <= snapshot.dates.qe_identity.earliest_expiration,
++            "Inconsistent cached QE dates"
++        );
++        ensure!(
++            snapshot.pck_identity.platform_provider_id.is_none(),
++            "Unsupported cached platform provider ID"
++        );
++        Ok(())
++    }
++
++    /// Authenticate every new quote using prepared issuer material, then apply
++    /// the caller's current policy. No previous quote verdict is reused.
++    pub fn verify_with_policy_cached<P: Policy + ?Sized>(
++        &self,
++        raw_quote: &[u8],
++        prepared: &VerifiedCollateral,
++        now_secs: u64,
++        policy: &P,
++    ) -> Result<QuoteClaims> {
++        self.check_cached_material(prepared, now_secs)?;
++        let snapshot = &prepared.snapshot;
++        let backend = backend_for::<C>();
++        let (quote, auth_data, tee_type) = cached_quote(raw_quote)?;
++        cached_qe_kind(&snapshot.qe_identity, tee_type)?;
++        let leaf = CertificateDer::from_slice(&snapshot.pck_leaf_der);
++        let qe_report = verify_qe_report_signature(&leaf, &auth_data, &backend)?;
++        verify_qe_report_data(&qe_report, &auth_data, &backend)?;
++        let qe_tcb_level = verify_qe_identity_policy(&qe_report, &snapshot.qe_identity)?;
++        verify_isv_report_signature(raw_quote, &quote, &auth_data, &backend)?;
++        let pck = &snapshot.pck_identity;
++        let (platform_tcb_level, current_tcb_level) = match_platform_tcb(
++            &snapshot.tcb_info,
++            &quote,
++            tee_type,
++            &pck.cpu_svn,
++            pck.pce_svn,
++            &pck.fmspc,
++        )?;
++        let platform_status = TcbStatusWithAdvisory::new(
++            platform_tcb_level.tcb_status,
++            platform_tcb_level.advisory_ids.clone(),
++        );
++        let qe_status =
++            TcbStatusWithAdvisory::new(qe_tcb_level.tcb_status, qe_tcb_level.advisory_ids.clone());
++        let mut final_status = platform_status.merge(&qe_status);
++        let current_status = current_tcb_level.as_ref().map(|level| {
++            level
++                .tcb_status
++                .converge_with_component(qe_tcb_level.tcb_status)
++        });
++        if final_status.status == TcbStatus::Revoked || current_status == Some(TcbStatus::Revoked) {
++            bail!("TCB status is invalid: Revoked");
++        }
++        if let Some(current_status) = current_status {
++            final_status.status = final_status.status.check_for_relaunch(current_status);
++        }
++        validate_attrs(&quote.report, self.allow_service_td, self.allow_debug)?;
++        let tcb_date_tag = parse_rfc3339_unix_secs(&platform_tcb_level.tcb_date)
++            .context("Failed to parse platform TCB date")?;
++        let claims = QuoteClaims {
++            claims_version: 1,
++            header: quote.header,
++            tee_type: quote.header.tee_type,
++            tcb: TcbVerdict {
++                status: final_status.status,
++                advisory_ids: final_status.advisory_ids,
++                eval_data_number: snapshot
++                    .tcb_info
++                    .tcb_evaluation_data_number
++                    .min(snapshot.qe_identity.tcb_evaluation_data_number),
++            },
++            platform: PlatformInfo {
++                tcb_level: platform_tcb_level,
++                tcb_date_tag,
++                current_tcb_level,
++                pck: pck.clone(),
++                root_key_id: snapshot.root_key_id.to_vec(),
++                pck_crl_num: snapshot.pck_crl_number,
++                root_ca_crl_num: snapshot.root_ca_crl_number,
++            },
++            qe: QeInfo {
++                tcb_level: qe_tcb_level,
++                report: qe_report,
++                tcb_eval_data_number: snapshot.qe_identity.tcb_evaluation_data_number,
++            },
++            report: quote.report,
++            earliest_issue_date: snapshot.dates.all.earliest_issue,
++            latest_issue_date: snapshot.dates.all.latest_issue,
++            earliest_expiration_date: snapshot.dates.all.earliest_expiration,
++            qe_iden_earliest_issue_date: snapshot.dates.qe_identity.earliest_issue,
++            qe_iden_latest_issue_date: snapshot.dates.qe_identity.latest_issue,
++            qe_iden_earliest_expiration_date: snapshot.dates.qe_identity.earliest_expiration,
++        };
++        policy.validate(&claims)?;
++        Ok(claims)
++    }
++}
+ fn validate_sgx_attrs(report: &EnclaveReport, allow_debug: bool) -> Result<()> {
+     let is_debug = report.attributes[0] & 0x02 != 0;
+     if is_debug && !allow_debug {
+--- dcap-qvl-0.7.0/src/quote.rs
++++ dcap-qvl-0.7.0/src/quote.rs
+@@ -54,6 +54,13 @@
+         if len_u64 > MAX_DATA_LEN {
+             return Err(scale::Error::from("Data length exceeds maximum"));
+         }
++        // Local patch: a length beyond the known remaining input fails before
++        // the buffer is allocated, with the error a slice input's read returns.
++        if let Some(remaining) = input.remaining_len()? {
++            if len_u64 > remaining as u64 {
++                return Err(scale::Error::from("Not enough data to fill buffer"));
++            }
++        }
+ 
+         let mut data = vec![0u8; len_u64 as usize];
+         input.read(&mut data)?;

@@ -1,0 +1,13 @@
+{
+  "qualification": "Genuine historical report bytes preserved; pinned split-measurement reference, NOT miner binding or approved release provenance",
+  "source_revision": "9c1a01e8862ad17453d5f6e0327d0d26aca476e9",
+  "report_version": 3,
+  "report_data": "6174746573742d746573742d666978747572652d3230323600000000000000000000000000000000000000000000000000000000000000000000000000000000",
+  "measurement": "7f51e17f72a04d5422cb2c00998166536019a217376f3aa45a630e59c805a599847ff250dbffcd07e1ba639771d6f05d",
+  "host_data": "783f0057820acb99249af56cc3b07b4e8d80f65183167cba9cf437bb680f742f",
+  "os_image_hash": "f69c8e5031ec2b269bbc08839ce02cb98ee255d695626f941f4b37b95946d352",
+  "compose_hash": "86e59625be93207bc2351c4d1bba20037cec8e168da6b18f559af5af657b7a23",
+  "reported_tcb": "TcbVersion { fmc: None, bootloader: 4, tee: 0, snp: 23, microcode: 213 }",
+  "chip_id": "38d174589d2dff97a6d40cb9f9d90b9507c027491219083cef3ce73ed18f7289142d941ad61eabecd27d25f268c1095d665f6001358e98a4769c82734a6bb877",
+  "signature_reference": "Prescribed sev8 crypto_nossl manufacturer chain and report verification executed successfully"
+}

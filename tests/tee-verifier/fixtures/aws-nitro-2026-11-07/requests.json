@@ -1,0 +1,73 @@
+{
+ "manifest_v2": "{\"kem\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"operator\":\"34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746\",\"sign\":\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"tls_spki_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"tools\":{\"alpha\":{\"tls_spki_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"wallet_ed25519\":\"7777777777777777777777777777777777777777777777777777777777777777\"},\"beta\":{}},\"v\":2}",
+ "manifest_v1": "{\"kem\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"operator\":\"34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746\",\"sign\":\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"tools\":{\"alpha\":{\"wallet_ed25519\":\"7777777777777777777777777777777777777777777777777777777777777777\"},\"beta\":{}},\"v\":1}",
+ "manifest_noncanonical": "{ \"kem\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"operator\":\"34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746\",\"sign\":\"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737\",\"tls_spki_sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"tools\":{\"alpha\":{\"tls_spki_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"wallet_ed25519\":\"7777777777777777777777777777777777777777777777777777777777777777\"},\"beta\":{}},\"v\":2}",
+ "requests": [
+  {
+   "label": "prod-n1",
+   "user_data": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "public_key": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+  },
+  {
+   "label": "prod-n2",
+   "user_data": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+   "nonce": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+   "public_key": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+  },
+  {
+   "label": "public-key-flipped",
+   "user_data": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+   "nonce": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+   "public_key": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f21"
+  },
+  {
+   "label": "public-key-der",
+   "user_data": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+   "nonce": "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+   "public_key": "302a300506032b656e0321000faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+  },
+  {
+   "label": "user-data-64",
+   "user_data": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed0000000000000000000000000000000000000000000000000000000000000000",
+   "nonce": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+   "public_key": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+  },
+  {
+   "label": "no-user-data",
+   "user_data": null,
+   "nonce": "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+   "public_key": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+  },
+  {
+   "label": "no-public-key",
+   "user_data": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+   "nonce": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+   "public_key": null
+  },
+  {
+   "label": "no-nonce",
+   "user_data": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+   "nonce": null,
+   "public_key": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+  },
+  {
+   "label": "nonce-33",
+   "user_data": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+   "nonce": "a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9ff",
+   "public_key": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+  },
+  {
+   "label": "manifest-v1",
+   "user_data": "885893e8c7aaac91b7e62cb0109d44e2cacaeb59d2316a3b30f2cd700d7dfb08",
+   "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "public_key": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+  },
+  {
+   "label": "manifest-noncanonical",
+   "user_data": "d27430478e6f263d7d194ca45896a0cf01180f645aa09c2021a81736a6c71cfb",
+   "nonce": "abababababababababababababababababababababababababababababababab",
+   "public_key": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+  }
+ ]
+}

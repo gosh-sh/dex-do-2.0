@@ -1,0 +1,185 @@
+{
+  "v": 1,
+  "source_repository": "https://github.com/confidential-containers/trustee",
+  "source_commit": "597151c87568e43a8f440056a66f0e04c994a217",
+  "source_tree": "a71c4dbd6634e02f46d9b9b9fe6cd1c9543fe558",
+  "license": "Apache-2.0; exact upstream LICENSE retained",
+  "files": [
+    {
+      "path": "LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "bytes": 11357,
+      "source": {
+        "path": "LICENSE",
+        "git_blob_sha1": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+        "url": "https://raw.githubusercontent.com/confidential-containers/trustee/597151c87568e43a8f440056a66f0e04c994a217/LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      }
+    },
+    {
+      "path": "milan_vlek_report.bin",
+      "sha256": "decdab949afc590668e45869b20f23e4afc7ac03c61201ab20208c6668a58a2d",
+      "bytes": 1184,
+      "source": {
+        "path": "deps/verifier/test_data/snp/test-vlek-report.bin",
+        "git_blob_sha1": "af31e3e6b31329cf4ae41688c574a01c8e1d9aa8",
+        "url": "https://raw.githubusercontent.com/confidential-containers/trustee/597151c87568e43a8f440056a66f0e04c994a217/deps/verifier/test_data/snp/test-vlek-report.bin",
+        "sha256": "decdab949afc590668e45869b20f23e4afc7ac03c61201ab20208c6668a58a2d"
+      }
+    },
+    {
+      "path": "milan_vlek.der",
+      "sha256": "296a7c99053efe4b1e480bb76d421fd24633d245f3e34708399a18a7713b7a7c",
+      "bytes": 1319,
+      "source": {
+        "path": "deps/verifier/test_data/snp/test-vlek.der",
+        "git_blob_sha1": "2774721b824711b4ed94a29d5a28033392cb8e99",
+        "url": "https://raw.githubusercontent.com/confidential-containers/trustee/597151c87568e43a8f440056a66f0e04c994a217/deps/verifier/test_data/snp/test-vlek.der",
+        "sha256": "296a7c99053efe4b1e480bb76d421fd24633d245f3e34708399a18a7713b7a7c"
+      }
+    },
+    {
+      "path": "original/evidence-genoa.json",
+      "sha256": "81c1fd5491d1523a25ee6cb6d5385b7e2eb99777533f359492cffa6596451990",
+      "bytes": 36666,
+      "source": {
+        "path": "deps/verifier/test_data/az-snp-vtpm/evidence-genoa.json",
+        "git_blob_sha1": "e71eca149de1019e212f9ff523e8afdd96140e85",
+        "url": "https://raw.githubusercontent.com/confidential-containers/trustee/597151c87568e43a8f440056a66f0e04c994a217/deps/verifier/test_data/az-snp-vtpm/evidence-genoa.json",
+        "sha256": "81c1fd5491d1523a25ee6cb6d5385b7e2eb99777533f359492cffa6596451990"
+      }
+    },
+    {
+      "path": "original/vcek-genoa.pem",
+      "sha256": "d1d0050a7dde712e22d8d1fc5be85698beebb1cac9e320641d82afb2eeb076cd",
+      "bytes": 1879,
+      "source": {
+        "path": "deps/verifier/test_data/az-snp-vtpm/vcek-genoa.pem",
+        "git_blob_sha1": "cd79934bbca0d76e455a2c843b836000dc13e6bb",
+        "url": "https://raw.githubusercontent.com/confidential-containers/trustee/597151c87568e43a8f440056a66f0e04c994a217/deps/verifier/test_data/az-snp-vtpm/vcek-genoa.pem",
+        "sha256": "d1d0050a7dde712e22d8d1fc5be85698beebb1cac9e320641d82afb2eeb076cd"
+      }
+    },
+    {
+      "path": "original/genoa_ask_ark_asvk.pem",
+      "sha256": "7397ae50f4bac4699393121cf7ce9e72bac49f9f7b8c524be8df97e59ca151e3",
+      "bytes": 6936,
+      "source": {
+        "path": "deps/verifier/src/snp/genoa_ask_ark_asvk.pem",
+        "git_blob_sha1": "afd0cd28c6a9d965aca5d7b84f2733071f8a7ef3",
+        "url": "https://raw.githubusercontent.com/confidential-containers/trustee/597151c87568e43a8f440056a66f0e04c994a217/deps/verifier/src/snp/genoa_ask_ark_asvk.pem",
+        "sha256": "7397ae50f4bac4699393121cf7ce9e72bac49f9f7b8c524be8df97e59ca151e3"
+      }
+    },
+    {
+      "path": "genoa_report.bin",
+      "sha256": "227a641db25e82ae50344a548bdb8497ddcbb4783d67012b56d2c052ac57b4ad",
+      "bytes": 1184,
+      "derivation": "Exact bytes 32..1216 of the original evidence-genoa.json report array (1184 bytes), without reserialization."
+    },
+    {
+      "path": "genoa_vcek.der",
+      "sha256": "c065f7299e27c3b401aca6afd02c1b04fca63482d1f01fa5bb94cdccd9912838",
+      "bytes": 1347,
+      "derivation": "Base64-decoded original/vcek-genoa.pem certificate DER."
+    },
+    {
+      "path": "genoa_ark.der",
+      "sha256": "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1",
+      "bytes": 1639,
+      "derivation": "Base64-decoded ARK-Genoa certificate in original/genoa_ask_ark_asvk.pem; certificate selected by subject, no reserialization."
+    },
+    {
+      "path": "genoa_ask.der",
+      "sha256": "5464738c1546aed5f2cecf1dc98c5c960a92e8913238a61711bc90ec6e828521",
+      "bytes": 1677,
+      "derivation": "Base64-decoded SEV-Genoa certificate in original/genoa_ask_ark_asvk.pem; certificate selected by subject, no reserialization."
+    },
+    {
+      "path": "amd_genoa_2026_10_27.crl.der",
+      "sha256": "d803150fadfa9dbd68e84c8306a3865b5fadee88b6020691aac2f6c76bb9b931",
+      "bytes": 890,
+      "derivation": "Exact HTTP response body from the signed ARK certificate CRL distribution URL; no transformation."
+    }
+  ],
+  "reused_fixtures": [
+    {
+      "path": "../sev8/ark_milan.der",
+      "sha256": "69d063b45344d26a2e94e1f4210de49ef555308287d4c174445c95639a540bcd",
+      "role": "Already retained authentic ARK-Milan; same DER as Trustee chain."
+    },
+    {
+      "path": "../sev8/asvk_milan.der",
+      "sha256": "c5e081f59b7efab1fe2f8b505e159704e72f29cab7ef7cf628a05a42439082f5",
+      "role": "Already retained authentic ASVK-Milan; same DER as Trustee chain."
+    },
+    {
+      "path": "../sev8/amd_milan_2026_10_27.crl.der",
+      "sha256": "c06e868462a1954b6cbf07e19b55e87a0305933a81ad837138934be1f8c23b27",
+      "role": "Previously authenticated 2026 ARK-Milan CRL; does not overlap the VLEK leaf validity."
+    }
+  ],
+  "genoa_crl": {
+    "url": "https://kdsintf.amd.com/vcek/v1/Genoa/crl",
+    "url_authority": "CRL distribution point in independently pinned signed ARK-Genoa certificate",
+    "fetched_utc": "2026-10-30T13:23:41.098474+00:00",
+    "response_status": 200,
+    "response_url": "https://kdsintf.amd.com/vcek/v1/Genoa/crl",
+    "sha256": "d803150fadfa9dbd68e84c8306a3865b5fadee88b6020691aac2f6c76bb9b931",
+    "pinned_ark_sha256": "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1",
+    "openssl_signature_exit": 0
+  },
+  "genoa_crl_facts": {
+    "this_update": 1793082166,
+    "next_update": 1796778000,
+    "revoked_intermediate_serials": [
+      "020001"
+    ],
+    "selected_ask_serial": "020002"
+  },
+  "azure_extraction_reference": {
+    "package": "az-cvm-vtpm",
+    "version": "0.8.2",
+    "source_commit": "e4e440748fc155f75c573bc842474d19cba4c653",
+    "source_file": "src/hcl/mod.rs",
+    "source_sha256": "2890d1e46e01be0cf1410cdbfbc20963710fbbc22ae4f3d6a76e7ec1599a790c",
+    "qualification": "Read-only layout reference only; no parser source copied and no Azure/vTPM/provider proof claimed.",
+    "source_archive": "https://static.crates.io/crates/az-cvm-vtpm/az-cvm-vtpm-0.8.2.crate",
+    "source_archive_sha256": "2044bf018f8ff574c82c5c7d672716ff0076b2be07ed6f91afd1ae41b1f8889d"
+  },
+  "qualification": {
+    "genoa_vcek": {
+      "level": "Full private SNP backend, not miner/dstack admission",
+      "now_seconds": 1793366621,
+      "collateral_expires_at": 1796778000,
+      "report_version": 3,
+      "vmpl": 0,
+      "key_type": "vcek"
+    },
+    "milan_vlek": {
+      "level": "Manufacturer chain/report signature and certificate/report binding only",
+      "report_version": 3,
+      "vmpl": 1,
+      "key_type": "vlek",
+      "chip_id": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "leaf_not_before": 1733868861,
+      "leaf_not_after": 1765404861,
+      "current_full_backend_error": 8,
+      "historical_2025_with_2026_crl_error": 8,
+      "vmpl0_policy_error": 9
+    }
+  },
+  "limits": [
+    "No miner nonce/manifest binding or dstack launch/OS/release positive.",
+    "The extracted Genoa SNP report does not establish Azure/vTPM or provider-DCEA admission.",
+    "The genuine masked VLEK report is v3, not evidence of a masked v2 positive.",
+    "No new actual AVM runtime qualification."
+  ],
+  "independent_delivery_evidence": {
+    "original_provenance_sha256": "1367178ccc008763ebb76148e9c0a288494179d28b5d32760c14c259c5fd0345",
+    "handoff_sha256": "41bf282dacab43215144d6be8925a6c54033491fb2917b07131a6ab73d46b4eb",
+    "native_results_sha256": "349ed2b76c3f7f8f925786923ea649cd4334af9bc5dd6e1761958ef8cebb1b77",
+    "current_collateral_results_sha256": "b8e1f352fe77632195ad072155c72261c39d5fd4cd4120cf23d5ff32d63f51fd",
+    "openssl_results_sha256": "fc002461abe74894ccb7453819680de8101512a8b08ee6869c90f9b12e04392f"
+  }
+}

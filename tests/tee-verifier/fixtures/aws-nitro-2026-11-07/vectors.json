@@ -1,0 +1,2509 @@
+{
+ "v": 1,
+ "chain_time_unit": "seconds since the Unix epoch",
+ "aws_root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+ "genuine_latest_not_before": 1794065594,
+ "genuine_earliest_not_after": 1794076397,
+ "manifests": {
+  "v2": "eyJrZW0iOiIwZmFhNjg0ZWQyODg2N2I5N2Y0YTZhMmRlZTVkZjhjZTk3NGU3NmI3MDE4ZTNmMjJhMWM0Y2YyNjc4NTcwZjIwIiwib3BlcmF0b3IiOiIzNGI0ZDkwNDMxNTZjYjZkY2YwYmViMGEyOTQ5Yjc1NTljOTQwZDJiY2I2ZGJlOGM1M2E5YjMwMjc4ZTNhNzQ2Iiwic2lnbiI6ImQwNGFiMjMyNzQyYmI0YWIzYTEzNjhiZDQ2MTVlNGU2ZDAyMjRhYjcxYTAxNmJhZjg1MjBhMzMyYzk3Nzg3MzciLCJ0bHNfc3BraV9zaGEyNTYiOiIzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzIiwidG9vbHMiOnsiYWxwaGEiOnsidGxzX3Nwa2lfc2hhMjU2IjoiNDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NCIsIndhbGxldF9lZDI1NTE5IjoiNzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3NyJ9LCJiZXRhIjp7fX0sInYiOjJ9",
+  "v1": "eyJrZW0iOiIwZmFhNjg0ZWQyODg2N2I5N2Y0YTZhMmRlZTVkZjhjZTk3NGU3NmI3MDE4ZTNmMjJhMWM0Y2YyNjc4NTcwZjIwIiwib3BlcmF0b3IiOiIzNGI0ZDkwNDMxNTZjYjZkY2YwYmViMGEyOTQ5Yjc1NTljOTQwZDJiY2I2ZGJlOGM1M2E5YjMwMjc4ZTNhNzQ2Iiwic2lnbiI6ImQwNGFiMjMyNzQyYmI0YWIzYTEzNjhiZDQ2MTVlNGU2ZDAyMjRhYjcxYTAxNmJhZjg1MjBhMzMyYzk3Nzg3MzciLCJ0b29scyI6eyJhbHBoYSI6eyJ3YWxsZXRfZWQyNTUxOSI6Ijc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3NzcifSwiYmV0YSI6e319LCJ2IjoxfQ==",
+  "noncanonical": "eyAia2VtIjoiMGZhYTY4NGVkMjg4NjdiOTdmNGE2YTJkZWU1ZGY4Y2U5NzRlNzZiNzAxOGUzZjIyYTFjNGNmMjY3ODU3MGYyMCIsIm9wZXJhdG9yIjoiMzRiNGQ5MDQzMTU2Y2I2ZGNmMGJlYjBhMjk0OWI3NTU5Yzk0MGQyYmNiNmRiZThjNTNhOWIzMDI3OGUzYTc0NiIsInNpZ24iOiJkMDRhYjIzMjc0MmJiNGFiM2ExMzY4YmQ0NjE1ZTRlNmQwMjI0YWI3MWEwMTZiYWY4NTIwYTMzMmM5Nzc4NzM3IiwidGxzX3Nwa2lfc2hhMjU2IjoiMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMyIsInRvb2xzIjp7ImFscGhhIjp7InRsc19zcGtpX3NoYTI1NiI6IjQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQiLCJ3YWxsZXRfZWQyNTUxOSI6Ijc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3NzcifSwiYmV0YSI6e319LCJ2IjoyfQ=="
+ },
+ "error_codes": {
+  "malformed_input": 1,
+  "input_too_large": 2,
+  "unsupported_evidence": 3,
+  "invalid_manifest": 5,
+  "invalid_binding": 6,
+  "policy_rejected": 9,
+  "measurement_rejected": 10,
+  "provider_rejected": 12,
+  "invalid_nitro_evidence": 13,
+  "expired_evidence": 14
+ },
+ "cases": [
+  {
+   "name": "genuine-prod-n1",
+   "why": "Production document, nonce a1.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "0aff58f7be47150b03fabff4441c2cee7694813efcf3e637a5e68fc5514b8c8f"
+    }
+   }
+  },
+  {
+   "name": "genuine-prod-n2",
+   "why": "Production document with a different nonce, a2.",
+   "document": "genuine/prod-n2.cbor",
+   "manifest": "v2",
+   "nonce": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+   "expected_nonce": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "5b04ea1a56aa1e602468bbff798ac3a343f2437eb3ba06e7b20bddf69e10e073"
+    }
+   }
+  },
+  {
+   "name": "genuine-manifest-v1",
+   "why": "A v1 key manifest is valid evidence for every platform.",
+   "document": "genuine/manifest-v1.cbor",
+   "manifest": "v1",
+   "nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "expected_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "885893e8c7aaac91b7e62cb0109d44e2cacaeb59d2316a3b30f2cd700d7dfb08",
+     "tool_keys": {
+      "alpha": {
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "c72a6768aec00d1230f4769e2ef4ce38abd932c9165309fbedc15a837c241568"
+    }
+   }
+  },
+  {
+   "name": "genuine-at-latest-not-before",
+   "why": "Validity bounds are inclusive: the leaf's notBefore.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065594,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "0aff58f7be47150b03fabff4441c2cee7694813efcf3e637a5e68fc5514b8c8f"
+    }
+   }
+  },
+  {
+   "name": "genuine-at-earliest-not-after",
+   "why": "Validity bounds are inclusive: the leaf's notAfter.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794076397,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "0aff58f7be47150b03fabff4441c2cee7694813efcf3e637a5e68fc5514b8c8f"
+    }
+   }
+  },
+  {
+   "name": "genuine-pcr0-among-admitted",
+   "why": "PCR0 is one of several admitted values.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d74",
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "0aff58f7be47150b03fabff4441c2cee7694813efcf3e637a5e68fc5514b8c8f"
+    }
+   }
+  },
+  {
+   "name": "genuine-outer-array-indefinite",
+   "why": "Arrays may use either length form; the outer array is not signed.",
+   "document": "derived/genuine-outer-array-indefinite.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "c3684d09613cc1b0f3092556669a51b12e2f981e3f354aeb3145c917753653f8"
+    }
+   }
+  },
+  {
+   "name": "genuine-before-latest-not-before",
+   "why": "One second before the leaf's notBefore.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065593,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "expired_evidence"
+   }
+  },
+  {
+   "name": "genuine-after-earliest-not-after",
+   "why": "One second after the leaf's notAfter.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794076398,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "expired_evidence"
+   }
+  },
+  {
+   "name": "genuine-debug",
+   "why": "Debug mode: PCR0, PCR1 and PCR2 are zero.",
+   "document": "genuine/debug-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "policy_rejected"
+   }
+  },
+  {
+   "name": "genuine-debug-zero-pcr0-admitted",
+   "why": "Debug mode is rejected before PCR0 admission.",
+   "document": "genuine/debug-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    ]
+   },
+   "expect": {
+    "error": "policy_rejected"
+   }
+  },
+  {
+   "name": "genuine-pcr0-not-admitted",
+   "why": "PCR0 differs from the admitted value in its last byte.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d74"
+    ]
+   },
+   "expect": {
+    "error": "measurement_rejected"
+   }
+  },
+  {
+   "name": "genuine-admitted-list-empty",
+   "why": "No PCR0 is admitted.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": []
+   },
+   "expect": {
+    "error": "measurement_rejected"
+   }
+  },
+  {
+   "name": "genuine-pcr1-value-admitted",
+   "why": "Only PCR0 is compared with the admitted list.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "3b4a7e1b5f13c5a1000b3ed32ef8995ee13e9876329f9bc72650b918329ef9cf4e2e4d1e1e37375dab0ba56ba0974d03"
+    ]
+   },
+   "expect": {
+    "error": "measurement_rejected"
+   }
+  },
+  {
+   "name": "genuine-under-test-root-pin",
+   "why": "cabundle[0] is not the pinned root.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "genuine-manifest-substituted",
+   "why": "user_data is the hash of another valid manifest.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v1",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-public-key-flipped",
+   "why": "public_key differs from the manifest kem.",
+   "document": "genuine/public-key-flipped.cbor",
+   "manifest": "v2",
+   "nonce": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+   "expected_nonce": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-public-key-der",
+   "why": "public_key is a DER SubjectPublicKeyInfo, not the raw kem.",
+   "document": "genuine/public-key-der.cbor",
+   "manifest": "v2",
+   "nonce": "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+   "expected_nonce": "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-user-data-64",
+   "why": "user_data has 32 extra bytes.",
+   "document": "genuine/user-data-64.cbor",
+   "manifest": "v2",
+   "nonce": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+   "expected_nonce": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-user-data-null",
+   "why": "user_data is null.",
+   "document": "genuine/no-user-data.cbor",
+   "manifest": "v2",
+   "nonce": "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+   "expected_nonce": "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-public-key-null",
+   "why": "public_key is null.",
+   "document": "genuine/no-public-key.cbor",
+   "manifest": "v2",
+   "nonce": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+   "expected_nonce": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-nonce-null",
+   "why": "nonce is null.",
+   "document": "genuine/no-nonce.cbor",
+   "manifest": "v2",
+   "nonce": "a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8",
+   "expected_nonce": "a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-nonce-33-bytes",
+   "why": "The document nonce has an extra byte.",
+   "document": "genuine/nonce-33.cbor",
+   "manifest": "v2",
+   "nonce": "a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9",
+   "expected_nonce": "a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-stale-document",
+   "why": "Envelope and caller nonce agree; the document carries another.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+   "expected_nonce": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-envelope-nonce-differs",
+   "why": "Document and caller nonce agree; the envelope differs.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-caller-nonce-differs",
+   "why": "Document and envelope nonce agree; the caller issued another.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "genuine-manifest-noncanonical",
+   "why": "The manifest bound by user_data is not canonical JSON.",
+   "document": "genuine/manifest-noncanonical.cbor",
+   "manifest": "noncanonical",
+   "nonce": "abababababababababababababababababababababababababababababababab",
+   "expected_nonce": "abababababababababababababababababababababababababababababababab",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_manifest"
+   }
+  },
+  {
+   "name": "genuine-signature-byte-flipped",
+   "why": "Last signature byte flipped.",
+   "document": "derived/genuine-signature-byte-flipped.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "genuine-pcr-byte-flipped",
+   "why": "A signed PCR15 byte changed; the signature no longer verifies.",
+   "document": "derived/genuine-pcr-byte-flipped.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "genuine-empty",
+   "why": "Empty attestation.",
+   "document": "derived/genuine-empty.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-truncated",
+   "why": "Last byte removed.",
+   "document": "derived/genuine-truncated.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-trailing-byte",
+   "why": "A byte after the COSE_Sign1 item.",
+   "document": "derived/genuine-trailing-byte.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-tagged-18",
+   "why": "The genuine documents are untagged, so tag 18 rejects.",
+   "document": "derived/genuine-tagged-18.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-tagged-98",
+   "why": "A COSE_Sign tag.",
+   "document": "derived/genuine-tagged-98.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-unprotected-header-not-empty",
+   "why": "The unprotected header must be an empty map.",
+   "document": "derived/genuine-unprotected-header-not-empty.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-signature-der",
+   "why": "The signature must be the 96-byte r || s, not DER.",
+   "document": "derived/genuine-signature-der.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-signature-95-bytes",
+   "why": "The signature must be exactly 96 bytes.",
+   "document": "derived/genuine-signature-95-bytes.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-payload-null",
+   "why": "The payload must be attached.",
+   "document": "derived/genuine-payload-null.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-three-element-array",
+   "why": "COSE_Sign1 has four elements.",
+   "document": "derived/genuine-three-element-array.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-padded-to-bound",
+   "why": "16,384 bytes pass the size bound; the trailing bytes do not parse.",
+   "document": "derived/genuine-padded-to-bound.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "genuine-padded-over-bound",
+   "why": "16,385 bytes exceed the size bound before parsing.",
+   "document": "derived/genuine-padded-over-bound.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "input_too_large"
+   }
+  },
+  {
+   "name": "test-root-control",
+   "why": "The test chain and document mirror the genuine shape.",
+   "document": "derived/test-root-control.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "5371f1928a8b40a31740b5b13eb16de65d00420ca7331e6b1724f144c1636b55"
+    }
+   }
+  },
+  {
+   "name": "test-root-definite-payload-map",
+   "why": "Maps may use either length form.",
+   "document": "derived/test-root-definite-payload-map.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "d83b7f90f0154c812c30f4ce91052f7f67618edd8073ac84657fa383e9a35827"
+    }
+   }
+  },
+  {
+   "name": "test-root-indefinite-cabundle",
+   "why": "Arrays may use either length form inside the payload.",
+   "document": "derived/test-root-indefinite-cabundle.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "43649c98a88d14f1f2fda1848f15b110b5284ed133cb099ec442fdea4c55c674"
+    }
+   }
+  },
+  {
+   "name": "test-root-eight-certificates",
+   "why": "A chain of eight certificates is at the bound.",
+   "document": "derived/test-root-eight-certificates.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "b1db439479f0928d3a2eee501b9c00d265bdc2684985d4b3ec3bd5e6d26e101a"
+    }
+   }
+  },
+  {
+   "name": "test-root-certificate-at-bound",
+   "why": "A 1,024-byte leaf certificate is at the bound.",
+   "document": "derived/test-root-certificate-at-bound.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "b5e5afa4cbedad0bdc8352274127b19894cb5dab9ed2a48b18b31f1fab57bacc"
+    }
+   }
+  },
+  {
+   "name": "test-root-other-pcrs-not-compared",
+   "why": "PCR3, PCR4 and PCR8 hold other values and PCR16 is present.",
+   "document": "derived/test-root-other-pcrs-not-compared.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076397,
+     "attestation_hash": "1fdd14ce409e76c2ce691d2063347758357651aa18b34a8086eac2bb29f4c463"
+    }
+   }
+  },
+  {
+   "name": "test-root-instance-ca-expires-first",
+   "why": "collateral_expires_at is the earliest notAfter; here the instance CA's.",
+   "document": "derived/test-root-instance-ca-expires-first.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076396,
+     "attestation_hash": "4dbc280bbc3035778a537923282af8c3f4ca796addf598ef6b1368cd0e4fe024"
+    }
+   }
+  },
+  {
+   "name": "test-root-root-expires-first",
+   "why": "collateral_expires_at is the earliest notAfter; here the pinned root's.",
+   "document": "derived/test-root-root-expires-first.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "e81be164c74049b2fd53fe59cbf98335ac3d07ad42118d8d57c3fbe55157fd1f",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076395,
+     "attestation_hash": "289f1495fe95cf796c5588622549e285a3f25da2d3f9cbb5d745e4c1de3f99f2"
+    }
+   }
+  },
+  {
+   "name": "test-root-regional-expires-first",
+   "why": "collateral_expires_at is the earliest notAfter; here the regional's.",
+   "document": "derived/test-root-regional-expires-first.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076394,
+     "attestation_hash": "494a2c412ac364de61524454dafac71d1801309f0b048747e1fc78138e1d74ec"
+    }
+   }
+  },
+  {
+   "name": "test-root-zonal-expires-first",
+   "why": "collateral_expires_at is the earliest notAfter; here the zonal's.",
+   "document": "derived/test-root-zonal-expires-first.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "ok": {
+     "release_id": "52fc555bba5c0b272639c792a5e742f5318d22a6d2932980858b052bb5326052",
+     "miner_pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+     "key_manifest_hash": "098802327913fd21b8f79770eb46c8d9c6eb8889e698669141e34f12f9b896ed",
+     "tool_keys": {
+      "alpha": {
+       "tls_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "wallet_ed25519": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "beta": {}
+     },
+     "collateral_expires_at": 1794076393,
+     "attestation_hash": "318015abf04e000ae3f17c151604c8c48a003f88df446e8e1547cfc26eee851b"
+    }
+   }
+  },
+  {
+   "name": "test-root-under-aws-pin",
+   "why": "A locally generated foreign root.",
+   "document": "derived/test-root-under-aws-pin.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "aws-root-forged-regional",
+   "why": "The regional names the AWS root as issuer and authority key, but another key signed it.",
+   "document": "derived/aws-root-forged-regional.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "aws-root-forged-zonal",
+   "why": "The zonal names the genuine regional as issuer and authority key, but another key signed it.",
+   "document": "derived/aws-root-forged-zonal.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "aws-root-forged-instance",
+   "why": "The instance CA names the genuine zonal as issuer and authority key, but another key signed it.",
+   "document": "derived/aws-root-forged-instance.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-signature-over-payload",
+   "why": "Signed over the payload instead of the Sig_structure.",
+   "document": "derived/test-root-signature-over-payload.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-signed-by-instance-key",
+   "why": "The COSE signature must verify with the leaf key.",
+   "document": "derived/test-root-signed-by-instance-key.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-leaf-signed-by-another-key",
+   "why": "The leaf names the instance CA as issuer, but another key signed it.",
+   "document": "derived/test-root-leaf-signed-by-another-key.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-pinned-root-not-first",
+   "why": "cabundle[0] must be the pinned root; a re-issued copy of it comes first.",
+   "document": "derived/test-root-pinned-root-not-first.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-certificate-der-truncated",
+   "why": "A cabundle certificate is one byte short; its DER does not parse.",
+   "document": "derived/test-root-certificate-der-truncated.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-intermediates-reversed",
+   "why": "cabundle must be root first, then each issued certificate in order.",
+   "document": "derived/test-root-intermediates-reversed.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-intermediate-not-ca",
+   "why": "An issuer without basicConstraints cA.",
+   "document": "derived/test-root-intermediate-not-ca.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-root-not-ca",
+   "why": "Issuers need cA; the pinned root's basicConstraints has cA false.",
+   "document": "derived/test-root-root-not-ca.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "8ff8e472aae384929e8288589bd8aa5002d05f0234fb108a5e4981c29b8f5062",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-intermediate-without-key-cert-sign",
+   "why": "An issuer whose keyUsage lacks keyCertSign.",
+   "document": "derived/test-root-intermediate-without-key-cert-sign.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-leaf-without-digital-signature",
+   "why": "A leaf whose keyUsage lacks digitalSignature.",
+   "document": "derived/test-root-leaf-without-digital-signature.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-intermediate-without-key-usage",
+   "why": "Every certificate carries keyUsage; an issuer lacks it.",
+   "document": "derived/test-root-intermediate-without-key-usage.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-leaf-without-key-usage",
+   "why": "Every certificate carries keyUsage; the leaf lacks it.",
+   "document": "derived/test-root-leaf-without-key-usage.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-root-without-key-usage",
+   "why": "Every certificate carries keyUsage; the pinned root lacks it.",
+   "document": "derived/test-root-root-without-key-usage.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "796d9d4827c6b33ce53bfca353412f2d084b4fbbb629ce0d89d0b95ca7f3e9c8",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-leaf-ca",
+   "why": "The leaf must not be a CA: basicConstraints cA is true.",
+   "document": "derived/test-root-leaf-ca.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-leaf-path-length",
+   "why": "The leaf basicConstraints must not carry pathLenConstraint (cA false).",
+   "document": "derived/test-root-leaf-path-length.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-leaf-unknown-critical-extension",
+   "why": "Unknown critical extensions reject.",
+   "document": "derived/test-root-leaf-unknown-critical-extension.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-intermediate-unknown-critical-extension",
+   "why": "Unknown critical extensions reject on every certificate.",
+   "document": "derived/test-root-intermediate-unknown-critical-extension.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-issuer-name-mismatch",
+   "why": "The leaf issuer name differs from the instance subject.",
+   "document": "derived/test-root-issuer-name-mismatch.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-intermediate-issuer-name-mismatch",
+   "why": "The zonal issuer name differs from the regional subject; the regional key signed it.",
+   "document": "derived/test-root-intermediate-issuer-name-mismatch.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-sha256-certificate-signature",
+   "why": "Certificates are signed with ECDSA and SHA-384 only.",
+   "document": "derived/test-root-sha256-certificate-signature.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-p256-intermediate",
+   "why": "Issuer keys are P-384 only.",
+   "document": "derived/test-root-p256-intermediate.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-path-length-exceeded",
+   "why": "regional allows one CA below it (RFC 5280 6.1.4); two follow.",
+   "document": "derived/test-root-path-length-exceeded.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_nitro_evidence"
+   }
+  },
+  {
+   "name": "test-root-root-expired",
+   "why": "The pinned root itself is outside its validity.",
+   "document": "derived/test-root-root-expired.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "cb6fe09f94fdf8366d982809d7c087cabb095fcb130920e5cabbf8a4b10d9801",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "expired_evidence"
+   }
+  },
+  {
+   "name": "test-root-intermediate-not-yet-valid",
+   "why": "An intermediate's notBefore is after the chain time.",
+   "document": "derived/test-root-intermediate-not-yet-valid.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "expired_evidence"
+   }
+  },
+  {
+   "name": "test-root-intermediate-expired",
+   "why": "An intermediate's notAfter is before the chain time.",
+   "document": "derived/test-root-intermediate-expired.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "expired_evidence"
+   }
+  },
+  {
+   "name": "test-root-alg-es256",
+   "why": "The protected header must hold alg -35 (ES384).",
+   "document": "derived/test-root-alg-es256.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-protected-extra-parameter",
+   "why": "The protected header holds only alg.",
+   "document": "derived/test-root-protected-extra-parameter.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-protected-empty-map",
+   "why": "The protected header must hold alg -35; an empty map rejects.",
+   "document": "derived/test-root-protected-empty-map.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-payload-not-a-map",
+   "why": "The payload must be a map.",
+   "document": "derived/test-root-payload-not-a-map.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-payload-trailing-byte",
+   "why": "A byte after the payload map.",
+   "document": "derived/test-root-payload-trailing-byte.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-payload-missing-break",
+   "why": "An indefinite-length payload map without its break byte.",
+   "document": "derived/test-root-payload-missing-break.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-indefinite-text-string",
+   "why": "Text strings must be definite-length.",
+   "document": "derived/test-root-indefinite-text-string.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-indefinite-payload-byte-string",
+   "why": "Byte strings must be definite-length.",
+   "document": "derived/test-root-indefinite-payload-byte-string.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-tag-in-payload",
+   "why": "Tags are not allowed inside the payload.",
+   "document": "derived/test-root-tag-in-payload.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-digest-sha256",
+   "why": "digest must be SHA384.",
+   "document": "derived/test-root-digest-sha256.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-pcr-32-bytes",
+   "why": "Every PCR value is 48 bytes, PCR3 included.",
+   "document": "derived/test-root-pcr-32-bytes.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-pcrs-empty",
+   "why": "pcrs needs at least PCR0, PCR1 and PCR2.",
+   "document": "derived/test-root-pcrs-empty.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-pcr-index-32",
+   "why": "PCR indexes are 0 to 31.",
+   "document": "derived/test-root-pcr-index-32.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-pcr-index-text",
+   "why": "PCR indexes are integers.",
+   "document": "derived/test-root-pcr-index-text.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-pcr-index-duplicate",
+   "why": "Duplicate PCR index.",
+   "document": "derived/test-root-pcr-index-duplicate.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-pcr0-missing",
+   "why": "PCR0 must be present.",
+   "document": "derived/test-root-pcr0-missing.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-pcr1-missing",
+   "why": "PCR1 must be present.",
+   "document": "derived/test-root-pcr1-missing.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-pcr2-missing",
+   "why": "PCR2 must be present.",
+   "document": "derived/test-root-pcr2-missing.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-unknown-field",
+   "why": "Unknown payload keys reject.",
+   "document": "derived/test-root-unknown-field.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-integer-key",
+   "why": "Payload keys are text.",
+   "document": "derived/test-root-integer-key.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-duplicate-field",
+   "why": "Duplicate payload key.",
+   "document": "derived/test-root-duplicate-field.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-timestamp-missing",
+   "why": "timestamp is mandatory.",
+   "document": "derived/test-root-timestamp-missing.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-timestamp-text",
+   "why": "timestamp is an unsigned integer.",
+   "document": "derived/test-root-timestamp-text.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-module-id-empty",
+   "why": "module_id is a non-empty text string.",
+   "document": "derived/test-root-module-id-empty.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-module-id-null",
+   "why": "null is allowed only for the optional fields.",
+   "document": "derived/test-root-module-id-null.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-user-data-text",
+   "why": "user_data is a byte string.",
+   "document": "derived/test-root-user-data-text.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-cabundle-empty",
+   "why": "cabundle is a non-empty array.",
+   "document": "derived/test-root-cabundle-empty.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-timestamp-zero",
+   "why": "The AWS format requires a timestamp above 0.",
+   "document": "derived/test-root-timestamp-zero.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "test-root-certificate-over-bound",
+   "why": "A 1,025-byte leaf certificate.",
+   "document": "derived/test-root-certificate-over-bound.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "input_too_large"
+   }
+  },
+  {
+   "name": "test-root-intermediate-over-bound",
+   "why": "A 1,025-byte cabundle certificate.",
+   "document": "derived/test-root-intermediate-over-bound.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "input_too_large"
+   }
+  },
+  {
+   "name": "test-root-nine-certificates",
+   "why": "A chain of nine certificates.",
+   "document": "derived/test-root-nine-certificates.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "input_too_large"
+   }
+  },
+  {
+   "name": "test-root-pcr0-zero",
+   "why": "Debug mode: PCR0 alone is zero.",
+   "document": "derived/test-root-pcr0-zero.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "policy_rejected"
+   }
+  },
+  {
+   "name": "test-root-pcr1-zero",
+   "why": "Debug mode: PCR1 alone is zero.",
+   "document": "derived/test-root-pcr1-zero.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "policy_rejected"
+   }
+  },
+  {
+   "name": "test-root-pcr2-zero",
+   "why": "Debug mode: PCR2 alone is zero.",
+   "document": "derived/test-root-pcr2-zero.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "policy_rejected"
+   }
+  },
+  {
+   "name": "test-root-user-data-absent",
+   "why": "user_data is absent.",
+   "document": "derived/test-root-user-data-absent.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "test-root-public-key-absent",
+   "why": "public_key is absent.",
+   "document": "derived/test-root-public-key-absent.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "test-root-nonce-absent",
+   "why": "nonce is absent.",
+   "document": "derived/test-root-nonce-absent.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "00ecc35b575ad4f631f4bccf70d7c3de8b46f1813c0af9382a7e622785f174c6",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "invalid_binding"
+   }
+  },
+  {
+   "name": "abi-policy-without-nitro-section",
+   "why": "Without policy.nitro no root is pinned and no PCR0 is admitted.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": null,
+   "expect": {
+    "error": "policy_rejected"
+   }
+  },
+  {
+   "name": "abi-policy-unknown-field",
+   "why": "Unknown policy.nitro field.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ],
+    "unexpected": true
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "abi-root-sha256-31-bytes",
+   "why": "root_sha256 is 32 bytes.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "abi-pcr0-32-bytes",
+   "why": "Admitted PCR0 values are the full 48 bytes.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843"
+    ]
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "abi-collateral-data-field",
+   "why": "nitro collateral data is an empty object.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "collateral_data": {
+    "unexpected": true
+   },
+   "expect": {
+    "error": "malformed_input"
+   }
+  },
+  {
+   "name": "provider-level-b",
+   "why": "Level b admits only pinned PPID hashes and CHIP_IDs, here the SHA-256 and SHA-512 of module_id; nitro evidence has no hardware identity.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "provider": {
+    "level": "b",
+    "tdx_ppid_sha256": [
+     "d7ffc98b60774f987bcf1f8ef6a68f829369474072dc584ee7c87cd05112cc1f"
+    ],
+    "snp_chip_ids": [
+     "66e4556f04b7cc962f079a94fe7fc7e91d2bf01b8d15067e11667ea3d86628bb1551512abdb388b8634e1ccefbb0aa68f4bc2fb9215126e8cfe318e032dd6cfd"
+    ]
+   },
+   "expect": {
+    "error": "provider_rejected"
+   }
+  },
+  {
+   "name": "provider-level-c",
+   "why": "Level c is not supported.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "provider": {
+    "level": "c"
+   },
+   "expect": {
+    "error": "unsupported_evidence"
+   }
+  },
+  {
+   "name": "provider-level-dcea",
+   "why": "Level dcea is not supported.",
+   "document": "genuine/prod-n1.cbor",
+   "manifest": "v2",
+   "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "expected_nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "now": 1794065597,
+   "policy": {
+    "root_sha256": "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b",
+    "pcr0": [
+     "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75"
+    ]
+   },
+   "provider": {
+    "level": "dcea"
+   },
+   "expect": {
+    "error": "unsupported_evidence"
+   }
+  }
+ ]
+}

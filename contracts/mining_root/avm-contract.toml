@@ -1,0 +1,529 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "e2c1656cfb7eaff6386559ed102d875bf4084892f2feeb40c84b3936f243304b"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "mining_root_state_v7"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "mining_root.set_params"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.get_tap"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.tap_reward"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.level_transition"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.propose"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.vote_population"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.vote_decided"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.vote_funds"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.idle"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.eligibility_list"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.set_boosts_codes"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.set_boost_public_key"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.mining_root.reward"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "calc_reward_num"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "min_reward_period"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "network_start"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "reward_adjustment"
+
+[[abi.events.fields]]
+id = 5
+type_id = 2
+name = "reward_last_time"
+
+[[abi.events.fields]]
+id = 6
+type_id = 2
+name = "reward_period"
+
+[[abi.events.fields]]
+id = 7
+type_id = 3
+name = "reward_sum"
+
+[[abi.events]]
+name = "tee.mining_root.epoch"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "basic_reward"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "created"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "epoch"
+
+[[abi.events]]
+name = "tee.mining_root.tap"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "boosts"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "epoch"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "level"
+
+[[abi.events]]
+name = "tee.mining_root.counts"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "count"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "level"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "negative"
+
+[[abi.events]]
+name = "tee.mining_root.level"
+
+[[abi.events.fields]]
+id = 1
+type_id = 4
+name = "boosts"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "join"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "new_level"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "old_level"
+
+[[abi.events]]
+name = "tee.mining_root.share"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "B"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "D"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "basic_reward"
+
+[[abi.events.fields]]
+id = 5
+type_id = 4
+name = "boosts"
+
+[[abi.events.fields]]
+id = 6
+type_id = 2
+name = "epoch"
+
+[[abi.events.fields]]
+id = 7
+type_id = 2
+name = "level"
+
+[[abi.events.fields]]
+id = 8
+type_id = 2
+name = "portions"
+
+[[abi.events.fields]]
+id = 9
+type_id = 3
+name = "work"
+
+[[abi.events]]
+name = "tee.mining_root.paid"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "boosts"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "epoch"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "portions"
+
+[[abi.events.fields]]
+id = 5
+type_id = 3
+name = "reward_sum"
+
+[[abi.events]]
+name = "tee.mining_root.reward_forwarded"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "boosts"
+
+[[abi.events]]
+name = "tee.mining_root.proposal"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "action"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "closes_at"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "endpoint"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "id"
+
+[[abi.events.fields]]
+id = 5
+type_id = 4
+name = "proposal"
+
+[[abi.events]]
+name = "tee.mining_root.vote_factory"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "package"
+
+[[abi.events]]
+name = "tee.mining_root.decided"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "accepted"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "id"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "no"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "supply"
+
+[[abi.events.fields]]
+id = 5
+type_id = 3
+name = "yes"
+
+[[abi.events]]
+name = "tee.mining_root.returned"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "id"
+
+[[abi.events.fields]]
+id = 3
+type_id = 4
+name = "voter"
+
+[[abi.events]]
+name = "tee.mining_root.eligibility"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "admitted_epoch"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "endpoint"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "removed_epoch"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "seq"
+
+[[abi.events]]
+name = "tee.mining_root.ineligible"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "endpoint"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "epoch"
+
+[[abi.events]]
+name = "tee.mining_root.outdated"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "boosts"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "code"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "epoch"
+
+[[abi.events]]
+name = "tee.mining_root.boosts_codes"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "codes"
+
+[[abi.events]]
+name = "tee.mining_root.boost_public_key"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "public_key"
+
+[[abi.events]]
+name = "tee.call.failed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "nonce"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "status"
+
+[[abi.events.fields]]
+id = 3
+type_id = 4
+name = "to"
+
+[[abi.events]]
+name = "tee.code.locked"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "selected_code_id"
+
+[[abi.events]]
+name = "tee.code.selected"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "code_hash"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "selected_code_id"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[[abi.errors]]
+status_code = 1004
+name = "full"
+message = "full"
+
+[[abi.errors]]
+status_code = 1006
+name = "closed"
+message = "closed"
+
+[[abi.errors]]
+status_code = 1007
+name = "not_covered"
+message = "not covered"
+
+[[abi.errors]]
+status_code = 1005
+name = "not_ready"
+message = "not ready"
+
+[[abi.errors]]
+status_code = 2001
+name = "mint_unavailable"
+message = "mint unavailable"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 4456448
+max_memory_bytes = 8388608

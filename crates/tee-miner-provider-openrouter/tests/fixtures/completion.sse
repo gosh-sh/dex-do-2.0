@@ -1,0 +1,12 @@
+: OPENROUTER PROCESSING
+
+data: {"id":"gen-synthetic-initial","model":"ignored-initial-model","choices":[{"delta":{"content":"synthetic"}}]}
+
+data: {"id":"gen-synthetic-prior","model":"ignored-prior-model","usage":{"prompt_tokens":1,"completion_tokens":2}}
+
+data: {"id":"gen-synthetic-sse","model":"openai/gpt-oss-120b","usage":{ "prompt_tokens": 12, "completion_tokens": 7, "cost": 0.000042, "completion_tokens_details": {"reasoning_tokens": 3}, "prompt_tokens_details": {"cached_tokens": 4} }}
+
+data: {"id":"ignored-later-id","model":"ignored-later-model","choices":[]}
+
+data: [DONE]
+

@@ -1,0 +1,64 @@
+{
+  "qualification": "genuine historical LegacyTD10 independent full-image/shape/ACPI reconstruction; NOT an approved production release or full miner verification",
+  "source_revision": "9c1a01e8862ad17453d5f6e0327d0d26aca476e9",
+  "actual_quote_kind": "TD10",
+  "original_quote_sha256": "731063646444b20ded6c258e1e541431e8a47d716fcafe10f77b1778f2ff0a9a",
+  "os_image_hash": "14ad42d0270b444eaeb53918a5a94d9b17eec7a817cd336173b17c5327541c67",
+  "vm_config_sha256": "36f09608e0b345138e8f1f06b167cb7daa760d57300da3c2df2abe9e0ade1d2f",
+  "original_vm_config": "{\"spec_version\": 1, \"os_image_hash\": \"14ad42d0270b444eaeb53918a5a94d9b17eec7a817cd336173b17c5327541c67\", \"cpu_count\": 16, \"memory_size\": 68719476736, \"qemu_single_pass_add_pages\": false, \"pic\": false, \"pci_hole64_size\": 17592186044416, \"num_gpus\": 1, \"num_nvswitches\": 0, \"hugepages\": false, \"hotplug_off\": true, \"qemu_version\": \"9.2.1\"}",
+  "shape": {
+    "spec_version": 1,
+    "os_image_hash": "14ad42d0270b444eaeb53918a5a94d9b17eec7a817cd336173b17c5327541c67",
+    "cpu_count": 16,
+    "memory_size": 68719476736,
+    "qemu_single_pass_add_pages": false,
+    "pic": false,
+    "pci_hole64_size": 17592186044416,
+    "num_gpus": 1,
+    "num_nvswitches": 0,
+    "hugepages": false,
+    "hotplug_off": true,
+    "qemu_version": "9.2.1"
+  },
+  "ovmf_variant": "Pre202505",
+  "mrtd": "b24d3b24e9e3c16012376b52362ca09856c4adecb709d5fac33addf1c47e193da075b125b6c364115771390a5461e217",
+  "rtmr0": "2e3843265f8ecdd4e2282694747f6f2f111605c33f2a8882f5734ee6f3a6ce63d8f34aeef06093dcda76fa5f9d33d8d6",
+  "rtmr1": "a1b79d76021970f57c45c4a7c395f780bab37011a4df27fe44e8559bd1abb4d6e52f12f866d1d08405448eb797a5970f",
+  "rtmr2": "1e31b59d605df7ee8160cf7966be9bafa6d0e1905de7e09695a24cd9748e71a603a51fae1297619fa0c30517addbcd07",
+  "acpi": {
+    "loader": "2065dd48d647e4377db277ba203526901a17845e93e0df4c2dfc3ce136e0910324ead1e1c86b8d90c2acdf9c85ffac53",
+    "rsdp": "772b0169c66b52e4453fff9e3c6257635ea950ebcc8edd7ef2e2f8241cf6a155f39df01a7c7a194b6bc0abe5de11861d",
+    "tables": "abfb2256644b5786eefdcb92303d2008c36cb9500d98997e215ef5080745d4bf2e5b3629090918e193e7f05b173d48c5"
+  },
+  "authenticated_register_equalities": {
+    "mrtd": true,
+    "rtmr0": true,
+    "rtmr1": true,
+    "rtmr2": true
+  },
+  "captured_acpi_equalities": {
+    "loader": {
+      "digest": "2065dd48d647e4377db277ba203526901a17845e93e0df4c2dfc3ce136e0910324ead1e1c86b8d90c2acdf9c85ffac53",
+      "captured_event_index": 8,
+      "event_type": 10,
+      "event_name": "",
+      "event_payload_hex": "414350492044415441"
+    },
+    "rsdp": {
+      "digest": "772b0169c66b52e4453fff9e3c6257635ea950ebcc8edd7ef2e2f8241cf6a155f39df01a7c7a194b6bc0abe5de11861d",
+      "captured_event_index": 9,
+      "event_type": 10,
+      "event_name": "",
+      "event_payload_hex": "414350492044415441"
+    },
+    "tables": {
+      "digest": "abfb2256644b5786eefdcb92303d2008c36cb9500d98997e215ef5080745d4bf2e5b3629090918e193e7f05b173d48c5",
+      "captured_event_index": 10,
+      "event_type": 10,
+      "event_name": "",
+      "event_payload_hex": "414350492044415441"
+    }
+  },
+  "rtmr0_log_all13_digests_match_capture": true,
+  "reported_compose_hash_only_unapproved": "3763bc34552cf3a27ff71ad5f7a90471562a1a2df552dfc1998cba2d60da27e7"
+}

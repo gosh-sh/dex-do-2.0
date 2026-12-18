@@ -1,0 +1,381 @@
+{
+  "archive_keyring_sha256": "80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31",
+  "daughter_modules": [
+    {
+      "name": "nfnetlink",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "789dd32eb41b55b2b14b7b449283a2c2a31903224fa78914e77aa73cddb91cfe"
+    },
+    {
+      "name": "libcrc32c",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "59075d7ce1ff1bbaaaaf81580970c59235d23f35c90ad3fec5f21c35e6551393"
+    },
+    {
+      "name": "nf_tables",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "6d0283841549faeddb3cee7603ed7cc10245b09c95d01737d12cdc9128f5a1ca"
+    },
+    {
+      "name": "nf_defrag_ipv4",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "ebc92beb6ac36883396614525bfbc02973602c1d4e2b72d486e64d63f4ecdca8"
+    },
+    {
+      "name": "nf_defrag_ipv6",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "16cd52e520fe0301a3a22f051042a8600bdea64cbbf0e2a2145973f003f3dcf1"
+    },
+    {
+      "name": "nf_conntrack",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "7ea2a59651a30df0f5343c829ab5ff9441aa065dcdeaae604658c695ea5d02cc"
+    },
+    {
+      "name": "nft_ct",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "b6aa53d18f9635054ff264425ec2b60e0a4d56071e5102c8427974ad3feee48c"
+    },
+    {
+      "name": "nf_nat",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "74eb5ddc5c134e86a16e11384b930bae04cb0df52ca7fb0875de663b95665a97"
+    },
+    {
+      "name": "nft_chain_nat",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "1192c769c6cb17d7480453f0029f5c6b956c60688e48abd2cf9e7c69a2bf85d2"
+    },
+    {
+      "name": "nft_masq",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "4018e75be444c9c91a964f7ce5dbcde4b77d0f010a034dcd431c7e40be83c526"
+    },
+    {
+      "name": "veth",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "f21ec9c130715eeab0559bc07916107837a2199f3e2fc0322023e35fcd7b9c3a"
+    }
+  ],
+  "dropbear": {
+    "archive": "dropbear-2025.88.tar.bz2",
+    "archive_sha256": "783f50ea27b17c16da89578fafdb6decfa44bb8f6590e5698a4e4d3672dc53d4",
+    "url": "https://matt.ucc.asn.au/dropbear/releases/dropbear-2025.88.tar.bz2"
+  },
+  "metadata": [
+    {
+      "archive": "https://snapshot.ubuntu.com/ubuntu/20261031T160000Z",
+      "component": "main",
+      "inrelease": "noble-updates-InRelease",
+      "inrelease_sha256": "9edb1a748fab88ad380ea3c51e246443c06b7ff93b652b45f32656ed7eeb341e",
+      "packages": "noble-updates-main-Packages.xz",
+      "packages_sha256": "5f686429d8d63272edd10671a7da593b34467c52b4b2e4810001792ae27a195c",
+      "suite": "noble-updates"
+    },
+    {
+      "archive": "https://snapshot.ubuntu.com/ubuntu/20261031T160000Z",
+      "component": "universe",
+      "inrelease": "noble-updates-InRelease",
+      "inrelease_sha256": "9edb1a748fab88ad380ea3c51e246443c06b7ff93b652b45f32656ed7eeb341e",
+      "packages": "noble-updates-universe-Packages.xz",
+      "packages_sha256": "5c90d7930834150d46f98620592241dc1c5f51c8bb7f044ba1c948466de9cbe0",
+      "suite": "noble-updates"
+    },
+    {
+      "archive": "https://archive.ubuntu.com/ubuntu",
+      "component": "main",
+      "inrelease": "noble-InRelease",
+      "inrelease_sha256": "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0",
+      "packages": "noble-main-Packages.xz",
+      "packages_sha256": "2a6a199e1031a5c279cb346646d594993f35b1c03dd4a82aaa0323980dd92451",
+      "suite": "noble"
+    },
+    {
+      "archive": "https://archive.ubuntu.com/ubuntu",
+      "component": "universe",
+      "inrelease": "noble-InRelease",
+      "inrelease_sha256": "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0",
+      "packages": "noble-universe-Packages.xz",
+      "packages_sha256": "ba9057fa1b91438cc8a1d26808d00c85389fe101d0c1496254df97236405599a",
+      "suite": "noble"
+    }
+  ],
+  "modules": [
+    {
+      "name": "isofs",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "a7bf71ddbb74ad131261ae7c78c6bd51fa4301b8b00a7b54f18a50adb4714aa8"
+    },
+    {
+      "name": "nvme-auth",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "55b4c6b839747bbb029e02907c19e673be6d22c69678103bd046ad2bd66a76bb"
+    },
+    {
+      "name": "nvme-core",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "b007d6b568f5edfe6e4622204745256bdb5f06629b0f476ccc3f9e339e2c307c"
+    },
+    {
+      "name": "nvme",
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "18f340d750bccdd378c60c85e55d5edaf0920a33a6f539843fa4970f8cb0fe60"
+    },
+    {
+      "name": "tsm",
+      "package": "linux-modules-extra-6.8.0-147-generic",
+      "sha256": "ebc4127cf7c6ab7bcc2f706beeb9e3cb037023f4bbb177e534e37fe7cf4d2633"
+    },
+    {
+      "built_with": [
+        "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+        "GNU ld (GNU Binutils for Ubuntu) 2.42"
+      ],
+      "name": "sev-guest",
+      "sha256": "d60f11dec296fb9cbcaa48d5c771bff8c3058ac4fae583b30d1548ff4fe51979",
+      "source": "deploy/uki/sev-guest"
+    }
+  ],
+  "packages": {
+    "bash-static": {
+      "filename": "pool/universe/b/bash/bash-static_5.2.21-2ubuntu4_amd64.deb",
+      "metadata": 3,
+      "package": "bash-static",
+      "sha256": "684691928e746a29d4b97c3b58069666a3cdd73104c90b217501f5c1ae7cbd64",
+      "version": "5.2.21-2ubuntu4"
+    },
+    "busybox-static": {
+      "filename": "pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_amd64.deb",
+      "metadata": 0,
+      "package": "busybox-static",
+      "sha256": "944b2728f53ceb3916cec2c962873c9951e612408099601751db2a0a5d81e0ed",
+      "version": "1:1.36.1-6ubuntu3.1"
+    },
+    "iproute2": {
+      "filename": "pool/main/i/iproute2/iproute2_6.1.0-1ubuntu6.4_amd64.deb",
+      "metadata": 0,
+      "package": "iproute2",
+      "sha256": "f6c91ec6dba02f8965c88f901205c7db72bc8bf38ef1fdfaaee51030dfa145ea",
+      "version": "6.1.0-1ubuntu6.4"
+    },
+    "libbpf1": {
+      "filename": "pool/main/libb/libbpf/libbpf1_1.3.0-2build2_amd64.deb",
+      "metadata": 2,
+      "package": "libbpf1",
+      "sha256": "5654cbb145c2b299472cd208dd06c7dc09bf06cad4c4663fc42a865a51a0d96f",
+      "version": "1:1.3.0-2build2"
+    },
+    "libbsd0": {
+      "filename": "pool/main/libb/libbsd/libbsd0_0.12.1-1build1.1_amd64.deb",
+      "metadata": 0,
+      "package": "libbsd0",
+      "sha256": "f3857b0863ac5cfd4263e9bf6cfb1d4be88d5321e4070d5bc2b62b0949e6c86f",
+      "version": "0.12.1-1build1.1"
+    },
+    "libc6": {
+      "filename": "pool/main/g/glibc/libc6_2.39-0ubuntu8.9_amd64.deb",
+      "metadata": 0,
+      "package": "libc6",
+      "sha256": "ff5557d99b51f761c4b7c92368b9cc45565eda17df9bf9eb4b134d09825008be",
+      "version": "2.39-0ubuntu8.9"
+    },
+    "libcap2": {
+      "filename": "pool/main/libc/libcap2/libcap2_2.66-5ubuntu2.4_amd64.deb",
+      "metadata": 0,
+      "package": "libcap2",
+      "sha256": "23c627c77c66552a658e62852f244f4946dc543898e0ec5428d5dc6bffde2d6a",
+      "version": "1:2.66-5ubuntu2.4"
+    },
+    "libedit2": {
+      "filename": "pool/main/libe/libedit/libedit2_3.1-20230828-1build1_amd64.deb",
+      "metadata": 2,
+      "package": "libedit2",
+      "sha256": "3afbc8ddf835049dd4d88275b9d13680e4c4cdd59e191cbd63424152cc08e00e",
+      "version": "3.1-20230828-1build1"
+    },
+    "libelf1t64": {
+      "filename": "pool/main/e/elfutils/libelf1t64_0.190-1.1ubuntu0.1_amd64.deb",
+      "metadata": 0,
+      "package": "libelf1t64",
+      "sha256": "b4aee123a37472d213647594b4f7d4a0d13615b0ca2a6fd33926b768d6b232c2",
+      "version": "0.190-1.1ubuntu0.1"
+    },
+    "libgcc-s1": {
+      "filename": "pool/main/g/gcc-14/libgcc-s1_14.2.0-4ubuntu2~24.04.1_amd64.deb",
+      "metadata": 0,
+      "package": "libgcc-s1",
+      "sha256": "aa7fadbe33b78bcf99885318040601c550c208929565b179891d9a3cc2aa68cd",
+      "version": "14.2.0-4ubuntu2~24.04.1"
+    },
+    "libgmp10": {
+      "filename": "pool/main/g/gmp/libgmp10_6.3.0+dfsg-2ubuntu6.1_amd64.deb",
+      "metadata": 0,
+      "package": "libgmp10",
+      "sha256": "285f8a505dfa8e1b33f357a9d8d3477ad35bf18c0b34771a6df4c25923f3ae0d",
+      "version": "2:6.3.0+dfsg-2ubuntu6.1"
+    },
+    "libjansson4": {
+      "filename": "pool/main/j/jansson/libjansson4_2.14-2build2_amd64.deb",
+      "metadata": 2,
+      "package": "libjansson4",
+      "sha256": "0cf79113f5d193ce9af2be2ff4b2c3b30dd4e55a0b6c47f7d28f6c849ff3aa60",
+      "version": "2.14-2build2"
+    },
+    "libmd0": {
+      "filename": "pool/main/libm/libmd/libmd0_1.1.0-2build1.1_amd64.deb",
+      "metadata": 0,
+      "package": "libmd0",
+      "sha256": "e5ba01d3c41f256aaf57ec59aa0554857162e3e7f97cdfbff1ed2c0e8d720ee7",
+      "version": "1.1.0-2build1.1"
+    },
+    "libmnl0": {
+      "filename": "pool/main/libm/libmnl/libmnl0_1.0.5-2build1_amd64.deb",
+      "metadata": 2,
+      "package": "libmnl0",
+      "sha256": "5170658bf0eaf54a8c7d53061ca6b47a6cf33a83543a75fa521de7046cb7197a",
+      "version": "1.0.5-2build1"
+    },
+    "libnftables1": {
+      "filename": "pool/main/n/nftables/libnftables1_1.0.9-1ubuntu0.1_amd64.deb",
+      "metadata": 0,
+      "package": "libnftables1",
+      "sha256": "fcaee001747a6adaa0cd9337fef437b3aa7a7a6d5246b62fbd4784d3d6a5009e",
+      "version": "1.0.9-1ubuntu0.1"
+    },
+    "libnftnl11": {
+      "filename": "pool/main/libn/libnftnl/libnftnl11_1.2.6-2build1_amd64.deb",
+      "metadata": 2,
+      "package": "libnftnl11",
+      "sha256": "e5bde5c9cbb95082700011f0b7ef2c0a41900b0a9fd7434f6e90448e2a7b4e50",
+      "version": "1.2.6-2build1"
+    },
+    "libtinfo6": {
+      "filename": "pool/main/n/ncurses/libtinfo6_6.4+20240113-1ubuntu2.2_amd64.deb",
+      "metadata": 0,
+      "package": "libtinfo6",
+      "sha256": "b67a6df2bdab61d273eabebd208bb6a3fb12618a390a067e1ee305a409ff03d9",
+      "version": "6.4+20240113-1ubuntu2.2"
+    },
+    "libxtables12": {
+      "filename": "pool/main/i/iptables/libxtables12_1.8.10-3ubuntu2_amd64.deb",
+      "metadata": 2,
+      "package": "libxtables12",
+      "sha256": "c94063499d1b0b336f39607107efb7de95d52a5d4e7e6a9368a5f7308f05b714",
+      "version": "1.8.10-3ubuntu2"
+    },
+    "libzstd1": {
+      "filename": "pool/main/libz/libzstd/libzstd1_1.5.5+dfsg2-2build1.1_amd64.deb",
+      "metadata": 0,
+      "package": "libzstd1",
+      "sha256": "dfcf25061e07aad7efd3f4f880ba5ad4d4d09ebe7fc8cc77ab6b8a161d6d4727",
+      "version": "1.5.5+dfsg2-2build1.1"
+    },
+    "linux-headers-6.8.0-147": {
+      "filename": "pool/main/l/linux/linux-headers-6.8.0-147_6.8.0-147.147_all.deb",
+      "metadata": 0,
+      "package": "linux-headers-6.8.0-147",
+      "sha256": "16c59831600aa76bbf2ce56000a7874a5c7b52f9507ae3deb0e633f1d71078bf",
+      "version": "6.8.0-147.147"
+    },
+    "linux-headers-6.8.0-147-generic": {
+      "filename": "pool/main/l/linux/linux-headers-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+      "metadata": 0,
+      "package": "linux-headers-6.8.0-147-generic",
+      "sha256": "8acc8adee7f81b66adc95dfad5989c03a154bcc20dd91e52efd7f1e63db82109",
+      "version": "6.8.0-147.147"
+    },
+    "linux-image-6.8.0-147-generic": {
+      "filename": "pool/main/l/linux-signed/linux-image-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+      "metadata": 0,
+      "package": "linux-image-6.8.0-147-generic",
+      "sha256": "08432502e565a8a3b4ab13bd8b01788a0a83c9398c8a1e9350f1225991bc4fbb",
+      "version": "6.8.0-147.147"
+    },
+    "linux-modules-6.8.0-147-generic": {
+      "filename": "pool/main/l/linux/linux-modules-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+      "metadata": 0,
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "3b9188304d600fc35a4f4d1f99751f7ea485bb7f9e0cb87831d4ebf2d3423d9d",
+      "version": "6.8.0-147.147"
+    },
+    "linux-modules-extra-6.8.0-147-generic": {
+      "filename": "pool/main/l/linux/linux-modules-extra-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+      "metadata": 0,
+      "package": "linux-modules-extra-6.8.0-147-generic",
+      "sha256": "b3f16d16b54796497884b27810b0942243bdc6ef26da1ce821e948ece39a9492",
+      "version": "6.8.0-147.147"
+    },
+    "musl": {
+      "filename": "pool/universe/m/musl/musl_1.2.4-2_amd64.deb",
+      "metadata": 3,
+      "package": "musl",
+      "sha256": "9f0883c20b4b746e05e947bafd99cb933f5494ffaaa6fcd360cbe1fbcf264883",
+      "version": "1.2.4-2"
+    },
+    "musl-dev": {
+      "filename": "pool/universe/m/musl/musl-dev_1.2.4-2_amd64.deb",
+      "metadata": 3,
+      "package": "musl-dev",
+      "sha256": "4b451ecb6a0f8469883058cf22a807f3bd9cc16d115cc08b7efc35fe8eb44db2",
+      "version": "1.2.4-2"
+    },
+    "musl-tools": {
+      "filename": "pool/universe/m/musl/musl-tools_1.2.4-2_amd64.deb",
+      "metadata": 3,
+      "package": "musl-tools",
+      "sha256": "46c01d212d3eb3a1322693089037f0a5c92383a089d39c392db3c86c19ffb229",
+      "version": "1.2.4-2"
+    },
+    "nftables": {
+      "filename": "pool/main/n/nftables/nftables_1.0.9-1ubuntu0.1_amd64.deb",
+      "metadata": 0,
+      "package": "nftables",
+      "sha256": "d648859fccde3c17b8b9b89993427564f91f394a39306db1f67bd5ea3ac42c6e",
+      "version": "1.0.9-1ubuntu0.1"
+    },
+    "python3-pefile": {
+      "filename": "pool/universe/p/python-pefile/python3-pefile_2023.2.7-3_all.deb",
+      "metadata": 3,
+      "package": "python3-pefile",
+      "sha256": "cc1bed11dd4d485e402c2c071014f1774b23b9bbedc1a90d944dad531f898f6a",
+      "version": "2023.2.7-3"
+    },
+    "systemd-boot-efi": {
+      "filename": "pool/universe/s/systemd/systemd-boot-efi_255.4-1ubuntu8.18_amd64.deb",
+      "metadata": 1,
+      "package": "systemd-boot-efi",
+      "sha256": "9c6da000e56ac2945b8c5b37147921b9c9ee058c1192246c89efcd189b0ff49b",
+      "version": "255.4-1ubuntu8.18"
+    },
+    "systemd-ukify": {
+      "filename": "pool/universe/s/systemd/systemd-ukify_255.4-1ubuntu8.18_all.deb",
+      "metadata": 1,
+      "package": "systemd-ukify",
+      "sha256": "e2153450abfa34e858a8c9e162592054c4d8ea6751ef7acca0c882f87f838c70",
+      "version": "255.4-1ubuntu8.18"
+    },
+    "zlib1g": {
+      "filename": "pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2.3_amd64.deb",
+      "metadata": 0,
+      "package": "zlib1g",
+      "sha256": "376249c8de139568221dbb242318cc8cb8f02299e3a62b7432948e1754fbddf9",
+      "version": "1:1.3.dfsg-3.1ubuntu2.3"
+    }
+  },
+  "runsc": {
+    "archive": "gvisor.tar.zstd",
+    "archive_sha256": "4eb0475337f119ae7411c1d99d3acd727f1278a0286a244dee8dac91c6db5355",
+    "member": "runsc",
+    "sha256": "946f34ba34c45c0e97d0a9871a29b27ba8fe21e5389ede2c04729c9f16bad51b",
+    "sidecars": {
+      "gvisor-bin/checkpointgofer": "43e28b875e783be6f3ec524cffba25ee2593179a9bccdb6b9f2aa6b0d1c72f6b",
+      "gvisor-bin/gvisor-proc-umounter": "b3bbbaef5ddc62084e5febd19d3acca14f3d42b2a25d8552fb40def699467019",
+      "gvisor-bin/gvisor-sentry-prewarmer": "046e3ec1de3aa7b7ec7ce53b4f0d1e08db15987847606a8e361133d5c5bd3d73",
+      "gvisor-bin/gvisor_sentry": "7a0d58899a37a32faa3862f14167289f9166b3be14138be35e27b873c78a465b",
+      "gvisor-bin/runsc-fd-parking": "03af90d07ea466c10ecc3e3ba839b2a59540959dd3286aea3886917cba850c11",
+      "gvisor-bin/runsc-metric-server": "56c2fd14d787757eee504a7aca1c1dd89b00f52106b7db8b115fe120a4326784",
+      "gvisor-bin/runsc-netgofer": "310684a0da30b53c926096b92ec37a2e0754d1fbd5871fa61431a709165caf45"
+    },
+    "url": "https://storage.googleapis.com/gvisor/releases/release/20261116.0/x86_64/gvisor.tar.zstd"
+  }
+}

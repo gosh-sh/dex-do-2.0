@@ -1,0 +1,41 @@
+[package]
+name = "tee-seller-client"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+# Technical section 8.1, "Test builds": the operator API client trusts only the
+# committed test CA of the miner's test builds. Never enabled in a release.
+test-certificates = []
+
+[dependencies]
+tee-seller = { path = "../tee-seller" }
+tee-miner-verifier = { path = "../tee-miner-verifier" }
+tee-miner-provider-api = { path = "../tee-miner-provider-api" }
+async-trait.workspace = true
+http.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+base64 = "0.22"
+hex = "0.4"
+sha2 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+hpke = { version = "0.12", features = ["x25519"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+pem = "3"
+percent-encoding = "2"
+rmp-serde = "1.3"
+sev = { version = "=8.0.0", default-features = false, features = ["snp", "crypto_nossl"] }
+tokio = { version = "1", features = ["time", "sync", "rt"] }
+dcap-qvl = { version = "=0.7.0", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+x509-parser = "0.16"
+sandbox-records = { path = "../sandbox-records" }
+
+[dev-dependencies]
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "test-util"] }

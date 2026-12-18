@@ -1,0 +1,87 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "a49b1d0ca6e073b62a39172cd71552a49693121dd2c874b78a81d42367d7fc7e"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "parameters_state_v2"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "tee.params.set_tuning"
+input_type_id = 5
+
+[[abi.methods]]
+name = "tee.params.set_market"
+input_type_id = 5
+
+[[abi.methods]]
+name = "tee.params.set_book_code"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.params.tuning"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "tuning"
+
+[[abi.events]]
+name = "tee.params.market"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "market"
+
+[[abi.events]]
+name = "tee.params.book_code"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "code_hash"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "selected_code_id"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 1048576
+max_memory_bytes = 8388608

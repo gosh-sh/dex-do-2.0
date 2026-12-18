@@ -1,0 +1,46 @@
+[descriptor]
+execution_mode = "message_isolated"
+owner_key_offset = 0
+state_schema_id = "8181818181818181818181818181818181818181818181818181818181818181"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "stand_only_bytes"
+
+[[abi.methods]]
+name = "stand.relay"
+input_type_id = 1
+
+[[abi.methods]]
+name = "stand.deploy"
+input_type_id = 1
+
+[[abi.methods]]
+name = "stand.event"
+input_type_id = 1
+
+[[abi.methods]]
+name = "tee.deploy_answer"
+input_type_id = 1
+
+[[abi.methods]]
+name = "tee.verified"
+input_type_id = 1
+
+[[abi.methods]]
+name = "deploy.order.success"
+input_type_id = 1
+
+[[abi.methods]]
+name = "deploy.order.failure"
+input_type_id = 1
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed stand fixture input"
+

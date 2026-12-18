@@ -1,0 +1,74 @@
+{
+  "qualification": "F4 pinned full-measurement reference, assumed-authentic quote body; not platform/full miner verification",
+  "source_revision": "9c1a01e8862ad17453d5f6e0327d0d26aca476e9",
+  "os_image_hash": "98a3394699570adf5921eb17bafed62b37b4a63cad28eb5506b430b63af2e20e",
+  "mrtd": "c757a8fb1e8322b4bfe59fdc4be74f131b00e23806297fbbfa84fd2d6f79a81fb3f9d741bab70f9a084cd7dfd2cdfa1d",
+  "rtmr0": "f8438db36b96f85d8752ff7f24a89ec05c79ec9eda2ba732c897fb970ca429365b7471b1c054cb84f17b1c2b23ba6640",
+  "rtmr1": "448ccad93d7ca89c9187f2d0322352f8ea7156845a2dc213f44a51dcce52090de2e31edec55561e244802c718be918e4",
+  "rtmr2": "3452e5f7a96ac1089a848a3159902ec52af39d486380ab5b18565e31b222da4699000808f2ad3a0bc407c2a7baf33ba9",
+  "acpi": {
+    "loader": "095d04cf26fe03aef6e3561fa24c1aa1cea93f4aeaf563b1f9f7616184c53454875925759434769cec2490acb563a337",
+    "rsdp": "8d9a4d4777a1bc77ecd9d8d37a4628129a80052a510320159a20a923bd07a0e90d8d1f2e1ebf088992b25f0d0fa672ef",
+    "tables": "3070721e169bc41884724cb0e6b3082e1baf249083d8b389181ba50b9afa951057876c380b8870e8c2facf2eff67a2b6"
+  },
+  "runtime_events": [
+    {
+      "event": "system-preparing",
+      "payload": ""
+    },
+    {
+      "event": "app-id",
+      "payload": "53226fcd7b6bc7ea979b0a550bf49cad993f28e2"
+    },
+    {
+      "event": "compose-hash",
+      "payload": "53226fcd7b6bc7ea979b0a550bf49cad993f28e2370169a9510e56c90b3029dc"
+    },
+    {
+      "event": "gpu-policy-hash",
+      "payload": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    {
+      "event": "instance-id",
+      "payload": "daf6ebb5452578eba1a13acd1ed103157b03bff6"
+    },
+    {
+      "event": "boot-mr-done",
+      "payload": ""
+    },
+    {
+      "event": "key-provider",
+      "payload": "7b226e616d65223a226e6f6e65222c226964223a22227d"
+    },
+    {
+      "event": "storage-fs",
+      "payload": "7a6673"
+    },
+    {
+      "event": "system-ready",
+      "payload": ""
+    }
+  ],
+  "acpi_event_names": [
+    "acpi-loader",
+    "acpi-rsdp",
+    "acpi-tables"
+  ],
+  "release_id": "53226fcd7b6bc7ea979b0a550bf49cad993f28e2370169a9510e56c90b3029dc",
+  "legacy_unit_only": {
+    "qualification": "Synthetic governed tuple matching unit, derived from Lite reference; NOT a Legacy OS provenance artifact",
+    "config": "{\"cpu_count\":2,\"host_share_mode\":\"9p\",\"hotplug_off\":false,\"hugepages\":false,\"image\":\"dstack-0.6.0-v1attest\",\"memory_size\":2147483648,\"num_gpus\":0,\"num_nvswitches\":0,\"os_image_hash\":\"98a3394699570adf5921eb17bafed62b37b4a63cad28eb5506b430b63af2e20e\",\"ovmf_variant\":\"pre202505\",\"pci_hole64_size\":0,\"qemu_version\":\"8.2.2\",\"spec_version\":1,\"tdx_attestation_variant\":\"legacy\",\"tdx_measurement\":{\"checksum_file\":\"NzkwOWYyODk5YWVlNWIxNTFkZTBlYTE3NTI4ZGM1M2ZmYjcyOTg1NWNlZDVhNzVhYmU3YWM3MDU0Y2M1ZDFjNiAgb3ZtZi5mZAoyZGM5ZjlmMjZhMmFiZWYxNjMyODkxMTRmNzQzNDhkNzE3NmJkOTFmYTgxNTdiYWU2YjM2NjRiMmViZTNmNjJkICBiekltYWdlCjE3MjI5ZjliNmEyZWRkMjU1MDI4ZThlYjc2NDQwN2Y2MTgwMDVkODBjY2EzNDBjOWY4ODJmZmI4NDI3MmZmMDMgIGluaXRyYW1mcy5jcGlvLmd6CjcwMDhmYzdhMDQxYmRiN2U5ZjUxZWJjOWQ4OTEyMTBhNjUzOGVkY2I1YTQzZDU2ZmE5Y2Y1MDM4Mzc4ZmZhNTkgIG1ldGFkYXRhLmpzb24KYTMyODcxOWJmYTEyZDY0Njc3NDJiYjZiNmFjNDMxZWQ1ZDAyOTk4YmZjNGVmZjUzNWY0ZGU4ZTcwOGE2NmM3MSAgbWVhc3VyZW1lbnQudGR4LmNib3IKYjc4MjM0MzE2NjY0OTE2NGJkZWUyNDM5YTY2NmNmODY5OTMwZGMxZDY2ZWI1OTA1NDJmMmM0MTIxYjQ2YjRiMiAgbWVhc3VyZW1lbnQuc25wLmNib3IKZjE4NmIzNTA0YjU2OGRiYzY4MTk1OTE4N2ZiNjRlMjA2NTVlMTc3NjQxNjQ1NzIxZTc5NWEyMzBiMTFkOGI0NSAgbWVhc3VyZW1lbnQuZ2NwLmNib3IKZTk3OWJlZTIxNTk0NDQ1YjBhMTAzZjFhNzY3ODhhMjE2MzcwZTUwYWVmYjRkMzA5NGVkNDMyNTUyMDg5NGEyYiAgbWVhc3VyZW1lbnQuYXdzLmNib3IKODMzYWU3NjU3NzM3N2U4NTBiN2M0NzRlMDA0ZjFkZjJmNjljZGU1Y2M0YmMwZTJmYWNjMzhhZjA2NTYxZDkxYSAgbWVhc3VyZW1lbnQuYXdzLnJlcGxheS5qc29uCg==\",\"measurement\":\"o2d2ZXJzaW9uBGVpbWFnZaRnY21kbGluZXkBEmNvbnNvbGU9dHR5UzAgaW5pdD0vaW5pdCBwYW5pYz0xIG5ldC5pZm5hbWVzPTAgYmlvc2Rldm5hbWU9MCBtY2U9b2ZmIG9vcHM9cGFuaWMgcGNpPW5vZWFybHkgcmFuZG9tLnRydXN0X2NwdT15IHJhbmRvbS50cnVzdF9ib290bG9hZGVyPW4gdHNjPXJlbGlhYmxlIG5vLWt2bWNsb2NrIGRzdGFjay5yb290ZnNfaGFzaD04NDNkMjZkZDc5MzQ0ZWNhODEzYzU3N2FmYzg5ODRmZjFjYTc5NDc3MjA1YmJiM2MwYjBjODQ2OWNhOTM3ZjJmIGRzdGFjay5yb290ZnNfc2l6ZT01OTIyMjQyNTZza2VybmVsX2F1dGhlbnRpY29kZVgw4rNpi0Y916LmoLEOWmowKjs5zhoXlQirRsfiMtzpxN0gW/UiKocUsnlsCXerKdNceBhrZXJuZWxfaGVhZGVyX25vcm1hbGl6ZWT1bWluaXRyZF9zaGEzODRYMPw0SQHr93Ip1w6E+Vgi5v7tugOWH5QJ2kLrRyGnKo7W3i2ZsFjxbegL7+WF2AzbMGR0ZHZmo2Rvdm1maXByZTIwMjUwNWRtcnRkomtzaW5nbGVfcGFzc1gwG1x/g3vTuY6cpCe5Vh2UcVw43navYOgnpbMXTBjmR3qXEdyU4hYDiNtcdGpzBpISaHR3b19wYXNzWDDHV6j7HoMitL/ln9xL508TGwDiOAYpf7v6hP0tb3moH7P510G6tw+aCEzX39LN+h1mdGRfaG9iTIAQCQQABgkCCwIQEA==\"}}",
+    "machine": {
+      "vm_config_sha256": "ee2ac82eb49ab1c6f06e56659ca0a7d59fad4269f34bbc747433a5b1ee2de040",
+      "mrtd": "c757a8fb1e8322b4bfe59fdc4be74f131b00e23806297fbbfa84fd2d6f79a81fb3f9d741bab70f9a084cd7dfd2cdfa1d",
+      "rtmr0": "f8438db36b96f85d8752ff7f24a89ec05c79ec9eda2ba732c897fb970ca429365b7471b1c054cb84f17b1c2b23ba6640",
+      "rtmr1": "448ccad93d7ca89c9187f2d0322352f8ea7156845a2dc213f44a51dcce52090de2e31edec55561e244802c718be918e4",
+      "rtmr2": "3452e5f7a96ac1089a848a3159902ec52af39d486380ab5b18565e31b222da4699000808f2ad3a0bc407c2a7baf33ba9",
+      "acpi": {
+        "loader": "095d04cf26fe03aef6e3561fa24c1aa1cea93f4aeaf563b1f9f7616184c53454875925759434769cec2490acb563a337",
+        "rsdp": "8d9a4d4777a1bc77ecd9d8d37a4628129a80052a510320159a20a923bd07a0e90d8d1f2e1ebf088992b25f0d0fa672ef",
+        "tables": "3070721e169bc41884724cb0e6b3082e1baf249083d8b389181ba50b9afa951057876c380b8870e8c2facf2eff67a2b6"
+      }
+    }
+  }
+}

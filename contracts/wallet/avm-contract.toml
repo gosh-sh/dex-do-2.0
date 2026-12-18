@@ -1,0 +1,269 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "a3d0a18a69628742f499e7df452cb74f38939626ec22f92f1a1cfce597cb0f56"
+owner_key_offset = 417
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "wallet_state_v3"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "wallet.send"
+input_type_id = 5
+
+[[abi.methods]]
+name = "wallet.init_with_migration"
+input_type_id = 5
+
+[[abi.methods]]
+name = "tee.verified"
+input_type_id = 5
+
+[[abi.methods]]
+name = "deploy.order.success"
+input_type_id = 5
+
+[[abi.methods]]
+name = "deploy.order.failure"
+input_type_id = 5
+
+[[abi.methods]]
+name = "wallet.deal_opened"
+input_type_id = 5
+
+[[abi.methods]]
+name = "wallet.deal_ended"
+input_type_id = 5
+
+[[abi.methods]]
+name = "wallet.offer_on"
+input_type_id = 5
+
+[[abi.methods]]
+name = "wallet.offer_off"
+input_type_id = 5
+
+[[abi.methods]]
+name = "wallet.paid"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.wallet.created"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "pubkey"
+
+[[abi.events]]
+name = "tee.wallet.sent"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "nonce"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "to"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "value"
+
+[[abi.events]]
+name = "tee.call.failed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "nonce"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "status"
+
+[[abi.events.fields]]
+id = 3
+type_id = 4
+name = "to"
+
+[[abi.events]]
+name = "tee.received"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "amounts"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "from"
+
+[[abi.events]]
+name = "tee.wallet.boosts_dropped"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "stream"
+
+[[abi.events]]
+name = "tee.deal.ended"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "refunded"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "stream"
+
+[[abi.events]]
+name = "tee.registration"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "expires_at"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "issued_at"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "miner_pubkey"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "platform"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "tls_spki_sha256"
+
+[[abi.events.fields]]
+id = 7
+type_id = 5
+name = "wallet_pubkey"
+
+[[abi.events]]
+name = "tee.machine"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "hw_identity"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "nitro_epoch"
+
+[[abi.events]]
+name = "tee.module.active"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "module_pubkey"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "nitro_epoch"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "operator"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "release_id"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[[abi.errors]]
+status_code = 1003
+name = "not_active"
+message = "not active"
+
+[[abi.errors]]
+status_code = 1007
+name = "not_covered"
+message = "not covered"
+
+[[abi.errors]]
+status_code = 1601
+name = "bad_binding"
+message = "bad binding"
+
+[[abi.errors]]
+status_code = 1602
+name = "bad_manifest"
+message = "bad manifest"
+
+[[abi.errors]]
+status_code = 1603
+name = "no_provider_evidence"
+message = "no provider evidence"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 1048576
+max_memory_bytes = 8388608

@@ -1,0 +1,15 @@
+--- der-0.7.10/src/reader.rs
++++ der-0.7.10/src/reader.rs
+@@ -136,6 +136,12 @@
+     /// Read a byte vector of the given length.
+     #[cfg(feature = "alloc")]
+     fn read_vec(&mut self, len: Length) -> Result<Vec<u8>> {
++        // Local patch: fail before allocating a length beyond the remaining
++        // input. `read_slice` returns the error `read_into` would return; a
++        // reader that cannot lend slices (PEM) returns `ErrorKind::Reader`.
++        if len > self.remaining_len() {
++            return self.read_slice(len).map(<[u8]>::to_vec);
++        }
+         let mut bytes = vec![0u8; usize::try_from(len)?];
+         self.read_into(&mut bytes)?;
+         Ok(bytes)

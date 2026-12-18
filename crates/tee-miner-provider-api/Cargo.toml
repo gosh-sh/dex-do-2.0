@@ -1,0 +1,38 @@
+[package]
+name = "tee-miner-provider-api"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+http.workspace = true
+hex = "0.4"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Market P2: the V10 collateral type of the verifier core, built with the
+# platform the miner selects, so a crate that uses this API alone compiles.
+tee-miner-verifier = { path = "../tee-miner-verifier", default-features = false, features = ["snp"] }
+tokio = { version = "1", features = ["time", "net", "rt"] }
+zeroize.workspace = true
+# X6: the one pinned live connection of a qualified upstream handle.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "sync", "time", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

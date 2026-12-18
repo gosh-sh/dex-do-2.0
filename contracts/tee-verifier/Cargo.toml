@@ -1,0 +1,66 @@
+[workspace]
+
+[package]
+name = "tee-verifier-contract"
+license = "Apache-2.0"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+snp = ["tee-miner-verifier/snp", "tee-miner-verifier-avm/snp"]
+tdx = ["tee-miner-verifier/tdx", "tee-miner-verifier-avm/tdx"]
+nitro = ["tee-miner-verifier/nitro", "tee-miner-verifier-avm/nitro", "dep:ed25519-dalek"]
+test-policy = []
+
+[dependencies]
+avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
+tee-market-api = { path = "../../crates/tee-market-api" }
+tee-miner-verifier = { path = "../../crates/tee-miner-verifier", default-features = false }
+tee-miner-verifier-avm = { path = "../../crates/tee-miner-verifier-avm", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+blake3 = "1.8.2"
+sha2 = "0.10.9"
+hex = "0.4"
+ed25519-dalek = { version = "2", default-features = false, features = ["alloc"], optional = true }
+
+[build-dependencies]
+base64 = "0.22"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+sha2 = "0.10.9"
+
+[dev-dependencies]
+common = { path = "../common", features = ["testing"] }
+miner-order-contract = { path = "../miner-order" }
+mining_root = { path = "../mining_root" }
+base64 = "0.22"
+ed25519-dalek = "2"
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+rmp-serde = "1.3"
+
+[patch.crates-io]
+sev = { path = "../../vendor/sev-8.0.0" }
+der = { path = "../../vendor/der-0.7.10" }
+dcap-qvl = { path = "../../vendor/dcap-qvl-0.7.0" }
+
+[[example]]
+name = "prepare_collateral"
+required-features = ["test-policy"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+panic = "abort"
+
+[profile.acceptance]
+inherits = "dev"
+opt-level = 3
+debug = 0

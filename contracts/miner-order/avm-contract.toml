@@ -1,0 +1,394 @@
+[descriptor]
+execution_mode = "message_isolated"
+owner_key_offset = 4
+state_schema_id = "5151515151515151515151515151515151515151515151515151515151515151"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "miner_order_state"
+
+[[abi.types]]
+id = 2
+kind = "bytes"
+name = "miner_order_json"
+
+[[abi.types]]
+id = 3
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 4
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.types]]
+id = 6
+kind = "address"
+name = "address"
+
+[[abi.methods]]
+name = "miner.order.order"
+input_type_id = 2
+
+[[abi.methods]]
+name = "miner.order.set_hosting"
+input_type_id = 2
+
+[[abi.methods]]
+name = "miner.order.transfer"
+input_type_id = 2
+
+[[abi.methods]]
+name = "miner.order.admit"
+input_type_id = 2
+
+[[abi.methods]]
+name = "miner.order.retire"
+input_type_id = 2
+
+[[abi.methods]]
+name = "miner.order.admit_daughter"
+input_type_id = 2
+
+[[abi.methods]]
+name = "miner.order.retire_daughter"
+input_type_id = 2
+
+[[abi.methods]]
+name = "miner.order.daughter_delivered"
+input_type_id = 2
+
+[[abi.methods]]
+name = "miner.order.release_daughter"
+input_type_id = 2
+
+[[abi.methods]]
+name = "miner.order.delete_machine"
+input_type_id = 2
+
+[[abi.methods]]
+name = "miner.order.confirm_daughter_deletion"
+input_type_id = 2
+[[abi.events]]
+name = "tee.code.selected"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "code_hash"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "selected_code_id"
+
+[[abi.events]]
+name = "tee.daughter_order.admitted"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "hosting_profile_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "module_generation"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "module_release_id"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "provider_name"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "service_binding_sha256"
+
+[[abi.events]]
+name = "tee.daughter_order.retiring"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "retire_at"
+
+[[abi.events]]
+name = "deploy.daughter.ordered"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "module_generation"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "module_release_id"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "order"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "provider"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "service"
+
+[[abi.events.fields]]
+id = 7
+type_id = 5
+name = "wallet"
+
+[[abi.events]]
+name = "deploy.daughter.recorded"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "delivery_answer_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "order"
+
+[[abi.events]]
+name = "deploy.daughter.released"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "allocation"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "order"
+
+[[abi.events]]
+name = "deploy.daughter.refund_sent"
+
+[[abi.events.fields]]
+id = 1
+type_id = 4
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "order"
+
+[[abi.events]]
+name = "deploy.daughter.refund_requested"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "module_generation"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "order"
+
+[[abi.events]]
+name = "deploy.order"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "name"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "order"
+
+[[abi.events.fields]]
+id = 3
+type_id = 4
+name = "price"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "provider"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "wallet"
+
+[[abi.events]]
+name = "deploy.delete.order"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "delivery_answer_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "order"
+
+[[abi.events]]
+name = "deploy.delete.completed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "answer_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "order"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "outcome"
+
+[[abi.events]]
+name = "miner.order.hosting"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "hosting"
+
+[[abi.events]]
+name = "miner.order.hosting_v2"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "hosting_sha256"
+
+[[abi.events]]
+name = "tee.code.locked"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "selected_code_id"
+
+[[abi.events]]
+name = "tee.call.failed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "cause_msg_hash"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "method"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "status"
+
+[[abi.events.fields]]
+id = 4
+type_id = 6
+name = "to"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized sender"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed input"
+
+[[abi.errors]]
+status_code = 1004
+name = "full"
+message = "admitted miner release list is full"
+
+[[abi.errors]]
+status_code = 1005
+name = "not_ready"
+message = "a daughter prerequisite has not committed"
+
+[[abi.errors]]
+status_code = 1006
+name = "closed"
+message = "the daughter operation is consumed or settled"
+
+[[abi.errors]]
+status_code = 1007
+name = "not_covered"
+message = "the balance does not cover the refund"
+
+[[abi.errors]]
+status_code = 1801
+name = "underpaid"
+message = "order price is not covered"
+
+[[abi.errors]]
+status_code = 1802
+name = "not_admitted"
+message = "miner release is not admitted"
+
+[[abi.errors]]
+status_code = 1803
+name = "unknown_provider"
+message = "hosting provider is unknown"
+
+# SDK 0.6.6 keeps the ACMI input and encoded patch output in the ABI arena.
+# Each can carry the entire 256 KiB state. The input can also carry a 64 KiB
+# body. Use the market contracts' deployment settings pending measurement
+# of this larger corpus.
+[build]
+stack_bytes = 1048576
+arena_bytes = 1048576
+max_memory_bytes = 8388608

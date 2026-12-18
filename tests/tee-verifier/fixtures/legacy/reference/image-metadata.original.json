@@ -1,0 +1,11 @@
+{
+    "bios": "ovmf.fd",
+    "kernel": "bzImage",
+    "cmdline": "console=ttyS0 init=/init panic=1 net.ifnames=0 biosdevname=0 mce=off oops=panic pci=noearly pci=nommconf random.trust_cpu=y random.trust_bootloader=n tsc=reliable no-kvmclock dstack.rootfs_hash=09a20ee4081f5673361976082bdddb7fd3778c6b50ce48015d6347f57066b1a9 dstack.rootfs_size=463876096",
+    "initrd": "initramfs.cpio.gz",
+    "rootfs": "rootfs.img.verity",
+    "version": "0.5.4.1",
+    "git_revision": "<unknown>",
+    "shared_ro": true,
+    "is_dev": true
+}

@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "deploy-stand-receiver-double"
+license = "Apache-2.0"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
+serde_json = "1"
+blake3 = "1.8.2"
+sha2 = "0.10"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+panic = "abort"

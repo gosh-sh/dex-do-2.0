@@ -1,0 +1,72 @@
+{
+  "EifVersion": 4,
+  "Measurements": {
+    "HashAlgorithm": "Sha512_48 { .. }",
+    "PCR0": "b4da71aea97404ea4309e1be0f7a5dfaa075f40b7e1798b7a9e8d3cb9e7ec843a09ef33bc379625debd0c70ac16a8d75",
+    "PCR1": "3b4a7e1b5f13c5a1000b3ed32ef8995ee13e9876329f9bc72650b918329ef9cf4e2e4d1e1e37375dab0ba56ba0974d03",
+    "PCR2": "3f4f18fe51db38ac9f87db8cb30156128d1e4d9b5410a1232e5fe2c4ee3be25b850ae0b1f1226d9641f2632ddef252bc"
+  },
+  "IsSigned": false,
+  "CheckCRC": true,
+  "ImageName": "nitro-fixture-capture",
+  "ImageVersion": "8553efe29ff780a7abc9614893cebac05e0ff0dcd43fec0383b5faba7ba3e7ed",
+  "Metadata": {
+    "BuildTime": "2026-11-07T15:32:57.455274455+00:00",
+    "BuildTool": "nitro-cli",
+    "BuildToolVersion": "1.5.0",
+    "OperatingSystem": "Linux",
+    "KernelVersion": "4.14.256",
+    "DockerInfo": {
+      "Architecture": "arm64",
+      "Author": "",
+      "Comment": "buildkit.dockerfile.v0",
+      "Config": {
+        "ArgsEscaped": true,
+        "AttachStderr": false,
+        "AttachStdin": false,
+        "AttachStdout": false,
+        "Cmd": [
+          "/nitro-fixture-capture"
+        ],
+        "Domainname": "",
+        "Env": [
+          "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        ],
+        "Hostname": "",
+        "Image": "",
+        "OpenStdin": false,
+        "StdinOnce": false,
+        "Tty": false,
+        "User": "",
+        "WorkingDir": "/"
+      },
+      "Created": "2026-11-07T15:32:57.287126865Z",
+      "DockerVersion": "",
+      "GraphDriver": {
+        "Data": {
+          "MergedDir": "/var/lib/docker/overlay2/6alqqljmzokj0igqf81npjhkp/merged",
+          "UpperDir": "/var/lib/docker/overlay2/6alqqljmzokj0igqf81npjhkp/diff",
+          "WorkDir": "/var/lib/docker/overlay2/6alqqljmzokj0igqf81npjhkp/work"
+        },
+        "Name": "overlay2"
+      },
+      "Id": "sha256:8553efe29ff780a7abc9614893cebac05e0ff0dcd43fec0383b5faba7ba3e7ed",
+      "Metadata": {
+        "LastTagTime": "2026-11-07T15:32:57.33242769Z"
+      },
+      "Os": "linux",
+      "Parent": "",
+      "RepoDigests": [],
+      "RepoTags": [
+        "nitro-fixture-capture:2026-11-07"
+      ],
+      "RootFS": {
+        "Layers": [
+          "sha256:46b2ce5dfed79987edfa9f8deab4bdcbf6c2b26b81ad81200f7e46793448df94"
+        ],
+        "Type": "layers"
+      },
+      "Size": 1449288
+    }
+  }
+}

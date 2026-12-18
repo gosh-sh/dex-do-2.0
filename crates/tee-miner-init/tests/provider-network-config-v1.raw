@@ -1,0 +1,14 @@
+version: 1
+config:
+    - type: physical
+      name: eth0
+      mac_address: 'bc:24:11:c8:6f:1b'
+      subnets:
+      - type: static
+        address: '212.73.134.32'
+        netmask: '255.255.255.255'
+        gateway: '172.16.0.1'
+    - type: nameserver
+      address:
+      - '9.9.9.9'
+      - '208.67.222.222'

@@ -1,0 +1,24 @@
+#!/bin/bash
+# A stand-in for the official Codex CLI with the output shapes of codex-cli 0.174.0.
+auth="$HOME/.codex/auth.json"
+case "$*" in
+"login --device-auth")
+    if [ -n "$OPENAI_API_KEY$CODEX_API_KEY" ]; then echo "api key in the environment" >&2; exit 3; fi
+    echo "Follow these steps to sign in with ChatGPT using device code authorization:"
+    echo "1. Open this link in your browser and sign in to your account"
+    echo "   https://auth.openai.com/codex/device"
+    echo "2. Enter this one-time code"
+    echo "   TEST-CODE"
+    mkdir -p "$HOME/.codex" && echo '{"auth_mode":"chatgpt"}' > "$auth"
+    echo "Successfully logged in" ;;
+"login status")
+    if grep -q chatgpt "$auth" 2>/dev/null; then echo "Logged in using ChatGPT" >&2
+    elif grep -q apikey "$auth" 2>/dev/null; then echo "API key configured - sk-tes***0000" >&2
+    else echo "Not logged in" >&2; exit 1; fi ;;
+logout)
+    if [ -f "$auth" ]; then /usr/bin/rm -f "$auth"; echo "Successfully logged out"; else echo "Not logged in"; fi ;;
+exec\ *)
+    if [ -n "$OPENAI_API_KEY$CODEX_API_KEY" ]; then echo "billed to the api key"; exit 3; fi
+    shift; echo "chatgpt: $*" ;;
+*) exit 2 ;;
+esac

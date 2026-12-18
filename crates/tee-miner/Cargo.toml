@@ -1,0 +1,93 @@
+[package]
+name = "tee-miner"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+# Technical section 8.1, "Test builds": the miner signs its IP certificate with
+# the committed test CA (test-ca/) instead of using ACME, and the miner
+# certificate roots are only that CA; the tests' seller's client trusts only
+# that CA too. Never enabled in a release.
+test-certificates = ["tee-seller-client/test-certificates", "dep:tee-miner-provider-openrouter"]
+# Explicit local binary qualification; excluded from default release builds.
+test-market = ["test-certificates"]
+# The SNP live qualification of the handoff (technical section 6.2): the image
+# holds the release policy of qualification-policy.json. Never in a release.
+qualification-policy = ["test-certificates"]
+
+[dependencies]
+tee-miner-provider-api = { path = "../tee-miner-provider-api" }
+# Technical section 4: the historical plugin of the test profile file, only in test builds.
+tee-miner-provider-openrouter = { path = "../tee-miner-provider-openrouter", optional = true }
+tee-miner-provider-openai = { path = "../tee-miner-provider-openai" }
+async-trait.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+http.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+axum = { version = "0.8", features = ["http1", "tokio", "json", "query"], default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "io-util"] }
+tower-http = { version = "0.6", features = ["catch-panic"] }
+tower-service = "0.3"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+hpke = { version = "0.12", features = ["x25519"] }
+# The sealed state of technical section 6.1.
+chacha20poly1305 = { version = "=0.10.1", default-features = false }
+rand_core = { version = "0.6", features = ["getrandom"] }
+json-patch = "4"
+# The accepted v0.6 Rust SDK is not yet published on crates.io.
+dstack-sdk = { git = "https://github.com/Dstack-TEE/dstack.git", rev = "9c1a01e8862ad17453d5f6e0327d0d26aca476e9", version = "0.6" }
+sev = { version = "=8.0.0", default-features = false, features = ["snp"] }
+libc = "=0.2.191"
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+webpki-roots = "1"
+x509-parser = "0.16"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+httpdate = "1"
+pem = "3"
+time = { version = "0.3", features = ["parsing"] }
+# The verification core of a handoff's peer (technical section 6.2).
+tee-miner-verifier = { path = "../tee-miner-verifier", default-features = false, features = ["snp"] }
+# The canonical GOSH Sandbox records (GOSH Sandbox Interfaces §§1-2).
+sandbox-records = { path = "../sandbox-records", features = ["std"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["test-util"] }
+tee-seller = { path = "../tee-seller", features = ["test-certificates"] }
+tee-seller-client = { path = "../tee-seller-client" }
+# The test buyer client of market 5.9 (C0-C11).
+tee-buyer = { path = "../tee-buyer", features = ["test-access"] }
+tee-market-api = { path = "../tee-market-api" }
+sandbox-client = { path = "../sandbox-client" }
+# GOSH Sandbox in the market run: the hosting route of real supervisors with synthetic reports.
+sandbox-hosting-double = { path = "../sandbox-hosting-double" }
+# M K4, GOSH Sandbox S3: the daughter's own refusal of new work after a verifier upgrade.
+sandbox-supervisor = { path = "../sandbox-supervisor" }
+blake3 = "1"
+tee-event-proof = { path = "../tee-event-proof" }
+tee-miner-provider-fixture = { path = "../../tests/provider-fixture" }
+tee-miner-provider-openrouter = { path = "../tee-miner-provider-openrouter" }
+rcgen = "0.13"
+der = { version = "=0.7.10", features = ["alloc"] }
+libc = "=0.2.191"
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+rmp-serde = "1.3"
+x509-cert = "=0.2.5"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tempfile = "3"
+eventsource-stream.workspace = true

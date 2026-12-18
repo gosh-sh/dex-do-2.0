@@ -1,0 +1,229 @@
+{
+  "v": 1,
+  "source_package": "sev",
+  "version": "8.0.0",
+  "source_revision": "76535be354648a3e4adf00631fdf4941ab51fb88",
+  "package_checksum": "5031e00ad6d00d24f6b9990a181fdc8dc6e6222ba9ef657f2d8cf29e4c36b948",
+  "original_report_hex_sha256": "3d956e9104969a038031a6b63dd6c4b60000619d37702065994f7da76f88ae7d",
+  "qualification": "genuine AMD signature-stage fixture; not full miner admission",
+  "files": [
+    {
+      "path": "sev8/report_milan.bin",
+      "bytes": 1184,
+      "sha256": "120d77b213c8868dd42f160ccb0114f05336ec715f6d51070f534b33c7e03f3b"
+    },
+    {
+      "path": "sev8/vcek_milan.der",
+      "bytes": 1360,
+      "sha256": "3bbfb6ee259f75a95d13168cfdf2e034181bb93c7c016825731cbe8ea16c95e1"
+    },
+    {
+      "path": "LICENSE.sev",
+      "bytes": 11357,
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    }
+  ],
+  "tdx_stage": {
+    "qualification": "F0 real signature/chain/collateral and exact governed-platform stage only; not full miner REPORT_DATA or dstack OS/ACPI admission",
+    "source_package": "dcap-qvl 0.7.0",
+    "source_revision": "94208e2753a854191759e493ca5892be482ad453",
+    "package_checksum": "b992c9511adf7135ae7c63c023c9303a3615c0f38d7b39514dcc262f91c6adda",
+    "reference_source": "<scratch>/tee-verifier/acceptance/reference-probe/src/bin/tdx_claims.rs",
+    "reference_command": "cargo run --locked --bin tdx_claims",
+    "reference_appraisal": "Published RustCrypto verifier, mandatory signature/collateral checks, UpToDate with no advisories; fixture-exact module/XFAM/owner policy in separate fixed files",
+    "files": [
+      {
+        "path": "dcap07/tdx_quote",
+        "upstream_path": "sample/tdx_quote",
+        "bytes": 5006,
+        "sha256": "c42f9164325024bca2757bc8819b11879a0a369132ea4e2b7c85df4805ea72db"
+      },
+      {
+        "path": "dcap07/tdx_quote_collateral.json",
+        "upstream_path": "sample/tdx_quote_collateral.json",
+        "bytes": 16072,
+        "sha256": "b0a5f5fd620a8881b1eda45261fdf30dd930b49aff93231556645c81fcb4c0bc"
+      },
+      {
+        "path": "dcap07/tdx_quote_td15ex",
+        "upstream_path": "sample/tdx_quote_td15ex",
+        "bytes": 5247,
+        "sha256": "fd88575b046315787daac21cb3657d03d95d74760a9c5006ad689fa5c2c498f7"
+      },
+      {
+        "path": "dcap07/tdx_quote_td15ex_collateral.json",
+        "upstream_path": "sample/tdx_quote_td15ex_collateral.json",
+        "bytes": 24247,
+        "sha256": "29e1cb0c2dc98c2cc7f241cc142bdf9d61dee288276d33ae45d5fb2b6b5cc0b0"
+      },
+      {
+        "path": "dcap07/TrustedRootCA.der",
+        "upstream_path": "src/TrustedRootCA.der",
+        "bytes": 659,
+        "sha256": "44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3"
+      }
+    ],
+    "generated_policy_and_expected_claims": [
+      {
+        "path": "dcap07/tdx_quote_claims.json",
+        "sha256": "7039d711f6502ecdb19425d7c1da8e0c53f8d883e6c9acc2ba0cda2336f61c54"
+      },
+      {
+        "path": "dcap07/tdx_quote_policy.json",
+        "sha256": "f857c44b481df97065ddc7b65cd2169b3a617cbd29e79b39d054461b4e13cbb2"
+      },
+      {
+        "path": "dcap07/tdx_quote_td15ex_claims.json",
+        "sha256": "17c49f91966099c3656f58e5f8d6f9a2ca3493b0c995d4f01a2fd2966a00f6c3"
+      },
+      {
+        "path": "dcap07/tdx_quote_td15ex_policy.json",
+        "sha256": "0a2ef2778e32ec3113d124da1f7bdbe74733125a797b7c367478835d9363dda4"
+      }
+    ]
+  },
+  "snp_chain_stage": {
+    "qualification": "Genuine historical Milan platform chain/report/collateral stage, not miner REPORT_DATA or dstack launch admission",
+    "ark_ask_source": "sev 8.0.0 src/certs/snp/builtin/milan/{ark,ask}.pem; lossless PEM-to-DER conversion by OpenSSL 3.0.13",
+    "crl_source": "https://kdsintf.amd.com/vcek/v1/Milan/crl",
+    "crl_retrieved_by": "SNP backend owner, 2026-10-30; identical VCEK/VLEK issuer CRL retained once",
+    "independent_reference": "<scratch>/tee-verifier/acceptance/snp-chain-reference-body.sh",
+    "independent_results": {
+      "reference": "OpenSSL 3.0.13 independent manufacturer chain and CRL signature check; not product admission",
+      "time_seconds": 1793318400,
+      "crl": {
+        "issuer": "OU = Engineering, C = US, L = Santa Clara, ST = CA, O = Advanced Micro Devices, CN = ARK-Milan",
+        "lastUpdate": "Oct 27 06:27:15 2026 GMT",
+        "nextUpdate": "Dec  9 01:00:00 2026 GMT",
+        "crlNumber": "0x0D",
+        "lastUpdate_seconds": 1793082435,
+        "nextUpdate_seconds": 1796778000
+      },
+      "cert_dates": "notBefore=Oct 22 17:23:05 2020 GMT\nnotAfter=Oct 22 17:23:05 2045 GMT\nserial=010000\nsubject=OU = Engineering, C = US, L = Santa Clara, ST = CA, O = Advanced Micro Devices, CN = ARK-Milan\nissuer=OU = Engineering, C = US, L = Santa Clara, ST = CA, O = Advanced Micro Devices, CN = ARK-Milan\nnotBefore=Oct 22 18:24:20 2020 GMT\nnotAfter=Oct 22 18:24:20 2045 GMT\nserial=010001\nsubject=OU = Engineering, C = US, L = Santa Clara, ST = CA, O = Advanced Micro Devices, CN = SEV-Milan\nissuer=OU = Engineering, C = US, L = Santa Clara, ST = CA, O = Advanced Micro Devices, CN = ARK-Milan\nnotBefore=Apr  3 19:23:43 2023 GMT\nnotAfter=Apr  3 19:23:43 2030 GMT\nserial=00\nsubject=OU = Engineering, C = US, L = Santa Clara, ST = CA, O = Advanced Micro Devices, CN = SEV-VCEK\nissuer=OU = Engineering, C = US, L = Santa Clara, ST = CA, O = Advanced Micro Devices, CN = SEV-Milan\n",
+      "ark_sha256": "69d063b45344d26a2e94e1f4210de49ef555308287d4c174445c95639a540bcd"
+    },
+    "files": [
+      {
+        "path": "sev8/ark_milan.der",
+        "bytes": 1639,
+        "sha256": "69d063b45344d26a2e94e1f4210de49ef555308287d4c174445c95639a540bcd"
+      },
+      {
+        "path": "sev8/ask_milan.der",
+        "bytes": 1677,
+        "sha256": "67d303bd3905fd38db8b20e0793699870e7fa612eaad5dec358293fd8c0bac1b"
+      },
+      {
+        "path": "sev8/amd_milan_2026_10_27.crl.der",
+        "bytes": 866,
+        "sha256": "c06e868462a1954b6cbf07e19b55e87a0305933a81ad837138934be1f8c23b27"
+      }
+    ]
+  },
+  "dstack_decode_stage": {
+    "revision": "9c1a01e8862ad17453d5f6e0327d0d26aca476e9",
+    "qualification": "Original genuine historical captures for framing and unsupported-version decoding; no full admission, OS/ACPI provenance or miner binding qualification",
+    "sources": {
+      "tdx_lite_v1.msgpack": "dstack/verifier/fixtures/tdx-lite-v1-attest.json attestation hex decoded without byte changes",
+      "snp_legacy_v0.scale": "dstack/dstack-attest/tests/sev_snp_attestation.bin unmodified"
+    },
+    "files": [
+      {
+        "path": "dstack/snp_legacy_v0.scale",
+        "bytes": 4045,
+        "sha256": "4a368de263f12827968b221190842d57be8fbcfd235c7f21b624fc6148ba938b"
+      },
+      {
+        "path": "dstack/tdx_lite_v1.msgpack",
+        "bytes": 12129,
+        "sha256": "aa52bba75ff8187bd3693f0ac2896e504ef4b93a1035a73811770eec771ae186"
+      }
+    ]
+  },
+  "snp_real_profile_regressions": {
+    "qualification": "Authentic ARK-to-ASVK intermediate profile and genuine Turin VCEK product selector only; no VLEK/Turin signed report or full admission positive",
+    "asvk_source": "https://kdsintf.amd.com/vlek/v1/Milan/cert_chain",
+    "retrieval": "Read-only inspection2026-10-30T11:31:16Z; acceptance independently verified signature against pinned sev8 Milan ARK with OpenSSL3.0.13",
+    "turin_source": "sev8.0.0/tests/certs_data/vcek_turin.der; prescribed-library chain reference already verified",
+    "files": [
+      {
+        "path": "sev8/asvk_milan.der",
+        "bytes": 1683,
+        "sha256": "c5e081f59b7efab1fe2f8b505e159704e72f29cab7ef7cf628a05a42439082f5"
+      },
+      {
+        "path": "sev8/vcek_turin.der",
+        "bytes": 1289,
+        "sha256": "a4a6abff1c435f214cfbc35e4dadae55e467454d53dc417251b3ff1a169fd7fb"
+      }
+    ]
+  },
+  "appraisal_reference": {
+    "path": "dstack/appraisal_reference.json",
+    "sha256": "a8c0ed4e965ef30f510e71c30954fb279ffcf3f68d82b6a4493b64aeed332c98",
+    "source": "Pinned dstack full measurement/ACPI helper calls, revision9c1a01e8862ad17453d5f6e0327d0d26aca476e9",
+    "command": "cargo run --locked --offline --bin tdx_measurement",
+    "source_code": "<scratch>/tee-verifier/acceptance/reference-probe/src/bin/tdx_measurement.rs",
+    "qualification": "F4 real algorithmic appraisal units using assumed-authentic quote body. Matching Intel collateral and complete Legacy full-image provenance remain absent."
+  },
+  "snp_launch_reference": {
+    "source_revision": "9c1a01e8862ad17453d5f6e0327d0d26aca476e9",
+    "source": "dstack/dstack-attest/tests/{sev_snp_attestation.bin,sev_snp_ask.pem,sev_snp_vcek.pem,sev_snp_verify.rs}",
+    "conversion": "Official VersionedAttestation.into_v1; config split-measurement normalization copied from pinned official fixture test. Baseline signed report bytes unchanged. Separately named invalid_signature_bound fixture alters raw signed REPORT_DATA and outer stack to the fixed binding vector; native prescribed signature verification rejects it.",
+    "command": "cargo run --locked --offline --bin snp_extract",
+    "native_source": "<scratch>/tee-verifier/acceptance/reference-probe/src/bin/snp_extract.rs",
+    "qualification": "Genuine sev8 manufacturer/report crypto + pinned launch/HOST_DATA reference. Normalized OS identity and test governance are reference fixtures, not approved production release provenance; miner binding absent.",
+    "files": [
+      {
+        "path": "dstack/snp_v3_ask.der",
+        "bytes": 1677,
+        "sha256": "67d303bd3905fd38db8b20e0793699870e7fa612eaad5dec358293fd8c0bac1b"
+      },
+      {
+        "path": "dstack/snp_v3_current.msgpack",
+        "bytes": 4515,
+        "sha256": "0e78f1ee392d5f930db810bc216acf80423d86089dc4e82637a0187f72da80ae"
+      },
+      {
+        "path": "dstack/snp_v3_invalid_signature_bound.msgpack",
+        "bytes": 4571,
+        "sha256": "9c806dd269dd9fa54e7fdaa8b8bab2177e424c2bc5a6d2379d05dbea908017fe"
+      },
+      {
+        "path": "dstack/snp_v3_launch_reference.json",
+        "bytes": 1123,
+        "sha256": "c0db31706fe5a776be38b0e90dfabc1fd8606cde0860989d4969545a982ee0d4"
+      },
+      {
+        "path": "dstack/snp_v3_normalized_config.json",
+        "bytes": 1956,
+        "sha256": "eb51b4e6cba3d03fbc3c289c7f92647823ec5bb42eb3c4fafb6b8c28941924f4"
+      },
+      {
+        "path": "dstack/snp_v3_original_config.json",
+        "bytes": 1925,
+        "sha256": "a385b2ff53f180e2ec4637270742962a3cacbf101a10754c417958d17554d753"
+      },
+      {
+        "path": "dstack/snp_v3_policy.json",
+        "bytes": 559,
+        "sha256": "e09b526a9b09c264135b01a344a163b910407975ea09a804e8129ef0ce001643"
+      },
+      {
+        "path": "dstack/snp_v3_report.bin",
+        "bytes": 1184,
+        "sha256": "a20e02a2e8198894f3c4d0158276c5ae65e63b1908dd4540e058a2ea54d88d2e"
+      },
+      {
+        "path": "dstack/snp_v3_vcek.der",
+        "bytes": 1351,
+        "sha256": "1b35b8418f7c10bc1d14faa33e457b3ed212e6b293fd3586989861e52001227d"
+      }
+    ]
+  },
+  "measured_uki_snp": {
+    "path": "vpsbg-turin-2026-10-31/provenance.json",
+    "sha256": "a9997bb741ad1f08e4b81618ccc5fde09a585dded8292f0de057afb8aa15ea8c",
+    "qualification": "Genuine miner-REPORT_DATA-bound test UKI positives (5a/5b); other three reports measurement-stage only; not production release/provider/runtime acceptance"
+  }
+}

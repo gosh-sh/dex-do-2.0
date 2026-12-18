@@ -1,0 +1,5 @@
+*
+!vendor/
+!vendor/e2b-envd/
+!vendor/e2b-envd/packages/
+!vendor/e2b-envd/packages/**

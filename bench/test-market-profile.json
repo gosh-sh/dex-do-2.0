@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "profiles": {
+    "https://api.groq.com/openai/v1": {
+      "plugin": "openai-chat-completions",
+      "origins": {"api": "https://api.groq.com"},
+      "params": {"base_path": "/openai/v1"},
+      "request_overrides": {
+        "max_tokens": 16,
+        "max_completion_tokens": null,
+        "reasoning_effort": "low",
+        "temperature": 0
+      },
+      "max_concurrent": 4,
+      "data_policy": "unspecified",
+      "models": {
+        "gpt-oss-20b": {
+          "provider_model": "openai/gpt-oss-20b",
+          "reported": ["openai/gpt-oss-20b"]
+        }
+      }
+    }
+  }
+}

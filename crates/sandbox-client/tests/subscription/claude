@@ -1,0 +1,25 @@
+#!/bin/bash
+# A stand-in for official Claude Code with the output shapes of Claude Code 2.1.337.
+creds="$HOME/.claude/.credentials.json"
+case "$*" in
+"auth login --claudeai")
+    if [ -n "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN" ]; then echo "api key in the environment" >&2; exit 3; fi
+    echo "Opening browser to sign in..."
+    echo "If the browser didn't open, visit:"
+    echo "https://claude.ai/oauth/authorize?code=true&state=test"
+    printf 'Paste code here if prompted > '
+    read -r code
+    if [ "$code" != "good#test" ]; then echo "Couldn't log in: That code wasn't accepted."; exit 1; fi
+    mkdir -p "$HOME/.claude" && echo '{"claudeAiOauth":{}}' > "$creds"
+    echo "Login successful." ;;
+"auth status")
+    if [ -n "$ANTHROPIC_API_KEY" ]; then printf '{\n  "loggedIn": true,\n  "authMethod": "api_key",\n  "apiProvider": "firstParty"\n}\n'
+    elif [ -f "$creds" ]; then printf '{\n  "loggedIn": true,\n  "authMethod": "claude.ai",\n  "apiProvider": "firstParty"\n}\n'
+    else printf '{\n  "loggedIn": false,\n  "authMethod": "none",\n  "apiProvider": "firstParty"\n}\n'; exit 1; fi ;;
+"auth logout")
+    /usr/bin/rm -f "$creds"; echo "Successfully logged out from your Anthropic account." ;;
+-p\ *)
+    if [ -n "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN" ]; then echo "billed to the api key"; exit 3; fi
+    shift; echo "subscription: $*" ;;
+*) exit 2 ;;
+esac

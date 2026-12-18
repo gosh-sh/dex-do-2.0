@@ -1,0 +1,6 @@
+{
+  "image": "docker.io/library/rust@sha256:3ffeca71d0e4fc30f5537f76b7243e87ac99726b6d3d66591dfc5e497078b9fc",
+  "source_tag": "docker.io/library/rust:1.98.0-alpine",
+  "index_digest": "sha256:a10e64dd139b7387337c7fbe8aca31b959b57b2fd4c8ae20a02cf1d6ea424dce",
+  "platform": "linux/amd64"
+}

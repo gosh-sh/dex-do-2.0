@@ -1,0 +1,7 @@
+{
+  "notice": "Synthetic test-authorized VLEK hierarchy, not AMD or hardware evidence.",
+  "ark_sha256": "1d92bea83ee634dd8222b0664a71f78dfff08685a7d3ee7de1b753e7d420a0b2",
+  "vlek_private_scalar_hex": "737373737373737373737373737373737373737373737373737373737373737373737373737373737373737373737373",
+  "csp_id": "tee-test-csp",
+  "valid_at_seconds": 1800000000
+}

@@ -1,0 +1,179 @@
+[descriptor]
+execution_mode = "message_isolated"
+owner_key_offset = 4
+state_schema_id = "7272727272727272727272727272727272727272727272727272727272727272"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "tee_verifier_state"
+
+[[abi.types]]
+id = 2
+kind = "bytes"
+name = "tee_verifier_json"
+
+[[abi.types]]
+id = 3
+kind = "u64"
+name = "u64"
+
+[[abi.methods]]
+name = "tee.admit"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.retire"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.challenge"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.prepare_collateral"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.verify"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.set_times"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.deploy_answer"
+
+[[abi.events]]
+name = "tee.code.selected"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "code_hash"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "selected_code_id"
+
+[[abi.events]]
+name = "tee.collateral"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "cache_key"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "caller"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "expires_at"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized caller"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed call"
+
+[[abi.errors]]
+status_code = 1004
+name = "full"
+message = "state or patch capacity is full"
+
+[[abi.errors]]
+status_code = 1101
+name = "no_challenge"
+message = "no active unused caller challenge"
+
+[[abi.errors]]
+status_code = 1103
+name = "bad_answer"
+message = "deployment answer is not authorized"
+
+[[abi.errors]]
+status_code = 1201
+name = "malformed_input"
+message = "malformed verifier submission"
+
+[[abi.errors]]
+status_code = 1202
+name = "input_too_large"
+message = "verifier application input bound exceeded"
+
+[[abi.errors]]
+status_code = 1203
+name = "unsupported_evidence"
+message = "unsupported verifier evidence"
+
+[[abi.errors]]
+status_code = 1204
+name = "invalid_context"
+message = "challenge is unavailable or belongs to another calling context"
+
+[[abi.errors]]
+status_code = 1205
+name = "invalid_manifest"
+message = "invalid miner key manifest"
+
+[[abi.errors]]
+status_code = 1206
+name = "invalid_binding"
+message = "miner report binding failed"
+
+[[abi.errors]]
+status_code = 1207
+name = "invalid_tdx_evidence"
+message = "TDX attestation or collateral verification failed"
+
+[[abi.errors]]
+status_code = 1208
+name = "invalid_snp_evidence"
+message = "SNP attestation or collateral verification failed"
+
+[[abi.errors]]
+status_code = 1209
+name = "policy_rejected"
+message = "governed policy rejected the evidence"
+
+[[abi.errors]]
+status_code = 1210
+name = "measurement_rejected"
+message = "measured platform did not match the approved image"
+
+[[abi.errors]]
+status_code = 1211
+name = "release_rejected"
+message = "measured release was not approved"
+
+[[abi.errors]]
+status_code = 1212
+name = "provider_rejected"
+message = "authenticated hardware was not admitted by the provider policy"
+
+[[abi.errors]]
+status_code = 1213
+name = "invalid_nitro_evidence"
+message = "Nitro attestation document verification failed"
+
+[[abi.errors]]
+status_code = 1214
+name = "expired_evidence"
+message = "evidence certificates are not valid at chain time"
+
+[build]
+# AVM accounts may carry 4 MiB separately from the input and output envelopes.
+arena_bytes = 6291456

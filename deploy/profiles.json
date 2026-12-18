@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "profiles": {
+    "openrouter": {
+      "plugin": "openrouter",
+      "origins": {"api": "https://openrouter.ai"},
+      "params": {},
+      "request_overrides": {"models": null},
+      "data_policy": "no_retention",
+      "models": {
+        "gpt-oss-120b": {
+          "provider_model": "openai/gpt-oss-120b",
+          "reported": ["openai/gpt-oss-120b"]
+        }
+      }
+    }
+  }
+}

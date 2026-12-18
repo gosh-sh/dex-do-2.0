@@ -1,0 +1,11 @@
+[package]
+name = "tee-miner-init"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc = "=0.2.191"
+serde_json.workspace = true
+tee-miner-provider-api = { path = "../tee-miner-provider-api" }

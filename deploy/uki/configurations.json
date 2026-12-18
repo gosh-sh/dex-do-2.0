@@ -1,0 +1,16 @@
+[
+  {
+    "firmware_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
+    "vcpus": 1,
+    "vcpu_type": "EPYC-Turin",
+    "guest_features": 1,
+    "guest_policy": 196608
+  },
+  {
+    "firmware_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
+    "vcpus": 1,
+    "vcpu_type": "EPYC-Milan",
+    "guest_features": 1,
+    "guest_policy": 196608
+  }
+]

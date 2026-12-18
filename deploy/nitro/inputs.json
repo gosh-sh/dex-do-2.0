@@ -1,0 +1,19 @@
+{
+  "nitro_cli": {
+    "release": "v1.5.2",
+    "commit": "1c496ed730d2dc41ec5bff6df89b4f3185e18840",
+    "base_url": "https://raw.githubusercontent.com/aws/aws-nitro-enclaves-cli/1c496ed730d2dc41ec5bff6df89b4f3185e18840/blobs/aarch64/",
+    "blobs": {
+      "Image": "03808bbf031a6f27178b35657e6b4b8cdf11820c349396407995ceeec82ec9b9",
+      "Image.config": "424e97785438d01e1436e738df0192142d81657a7b11d008f2cb9e5637b6354b",
+      "cmdline": "e3a26db3f0375d58ed9756cb986a717a6286f38c6e54e82b457527467fc5ae4c",
+      "init": "c478b57a645ec594df9c355824f571bb684ca559d35ab380bb0cda81a0dc590d",
+      "nsm.ko": "fa5475cbe0506ff3b7353b8ffa056da95eacd36626562f27326d73f384e8e49a"
+    }
+  },
+  "zig": {
+    "version": "0.16.0",
+    "url": "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz",
+    "sha256": "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+  }
+}

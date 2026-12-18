@@ -1,0 +1,108 @@
+{
+  "url": "https://download.dstack.org/os-images/mr_14ad42d0270b444eaeb53918a5a94d9b17eec7a817cd336173b17c5327541c67.tar.gz",
+  "started_utc": "2026-10-30T14:29:56.765280+00:00",
+  "completed_utc": "2026-10-30T14:29:57.039738+00:00",
+  "status": 200,
+  "final_url": "https://download.dstack.org/os-images/mr_14ad42d0270b444eaeb53918a5a94d9b17eec7a817cd336173b17c5327541c67.tar.gz",
+  "headers": {
+    "Date": "Fri, 30 Oct 2026 14:29:56 GMT",
+    "Content-Type": "application/octet-stream",
+    "Content-Length": "16847006",
+    "Connection": "close",
+    "Server": "cloudflare",
+    "last-modified": "Mon, 22 Sep 2025 09:27:33 GMT",
+    "etag": "\"68d11685-101109e\"",
+    "Cache-Control": "public, max-age=14400, must-revalidate",
+    "Accept-Ranges": "bytes",
+    "Age": "112",
+    "cf-cache-status": "HIT",
+    "Nel": "{\"report_to\":\"cf-nel\",\"success_fraction\":0.0,\"max_age\":604800}",
+    "Report-To": "{\"group\":\"cf-nel\",\"max_age\":604800,\"endpoints\":[{\"url\":\"https://a.nel.cloudflare.com/report/v4?s=fjHfIgI2HQB4oDLrfo6Qu3ioAbs%2BvusLxwiwb3PC49S8rbxNeJ9KAh6eXBy7Nk5q2f1UPeRw09TN7uojyRWaIcySwO8mzzLUjYQmbSXqJNPTgIrz0v1zObAcKsPNLH9JBys9caj8KCXjPKTjf5RBwxZi\"}]}",
+    "CF-RAY": "a52b1d762a1da157-ATH",
+    "alt-svc": "h3=\":443\"; ma=86400"
+  },
+  "archive_bytes": 16847006,
+  "archive_sha256": "e855df75a3161282fd3d4220d356ac7b0e17ff9d8f634667c32ec2970ebb2e29",
+  "expected_os_image_hash": "14ad42d0270b444eaeb53918a5a94d9b17eec7a817cd336173b17c5327541c67",
+  "sha256sum_sha256": "14ad42d0270b444eaeb53918a5a94d9b17eec7a817cd336173b17c5327541c67",
+  "manifest_files": [
+    {
+      "name": "ovmf.fd",
+      "expected_sha256": "76888ce69c91aed86c43f840b913899b40b981964b7ce6018667f91ad06301f0",
+      "present": true,
+      "bytes": 4194304,
+      "actual_sha256": "76888ce69c91aed86c43f840b913899b40b981964b7ce6018667f91ad06301f0",
+      "matches": true
+    },
+    {
+      "name": "bzImage",
+      "expected_sha256": "6a2552cedf1464510d91853740070d46f16cc6d2861c1fdc4811388949d8bd8f",
+      "present": true,
+      "bytes": 8246272,
+      "actual_sha256": "6a2552cedf1464510d91853740070d46f16cc6d2861c1fdc4811388949d8bd8f",
+      "matches": true
+    },
+    {
+      "name": "initramfs.cpio.gz",
+      "expected_sha256": "4b935cdd58b22697cb5a1b789b59f6ef2337dd4e9f5acb1f29bf9ef4c5a05d4a",
+      "present": true,
+      "bytes": 7798299,
+      "actual_sha256": "4b935cdd58b22697cb5a1b789b59f6ef2337dd4e9f5acb1f29bf9ef4c5a05d4a",
+      "matches": true
+    },
+    {
+      "name": "metadata.json",
+      "expected_sha256": "b1840a8e7fae52f596ca7bd4d950bf73742f5557baa8f47e89431b575e358850",
+      "present": true,
+      "bytes": 529,
+      "actual_sha256": "b1840a8e7fae52f596ca7bd4d950bf73742f5557baa8f47e89431b575e358850",
+      "matches": true
+    }
+  ],
+  "metadata": {
+    "bios": "ovmf.fd",
+    "kernel": "bzImage",
+    "cmdline": "console=ttyS0 init=/init panic=1 net.ifnames=0 biosdevname=0 mce=off oops=panic pci=noearly pci=nommconf random.trust_cpu=y random.trust_bootloader=n tsc=reliable no-kvmclock dstack.rootfs_hash=09a20ee4081f5673361976082bdddb7fd3778c6b50ce48015d6347f57066b1a9 dstack.rootfs_size=463876096",
+    "initrd": "initramfs.cpio.gz",
+    "rootfs": "rootfs.img.verity",
+    "version": "0.5.4.1",
+    "git_revision": "<unknown>",
+    "shared_ro": true,
+    "is_dev": true
+  },
+  "members": [
+    {
+      "name": "bzImage",
+      "bytes": 8246272,
+      "type": "0"
+    },
+    {
+      "name": "digest.txt",
+      "bytes": 65,
+      "type": "0"
+    },
+    {
+      "name": "initramfs.cpio.gz",
+      "bytes": 7798299,
+      "type": "0"
+    },
+    {
+      "name": "metadata.json",
+      "bytes": 529,
+      "type": "0"
+    },
+    {
+      "name": "ovmf.fd",
+      "bytes": 4194304,
+      "type": "0"
+    },
+    {
+      "name": "sha256sum.txt",
+      "bytes": 312,
+      "type": "0"
+    }
+  ],
+  "expanded_total_bytes": 20239781,
+  "all_member_paths_relative_no_traversal_links": true,
+  "redistribution": "Do not add image archive, firmware, kernel or initrd to Git. Bundle components carry their respective upstream licenses; repository Apache2 license is not asserted for the entire OS bundle."
+}

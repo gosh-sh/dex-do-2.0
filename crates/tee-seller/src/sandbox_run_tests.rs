@@ -1,0 +1,2463 @@
+//! GOSH Sandbox §§1-5 and Interfaces §4: the seller's run of the orders that select it through
+//! each lifecycle step, its restart in every phase, an order of another seller that is never
+//! provisioned, a close before delivery and the unknown outcomes that never start a second paid
+//! action.
+
+use super::*;
+use crate::daughter::Daughter;
+use crate::daughter_chain::Lineage;
+use ed25519_dalek::SigningKey;
+use sandbox_records::sbc3::{report_data, Certificate, Preimage, STAGE_BOOT};
+use sandbox_records::{
+    Artifacts, Checkpoint, Launch, Profile, ProfileEntry, ReferralPolicy, Rekey,
+    RekeyAuthorization, RekeyEvidence, RekeyOpening, RekeyStart, SandboxRekey, Scope,
+    ServiceBinding, Source, Terms,
+};
+use std::sync::{Arc, Mutex};
+use tee_event_proof::EventField;
+
+const SELLER_WALLET: A64 = [0x51; 64];
+const OTHER_WALLET: A64 = [0x52; 64];
+const RELEASE_ID: [u8; 32] = [0x71; 32];
+const CSP: &[u8] = b"csp";
+const SPKI: [u8; 32] = [13; 32];
+
+fn key(seed: u8) -> [u8; 32] {
+    SigningKey::from_bytes(&[seed; 32])
+        .verifying_key()
+        .to_bytes()
+}
+
+fn release() -> NetworkRelease {
+    NetworkRelease {
+        network: [1; 32],
+        market_package_vector: [2; sandbox_records::sbc3::VECTOR_LEN],
+        service_package: [3; 32],
+        order_package: [4; 32],
+        sponsor: [0; 64],
+        order_selected_code_id: [5; 32],
+        order_code_hash: [6; 32],
+        order_descriptor_hash: [7; 32],
+    }
+}
+
+fn profile() -> Profile {
+    Profile {
+        vcpu: 2,
+        ram_mib: 4096,
+        disk_mib: 20480,
+    }
+}
+
+fn artifacts() -> Artifacts {
+    Artifacts {
+        rootfs_sha256: [9; 32],
+        runsc_sha256: [10; 32],
+        enforcement_sha256: [11; 32],
+    }
+}
+
+fn inputs() -> Inputs {
+    Inputs {
+        release: release(),
+        manifest: DaughterManifest {
+            network_release_sha256: [2; 32],
+            release_id: RELEASE_ID,
+            launch: Launch::Uki {
+                image_sha256: RELEASE_ID,
+                measurements: Vec::new(),
+                vlek_miner_release: Some([0x33; 32]),
+            },
+            service_binding: ServiceBinding {
+                service_package: [3; 32],
+                order_package: [4; 32],
+                sponsor: [0; 64],
+            },
+            source: Source {
+                snapshot_hash: [5; 32],
+                build_inputs_sha256: [6; 32],
+            },
+            build_evidence_sha256: [7; 32],
+            hosting_profiles: vec![sandbox_records::HostingProfile {
+                provider_id: "vpsbg".into(),
+                route: sandbox_records::Route::Module,
+                platform: "snp".into(),
+                launch: "uki".into(),
+                adapter_release_id: [0x41; 32],
+                artifact_release_ids: vec![RELEASE_ID],
+                api_manifest_sha256: [0x42; 32],
+            }],
+            profiles: vec![ProfileEntry {
+                profile: profile(),
+                artifacts: artifacts(),
+            }],
+        },
+        seller_wallet: SELLER_WALLET,
+        seller_pubkey: key(0x61),
+        parent_addresses: Vec::new(),
+        wallet_init_funding: 1_010 + tee_market_api::WALLET_BOOSTS_FUNDING,
+    }
+}
+
+fn config(enabled: bool, slots: u64) -> SandboxConfigure {
+    SandboxConfigure {
+        enabled,
+        profile: profile(),
+        min_price_per_minute: 5,
+        slots,
+    }
+}
+
+fn order(seed: u8) -> VerifiedOrder {
+    let terms = Terms {
+        customer_pubkey: key(1),
+        profile: profile(),
+        minutes: 60,
+        price_per_minute: 5,
+        access_key: key(2),
+        byop: false,
+        seller_wallet: SELLER_WALLET,
+        inference: None,
+        referral_policy: ReferralPolicy { covered: false },
+    };
+    VerifiedOrder {
+        order: [seed; 64],
+        rent: terms.rent().unwrap(),
+        terms_sha256: terms.sha256(),
+        terms,
+        nonce: [seed; 32],
+        init_hash: [0x19; 32],
+    }
+}
+
+/// An order of this seller with native inference (Interfaces §2 Terms).
+fn inference_order(seed: u8) -> VerifiedOrder {
+    let mut order = order(seed);
+    order.terms.inference = Some(sandbox_records::TermsInference {
+        recovery_key: [9; 32],
+        inference_policy: sandbox_records::InferencePolicy {
+            models: vec!["m".into()],
+            providers: vec!["https://api.x.ai/v1".into()],
+            max_input_price: 1,
+            max_cached_price: 1,
+            max_output_price: 1,
+            max_total_spend: 1,
+            max_tokens_per_request: 1,
+            secure_required: false,
+            receipt_required: false,
+        },
+    });
+    order.terms_sha256 = order.terms.sha256();
+    order
+}
+
+fn origin(seed: u8) -> Origin {
+    Origin::parse(&format!("https://203.0.113.{seed}:8700")).unwrap()
+}
+
+fn vlek(seed: u8) -> Placed {
+    Placed {
+        placement: Placement::Vlek {
+            hosting_profile_sha256: [0x9d; 32],
+            csp_id: CSP.to_vec(),
+            allocation_id: vec![seed],
+        },
+        endpoint: origin(seed),
+        lineage: None,
+    }
+}
+
+fn field(name: &str, kind: &str, value: &str) -> EventField {
+    EventField {
+        name: name.into(),
+        kind: kind.into(),
+        value: Some(value.into()),
+    }
+}
+
+fn order_event(order: &A64, name: &str, fields: Vec<EventField>) -> Event {
+    Event {
+        block_id: "00".repeat(32),
+        src_dapp_id: hex::encode(&order[..32]),
+        src_account: hex::encode(&order[32..]),
+        tx_hash: "bb".repeat(32),
+        lt: "8".into(),
+        time: 2_000,
+        seq: 0,
+        kind: "EXTERNAL".into(),
+        // The order contract's class of these events, `common::EVENT_CLASS`.
+        event_class: "1300".into(),
+        event_name: name.into(),
+        topics: vec![hex::encode(order)],
+        fields,
+    }
+}
+
+/// The order's `lease_delivered`, which only the delivery of its selected seller produces.
+fn delivered(order: &A64, ends_at: u64) -> Event {
+    delivered_of(order, ends_at, &[0x0d; 32])
+}
+
+/// The `lease_delivered` of the Delivery `digest`.
+fn delivered_of(order: &A64, ends_at: u64, digest: &[u8; 32]) -> Event {
+    let seller = format!(
+        "{}:{}",
+        hex::encode(&SELLER_WALLET[..32]),
+        hex::encode(&SELLER_WALLET[32..])
+    );
+    order_event(
+        order,
+        sandbox::LEASE_DELIVERED,
+        vec![
+            field("data_sha256", "data", &hex::encode(digest)),
+            field("ends_at", "u64", &ends_at.to_string()),
+            field("rent", "u128", "300"),
+            field("seller_wallet", "address", &seller),
+            field("starts_at", "u64", "100"),
+        ],
+    )
+}
+
+fn release_requested(order: &A64, operator: [u8; 32], r2: u64) -> Event {
+    order_event(
+        order,
+        sandbox::RELEASE_REQUESTED,
+        vec![
+            field("operator", "data", &hex::encode(operator)),
+            field("order", "u64", &r2.to_string()),
+        ],
+    )
+}
+
+fn closed(order: &A64) -> Event {
+    order_event(
+        order,
+        sandbox::LEASE_CLOSED,
+        vec![
+            field("closed_at", "u64", "200"),
+            field("delivered", "u64", "0"),
+            field("refund", "u128", "300"),
+        ],
+    )
+}
+
+/// The chain, the wallet and the measured signer.
+#[derive(Default)]
+struct MarketState {
+    orders: Vec<VerifiedOrder>,
+    events: BTreeMap<A64, Vec<Event>>,
+    sent: Vec<WalletCall>,
+    /// Outcomes of the next sends by method; `Accepted` when none is queued.
+    outcomes: BTreeMap<String, Vec<Outcome>>,
+    signed: Vec<String>,
+    now: u64,
+    /// A refusal of the measured signer, `assignment` or `delivered`, or `garbled` assignment
+    /// signature or `unbound` certificate answer; and order reads that fail.
+    sign_fault: Option<&'static str>,
+    reads_fail: bool,
+    /// The seller wallet's `tee.call.failed` rows (M G11).
+    failures: Vec<Event>,
+    /// The proved `configured` rows of the seller's service and of others (GOSH Sandbox §1).
+    configured: Vec<Event>,
+    configuration_unavailable: bool,
+    /// The sends the accepting node reports definitively unconsumed.
+    unconsumed: Vec<u64>,
+    /// The order contract answers `sandbox.release_daughter`: a value below the reserve it debits
+    /// is refused (G11 `NOT_COVERED`), any other commits `release_requested`.
+    orders_answer_releases: bool,
+    /// The block production time, the start of each discovery read and a delay of the next one.
+    period: std::time::Duration,
+    reads_at: Vec<tokio::time::Instant>,
+    slow: Option<std::time::Duration>,
+    /// The proved Init of the inference wallet of each key (Interfaces §4.3).
+    wallet_inits: BTreeMap<[u8; 32], Checkpoint>,
+    /// The proved module recheck: its checkpoint and hardware, and the Boot it rechecked.
+    recheck: Option<(Checkpoint, [u8; 32], [u8; 32])>,
+}
+
+#[derive(Clone, Default)]
+struct FakeMarket(Arc<Mutex<MarketState>>);
+
+impl FakeMarket {
+    fn state(&self) -> std::sync::MutexGuard<'_, MarketState> {
+        self.0.lock().unwrap()
+    }
+    fn event(&self, event: Event) {
+        let order = order_of(&event);
+        self.state().events.entry(order).or_default().push(event);
+    }
+    /// GOSH Sandbox §1: the service `service` commits `config`.
+    fn configured_at(&self, service: &A64, config: SandboxConfigure) {
+        let event = order_event(
+            service,
+            sandbox::CONFIGURED,
+            vec![
+                field("enabled", "u64", if config.enabled { "1" } else { "0" }),
+                field(
+                    "min_price_per_minute",
+                    "u128",
+                    &config.min_price_per_minute.to_string(),
+                ),
+                field(
+                    "profile",
+                    "data",
+                    &hex::encode(config.profile.to_canonical()),
+                ),
+                field("slots", "u64", &config.slots.to_string()),
+            ],
+        );
+        self.state().configured.push(event);
+    }
+    /// GOSH Sandbox §1: the seller's own service commits `config`.
+    fn configure(&self, config: SandboxConfigure) {
+        let service = sandbox::service_address(&release(), &key(0x61)).unwrap();
+        self.configured_at(&service, config);
+    }
+    fn sends(&self, method: &str) -> usize {
+        self.state()
+            .sent
+            .iter()
+            .filter(|c| c.method == method)
+            .count()
+    }
+    /// M G11: the refusal of the last call of `method` to `to`, named by its W1 ingress nonce;
+    /// with no such call, by a nonce that names no call.
+    fn failed(&self, to: &A64, method: &str, status: u32) {
+        let nonce = self
+            .state()
+            .sent
+            .iter()
+            .rposition(|c| c.method == method && c.to == *to)
+            .map_or(0, |i| i as u64 + 1);
+        self.failed_nonce(to, nonce, status);
+    }
+    /// M D3: the historical method-only `tee.call.failed` of a call `method` to `to`.
+    fn failed_method(&self, to: &A64, method: &str, status: u32) {
+        let to = format!("{}:{}", hex::encode(&to[..32]), hex::encode(&to[32..]));
+        let event = order_event(
+            &SELLER_WALLET,
+            sandbox::CALL_FAILED,
+            vec![
+                field(
+                    "method",
+                    "u64",
+                    &crate::calls::call_method_id(method).to_string(),
+                ),
+                field("status", "u64", &status.to_string()),
+                field("to", "address", &to),
+            ],
+        );
+        self.state().failures.push(event);
+    }
+    /// M G11: the refusal of the call with W1 ingress nonce `nonce` to `to`.
+    fn failed_nonce(&self, to: &A64, nonce: u64, status: u32) {
+        let to = format!("{}:{}", hex::encode(&to[..32]), hex::encode(&to[32..]));
+        let event = order_event(
+            &SELLER_WALLET,
+            sandbox::CALL_FAILED,
+            vec![
+                field("nonce", "u64", &nonce.to_string()),
+                field("status", "u64", &status.to_string()),
+                field("to", "address", &to),
+            ],
+        );
+        self.state().failures.push(event);
+    }
+    /// The W1 ingress nonce of the last call of `method`.
+    fn nonce_of(&self, method: &str) -> u64 {
+        let sent = &self.state().sent;
+        sent.iter().rposition(|c| c.method == method).unwrap() as u64 + 1
+    }
+    fn next(&self, method: &str, outcome: Outcome) {
+        self.state()
+            .outcomes
+            .entry(method.into())
+            .or_default()
+            .push(outcome);
+    }
+}
+
+fn order_of(event: &Event) -> A64 {
+    let mut order = [0; 64];
+    hex::decode_to_slice(&event.topics[0], &mut order).unwrap();
+    order
+}
+
+#[async_trait]
+impl Market for FakeMarket {
+    async fn orders(
+        &self,
+        after: Option<String>,
+    ) -> Result<(Vec<VerifiedOrder>, Option<String>), String> {
+        let slow = {
+            let mut state = self.state();
+            state.reads_at.push(tokio::time::Instant::now());
+            state.slow.take()
+        };
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
+        let state = self.state();
+        let from: usize = after.as_deref().map_or(0, |a| a.parse().unwrap());
+        let orders = state.orders[from..].to_vec();
+        Ok((orders, Some(state.orders.len().to_string())))
+    }
+    async fn order_events(
+        &self,
+        order: &A64,
+        after: Option<String>,
+    ) -> Result<(Vec<Event>, Option<String>), String> {
+        let state = self.state();
+        if state.reads_fail {
+            return Err("unavailable".into());
+        }
+        // The order's own `order_created` comes first, the decision checkpoint of its signing.
+        let created = order_event(order, sandbox::ORDER_CREATED, Vec::new());
+        let mut all = vec![created];
+        all.extend(state.events.get(order).cloned().unwrap_or_default());
+        let from: usize = after.as_deref().map_or(0, |a| a.parse().unwrap());
+        Ok((all[from..].to_vec(), Some(all.len().to_string())))
+    }
+    async fn call_failures(
+        &self,
+        wallet: &A64,
+        after: Option<String>,
+    ) -> Result<(Vec<Event>, Option<String>), String> {
+        assert_eq!(*wallet, SELLER_WALLET);
+        let state = self.state();
+        let from: usize = after.as_deref().map_or(0, |a| a.parse().unwrap());
+        let all = &state.failures;
+        Ok((all[from..].to_vec(), Some(all.len().to_string())))
+    }
+    async fn configured(
+        &self,
+        service: &A64,
+        after: Option<String>,
+    ) -> Result<(Vec<Event>, Option<String>), String> {
+        let state = self.state();
+        if state.configuration_unavailable {
+            return Err("unavailable".into());
+        }
+        let from: usize = after.as_deref().map_or(0, |a| a.parse().unwrap());
+        let all: Vec<Event> = state.configured[from..]
+            .iter()
+            .filter(|e| e.src_account == hex::encode(&service[32..]))
+            .cloned()
+            .collect();
+        Ok((all, Some(state.configured.len().to_string())))
+    }
+    async fn send(&self, call: WalletCall) -> Submission {
+        let (outcome, nonce) = {
+            let mut state = self.state();
+            let outcome = state
+                .outcomes
+                .get_mut(&call.method)
+                .filter(|queue| !queue.is_empty())
+                .map_or(Outcome::Accepted, |queue| queue.remove(0));
+            state.sent.push(call.clone());
+            (outcome, state.sent.len() as u64)
+        };
+        if call.method == "sandbox.release_daughter"
+            && outcome == Outcome::Accepted
+            && self.state().orders_answer_releases
+        {
+            if call.value < sandbox::RELEASE_RESERVE {
+                let status = tee_market_api::status::NOT_COVERED;
+                self.failed(&call.to, &call.method, status);
+            } else {
+                let bytes = hex::decode(call.body["bytes"].as_str().unwrap()).unwrap();
+                let r = SandboxReleaseDaughter::from_canonical(&bytes).unwrap();
+                self.event(release_requested(&call.to, r.operator, r.order));
+            }
+        }
+        Submission {
+            outcome,
+            nonce: Some(nonce),
+            status: (outcome == Outcome::Unknown).then(|| ("node".into(), nonce.to_string())),
+        }
+    }
+
+    async fn not_consumed(&self, node: &str, message_hash: &str) -> bool {
+        assert_eq!(node, "node");
+        self.state()
+            .unconsumed
+            .contains(&message_hash.parse().unwrap())
+    }
+    async fn buyer_wallet_init(&self, key: &[u8; 32]) -> Option<Checkpoint> {
+        self.state().wallet_inits.get(key).copied()
+    }
+    async fn module_recheck(
+        &self,
+        _placement: &Placement,
+        lineage: &Lineage,
+        boot_sha256: &[u8; 32],
+    ) -> Option<(Checkpoint, [u8; 32])> {
+        assert_eq!(Some(lineage), module().lineage.as_ref());
+        let (at, hw, boot) = self.state().recheck?;
+        (boot == *boot_sha256).then_some((at, hw))
+    }
+    async fn registration(&self, wallet: &A64) -> Option<[u8; sbc3::REGISTRATION_LEN]> {
+        assert_eq!(*wallet, SELLER_WALLET);
+        let mut registration = [0; sbc3::REGISTRATION_LEN];
+        registration[105..].copy_from_slice(&u64::MAX.to_le_bytes());
+        Some(registration)
+    }
+    async fn sign(&self, request: Vec<u8>) -> Option<Vec<u8>> {
+        let mut r = Reader::new(&request).unwrap();
+        let mut o = r.obj().unwrap();
+        let data = o.key("data").unwrap();
+        let mut d = data.obj().unwrap();
+        let fault = self.state().sign_fault;
+        if d.has("certificate") {
+            // Security Protocol S4 REKEY_START: {certificate,delivery,start}.
+            let _: [u8; sbc3::CARRIER_LEN] = d.key("certificate").unwrap().hex().unwrap();
+            Delivery::decode(d.key("delivery").unwrap()).unwrap();
+            RekeyStart::decode(d.key("start").unwrap()).unwrap();
+            d.end().unwrap();
+            self.state().signed.push("REKEY_START".into());
+            return Some(format!("{{\"signature\":\"{}\"}}", "79".repeat(64)).into_bytes());
+        }
+        if d.has("authorization") {
+            // Security Protocol S4 REKEY_AUTHORIZE: {authorization,boot,certificate,delivery,
+            // session}.
+            RekeyAuthorization::decode(d.key("authorization").unwrap()).unwrap();
+            AttestationOpening::<Boot>::decode(d.key("boot").unwrap()).unwrap();
+            let _: [u8; sbc3::CARRIER_LEN] = d.key("certificate").unwrap().hex().unwrap();
+            Delivery::decode(d.key("delivery").unwrap()).unwrap();
+            AttestationOpening::<Session>::decode(d.key("session").unwrap()).unwrap();
+            d.end().unwrap();
+            self.state().signed.push("REKEY_AUTHORIZE".into());
+            return Some(format!("{{\"signature\":\"{}\"}}", "78".repeat(64)).into_bytes());
+        }
+        if d.has("decision") {
+            if fault == Some("delivered") {
+                return None;
+            }
+            // Security Protocol S4: {decision,order_init,lease_nonce,delivery,evidence}.
+            let decision = Decision::decode(d.key("decision").unwrap()).unwrap();
+            let mut delivery = Delivery::decode(d.key("delivery").unwrap()).unwrap();
+            DeliveryEvidence::decode(d.key("evidence").unwrap()).unwrap();
+            let _: [u8; 32] = d.key("lease_nonce").unwrap().hex().unwrap();
+            OrderInit::decode(d.key("order_init").unwrap()).unwrap();
+            d.end().unwrap();
+            if fault == Some("unbound") {
+                delivery.attestation_challenge = [0; 32];
+            }
+            let order: A64 = o.key("destination").unwrap().hex().unwrap();
+            self.state().signed.push("LEASE_DELIVERED".into());
+            let inputs = inputs();
+            let certificate = Certificate {
+                preimage: Preimage {
+                    kind: sbc3::LEASE_DELIVERED,
+                    scope: sbc3::scope(&inputs.release.network, &order, &SELLER_WALLET),
+                    issued_at: decision.checkpoint_time,
+                    digest: delivery.sha256(),
+                    aux: inputs.seller_pubkey,
+                },
+                signature: [0x5a; 64],
+            };
+            return Some(
+                format!(
+                    "{{\"certificate\":\"{}\"}}",
+                    hex::encode(certificate.to_bytes())
+                )
+                .into_bytes(),
+            );
+        }
+        match fault {
+            Some("assignment") => return None,
+            Some("garbled") => return Some(br#"{"signature":"77"}"#.to_vec()),
+            _ => {}
+        }
+        self.state().signed.push("ASSIGNMENT".into());
+        Some(format!("{{\"signature\":\"{}\"}}", "77".repeat(64)).into_bytes())
+    }
+    fn now_s(&self) -> u64 {
+        self.state().now
+    }
+    fn block_production(&self) -> std::time::Duration {
+        self.state().period
+    }
+}
+
+/// The hosting route: resources by rental identity and the daughters behind them.
+#[derive(Default)]
+struct HostingState {
+    resources: BTreeMap<[u8; 32], Placed>,
+    /// The accepted or unknown provisioning attempts without a resource.
+    attempts: Vec<[u8; 32]>,
+    /// The resource a provisioning attempt creates, if any.
+    creates: Option<Placed>,
+    outcomes: Vec<Outcome>,
+    provisions: usize,
+    cleaned: Vec<A64>,
+    /// The daughter's state by endpoint allocation: its assigned scope once submitted.
+    assigned: BTreeMap<Vec<u8>, Assignment>,
+    /// Whether the Session the daughter attests names another Boot.
+    wrong_session: bool,
+    /// One fault of the daughter or the hosting route (see `FakeDaughter::post`, `co_sign` and
+    /// `clean`).
+    fault: Option<&'static str>,
+    /// An order event the chain commits while the daughter answers the Boot challenge.
+    during_boot: Option<(FakeMarket, Event)>,
+    /// The inference order the daughter serves: its Session names the inference wallet key
+    /// `key(0x62)`, and the final Session waits for `wallet_init` (Security Protocol S8.2).
+    inference: Option<VerifiedOrder>,
+    wallet_init: bool,
+    /// The original evidence handoffs the daughter acknowledged (Extensions X12.2): the
+    /// Delivery, the evidence and the Decision.
+    handoffs: Vec<(Delivery, DeliveryEvidence, Decision)>,
+    /// Extensions X12: the candidate key the daughter serves new connections with, and the
+    /// rekey authorizations it consumed.
+    candidate: Option<[u8; 32]>,
+    rekeys: Vec<RekeyAuthorization>,
+    /// Interfaces §4.4: the RekeyStart challenges it issued and the signed starts it consumed.
+    start_challenges: usize,
+    starts: Vec<(RekeyStart, [u8; 64])>,
+    /// The consumed authorization and its answer, returned again for the identical request.
+    rekey_reply: Option<(RekeyAuthorization, Vec<u8>)>,
+    /// The opening of the consumed authorization, and the natively committed ones the daughter
+    /// serves on the bounded evidence reads (Extensions X12.1).
+    rekey_opening: Option<RekeyOpening>,
+    committed_rekeys: Vec<RekeyOpening>,
+    /// The stamped carrier of the acknowledged handoff and the current Session the daughter
+    /// attests for a live challenge once replaced.
+    carrier: Option<[u8; sbc3::CARRIER_LEN]>,
+    live: Option<Session>,
+}
+
+#[derive(Clone, Default)]
+struct FakeHosting(Arc<Mutex<HostingState>>);
+
+impl FakeHosting {
+    fn state(&self) -> std::sync::MutexGuard<'_, HostingState> {
+        self.0.lock().unwrap()
+    }
+    fn holds(&self, order: &VerifiedOrder, placed: Placed) {
+        let id = sbc3::rental_correlation(&release().network, &order.order, &SELLER_WALLET);
+        self.state().resources.insert(id, placed);
+    }
+}
+
+#[async_trait]
+impl Hosting for FakeHosting {
+    async fn find(&self, rental: &Rental) -> Result<Found, String> {
+        let state = self.state();
+        Ok(match state.resources.get(&rental.identity) {
+            Some(placed) => Found::Placed(Box::new(placed.clone())),
+            None if state.attempts.contains(&rental.identity) => Found::Attempt,
+            None => Found::None,
+        })
+    }
+    async fn provision(&self, rental: &Rental) -> Outcome {
+        let mut state = self.state();
+        state.provisions += 1;
+        let outcome = if state.outcomes.is_empty() {
+            Outcome::Accepted
+        } else {
+            state.outcomes.remove(0)
+        };
+        if outcome != Outcome::Refused {
+            match state.creates.clone() {
+                Some(placed) => {
+                    state.resources.insert(rental.identity, placed);
+                }
+                None => state.attempts.push(rental.identity),
+            }
+        }
+        outcome
+    }
+    async fn co_sign(&self, _placed: &Placed, assignment: &Assignment) -> Option<[u8; 64]> {
+        use ed25519_dalek::Signer;
+        if self.state().fault == Some("co_sign") {
+            return None;
+        }
+        Some(
+            SigningKey::from_bytes(&[0x41; 32])
+                .sign(&assignment.sha256())
+                .to_bytes(),
+        )
+    }
+    async fn clean(&self, rental: &Rental, _placed: &Placed) -> Result<bool, String> {
+        let mut state = self.state();
+        match state.fault {
+            Some("clean_fails") => return Err("unavailable".into()),
+            Some("clean_unconfirmed") => return Ok(false),
+            _ => {}
+        }
+        state.resources.remove(&rental.identity);
+        state.cleaned.push(rental.order.order);
+        Ok(true)
+    }
+    async fn connect(&self, endpoint: &Origin) -> Option<Box<dyn Connection>> {
+        let placed = self
+            .state()
+            .resources
+            .values()
+            .find(|p| p.endpoint == *endpoint)?
+            .clone();
+        let spki = self.state().candidate.unwrap_or(SPKI);
+        Some(Box::new(FakeDaughter {
+            hosting: self.clone(),
+            placed,
+            boot: None,
+            challenge: None,
+            spki,
+            openings: Vec::new(),
+        }))
+    }
+}
+
+/// One connection to the daughter of a resource.
+struct FakeDaughter {
+    hosting: FakeHosting,
+    placed: Placed,
+    boot: Option<Boot>,
+    challenge: Option<[u8; 32]>,
+    /// The key this connection holds.
+    spki: [u8; 32],
+    /// The Boot and Session openings this connection answered.
+    openings: Vec<Vec<u8>>,
+}
+
+fn boot(placed: &Placed) -> Boot {
+    Boot {
+        network: release().network,
+        placement: placed.placement.clone(),
+        daughter_release: RELEASE_ID,
+        profile: profile(),
+        tls_spki_sha256: SPKI,
+        endpoint: placed.endpoint,
+        key: BootKey::AssignmentPubkey(key(0x41)),
+    }
+}
+
+fn opening<T: Record>(record: &T, stage: u8, challenge: &[u8; 32]) -> Vec<u8> {
+    let data = report_data(stage, challenge, &record.sha256());
+    let mut o = Vec::new();
+    let mut w = canon::obj(&mut o);
+    canon::hex(w.key("challenge"), challenge);
+    canon::array(w.key("collateral"), &[] as &[Vec<u8>], |o, c| {
+        canon::hex(o, c)
+    });
+    canon::hex(w.key("evidence"), &data);
+    record.encode(w.key("record"));
+    w.end();
+    o
+}
+
+#[async_trait]
+impl Connection for FakeDaughter {
+    fn spki_sha256(&self) -> [u8; 32] {
+        self.spki
+    }
+    async fn post(&mut self, path: &str, body: Vec<u8>) -> Option<Vec<u8>> {
+        let prepare = String::from_utf8_lossy(&body).contains(r#""purpose":"prepare""#);
+        let mut r = Reader::new(&body).ok()?;
+        let mut o = r.obj().ok()?;
+        let hosting = self.hosting.clone();
+        let mut state = hosting.state();
+        let allocation = match &self.placed.placement {
+            Placement::Vlek { allocation_id, .. } => allocation_id.clone(),
+            Placement::Module { order, .. } => order.to_le_bytes().to_vec(),
+        };
+        let attest = path == "/v1/sandbox/attest";
+        let challenge: [u8; 32] = if attest {
+            o.key("challenge").ok()?.hex().ok()?
+        } else {
+            [0; 32]
+        };
+        match path {
+            "/v1/sandbox/attest" if !o.has("lease") => {
+                if let Some((market, event)) = state.during_boot.take() {
+                    market.event(event);
+                }
+                let boot = Boot {
+                    tls_spki_sha256: self.spki,
+                    ..boot(&self.placed)
+                };
+                self.boot = Some(boot.clone());
+                let stage = match state.fault {
+                    Some("boot_stage") => STAGE_SESSION,
+                    _ => STAGE_BOOT,
+                };
+                let answer = opening(&boot, stage, &challenge);
+                self.openings.push(answer.clone());
+                Some(answer)
+            }
+            "/v1/sandbox/attest" => {
+                let assignment = state.assigned.get(&allocation)?.clone();
+                let order = state
+                    .inference
+                    .clone()
+                    .unwrap_or_else(|| order(assignment.lease[0]));
+                if order.terms.inference.is_some() && !prepare && !state.wallet_init {
+                    return None;
+                }
+                let mut session = Session {
+                    network: release().network,
+                    lease: assignment.lease,
+                    terms_sha256: order.terms_sha256,
+                    seller_wallet: SELLER_WALLET,
+                    parent_identity_sha256: [5; 32],
+                    daughter_release: RELEASE_ID,
+                    boot_sha256: if state.wrong_session {
+                        [0; 32]
+                    } else {
+                        assignment.boot_sha256
+                    },
+                    assignment_sha256: assignment.sha256(),
+                    profile: profile(),
+                    observed_resources: profile(),
+                    artifacts: artifacts(),
+                    accounting_pubkey: key(3),
+                    tls_spki_sha256: SPKI,
+                    endpoint: self.placed.endpoint,
+                    inference: order.terms.inference_policy_sha256().map(|policy| {
+                        sandbox_records::SessionInference {
+                            buyer_wallet_pubkey: key(0x62),
+                            recovery_capsule_sha256: [2; 32],
+                            inference_policy_sha256: policy,
+                        }
+                    }),
+                };
+                let mut stage = STAGE_SESSION;
+                match state.fault {
+                    Some("session_none") => return None,
+                    Some("session_stage") => stage = STAGE_BOOT,
+                    Some("session_release") => session.daughter_release = [0x72; 32],
+                    Some("session_assignment") => session.assignment_sha256 = [0; 32],
+                    Some("session_spki") => session.tls_spki_sha256 = [0; 32],
+                    Some("session_endpoint") => session.endpoint = origin(8),
+                    Some("session_artifacts") => session.artifacts.rootfs_sha256 = [0; 32],
+                    Some("session_inference") => {
+                        session.inference = Some(sandbox_records::SessionInference {
+                            buyer_wallet_pubkey: [1; 32],
+                            recovery_capsule_sha256: [2; 32],
+                            inference_policy_sha256: [3; 32],
+                        })
+                    }
+                    _ => {}
+                }
+                if String::from_utf8_lossy(&body).contains(r#""purpose":"live""#) {
+                    if let Some(live) = &state.live {
+                        session = live.clone();
+                    }
+                    if state.fault == Some("live_unappraised") {
+                        stage = STAGE_BOOT;
+                    }
+                }
+                // Extensions X12: the candidate Session of the candidate Boot.
+                if String::from_utf8_lossy(&body).contains(r#""purpose":"rekey""#) {
+                    let boot = self.boot.as_ref()?;
+                    session.boot_sha256 = boot.sha256();
+                    session.tls_spki_sha256 = self.spki;
+                }
+                let answer = opening(&session, stage, &challenge);
+                self.openings.push(answer.clone());
+                Some(answer)
+            }
+            // Extensions X12.2: the pending delivery evidence handoff.
+            "/v1/sandbox/assign" if o.has("certificate") => {
+                let certificate = o
+                    .key("certificate")
+                    .ok()?
+                    .hex::<{ sbc3::CERT_LEN }>()
+                    .ok()?;
+                let decision = Decision::decode(o.key("decision").ok()?).ok()?;
+                let mut carrier = [0; sbc3::CARRIER_LEN];
+                carrier[..sbc3::REGISTRATION_LEN].copy_from_slice(&decision.registration);
+                carrier[sbc3::REGISTRATION_LEN + 8..].copy_from_slice(&certificate);
+                state.carrier = Some(carrier);
+                let delivery = Delivery::decode(o.key("delivery").ok()?).ok()?;
+                let evidence = DeliveryEvidence::decode(o.key("evidence").ok()?).ok()?;
+                o.end().ok()?;
+                let mut ack = handoff_ack(&evidence.sha256(), &delivery.sha256());
+                match state.fault {
+                    Some("handoff") => ack[2] ^= 1,
+                    Some("handoff_lost") => return None,
+                    _ => {}
+                }
+                state.handoffs.push((delivery, evidence, decision));
+                Some(ack)
+            }
+            // Interfaces §4.4: the one-use RekeyStart challenge and the signed RekeyStart.
+            "/v1/sandbox/assign" if o.has("previous_binding_sha256") => {
+                state.start_challenges += 1;
+                Some(format!("{{\"challenge\":\"{}\"}}", "91".repeat(32)).into_bytes())
+            }
+            "/v1/sandbox/assign" if String::from_utf8_lossy(&body).contains("\"rekey_start\"") => {
+                let parent_signature: [u8; 64] = o.key("parent_signature").ok()?.hex().ok()?;
+                let start = RekeyStart::decode(o.key("rekey_start").ok()?).ok()?;
+                o.end().ok()?;
+                state.starts.push((start, parent_signature));
+                Some(b"{}".to_vec())
+            }
+            // Extensions X12.2: the rekey variant, consumed into a Rekey of the openings of this
+            // connection signed by the original accounting key.
+            "/v1/sandbox/assign" if o.has("parent_signature") => {
+                let parent_signature: [u8; 64] = o.key("parent_signature").ok()?.hex().ok()?;
+                let a = RekeyAuthorization::decode(o.key("rekey_authorization").ok()?).ok()?;
+                o.end().ok()?;
+                state.rekeys.push(a.clone());
+                if let Some((consumed, reply)) = &state.rekey_reply {
+                    return (*consumed == a).then(|| reply.clone());
+                }
+                let [.., boot, session] = &self.openings[..] else {
+                    return None;
+                };
+                let evidence = RekeyEvidence {
+                    boot: AttestationOpening::from_canonical(boot).ok()?,
+                    session: AttestationOpening::from_canonical(session).ok()?,
+                    authorization: a.clone(),
+                    parent_signature,
+                };
+                let record = Rekey {
+                    network: a.network,
+                    lease: a.lease,
+                    delivery_sha256: a.delivery_sha256,
+                    previous_binding_sha256: a.previous_binding_sha256,
+                    generation: a.generation,
+                    boot_sha256: a.boot_sha256,
+                    session_sha256: a.session_sha256,
+                    evidence_sha256: evidence.sha256(),
+                };
+                let signer = match state.fault {
+                    Some("rekey_signature") => SigningKey::from_bytes(&[4; 32]),
+                    _ => SigningKey::from_bytes(&[3; 32]),
+                };
+                let signature = ed25519_dalek::Signer::sign(&signer, &record.sha256()).to_bytes();
+                state.rekey_opening = Some(RekeyOpening {
+                    record,
+                    signature,
+                    evidence,
+                });
+                let mut out = Vec::new();
+                let mut w = canon::obj(&mut out);
+                record.encode(w.key("record"));
+                canon::hex(w.key("signature"), &signature);
+                w.end();
+                state.rekey_reply = Some((a, out.clone()));
+                (state.fault != Some("rekey_lost")).then_some(out)
+            }
+            // Extensions X12.1: the bounded evidence reads of the committed lineage.
+            "/v1/sandbox/session" if o.has("generation") => {
+                let generation = o.key("generation").ok()?.u64().ok()?;
+                let opening = o.key("opening").ok()?.string().ok()?;
+                let (_, evidence, _) = state.handoffs.last()?;
+                match (opening.as_str(), generation) {
+                    ("delivery", 0) => {
+                        let mut evidence = evidence.clone();
+                        if state.fault == Some("evidence") {
+                            evidence.parent_signature[0] ^= 1;
+                        }
+                        Some(evidence.to_canonical())
+                    }
+                    ("rekey", g) => {
+                        let mut opening = state.committed_rekeys.get(g as usize - 1)?.clone();
+                        if state.fault == Some("stale_rekey") {
+                            opening.record.previous_binding_sha256 = [0x33; 32];
+                        }
+                        Some(opening.to_canonical())
+                    }
+                    _ => None,
+                }
+            }
+            // Extensions X12.1: the first session response of the committed delivery.
+            "/v1/sandbox/session" => {
+                let scope = Scope::from_canonical(&body).ok()?;
+                let (mut delivery, _, _) = state.handoffs.last()?.clone();
+                if state.fault == Some("foreign_delivery") {
+                    delivery.attestation_challenge = [0x34; 32];
+                }
+                let binding = state
+                    .committed_rekeys
+                    .last()
+                    .map_or(delivery.sha256(), |r| r.record.sha256());
+                let access = sandbox_records::Access {
+                    network: release().network,
+                    lease: scope.lease,
+                    request_sha256: scope.sha256(),
+                    tls_spki_sha256: self.spki,
+                    challenge: [0x35; 32],
+                };
+                let mut out = Vec::new();
+                let mut w = canon::obj(&mut out);
+                access.encode(w.key("access"));
+                canon::hex(w.key("certificate"), &state.carrier?);
+                canon::hex(w.key("current_binding_sha256"), &binding);
+                canon::dec(
+                    w.key("current_generation"),
+                    state.committed_rekeys.len() as u64,
+                );
+                delivery.encode(w.key("delivery"));
+                canon::hex(w.key("evidence_sha256"), &delivery.evidence_sha256);
+                canon::hex(
+                    w.key("live_sha256"),
+                    &sandbox_records::crypto::sha256(self.openings.last()?),
+                );
+                w.end();
+                Some(out)
+            }
+            "/v1/sandbox/assign" if !o.has("assignment") => {
+                if state.assigned.contains_key(&allocation) {
+                    return None;
+                }
+                let challenge = [0x44; 32];
+                self.challenge = Some(challenge);
+                if state.fault == Some("assign_challenge") {
+                    return Some(br#"{"challenge":"44"}"#.to_vec());
+                }
+                Some(format!("{{\"challenge\":\"{}\"}}", hex::encode(challenge)).into_bytes())
+            }
+            "/v1/sandbox/assign" => {
+                let assignment = Assignment::decode(o.key("assignment").ok()?).ok()?;
+                let boot = self.boot.as_ref()?;
+                if state.assigned.contains_key(&allocation)
+                    || Some(assignment.challenge) != self.challenge
+                    || assignment.boot_sha256 != boot.sha256()
+                    || assignment.allocation != boot.placement.sha256()
+                {
+                    return None;
+                }
+                state.assigned.insert(allocation, assignment);
+                if state.fault == Some("submit") {
+                    return Some(br#"{"assigned":true}"#.to_vec());
+                }
+                Some(b"{}".to_vec())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The appraisal of the shared core is tested on its own; here evidence is the REPORT_DATA.
+struct FakeAppraiser;
+
+impl Appraiser for FakeAppraiser {
+    fn appraise(
+        &self,
+        evidence: &[u8],
+        _collateral: &[Vec<u8>],
+        report_data: &[u8; 64],
+    ) -> Option<Daughter> {
+        (evidence == report_data).then(|| Daughter {
+            release: RELEASE_ID,
+            csp_id: Some(CSP.to_vec()),
+            hw_identity: [0; 32],
+        })
+    }
+    fn view(&self, decision_block: &[u8; 32]) -> Option<AppraisalView> {
+        Some(AppraisalView {
+            decision_block: *decision_block,
+            policies: vec![sandbox_records::PolicyOpening {
+                verifier: [0x5a; 64],
+                selection: Checkpoint {
+                    block_id: [0x5b; 32],
+                    transaction_id: [0x5c; 32],
+                    event_index: 0,
+                },
+                selected_code_id: [0x5d; 32],
+                code_hash: [0x5e; 32],
+                policy_sha256: [0x5f; 32],
+            }],
+            admissions: Vec::new(),
+        })
+    }
+}
+
+struct Run {
+    life: Lifecycle,
+    market: FakeMarket,
+    hosting: FakeHosting,
+}
+
+impl Run {
+    fn new(market: FakeMarket, hosting: FakeHosting, config: SandboxConfigure) -> Self {
+        let life = Lifecycle::new(inputs());
+        market.configure(config);
+        Self {
+            life,
+            market,
+            hosting,
+        }
+    }
+    async fn steps(&mut self, n: usize) {
+        for _ in 0..n {
+            self.life
+                .step(&self.market, &self.hosting, &FakeAppraiser)
+                .await;
+        }
+    }
+    fn phase(&self, order: &A64) -> Phase {
+        self.life.work[order].phase.clone()
+    }
+}
+
+fn fresh(orders: &[VerifiedOrder]) -> (FakeMarket, FakeHosting) {
+    let market = FakeMarket::default();
+    market.state().orders = orders.to_vec();
+    let hosting = FakeHosting::default();
+    hosting.state().creates = Some(vlek(1));
+    (market, hosting)
+}
+
+/// §§1-5: discover, reserve, provision, appraise the Boot, assign with both signatures, sign
+/// LEASE_DELIVERED and send the W4 delivery; the delivered lease serves until the paid end, the
+/// seller closes, cleans up and frees the slot. The run applies the service's committed
+/// configuration and sends none itself.
+#[tokio::test]
+async fn a_verified_order_goes_through_every_lifecycle_step() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(1).await;
+    assert_eq!(run.life.config(), Some(config(true, 1)));
+    assert_eq!(market.sends("sandbox.configure"), 0);
+    assert_eq!(run.phase(&a.order), Phase::Provision);
+    assert_eq!(run.life.used(), 1);
+    run.steps(1).await;
+    assert_eq!(run.phase(&a.order), Phase::Ordered);
+    assert_eq!(hosting.state().provisions, 1);
+    run.steps(1).await;
+    assert_eq!(run.phase(&a.order), Phase::Placed(vlek(1)));
+    run.steps(1).await;
+    assert!(matches!(
+        run.phase(&a.order),
+        Phase::Delivering { sent: None, .. }
+    ));
+    assert_eq!(market.state().signed, ["ASSIGNMENT"]);
+    run.steps(1).await;
+    assert_eq!(market.state().signed, ["ASSIGNMENT", "LEASE_DELIVERED"]);
+    let invoice = market.state().sent.last().cloned().unwrap();
+    assert_eq!(
+        (invoice.to, invoice.method.as_str()),
+        (a.order, "sandbox.invoice")
+    );
+    // The carrier's Delivery trailer is the prepared opening, its H the certificate's digest.
+    let Phase::Delivering { delivery, .. } = run.phase(&a.order) else {
+        panic!()
+    };
+    let bytes = hex::decode(invoice.body["bytes"].as_str().unwrap()).unwrap();
+    let carrier = sbc3::Carrier::parse(&bytes).unwrap();
+    assert_eq!(carrier.delivery, Some(&delivery.to_canonical()[..]));
+    assert_eq!(
+        Certificate::parse(&carrier.certificate)
+            .unwrap()
+            .preimage
+            .digest,
+        delivery.sha256()
+    );
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    market.event(delivered(&a.order, 3_700));
+    run.steps(1).await;
+    assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+    assert_eq!(market.sends("sandbox.close"), 0);
+    market.state().now = 3_700;
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.close"), 1);
+    assert!(hosting.state().cleaned.is_empty());
+    market.event(closed(&a.order));
+    run.steps(1).await;
+    assert_eq!(hosting.state().cleaned, [a.order]);
+    assert_eq!(run.phase(&a.order), Phase::Done);
+    assert_eq!(run.life.used(), 0);
+}
+
+/// GOSH Sandbox §§1-5: two independent paid orders of one customer to the seller's one slot. The
+/// second, created while the first is active, is discovered and waits for the slot; once the first
+/// is closed and actually cleaned up, the second is provisioned, delivered, closed and released
+/// the same way.
+#[tokio::test]
+async fn a_second_order_is_served_after_the_first_released_its_slot() {
+    let (a, b) = (order(0x44), order(0x45));
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(1).await;
+    assert_eq!(run.phase(&a.order), Phase::Provision);
+    market.state().orders.push(b.clone());
+    serve(&mut run, &a.order, 1).await;
+    // The pass that cleaned the first order up gave its slot to the second.
+    assert_eq!(run.phase(&b.order), Phase::Provision);
+    assert_eq!(run.life.used(), 1);
+    hosting.state().creates = Some(vlek(2));
+    serve(&mut run, &b.order, 2).await;
+    assert_eq!(hosting.state().cleaned, [a.order, b.order]);
+    assert_eq!(run.life.used(), 0);
+}
+
+/// One provisioned rental from its reserved slot to the release of that slot: provisioned,
+/// delivered with its invoice (the `n`th), active until its paid end, closed and cleaned up; the
+/// other discovered order waits for the slot meanwhile and takes it in the same pass.
+async fn serve(run: &mut Run, order: &A64, n: usize) {
+    let others: Vec<A64> = run
+        .life
+        .work
+        .keys()
+        .filter(|o| *o != order)
+        .copied()
+        .collect();
+    run.steps(6).await;
+    assert_eq!(run.market.sends("sandbox.invoice"), n);
+    for other in &others {
+        assert!(matches!(run.phase(other), Phase::Waiting | Phase::Done));
+    }
+    let ends_at = run.market.state().now + 3_600;
+    run.market.event(delivered(order, ends_at));
+    run.steps(1).await;
+    assert_eq!(run.life.stage(order), Some(Stage::Active));
+    run.market.state().now = ends_at;
+    run.steps(2).await;
+    assert_eq!(run.market.sends("sandbox.close"), n);
+    run.market.event(closed(order));
+    run.steps(1).await;
+    assert_eq!(run.hosting.state().cleaned.len(), n);
+    assert_eq!(run.phase(order), Phase::Done);
+}
+
+/// GOSH Sandbox §5 "Customer BYOP", Interfaces §2: a BYOP Assignment carries the parent's
+/// address inventory in its co-signed parent_addresses and other Terms carry none; without an
+/// inventory a BYOP order takes no slot and is never provisioned.
+#[tokio::test]
+async fn a_byop_assignment_carries_the_parent_addresses() {
+    let mut byop = order(0x45);
+    byop.terms.byop = true;
+    byop.terms_sha256 = byop.terms.sha256();
+    let (market, hosting) = fresh(std::slice::from_ref(&byop));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(4).await;
+    assert_eq!(run.phase(&byop.order), Phase::Waiting);
+    assert_eq!(run.life.used(), 0);
+    assert_eq!(hosting.state().provisions, 0);
+    let addresses: Vec<String> = vec!["198.51.100.7".into(), "2001:db8::7".into()];
+    for (o, expected) in [(byop, addresses.clone()), (order(0x44), Vec::new())] {
+        let (market, hosting) = fresh(std::slice::from_ref(&o));
+        let life = Lifecycle::new(Inputs {
+            parent_addresses: addresses.clone(),
+            ..inputs()
+        });
+        market.configure(config(true, 1));
+        let mut run = Run {
+            life,
+            market: market.clone(),
+            hosting: hosting.clone(),
+        };
+        run.steps(4).await;
+        assert_eq!(market.state().signed, ["ASSIGNMENT"]);
+        let assigned: Vec<Assignment> = hosting.state().assigned.values().cloned().collect();
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(assigned[0].lease, o.order);
+        assert_eq!(assigned[0].parent_addresses, expected);
+    }
+}
+
+/// Extensions X12, X12.2, Security Protocol S4: the evidence carries both historical appraisal
+/// views, the Session's of the Decision's block; the parent hands the evidence with the pending
+/// certificate to the daughter on the assigning connection and sends the W4 invoice only after
+/// the exact digest acknowledgement.
+#[tokio::test]
+async fn the_original_evidence_is_handed_off_before_the_w4_invoice() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(4).await;
+    let Phase::Delivering {
+        delivery,
+        evidence,
+        decision,
+        ..
+    } = run.phase(&a.order)
+    else {
+        panic!("{:?}", run.phase(&a.order))
+    };
+    assert_eq!(evidence.session_view.decision_block, decision.0);
+    assert_eq!(evidence.boot_view.policies.len(), 1);
+    hosting.state().fault = Some("handoff");
+    run.steps(1).await;
+    assert_eq!(
+        market.sends("sandbox.invoice"),
+        0,
+        "no W4 without the acknowledgement"
+    );
+    hosting.state().fault = None;
+    run.steps(1).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    let handoffs = hosting.state().handoffs.clone();
+    assert_eq!(handoffs.len(), 2);
+    let (handed, handed_evidence, handed_decision) = handoffs.last().cloned().unwrap();
+    assert_eq!(handed, *delivery);
+    assert_eq!(handed_evidence, *evidence);
+    assert_eq!(handed_decision.block_id, decision.0);
+    assert_eq!(handed_decision.checkpoint_time, decision.1);
+}
+
+/// Extensions X12.2: a lost assigning connection cannot hand the evidence off: no W4 invoice and
+/// no new assignment.
+#[tokio::test]
+async fn a_lost_handoff_connection_stalls_the_delivery() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(4).await;
+    assert!(matches!(run.phase(&a.order), Phase::Delivering { .. }));
+    hosting.state().fault = Some("handoff_lost");
+    run.steps(1).await;
+    assert!(matches!(run.phase(&a.order), Phase::Stalled(_)));
+    hosting.state().fault = None;
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.invoice"), 0);
+}
+
+/// §§2-3: a funded order whose Terms select another seller is never provisioned by this one: no
+/// slot, no hosting attempt, no assignment, signature or invoice; an order of this seller is.
+#[tokio::test]
+async fn an_order_of_another_seller_is_never_provisioned() {
+    let mut other = order(0x43);
+    other.terms.seller_wallet = OTHER_WALLET;
+    other.terms_sha256 = other.terms.sha256();
+    let (market, hosting) = fresh(std::slice::from_ref(&other));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(6).await;
+    assert_eq!(run.life.used(), 0);
+    assert!(run.life.stage(&other.order).is_none());
+    assert_eq!(hosting.state().provisions, 0);
+    assert!(hosting.state().assigned.is_empty());
+    assert!(market.state().signed.is_empty());
+    assert_eq!(market.sends("sandbox.invoice"), 0);
+    let mine = order(0x44);
+    market.state().orders.push(mine.clone());
+    run.steps(1).await;
+    assert_eq!(run.phase(&mine.order), Phase::Provision);
+    assert_eq!(run.life.used(), 1);
+}
+
+/// §5: a close before delivery stops the rental in each phase; the Boot is never assigned
+/// after a verified close and no delivery is signed.
+#[tokio::test]
+async fn a_close_before_delivery_stops_every_phase() {
+    for steps in 1..=3 {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(steps).await;
+        market.event(closed(&a.order));
+        run.steps(3).await;
+        assert_eq!(run.phase(&a.order), Phase::Done, "after {steps} steps");
+        assert_eq!(run.life.used(), 0);
+        assert_eq!(hosting.state().assigned.len(), 0);
+        assert!(market.state().signed.is_empty());
+        let provisioned = hosting.state().provisions == 1;
+        assert_eq!(hosting.state().cleaned.len(), usize::from(provisioned));
+    }
+}
+
+/// §§1-3: an unknown provisioning outcome never starts another create; while no resource shows,
+/// the slot stays charged, even after close. An unknown delivery is never sent again.
+#[tokio::test]
+async fn an_unknown_outcome_never_starts_a_second_paid_action() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().creates = None;
+    hosting.state().outcomes = vec![Outcome::Unknown];
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 2));
+    run.steps(6).await;
+    assert_eq!(hosting.state().provisions, 1);
+    assert_eq!(run.phase(&a.order), Phase::Ordered);
+    market.event(closed(&a.order));
+    run.steps(2).await;
+    assert_eq!(run.life.used(), 1);
+    // The attempt's resource shows later and is cleaned up.
+    hosting.holds(&a, vlek(1));
+    run.steps(1).await;
+    assert_eq!(hosting.state().cleaned, [a.order]);
+    assert_eq!(run.life.used(), 0);
+
+    let b = order(0x45);
+    let (market, hosting) = fresh(std::slice::from_ref(&b));
+    market.next("sandbox.invoice", Outcome::Unknown);
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(8).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    assert_eq!(market.state().signed.len(), 2);
+    // A delivery of unknown outcome that commits still wins.
+    market.event(delivered(&b.order, 3_700));
+    run.steps(1).await;
+    assert_eq!(run.life.stage(&b.order), Some(Stage::Active));
+}
+
+/// §3, P19: a proven refusal is retried while the order is pending.
+#[tokio::test]
+async fn only_a_proven_refusal_is_retried() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().outcomes = vec![Outcome::Refused];
+    market.next("sandbox.invoice", Outcome::Refused);
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(8).await;
+    assert_eq!(hosting.state().provisions, 2);
+    assert_eq!(market.sends("sandbox.invoice"), 2);
+    run.steps(3).await;
+    assert_eq!(market.sends("sandbox.invoice"), 2);
+}
+
+/// §1: a restart reconstructs the slots from the verified chain and the hosting state in
+/// every phase: a pending order's resource is not created again, a delivered order is served and
+/// closed, a closed order's resource is cleaned up, an order without a resource takes no slot,
+/// and a daughter that already holds an assignment is never assigned again.
+#[tokio::test]
+async fn a_restart_reconstructs_every_phase() {
+    let (pending, delivered_one, cancelled, gone, assigned) = (
+        order(0x41),
+        order(0x42),
+        order(0x43),
+        order(0x44),
+        order(0x46),
+    );
+    let (market, hosting) = fresh(&[
+        pending.clone(),
+        delivered_one.clone(),
+        cancelled.clone(),
+        gone.clone(),
+        assigned.clone(),
+    ]);
+    for (o, seed) in [
+        (&pending, 1),
+        (&delivered_one, 2),
+        (&cancelled, 3),
+        (&assigned, 6),
+    ] {
+        hosting.holds(o, vlek(seed));
+    }
+    hosting.state().assigned.insert(
+        vec![6],
+        Assignment {
+            network: release().network,
+            allocation: [0; 32],
+            boot_sha256: [0; 32],
+            lease: assigned.order,
+            terms_sha256: assigned.terms_sha256,
+            challenge: [0; 32],
+            seller_wallet: SELLER_WALLET,
+            parent_addresses: Vec::new(),
+        },
+    );
+    market.event(delivered(&delivered_one.order, 3_700));
+    market.event(closed(&cancelled.order));
+    market.event(closed(&gone.order));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 5));
+    run.steps(1).await;
+    assert_eq!(run.life.stage(&delivered_one.order), Some(Stage::Active));
+    assert_eq!(hosting.state().cleaned, [cancelled.order]);
+    assert_eq!(run.phase(&gone.order), Phase::Done);
+    assert_eq!(run.phase(&pending.order), Phase::Placed(vlek(1)));
+    assert_eq!(hosting.state().provisions, 0);
+    // The already assigned daughter gets no second assignment; nothing is delivered for it.
+    run.steps(4).await;
+    assert_eq!(run.phase(&assigned.order), Phase::Placed(vlek(6)));
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    market.state().now = 3_700;
+    run.steps(1).await;
+    assert_eq!(market.sends("sandbox.close"), 1);
+    assert_eq!(run.life.used(), 3);
+}
+
+/// §1: disable stops new slots; a delivered rental continues its paid interval. The running
+/// seller applies each newly committed configuration of its service.
+#[tokio::test]
+async fn disable_stops_new_slots_only() {
+    let (a, b) = (order(0x44), order(0x45));
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 2));
+    run.steps(5).await;
+    market.event(delivered(&a.order, 3_700));
+    market.configure(config(false, 2));
+    market.state().orders.push(b.clone());
+    run.steps(3).await;
+    assert_eq!(run.life.config(), Some(config(false, 2)));
+    assert_eq!(run.phase(&b.order), Phase::Waiting);
+    assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+    assert!(hosting.state().cleaned.is_empty());
+    market.configure(config(true, 2));
+    run.steps(1).await;
+    assert_eq!(run.phase(&b.order), Phase::Provision);
+    assert_eq!(market.sends("sandbox.configure"), 0);
+}
+
+/// §3: a Session that does not name the appraised Boot is not delivered; the rental holds
+/// its assignment and waits for the order's outcome.
+#[tokio::test]
+async fn a_session_that_does_not_hold_is_not_delivered() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().wrong_session = true;
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(6).await;
+    assert_eq!(run.phase(&a.order), Phase::Stalled(vlek(1)));
+    assert_eq!(market.state().signed, ["ASSIGNMENT"]);
+    assert_eq!(market.sends("sandbox.invoice"), 0);
+}
+
+/// §5: a module rental recorded by R7 receives `sandbox.release_daughter{operator,order}` from
+/// the exact order before its ordering wallet deletes it.
+#[tokio::test]
+async fn a_recorded_module_rental_is_released_before_deletion() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.holds(&a, module());
+    market.event(closed(&a.order));
+    market.next("sandbox.release_daughter", Outcome::Refused);
+    market.next("sandbox.release_daughter", Outcome::Unknown);
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(1).await;
+    assert_eq!(market.sends("sandbox.release_daughter"), 1);
+    assert!(hosting.state().cleaned.is_empty());
+    // A definitive refusal permits a fresh send. Its unknown outcome keeps the slot charged.
+    run.steps(1).await;
+    assert_eq!(market.sends("sandbox.release_daughter"), 2);
+    assert!(hosting.state().cleaned.is_empty());
+    run.steps(1).await;
+    assert_eq!(market.sends("sandbox.release_daughter"), 2);
+    let call = market.state().sent.last().cloned().unwrap();
+    let expected = sandbox::release_call(
+        &a.order,
+        &SandboxReleaseDaughter {
+            operator: [0x0a; 32],
+            order: 7,
+        },
+    );
+    let parts = |c: &WalletCall| (c.to, c.method.clone(), c.body.clone(), c.value);
+    assert_eq!(parts(&call), parts(&expected));
+    assert_eq!(call.value, sandbox::RELEASE_RESERVE);
+    // Deletion waits for the exact order's committed release.
+    run.steps(2).await;
+    assert!(hosting.state().cleaned.is_empty());
+    assert_eq!(market.sends("sandbox.release_daughter"), 2);
+    market.event(release_requested(&a.order, [0x0a; 32], 6));
+    run.steps(1).await;
+    assert!(hosting.state().cleaned.is_empty());
+    market.event(release_requested(&a.order, [0x0a; 32], 7));
+    run.steps(1).await;
+    assert_eq!(hosting.state().cleaned, [a.order]);
+    assert_eq!(market.sends("sandbox.release_daughter"), 2);
+}
+
+/// G11, P19: a new release is permitted once the node resolves the original send as unconsumed.
+#[tokio::test]
+async fn a_module_release_repeats_only_after_its_original_native_refusal() {
+    let order = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&order));
+    hosting.holds(&order, module());
+    market.event(closed(&order.order));
+    market.next("sandbox.release_daughter", Outcome::Unknown);
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(3).await;
+    let original = market.nonce_of("sandbox.release_daughter");
+    market.state().unconsumed.push(original + 1);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.release_daughter"), 1);
+    assert!(hosting.state().cleaned.is_empty());
+    market.state().unconsumed.push(original);
+    market.state().orders_answer_releases = true;
+    run.steps(3).await;
+    assert_eq!(market.sends("sandbox.release_daughter"), 2);
+    assert_eq!(hosting.state().cleaned, [order.order]);
+}
+
+/// A module rental recorded by R7 (operator `0a..`, R2 order 7).
+fn module() -> Placed {
+    let checkpoint = Checkpoint {
+        block_id: [1; 32],
+        transaction_id: [2; 32],
+        event_index: 0,
+    };
+    Placed {
+        placement: Placement::Module {
+            hosting_profile_sha256: [0x9d; 32],
+            module_operator: [0x0a; 32],
+            order: 7,
+            ordering_wallet: [0x0b; 64],
+            provider: 1,
+        },
+        endpoint: origin(9),
+        lineage: Some(Lineage {
+            certification: checkpoint,
+            recording: checkpoint,
+            machine: checkpoint,
+            ordering_pubkey: key(0x41),
+            answer_sha256: [0; 32],
+            machine_id_sha256: [0; 32],
+            boot_sha256: [0; 32],
+            hw_identity: [0; 32],
+            current_hw_identity: [0; 32],
+        }),
+    }
+}
+
+/// §2, step 4: "Recheck current PENDING before spending": a close committed during the Boot
+/// exchange stops the rental before any assignment is signed.
+#[tokio::test]
+async fn a_close_during_the_boot_exchange_stops_the_assignment() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().during_boot = Some((market.clone(), closed(&a.order)));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(4).await;
+    assert!(market.state().signed.is_empty());
+    assert!(hosting.state().assigned.is_empty());
+    run.steps(1).await;
+    assert_eq!(hosting.state().cleaned, [a.order]);
+    assert_eq!(run.phase(&a.order), Phase::Done);
+}
+
+/// Interfaces §§4.1-4.2, GOSH Sandbox §3: a refused Boot, a malformed assign challenge, no
+/// co-signature of the allocation authority and a refused or malformed parent signature each stop
+/// the exchange before any assignment is submitted; it is tried again on a later pass.
+#[tokio::test]
+async fn an_exchange_refused_before_the_submission_assigns_nothing() {
+    for (daughter, signer) in [
+        (Some("boot_stage"), None),
+        (Some("assign_challenge"), None),
+        (Some("co_sign"), None),
+        (None, Some("assignment")),
+        (None, Some("garbled")),
+    ] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.state().fault = daughter;
+        market.state().sign_fault = signer;
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(5).await;
+        let what = (daughter, signer);
+        assert!(hosting.state().assigned.is_empty(), "{what:?}");
+        assert!(market.state().signed.is_empty(), "{what:?}");
+        assert_eq!(run.phase(&a.order), Phase::Placed(vlek(1)), "{what:?}");
+    }
+}
+
+/// Interfaces §4.2, GOSH Sandbox §3: after the submission the daughter may hold the assignment;
+/// an answer other than `{}`, a failed stage-1 attestation, a Session that does not hold or a
+/// Delivery the seller's own check refuses stalls the rental: no new assignment, no delivery.
+#[tokio::test]
+async fn an_exchange_that_fails_after_the_submission_stalls() {
+    for fault in [
+        "submit",
+        "session_none",
+        "session_stage",
+        "session_release",
+        "session_assignment",
+        "session_spki",
+        "session_endpoint",
+        "session_artifacts",
+        "session_inference",
+    ] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.state().fault = Some(fault);
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(6).await;
+        assert_eq!(run.phase(&a.order), Phase::Stalled(vlek(1)), "{fault}");
+        assert_eq!(hosting.state().assigned.len(), 1, "{fault}");
+        assert_eq!(market.state().signed, ["ASSIGNMENT"], "{fault}");
+        assert_eq!(market.sends("sandbox.invoice"), 0, "{fault}");
+    }
+}
+
+/// GOSH Sandbox §4: no invoice without the measured parent's LEASE_DELIVERED certificate of
+/// exactly this Delivery.
+#[tokio::test]
+async fn no_invoice_without_a_certificate_of_the_delivery() {
+    for fault in ["delivered", "unbound"] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        market.state().sign_fault = Some(fault);
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(7).await;
+        assert_eq!(market.sends("sandbox.invoice"), 0, "{fault}");
+    }
+}
+
+/// GOSH Sandbox §5 and EP-02: the delivering seller's close is sent again only after a proven
+/// refusal.
+#[tokio::test]
+async fn the_sellers_close_is_resent_only_after_a_refusal() {
+    for (first, sends) in [(Outcome::Unknown, 1), (Outcome::Refused, 2)] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        market.next("sandbox.close", first);
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(5).await;
+        market.event(delivered(&a.order, 3_700));
+        run.steps(1).await;
+        assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+        market.state().now = 3_700;
+        run.steps(3).await;
+        assert_eq!(market.sends("sandbox.close"), sends, "{first:?}");
+    }
+}
+
+/// GOSH Sandbox §1: the slot stays charged until the hosting route confirms the cleanup.
+#[tokio::test]
+async fn the_slot_is_kept_until_the_cleanup_is_confirmed() {
+    for fault in ["clean_fails", "clean_unconfirmed"] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(3).await;
+        hosting.state().fault = Some(fault);
+        market.event(closed(&a.order));
+        run.steps(2).await;
+        assert_eq!(run.life.used(), 1, "{fault}");
+        assert_ne!(run.phase(&a.order), Phase::Done, "{fault}");
+        hosting.state().fault = None;
+        run.steps(1).await;
+        assert_eq!(run.life.used(), 0, "{fault}");
+    }
+}
+
+/// GOSH Sandbox §5: a failed read of the order's events changes nothing; the next read applies
+/// them.
+#[tokio::test]
+async fn a_failed_order_read_leaves_the_order_unchanged() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(5).await;
+    market.state().reads_fail = true;
+    market.event(delivered(&a.order, 3_700));
+    run.steps(2).await;
+    assert_ne!(run.life.stage(&a.order), Some(Stage::Active));
+    market.state().reads_fail = false;
+    run.steps(1).await;
+    assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+}
+
+/// GOSH Sandbox §1, Security Protocol (ServiceInit): without a committed configuration of the
+/// seller's own service nothing is provisioned; another service's configuration does not apply.
+#[tokio::test]
+async fn only_the_own_services_committed_configuration_applies() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let other = sandbox::service_address(&release(), &key(0x62)).unwrap();
+    market.configured_at(&other, config(true, 1));
+    let mut run = Run {
+        life: Lifecycle::new(inputs()),
+        market: market.clone(),
+        hosting: hosting.clone(),
+    };
+    run.steps(3).await;
+    assert_eq!(run.life.config(), None);
+    assert_eq!(run.phase(&a.order), Phase::Waiting);
+    assert_eq!(hosting.state().provisions, 0);
+    market.configure(config(true, 1));
+    run.steps(1).await;
+    assert_eq!(run.phase(&a.order), Phase::Provision);
+    assert_eq!(market.sends("sandbox.configure"), 0);
+}
+
+/// §1 "disable stops new provisioning only", Security Protocol (ServiceInit) (review S5): a
+/// reserved rental whose hosting purchase has not started does not start it after a disable;
+/// its reservation is released and it waits for a configuration that admits it.
+#[tokio::test]
+async fn a_reserved_rental_does_not_provision_after_a_disable() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(1).await;
+    assert_eq!(run.phase(&a.order), Phase::Provision);
+    market.configure(config(false, 1));
+    run.steps(2).await;
+    assert_eq!(hosting.state().provisions, 0);
+    assert_eq!(run.phase(&a.order), Phase::Waiting);
+    assert_eq!(run.life.used(), 0);
+    market.configure(config(true, 1));
+    run.steps(2).await;
+    assert_eq!(hosting.state().provisions, 1);
+}
+
+/// §1 slots, "reconstruct on restart" (review S6): a restart that reserves a new rental before
+/// it reconstructs an active one does not provision beyond the configured slots.
+#[tokio::test]
+async fn consolidated_a_cap_reduction_limits_unspent_reservations() {
+    let (a, b) = (order(0x44), order(0x45));
+    let (market, hosting) = fresh(&[a, b]);
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 2));
+    run.steps(1).await;
+    assert_eq!(run.life.used(), 2);
+    market.configure(config(true, 1));
+    run.steps(3).await;
+    assert_eq!(hosting.state().provisions, 1);
+    assert_eq!(run.life.used(), 1);
+}
+
+#[tokio::test]
+async fn consolidated_a_failed_control_read_defers_unspent_provisioning() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(1).await;
+    assert_eq!(run.phase(&a.order), Phase::Provision);
+    market.state().configuration_unavailable = true;
+    run.steps(2).await;
+    assert_eq!(hosting.state().provisions, 0);
+    market.state().configuration_unavailable = false;
+    run.steps(2).await;
+    assert_eq!(hosting.state().provisions, 1);
+}
+
+#[tokio::test]
+async fn consolidated_a_pending_hosted_rental_precedes_new_reservations() {
+    let (a, b) = (order(0x44), order(0x45));
+    for placed in [false, true] {
+        let (market, hosting) = fresh(&[a.clone(), b.clone()]);
+        if placed {
+            hosting.holds(&b, vlek(3));
+        } else {
+            let id = sbc3::rental_correlation(&release().network, &b.order, &SELLER_WALLET);
+            hosting.state().attempts.push(id);
+        }
+        let mut run = Run::new(market, hosting.clone(), config(true, 1));
+        run.steps(3).await;
+        assert_eq!(hosting.state().provisions, 0, "placed={placed}");
+        assert_eq!(run.phase(&a.order), Phase::Waiting);
+        assert_eq!(run.life.stage(&b.order), Some(Stage::Provisioning));
+        assert_eq!(run.life.used(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_restart_does_not_provision_beyond_the_slots() {
+    let (a, b) = (order(0x44), order(0x45));
+    let (market, hosting) = fresh(&[a.clone(), b.clone()]);
+    hosting.holds(&b, module());
+    market.event(delivered(&b.order, 3_700));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(3).await;
+    assert!(matches!(run.phase(&b.order), Phase::Active { .. }));
+    assert_eq!(hosting.state().provisions, 0);
+    assert_eq!(run.phase(&a.order), Phase::Waiting);
+    assert_eq!(run.life.used(), 1);
+}
+
+/// Security Protocol (ServiceInit): the newest committed `configured` row of the own service is
+/// the configuration; when it is not a valid one, no older row stands in for it and nothing new
+/// is provisioned until a valid one is committed. A running rental keeps running.
+#[tokio::test]
+async fn an_invalid_newest_configuration_stops_new_provisioning() {
+    let (a, b) = (order(0x44), order(0x45));
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 2));
+    run.steps(5).await;
+    market.event(delivered(&a.order, 3_700));
+    let service = sandbox::service_address(&release(), &key(0x61)).unwrap();
+    let invalid = order_event(
+        &service,
+        sandbox::CONFIGURED,
+        vec![field("enabled", "u64", "2"), field("slots", "u64", "2")],
+    );
+    market.state().configured.push(invalid);
+    market.state().orders.push(b.clone());
+    run.steps(3).await;
+    assert_eq!(run.life.config(), None);
+    assert_eq!(run.phase(&b.order), Phase::Waiting);
+    assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+    assert!(hosting.state().cleaned.is_empty());
+    market.configure(config(true, 2));
+    run.steps(1).await;
+    assert_eq!(run.phase(&b.order), Phase::Provision);
+}
+
+/// §5 "Fee-paying caller supplies native reserve for cleanup": the release carries the reserve
+/// the order debits, so an order that refuses a release below it (`NOT_COVERED`) commits this one
+/// and the rental is deleted.
+#[tokio::test]
+async fn a_release_carries_the_reserve_the_order_debits() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    market.state().orders_answer_releases = true;
+    hosting.holds(&a, module());
+    market.event(closed(&a.order));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(3).await;
+    assert!(market.state().failures.is_empty());
+    assert_eq!(hosting.state().cleaned, [a.order]);
+    assert_eq!(run.life.used(), 0);
+}
+
+/// M G11, EP-02: an accepted release or close that the order refuses, as the seller wallet's
+/// proven `tee.call.failed` shows, is sent again identically; without a refusal it is not.
+#[tokio::test]
+async fn a_release_or_close_the_order_refuses_is_sent_again() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.holds(&a, module());
+    market.event(closed(&a.order));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.release_daughter"), 1);
+    market.failed(&a.order, "sandbox.release_daughter", 1005);
+    run.steps(2).await;
+    let sent = market.state().sent.clone();
+    let releases: Vec<_> = sent
+        .iter()
+        .filter(|c| c.method == "sandbox.release_daughter")
+        .map(|c| (c.to, c.body.clone(), c.value))
+        .collect();
+    assert_eq!(releases.len(), 2);
+    assert_eq!(releases[0], releases[1]);
+
+    let b = order(0x45);
+    let (market, hosting) = fresh(std::slice::from_ref(&b));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(5).await;
+    market.event(delivered(&b.order, 3_700));
+    market.state().now = 3_700;
+    run.steps(3).await;
+    assert_eq!(market.sends("sandbox.close"), 1);
+    // A refusal of another method or of another order changes nothing.
+    market.failed(&b.order, "sandbox.release_daughter", 1005);
+    market.failed(&a.order, "sandbox.close", 1005);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.close"), 1);
+    market.failed(&b.order, "sandbox.close", 1005);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.close"), 2);
+}
+
+/// §3, M G11, P19: an accepted invoice that the order refuses with `not_active`, as the seller
+/// wallet's proven `tee.call.failed` shows, is sent again; a defect status such as `bad_cert`
+/// is not, and without a refusal nothing is.
+#[tokio::test]
+async fn an_invoice_the_order_refuses_is_sent_again_only_after_not_active() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(8).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    // A refusal of another method changes nothing.
+    market.failed(&a.order, "sandbox.close", 1401);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    market.failed(&a.order, "sandbox.invoice", 1401);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    market.failed(&a.order, "sandbox.invoice", 1003);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.invoice"), 2);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.invoice"), 2);
+}
+
+/// M G11: a refusal that names the W1 ingress nonce matches that call at its destination only;
+/// another nonce or another destination changes nothing.
+#[tokio::test]
+async fn an_invoice_refusal_is_matched_by_its_nonce_and_destination() {
+    let a = order(0x45);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(8).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    let nonce = market.nonce_of("sandbox.invoice");
+    market.failed_nonce(&a.order, nonce + 1000, 1003);
+    market.failed_nonce(&order(0x46).order, nonce, 1003);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    market.failed_nonce(&a.order, nonce, 1003);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.invoice"), 2);
+}
+
+/// M G11, D3: a historical method-only refusal names no call; its outcome is unknown and it
+/// authorizes no resend of the invoice, the close or the release.
+#[tokio::test]
+async fn a_historical_method_only_refusal_authorizes_no_resend() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(8).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    market.failed_method(&a.order, "sandbox.invoice", 1003);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+
+    let b = order(0x45);
+    let (market, hosting) = fresh(std::slice::from_ref(&b));
+    hosting.holds(&b, module());
+    market.event(closed(&b.order));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.release_daughter"), 1);
+    market.failed_method(&b.order, "sandbox.release_daughter", 1005);
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.release_daughter"), 1);
+}
+
+/// GOSH Sandbox §5, S:119: `sandbox.close{}` forwards the G12 carrier of the canonical body `{}`
+/// that the order requires; the wallet's `send` carries it as its last argument.
+#[test]
+fn the_close_forwards_the_canonical_empty_object() {
+    let body = sandbox::close_call(&[0x44; 64]).send_body(10_000).unwrap();
+    assert!(
+        body.ends_with(&[6, 0, 0, 0, 2, 0, 0, 0, b'{', b'}']),
+        "{body:?}"
+    );
+}
+
+/// §§1, 3: after a restart, an accepted provisioning attempt that has no placement yet is never
+/// provisioned again; for a closed order its slot stays charged until the attempt's resource
+/// shows and is cleaned up.
+/// Security Protocol S8.2, GOSH Sandbox §5: on an inference order the daughter's provisional
+/// Session names its own inference wallet key; the seller funds that wallet's address once with
+/// the exact Init charge, waits for the proved wallet Init and only then takes the final Session
+/// on the assigning connection, whose evidence names that Init.
+#[tokio::test]
+async fn an_inference_order_funds_the_daughters_wallet_once_and_delivers_after_its_init() {
+    let a = inference_order(0x45);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().inference = Some(a.clone());
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(4).await;
+    assert!(matches!(
+        run.phase(&a.order),
+        Phase::Preparing { funded: None, buyer_wallet_pubkey, .. } if buyer_wallet_pubkey == key(0x62)
+    ));
+    // An unknown funding is never sent again.
+    market.next("receive", Outcome::Unknown);
+    run.steps(1).await;
+    let wallet = sbc3::wallet(
+        &release().network,
+        &release().market_package_vector,
+        &key(0x62),
+    )
+    .unwrap();
+    let funding = market.state().sent.last().cloned().unwrap();
+    assert_eq!(
+        (funding.to, funding.method.as_str(), funding.value),
+        (
+            wallet,
+            "receive",
+            1_010 + tee_market_api::WALLET_BOOSTS_FUNDING
+        )
+    );
+    run.steps(3).await;
+    assert_eq!(market.sends("receive"), 1);
+    assert!(matches!(
+        run.phase(&a.order),
+        Phase::Preparing {
+            funded: Some(Outcome::Unknown),
+            ..
+        }
+    ));
+    // The seller's own proved Init comes first; the daughter answers once it sees it too.
+    let init = Checkpoint {
+        block_id: [0xb1; 32],
+        transaction_id: [0xc1; 32],
+        event_index: 2,
+    };
+    market.state().wallet_inits.insert(key(0x62), init);
+    run.steps(1).await;
+    assert!(matches!(run.phase(&a.order), Phase::Preparing { .. }));
+    hosting.state().wallet_init = true;
+    run.steps(1).await;
+    let Phase::Delivering {
+        delivery, evidence, ..
+    } = run.phase(&a.order)
+    else {
+        panic!("{:?}", run.phase(&a.order))
+    };
+    assert_eq!(evidence.buyer_wallet_init, Some(init));
+    assert_eq!(
+        delivery.manifest.inference.map(|i| i.buyer_wallet_pubkey),
+        Some(key(0x62))
+    );
+    assert_eq!(delivery.evidence_sha256, evidence.sha256());
+    run.steps(1).await;
+    assert_eq!(market.state().signed, ["ASSIGNMENT", "LEASE_DELIVERED"]);
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    assert_eq!(market.sends("receive"), 1);
+}
+
+/// §5: a close while the seller prepares the inference wallet stops the rental: no funding,
+/// no final Session, and the daughter is cleaned up.
+#[tokio::test]
+async fn a_close_while_preparing_the_inference_wallet_cleans_up() {
+    let a = inference_order(0x46);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().inference = Some(a.clone());
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(4).await;
+    assert!(matches!(run.phase(&a.order), Phase::Preparing { .. }));
+    market.event(closed(&a.order));
+    run.steps(2).await;
+    assert_eq!(market.sends("receive"), 0);
+    assert_eq!(hosting.state().cleaned, [a.order]);
+    assert_eq!(run.phase(&a.order), Phase::Done);
+    assert!(run.life.connections.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_restart_with_an_attempt_without_placement_never_provisions_again() {
+    let (pending, cancelled) = (order(0x41), order(0x43));
+    let (market, hosting) = fresh(&[pending.clone(), cancelled.clone()]);
+    for o in [&pending, &cancelled] {
+        let id = sbc3::rental_correlation(&release().network, &o.order, &SELLER_WALLET);
+        hosting.state().attempts.push(id);
+    }
+    market.event(closed(&cancelled.order));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 5));
+    run.steps(3).await;
+    assert_eq!(hosting.state().provisions, 0);
+    assert_eq!(run.phase(&pending.order), Phase::Ordered);
+    assert!(hosting.state().cleaned.is_empty());
+    assert_eq!(run.life.used(), 2);
+    hosting.holds(&cancelled, vlek(3));
+    run.steps(1).await;
+    assert_eq!(hosting.state().cleaned, [cancelled.order]);
+    assert_eq!(run.life.used(), 1);
+}
+
+/// M 3.1: a pass starts once per block production time, and at once after a pass that took
+/// longer.
+#[tokio::test(start_paused = true)]
+async fn a_pass_longer_than_the_block_production_time_is_followed_at_once() {
+    let (market, hosting) = fresh(&[]);
+    {
+        let mut s = market.state();
+        s.period = std::time::Duration::from_secs(2);
+        s.slow = Some(std::time::Duration::from_secs(5));
+    }
+    let start = tokio::time::Instant::now();
+    let pass = run(Lifecycle::new(inputs()), &market, &hosting, &FakeAppraiser);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), pass).await;
+    let at: Vec<u64> = market
+        .state()
+        .reads_at
+        .iter()
+        .map(|t| t.duration_since(start).as_secs())
+        .collect();
+    assert_eq!(at, [0, 5, 7]);
+}
+
+/// An Active rental of `a` whose daughter delivered the Delivery this run certified.
+async fn delivered_rental(a: &VerifiedOrder) -> (Run, FakeMarket, FakeHosting, Box<Delivery>) {
+    let (market, hosting) = fresh(std::slice::from_ref(a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(5).await;
+    let Phase::Delivering { delivery, .. } = run.phase(&a.order) else {
+        panic!("{:?}", run.phase(&a.order))
+    };
+    market.event(delivered_of(&a.order, 3_700, &delivery.sha256()));
+    run.steps(2).await;
+    assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+    (run, market, hosting, delivery)
+}
+
+/// Extensions X12, Interfaces §4.4: when the live delivered daughter serves a new key, the parent
+/// appraises its Boot and rekey Session on that connection, has the measured core sign the next
+/// generation's RekeyAuthorization, verifies the daughter's Rekey under the original accounting
+/// key and sends `sandbox.rekey` once; a consumed authorization whose answer was lost is resent
+/// unchanged, `sandbox.rekey` is sent again only after a proven refusal, and the order's
+/// `tee.sandbox.rekey` makes the new key current.
+#[tokio::test]
+async fn a_new_daughter_key_is_authorized_and_committed_once() {
+    let a = order(0x44);
+    let (mut run, market, hosting, delivery) = delivered_rental(&a).await;
+    assert_eq!(
+        market.sends("sandbox.rekey"),
+        0,
+        "the same key is no successor"
+    );
+    hosting.state().candidate = Some([0x14; 32]);
+    hosting.state().fault = Some("rekey_lost");
+    run.steps(1).await;
+    assert_eq!(market.sends("sandbox.rekey"), 0);
+    hosting.state().fault = None;
+    run.steps(1).await;
+    let rekeys = hosting.state().rekeys.clone();
+    assert_eq!(rekeys.len(), 2);
+    assert_eq!(rekeys[0], rekeys[1]);
+    assert_eq!(market.sends("sandbox.rekey"), 1);
+    assert_eq!(
+        market.state().signed,
+        ["ASSIGNMENT", "LEASE_DELIVERED", "REKEY_AUTHORIZE"]
+    );
+    let call = market.state().sent.last().cloned().unwrap();
+    assert_eq!((call.to, call.method.as_str()), (a.order, "sandbox.rekey"));
+    let bytes = hex::decode(call.body["bytes"].as_str().unwrap()).unwrap();
+    let rekey = SandboxRekey::from_canonical(&bytes).unwrap();
+    assert_eq!(rekey.delivery, *delivery);
+    assert_eq!(rekey.record.generation, 1);
+    assert_eq!(rekey.record.previous_binding_sha256, delivery.sha256());
+    assert_eq!(rekey.session.tls_spki_sha256, [0x14; 32]);
+    assert_eq!(rekey.record.session_sha256, rekey.session.sha256());
+    assert!(sandbox_records::crypto::verify_strict(
+        &delivery.manifest.accounting_pubkey,
+        &rekey.record.sha256(),
+        &rekey.signature
+    ));
+    // Only the key and the Boot digest change here.
+    let unchanged = Session {
+        boot_sha256: delivery.manifest.boot_sha256,
+        tls_spki_sha256: delivery.manifest.tls_spki_sha256,
+        ..rekey.session.clone()
+    };
+    assert_eq!(unchanged, delivery.manifest);
+    // Accepted: nothing more until the order's event; a proven refusal sends it again.
+    run.steps(1).await;
+    assert_eq!(market.sends("sandbox.rekey"), 1);
+    market.failed(&a.order, "sandbox.rekey", 1001);
+    run.steps(1).await;
+    assert_eq!(market.sends("sandbox.rekey"), 2);
+    assert_eq!(market.state().sent.last().unwrap().body, call.body);
+    market.event(order_event(
+        &a.order,
+        sandbox::REKEY,
+        vec![
+            field(
+                "binding_sha256",
+                "data",
+                &hex::encode(rekey.record.sha256()),
+            ),
+            field("generation", "u64", "1"),
+            field(
+                "session_sha256",
+                "data",
+                &hex::encode(rekey.session.sha256()),
+            ),
+        ],
+    ));
+    run.steps(2).await;
+    assert_eq!(market.sends("sandbox.rekey"), 2);
+    assert_eq!(hosting.state().rekeys.len(), 2);
+    let committed = run.life.work[&a.order].committed.clone().unwrap();
+    assert_eq!(committed.generation, 1);
+    assert_eq!(committed.binding, rekey.record.sha256());
+    assert_eq!(committed.session, rekey.session);
+}
+
+/// Extensions X12: a Rekey that the original accounting key did not sign is never submitted.
+#[tokio::test]
+async fn a_rekey_not_signed_by_the_original_accounting_key_is_never_submitted() {
+    let a = order(0x44);
+    let (mut run, market, hosting, _) = delivered_rental(&a).await;
+    hosting.state().candidate = Some([0x14; 32]);
+    hosting.state().fault = Some("rekey_signature");
+    run.steps(3).await;
+    assert_eq!(hosting.state().rekeys.len(), 3);
+    assert_eq!(market.sends("sandbox.rekey"), 0);
+}
+
+/// The order's `tee.sandbox.rekey` of the last sent `sandbox.rekey`; the daughter serves its
+/// opening and attests its Session from then on (Extensions X12).
+fn commit_rekey(market: &FakeMarket, hosting: &FakeHosting, order: &A64) -> SandboxRekey {
+    let call = market.state().sent.last().cloned().unwrap();
+    assert_eq!(call.method, "sandbox.rekey");
+    let bytes = hex::decode(call.body["bytes"].as_str().unwrap()).unwrap();
+    let rekey = SandboxRekey::from_canonical(&bytes).unwrap();
+    market.event(rekey_event(
+        order,
+        rekey.record.generation,
+        &rekey.record.sha256(),
+        &rekey.session.sha256(),
+    ));
+    let mut state = hosting.state();
+    let opening = state.rekey_opening.take().unwrap();
+    assert_eq!(opening.record, rekey.record);
+    state.committed_rekeys.push(opening);
+    state.rekey_reply = None;
+    state.live = Some(rekey.session.clone());
+    rekey
+}
+
+fn rekey_event(order: &A64, generation: u64, binding: &[u8; 32], session: &[u8; 32]) -> Event {
+    order_event(
+        order,
+        sandbox::REKEY,
+        vec![
+            field("binding_sha256", "data", &hex::encode(binding)),
+            field("generation", "u64", &generation.to_string()),
+            field("session_sha256", "data", &hex::encode(session)),
+        ],
+    )
+}
+
+/// The last sent `sandbox.rekey`.
+fn last_rekey(market: &FakeMarket) -> SandboxRekey {
+    let call = market.state().sent.last().cloned().unwrap();
+    assert_eq!(call.method, "sandbox.rekey");
+    let bytes = hex::decode(call.body["bytes"].as_str().unwrap()).unwrap();
+    SandboxRekey::from_canonical(&bytes).unwrap()
+}
+
+/// Extensions X12, X12.1: after a restart the parent recovers the original Delivery, its
+/// carrier and evidence and the committed lineage from the appraised daughter, checked against
+/// the order's verified digests, and the next replacement continues from exactly the committed
+/// generation and binding.
+#[tokio::test]
+async fn a_restart_recovers_the_committed_lineage_and_rekeys_from_it() {
+    let a = order(0x44);
+    let (mut run, market, hosting, delivery) = delivered_rental(&a).await;
+    hosting.state().candidate = Some([0x14; 32]);
+    run.steps(1).await;
+    let first = commit_rekey(&market, &hosting, &a.order);
+    run.steps(1).await;
+    let before = run.life.work[&a.order].committed.clone().unwrap();
+    assert_eq!(before.generation, 1);
+    // A restart keeps nothing; the order's events and the daughter's reads restore it.
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(2).await;
+    assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+    let recovered = run.life.work[&a.order].committed.clone().unwrap();
+    assert_eq!(recovered, before);
+    assert_eq!(recovered.binding, first.record.sha256());
+    assert_eq!(market.sends("sandbox.rekey"), 1);
+    // The next key: generation 2 after the committed binding.
+    hosting.state().candidate = Some([0x15; 32]);
+    run.steps(1).await;
+    assert_eq!(market.sends("sandbox.rekey"), 2);
+    let second = last_rekey(&market);
+    assert_eq!(second.record.generation, 2);
+    assert_eq!(second.record.previous_binding_sha256, first.record.sha256());
+    assert_eq!(second.delivery, *delivery);
+    assert_eq!(second.session.tls_spki_sha256, [0x15; 32]);
+}
+
+/// Security Protocol S5, Extensions X12.1: a foreign Delivery or a stale rekey opening from the
+/// appraised daughter is lost continuity: no authorization, no `sandbox.rekey`. An unappraised
+/// live opening, evidence that does not open its committed digest, or a lineage behind the
+/// order gives no verified evidence and no spend; reads go on.
+#[tokio::test]
+async fn a_wrong_stale_or_foreign_opening_never_enables_a_rekey() {
+    for (fault, lost) in [
+        ("foreign_delivery", true),
+        ("stale_rekey", true),
+        ("live_unappraised", false),
+        ("evidence", false),
+        ("behind", false),
+    ] {
+        let a = order(0x44);
+        let (mut run, market, hosting, _) = delivered_rental(&a).await;
+        hosting.state().candidate = Some([0x14; 32]);
+        run.steps(1).await;
+        commit_rekey(&market, &hosting, &a.order);
+        if fault == "behind" {
+            // The order committed a generation the daughter does not serve.
+            market.event(rekey_event(&a.order, 2, &[0x36; 32], &[0x37; 32]));
+        } else {
+            hosting.state().fault = Some(fault);
+        }
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(2).await;
+        hosting.state().candidate = Some([0x15; 32]);
+        run.steps(3).await;
+        let work = &run.life.work[&a.order];
+        assert_eq!(work.lost, lost, "{fault}");
+        assert!(work.committed.is_none(), "{fault}");
+        assert_eq!(market.sends("sandbox.rekey"), 1, "{fault}");
+        let signed = market.state().signed.clone();
+        assert_eq!(
+            signed.iter().filter(|s| *s == "REKEY_AUTHORIZE").count(),
+            1,
+            "{fault}"
+        );
+    }
+}
+
+/// Extensions X12: a committed generation this run did not send drops the binding; until the
+/// daughter's reads match it nothing is authorized or spent.
+#[tokio::test]
+async fn a_committed_generation_this_run_did_not_send_is_never_built_on() {
+    let a = order(0x44);
+    let (mut run, market, hosting, _) = delivered_rental(&a).await;
+    market.event(rekey_event(&a.order, 1, &[0x36; 32], &[0x37; 32]));
+    run.steps(1).await;
+    assert!(run.life.work[&a.order].committed.is_none());
+    hosting.state().candidate = Some([0x14; 32]);
+    run.steps(3).await;
+    assert!(run.life.work[&a.order].committed.is_none());
+    assert!(!run.life.work[&a.order].lost);
+    assert_eq!(market.sends("sandbox.rekey"), 0);
+    assert!(!market.state().signed.iter().any(|s| s == "REKEY_AUTHORIZE"));
+}
+
+/// Interfaces §4.4: a daughter reached at another endpoint of its authenticated placement that
+/// still serves the current key is retired deliberately: the parent takes the one-use challenge,
+/// has the measured core sign the RekeyStart of the current binding and hands it over on that
+/// connection. The same key at the same endpoint, a same-key renewal, is no rekey.
+#[tokio::test]
+async fn a_moved_daughter_with_the_current_key_gets_a_signed_rekey_start() {
+    let a = order(0x44);
+    let (mut run, market, hosting, delivery) = delivered_rental(&a).await;
+    run.steps(2).await;
+    assert_eq!(
+        hosting.state().start_challenges,
+        0,
+        "the same key is no rekey"
+    );
+    assert!(hosting.state().starts.is_empty());
+    assert!(!market.state().signed.iter().any(|k| k == "REKEY_START"));
+    let moved = origin(9);
+    for placed in hosting.state().resources.values_mut() {
+        placed.endpoint = moved;
+    }
+    run.steps(1).await;
+    let starts = hosting.state().starts.clone();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0],
+        (
+            RekeyStart {
+                network: release().network,
+                lease: a.order,
+                previous_binding_sha256: delivery.sha256(),
+                challenge: [0x91; 32],
+            },
+            [0x79; 64]
+        )
+    );
+    assert_eq!(hosting.state().start_challenges, 1);
+    assert_eq!(market.sends("sandbox.rekey"), 0);
+}
+
+/// Extensions X12, T §22 mode 1: on the module route the parent authorizes a new daughter key
+/// only with the module operator's proved recheck of the original order for exactly the
+/// candidate Boot on the appraised hardware, and names that recheck in the authorization.
+#[tokio::test]
+async fn a_module_rekey_names_the_proved_recheck_of_the_candidate_boot() {
+    let a = order(0x44);
+    let (mut run, market, hosting, _) = delivered_rental(&a).await;
+    let Phase::Active { placed, .. } = &mut run.life.work.get_mut(&a.order).unwrap().phase else {
+        panic!("not active")
+    };
+    let placed = placed.as_mut().unwrap();
+    placed.lineage = module().lineage;
+    let candidate = Boot {
+        tls_spki_sha256: [0x14; 32],
+        ..boot(placed)
+    }
+    .sha256();
+    hosting.state().candidate = Some([0x14; 32]);
+    let at = Checkpoint {
+        block_id: [0xb1; 32],
+        transaction_id: [0xb2; 32],
+        event_index: 4,
+    };
+    // No recheck, one of another Boot or of other hardware: nothing is authorized.
+    for recheck in [
+        None,
+        Some((at, [0; 32], [0x77; 32])),
+        Some((at, [1; 32], candidate)),
+    ] {
+        market.state().recheck = recheck;
+        run.steps(1).await;
+        assert!(hosting.state().rekeys.is_empty());
+        assert_eq!(market.sends("sandbox.rekey"), 0);
+    }
+    market.state().recheck = Some((at, [0; 32], candidate));
+    run.steps(1).await;
+    let rekeys = hosting.state().rekeys.clone();
+    assert_eq!(rekeys.len(), 1);
+    assert_eq!(rekeys[0].recheck, Some(at));
+    assert_eq!(rekeys[0].boot_sha256, candidate);
+    assert_eq!(market.sends("sandbox.rekey"), 1);
+}

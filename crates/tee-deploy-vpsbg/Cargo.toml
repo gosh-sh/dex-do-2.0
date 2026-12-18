@@ -1,0 +1,32 @@
+[package]
+name = "tee-deploy-vpsbg"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+test-existing-machine = []
+test-purchase-guard = []
+# Shortens the console inspection waits for the tests of the deployment module,
+# which enable it only through their dev-dependency. Never enabled in a release.
+test-fast-inspection = []
+
+[dependencies]
+tee-miner-provider-api = { path = "../tee-miner-provider-api" }
+async-trait.workspace = true
+http.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+sha2 = "0.10"
+hex = "0.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "sync", "time", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

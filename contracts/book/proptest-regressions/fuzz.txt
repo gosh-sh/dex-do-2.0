@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 74070aef72cc3a470fd91570b274181d4066ef813fcde4c6520e2e89e56fb0e7 # shrinks to ops = [Sell { seller: 10, prices: (2384707, 0, 0), ctx: 0, registration_left: 192, signed_delta: -108, bad_sig: false, forged: false }, Wait(190), Sell { seller: 10, prices: (422746, 0, 0), ctx: 0, registration_left: 175, signed_delta: -125, bad_sig: false, forged: false }]
+cc b446791e183dc654e9e88827d22784d3799b6aadad0c6668e0f54d9c71de287d # shrinks to ops = [Sell { seller: 10, prices: (1003278, 0, 0), ctx: 0, registration_left: 5, signed_delta: -295, bad_sig: false, forged: false }, Order { buyer: 20, seller: 10, changed: false, money_delta: 0 }]

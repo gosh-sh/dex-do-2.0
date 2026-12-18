@@ -1,0 +1,108 @@
+--- a/src/firmware/guest/types/snp.rs
++++ b/src/firmware/guest/types/snp.rs
+@@ -375,7 +375,19 @@
+ 
+         let generation = match variant {
+             ReportVariant::V2 => {
+-                if Self::chip_id_is_turin_like(&self.chip_id)? {
++                // V2 has no CPUID fields and CHIP_ID may be legitimately masked.
++                // The decoded TCBs retain the generation-specific layout.
++                let has_fmc = self.reported_tcb.fmc.is_some();
++                if [self.current_tcb, self.committed_tcb, self.launch_tcb]
++                    .iter()
++                    .any(|tcb| tcb.fmc.is_some() != has_fmc)
++                {
++                    return Err(std::io::Error::new(
++                        std::io::ErrorKind::InvalidData,
++                        "inconsistent V2 TCB layouts",
++                    ));
++                }
++                if has_fmc {
+                     Generation::Turin
+                 } else {
+                     Generation::Genoa
+@@ -455,23 +467,66 @@
+ 
+ impl Decoder<()> for AttestationReport {
+     fn decode(reader: &mut impl Read, _: ()) -> Result<Self, std::io::Error> {
++        Self::decode_with_generation(reader, None)
++    }
++}
++
++impl AttestationReport {
++    /// Decode using a generation authenticated by the endorsement certificate
++    /// chain. V2 has no CPUID fields, so a masked CHIP_ID cannot select its TCB
++    /// layout. Later reports must agree with the supplied generation's CPUID.
++    ///
++    /// This only decodes bytes. Callers must authenticate the chain and report,
++    /// and retain strict original-byte validation before signature acceptance.
++    pub fn from_bytes_with_generation(
++        bytes: &[u8],
++        generation: Generation,
++    ) -> Result<Self, std::io::Error> {
++        if bytes.len() != ATT_REP_FW_LEN {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                "invalid attestation report length",
++            ));
++        }
++        Self::decode_with_generation(&mut Cursor::new(bytes), Some(generation))
++    }
++
++    fn decode_with_generation(
++        reader: &mut impl Read,
++        authenticated_generation: Option<Generation>,
++    ) -> Result<Self, std::io::Error> {
+         let mut bytes = vec![0u8; ATT_REP_FW_LEN];
+         reader.read_exact(&mut bytes)?;
+ 
+         let variant = ReportVariant::from_bytes(&bytes[0..4])?;
+ 
+         let generation = match variant {
+-            ReportVariant::V2 => {
+-                if Self::chip_id_is_turin_like(&bytes[CHIP_ID_RANGE])? {
+-                    Generation::Turin
+-                } else {
+-                    Generation::Genoa
++            ReportVariant::V2 => match authenticated_generation {
++                Some(Generation::Milan) => Generation::Milan,
++                Some(Generation::Genoa) => Generation::Genoa,
++                Some(Generation::Turin) => Generation::Turin,
++                Some(_) => return Err(std::io::ErrorKind::Unsupported.into()),
++                None => {
++                    if Self::chip_id_is_turin_like(&bytes[CHIP_ID_RANGE])? {
++                        Generation::Turin
++                    } else {
++                        Generation::Genoa
++                    }
+                 }
+-            }
++            },
+             _ => {
+                 let family = &bytes[CPUID_FAMILY_ID_BYTES];
+                 let model = &bytes[CPUID_MODEL_ID_BYTES];
+-                Generation::identify_cpu(*family, *model)?
++                let generation = Generation::identify_cpu(*family, *model)?;
++                if authenticated_generation.is_some_and(|expected| {
++                    std::mem::discriminant(&expected) != std::mem::discriminant(&generation)
++                }) {
++                    return Err(std::io::Error::new(
++                        std::io::ErrorKind::InvalidData,
++                        "report CPUID does not match authenticated generation",
++                    ));
++                }
++                generation
+             }
+         };
+ 
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -165,6 +165,8 @@
+ 
+ [dependencies.rsa]
+ version = "0.9"
++default-features = false
++features = ["std"]
+ optional = true
+ 
+ [dependencies.serde]

@@ -1,0 +1,32 @@
+[workspace]
+members = ["crates/tee-miner", "crates/tee-miner-init", "crates/tee-miner-provider-api", "crates/tee-miner-provider-openrouter", "crates/tee-miner-provider-openai", "crates/tee-confidential-verify", "crates/tee-miner-provider-confidential", "crates/tee-miner-verifier", "crates/tee-miner-verifier-avm", "crates/tee-deploy", "crates/tee-deploy-vpsbg", "crates/tee-seller", "crates/tee-buyer", "crates/sandbox-supervisor", "crates/sandbox-client", "crates/sandbox-hosting-double"]
+exclude = ["bench", "contracts/common", "contracts/miner-order", "contracts/mining_root", "contracts/mining-vote", "crates/sandbox-records", "crates/tee-market-api", "crates/tee-event-proof", "tests/provider-fixture", "vendor/reqwest", "vendor/sev-8.0.0", "vendor/dcap-qvl-0.7.0", "vendor/der-0.7.10"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.98"
+
+[workspace.dependencies]
+async-trait = "0.1"
+bytes = "1"
+futures-core = "0.3"
+futures-util = "0.3"
+http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "http2", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+zeroize = { version = "1", features = ["derive", "serde"] }
+eventsource-stream = "0.2"
+
+[patch.crates-io]
+reqwest = { path = "vendor/reqwest" }
+sev = { path = "vendor/sev-8.0.0" }
+dcap-qvl = { path = "vendor/dcap-qvl-0.7.0" }
+der = { path = "vendor/der-0.7.10" }
+
+[profile.release]
+panic = "unwind"
+strip = true
+lto = "thin"

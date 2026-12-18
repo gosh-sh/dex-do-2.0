@@ -1,0 +1,305 @@
+{
+  "archive_authentication": {
+    "keyring_sha256": "80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31",
+    "metadata": [
+      {
+        "archive": "https://archive.ubuntu.com/ubuntu",
+        "component": "main",
+        "inrelease": "noble-updates-InRelease",
+        "inrelease_sha256": "9edb1a748fab88ad380ea3c51e246443c06b7ff93b652b45f32656ed7eeb341e",
+        "packages": "noble-updates-main-Packages.xz",
+        "packages_sha256": "5f686429d8d63272edd10671a7da593b34467c52b4b2e4810001792ae27a195c",
+        "suite": "noble-updates"
+      },
+      {
+        "archive": "https://archive.ubuntu.com/ubuntu",
+        "component": "universe",
+        "inrelease": "noble-updates-InRelease",
+        "inrelease_sha256": "9edb1a748fab88ad380ea3c51e246443c06b7ff93b652b45f32656ed7eeb341e",
+        "packages": "noble-updates-universe-Packages.xz",
+        "packages_sha256": "5c90d7930834150d46f98620592241dc1c5f51c8bb7f044ba1c948466de9cbe0",
+        "suite": "noble-updates"
+      },
+      {
+        "archive": "https://archive.ubuntu.com/ubuntu",
+        "component": "main",
+        "inrelease": "noble-InRelease",
+        "inrelease_sha256": "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0",
+        "packages": "noble-main-Packages.xz",
+        "packages_sha256": "2a6a199e1031a5c279cb346646d594993f35b1c03dd4a82aaa0323980dd92451",
+        "suite": "noble"
+      },
+      {
+        "archive": "https://archive.ubuntu.com/ubuntu",
+        "component": "universe",
+        "inrelease": "noble-InRelease",
+        "inrelease_sha256": "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0",
+        "packages": "noble-universe-Packages.xz",
+        "packages_sha256": "ba9057fa1b91438cc8a1d26808d00c85389fe101d0c1496254df97236405599a",
+        "suite": "noble"
+      }
+    ]
+  },
+  "build_packages": {
+    "linux-image-6.8.0-147-generic": {
+      "filename": "pool/main/l/linux-signed/linux-image-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+      "metadata": 0,
+      "package": "linux-image-6.8.0-147-generic",
+      "sha256": "08432502e565a8a3b4ab13bd8b01788a0a83c9398c8a1e9350f1225991bc4fbb",
+      "version": "6.8.0-147.147"
+    },
+    "linux-modules-6.8.0-147-generic": {
+      "filename": "pool/main/l/linux/linux-modules-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+      "metadata": 0,
+      "package": "linux-modules-6.8.0-147-generic",
+      "sha256": "3b9188304d600fc35a4f4d1f99751f7ea485bb7f9e0cb87831d4ebf2d3423d9d",
+      "version": "6.8.0-147.147"
+    },
+    "linux-modules-extra-6.8.0-147-generic": {
+      "filename": "pool/main/l/linux/linux-modules-extra-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+      "metadata": 0,
+      "package": "linux-modules-extra-6.8.0-147-generic",
+      "sha256": "b3f16d16b54796497884b27810b0942243bdc6ef26da1ce821e948ece39a9492",
+      "version": "6.8.0-147.147"
+    },
+    "musl": {
+      "filename": "pool/universe/m/musl/musl_1.2.4-2_amd64.deb",
+      "metadata": 3,
+      "package": "musl",
+      "sha256": "9f0883c20b4b746e05e947bafd99cb933f5494ffaaa6fcd360cbe1fbcf264883",
+      "version": "1.2.4-2"
+    },
+    "musl-dev": {
+      "filename": "pool/universe/m/musl/musl-dev_1.2.4-2_amd64.deb",
+      "metadata": 3,
+      "package": "musl-dev",
+      "sha256": "4b451ecb6a0f8469883058cf22a807f3bd9cc16d115cc08b7efc35fe8eb44db2",
+      "version": "1.2.4-2"
+    },
+    "musl-tools": {
+      "filename": "pool/universe/m/musl/musl-tools_1.2.4-2_amd64.deb",
+      "metadata": 3,
+      "package": "musl-tools",
+      "sha256": "46c01d212d3eb3a1322693089037f0a5c92383a089d39c392db3c86c19ffb229",
+      "version": "1.2.4-2"
+    },
+    "python3-pefile": {
+      "filename": "pool/universe/p/python-pefile/python3-pefile_2023.2.7-3_all.deb",
+      "metadata": 3,
+      "package": "python3-pefile",
+      "sha256": "cc1bed11dd4d485e402c2c071014f1774b23b9bbedc1a90d944dad531f898f6a",
+      "version": "2023.2.7-3"
+    },
+    "systemd-boot-efi": {
+      "filename": "pool/universe/s/systemd/systemd-boot-efi_255.4-1ubuntu8.18_amd64.deb",
+      "metadata": 1,
+      "package": "systemd-boot-efi",
+      "sha256": "9c6da000e56ac2945b8c5b37147921b9c9ee058c1192246c89efcd189b0ff49b",
+      "version": "255.4-1ubuntu8.18"
+    },
+    "systemd-ukify": {
+      "filename": "pool/universe/s/systemd/systemd-ukify_255.4-1ubuntu8.18_all.deb",
+      "metadata": 1,
+      "package": "systemd-ukify",
+      "sha256": "e2153450abfa34e858a8c9e162592054c4d8ea6751ef7acca0c882f87f838c70",
+      "version": "255.4-1ubuntu8.18"
+    }
+  },
+  "build_tools": {
+    "cargo": {
+      "sha256": "ff3022fcbd13b08434ea7afde9a0ef9d5b3f5c17b5fc7a40031be3ee000a6a24",
+      "version": "cargo 1.98.0 (797e8a9bc 2026-08-05)"
+    },
+    "gcc": {
+      "sha256": "1b99826121ae6682a634e5efe09bd3e3df58ce58e0b28f849114ab5b89139c26",
+      "version": "x86_64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+    },
+    "ld": {
+      "sha256": "e9ceb054c12207970f2726dfc07e9a66b411602748628baf27399f02a9bbb31b",
+      "version": "GNU ld (GNU Binutils for Ubuntu) 2.42"
+    },
+    "python3": {
+      "sha256": "e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f",
+      "version": "Python 3.12.3"
+    },
+    "rustc": {
+      "sha256": "3690cc576ede140504698405d5d8fa3826aaadbe71699c6c4ed0a565d6f493e2",
+      "version": "rustc 1.98.0 (88d9e12ae 2026-08-18)"
+    },
+    "zstd": {
+      "sha256": "7c5468b370f7c47eda07281e3437fafc568f95d10420051e3aa522709f9342c5",
+      "version": "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***"
+    }
+  },
+  "cmdline": "console=ttyS0 panic=10",
+  "expected_measurements": [
+    {
+      "firmware_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
+      "guest_features": 1,
+      "guest_policy": 196608,
+      "measurement": "427471ee3b6aba4e0ef6d0edbad9be614a5fb90b847c7aa76a96669dd8c25da5f4356a9546343984ba9bcda4f03a44dd",
+      "release_id": "aafbaa0aac7bfdb44fe5b4d7a0df1144f088d6c5c29a084cadadc5949f3bf3b0",
+      "vcpu_type": "EPYC-Turin",
+      "vcpus": 1
+    }
+  ],
+  "form": "uki",
+  "initrd": {
+    "bytes": 3447023,
+    "compression": {
+      "filename": "",
+      "format": "gzip",
+      "level": 9,
+      "mtime": 0
+    },
+    "cpio": {
+      "alignment": 4,
+      "block_size": 512,
+      "devmajor": 0,
+      "devminor": 0,
+      "entry_order": "lexicographic",
+      "format": "newc",
+      "gid": 0,
+      "inode_start": 1,
+      "mtime": 1793474634,
+      "nlink": 1,
+      "rdevmajor": 0,
+      "rdevminor": 0,
+      "uid": 0
+    },
+    "files": {
+      "etc/resolv.conf": {
+        "bytes": 0,
+        "mode": "0o644",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "etc/tee-miner/profiles.json": {
+        "bytes": 365,
+        "mode": "0o644",
+        "sha256": "913266469aa1e35273cb625dbecf14993d4f2f18a23394f49a310ac9bfc8c40c"
+      },
+      "etc/tee-miner/tools": {
+        "bytes": 6,
+        "mode": "0o644",
+        "sha256": "8009f8c7c215a880bb0ba0e3a1fc064f366643b7eb8e965dece0bc8cd8842493"
+      },
+      "init": {
+        "bytes": 610952,
+        "mode": "0o755",
+        "sha256": "8f7ae6af1dbf230995ae427e6dadc2ff2a6934219153d2d0fbc18738ba1ce76c"
+      },
+      "lib/modules/isofs.ko": {
+        "bytes": 101193,
+        "mode": "0o644",
+        "sha256": "a7bf71ddbb74ad131261ae7c78c6bd51fa4301b8b00a7b54f18a50adb4714aa8"
+      },
+      "lib/modules/sev-guest.ko": {
+        "bytes": 41089,
+        "mode": "0o644",
+        "sha256": "abd867d2e4007bc8cdebf40790f058d236e5a304f7528b6d94ebfdad39b65172"
+      },
+      "lib/modules/tsm.ko": {
+        "bytes": 27577,
+        "mode": "0o644",
+        "sha256": "ebc4127cf7c6ab7bcc2f706beeb9e3cb037023f4bbb177e534e37fe7cf4d2633"
+      },
+      "tee-miner": {
+        "bytes": 7111680,
+        "mode": "0o755",
+        "sha256": "1df7e42c23f2f213fee78065d62e2469240f54af0ff50fc4c279b68ba63825ac"
+      }
+    },
+    "sha256": "65f9aa6fc49743661ef3a3f0b8656b361516d8e5a48154e910791c3ea2a18fc6",
+    "uncompressed_bytes": 7894528
+  },
+  "kernel": {
+    "package": {
+      "filename": "pool/main/l/linux-signed/linux-image-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+      "metadata": 0,
+      "package": "linux-image-6.8.0-147-generic",
+      "sha256": "08432502e565a8a3b4ab13bd8b01788a0a83c9398c8a1e9350f1225991bc4fbb",
+      "version": "6.8.0-147.147"
+    },
+    "sha256": "41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f"
+  },
+  "measurement_tool": {
+    "requirements_sha256": "bb46522a22528bc9ec10905c0eb97c18fe45cdd3e6884ff89b58eeb6d9a13f86",
+    "versions": {
+      "cffi": "2.1.1",
+      "cryptography": "50.0.2",
+      "pycparser": "3.12",
+      "sev-snp-measure": "0.0.13"
+    },
+    "vmm_type": "QEMU"
+  },
+  "module_load_order": [
+    "isofs",
+    "tsm",
+    "sev-guest"
+  ],
+  "modules": {
+    "isofs": {
+      "bytes": 101193,
+      "package": {
+        "filename": "pool/main/l/linux/linux-modules-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+        "metadata": 0,
+        "package": "linux-modules-6.8.0-147-generic",
+        "sha256": "3b9188304d600fc35a4f4d1f99751f7ea485bb7f9e0cb87831d4ebf2d3423d9d",
+        "version": "6.8.0-147.147"
+      },
+      "sha256": "a7bf71ddbb74ad131261ae7c78c6bd51fa4301b8b00a7b54f18a50adb4714aa8"
+    },
+    "sev-guest": {
+      "bytes": 41089,
+      "package": {
+        "filename": "pool/main/l/linux/linux-modules-extra-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+        "metadata": 0,
+        "package": "linux-modules-extra-6.8.0-147-generic",
+        "sha256": "b3f16d16b54796497884b27810b0942243bdc6ef26da1ce821e948ece39a9492",
+        "version": "6.8.0-147.147"
+      },
+      "sha256": "abd867d2e4007bc8cdebf40790f058d236e5a304f7528b6d94ebfdad39b65172"
+    },
+    "tsm": {
+      "bytes": 27577,
+      "package": {
+        "filename": "pool/main/l/linux/linux-modules-extra-6.8.0-147-generic_6.8.0-147.147_amd64.deb",
+        "metadata": 0,
+        "package": "linux-modules-extra-6.8.0-147-generic",
+        "sha256": "b3f16d16b54796497884b27810b0942243bdc6ef26da1ce821e948ece39a9492",
+        "version": "6.8.0-147.147"
+      },
+      "sha256": "ebc4127cf7c6ab7bcc2f706beeb9e3cb037023f4bbb177e534e37fe7cf4d2633"
+    }
+  },
+  "os_release_sha256": "31e2332d42484c092042aa21b911d8750db59a9864514d3a5ddfc328a0abb78d",
+  "release_id": "aafbaa0aac7bfdb44fe5b4d7a0df1144f088d6c5c29a084cadadc5949f3bf3b0",
+  "source": {
+    "cargo_lock_sha256": "7c75544f88f4e800e58d5820f559b1668be7553a18c3b8b08d1319b50461c4e2",
+    "context_sha256": "988fe94823929117dd322174354da983b0d8ee1bb65bf9779c0b461e4f058fad",
+    "head": "1568173d5acf134a81a8272a3243904b7be0b354",
+    "rust_toolchain": "1.98.0"
+  },
+  "source_date_epoch": 1793474634,
+  "stub": {
+    "package": {
+      "filename": "pool/universe/s/systemd/systemd-boot-efi_255.4-1ubuntu8.18_amd64.deb",
+      "metadata": 1,
+      "package": "systemd-boot-efi",
+      "sha256": "9c6da000e56ac2945b8c5b37147921b9c9ee058c1192246c89efcd189b0ff49b",
+      "version": "255.4-1ubuntu8.18"
+    },
+    "sha256": "799551ebda600e8358612a1d15805df5311210243a6ee69178aa27ff0a195d4e"
+  },
+  "uki_bytes": 18601472,
+  "ukify": {
+    "package": {
+      "filename": "pool/universe/s/systemd/systemd-ukify_255.4-1ubuntu8.18_all.deb",
+      "metadata": 1,
+      "package": "systemd-ukify",
+      "sha256": "e2153450abfa34e858a8c9e162592054c4d8ea6751ef7acca0c882f87f838c70",
+      "version": "255.4-1ubuntu8.18"
+    },
+    "sha256": "62b033782cf535e8633d82e4b6f4792352578da86a8bf0984beeaffd68b3c382"
+  }
+}

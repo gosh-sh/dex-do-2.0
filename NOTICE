@@ -1,0 +1,31 @@
+TEE Miner
+
+The first-party sources of this repository are licensed under the Apache License, Version 2.0
+(LICENSE).
+
+This repository also contains third-party sources. Each keeps its upstream license, license files
+and notices, and is not covered by the license of the first-party sources:
+
+- vendor/reqwest: reqwest 0.12.28, MIT or Apache-2.0 (vendor/reqwest/LICENSE-MIT,
+  vendor/reqwest/LICENSE-APACHE); the local patch is described in vendor/reqwest-PATCH.md.
+- vendor/sev-8.0.0: sev 8.0.0, Apache-2.0 (vendor/sev-8.0.0/LICENSE).
+- vendor/dcap-qvl-0.7.0: dcap-qvl 0.7.0, MIT (vendor/dcap-qvl-0.7.0/LICENSE).
+- vendor/der-0.7.10: der 0.7.10, Apache-2.0 or MIT (vendor/der-0.7.10/LICENSE-APACHE,
+  vendor/der-0.7.10/LICENSE-MIT).
+- vendor/e2b-envd: E2B envd, Apache-2.0 (vendor/e2b-envd/LICENSE, vendor/e2b-envd/PROVENANCE.md).
+- crates/sandbox-supervisor/vendor/e2b-runtime: E2B runtime packages, Apache-2.0
+  (crates/sandbox-supervisor/vendor/e2b-runtime/LICENSE, its PROVENANCE.md).
+- deploy/uki/sev-guest: the Linux AMD SEV guest driver interface, GPL-2.0-only, as stated by the
+  SPDX identifier in each of its source files.
+
+The Cargo builds also fetch the AVM host libraries of AVM SDK 0.7.4 from
+https://github.com/gosh-sh/avm-sdk at commit 54ec233286adc07a53f33545bb41cd3f2a5305f2:
+avm-network-client, avm-block, avm-canonical, avm-config, avm-event-binary-codec,
+avm-event-capnp-codec, avm-message-codec, avm-types, proof-data and the crates they depend on
+(avm-account-codec, avm-code-registry, avm-event-ring, avm-external-ingress, avm-state-index).
+They are licensed under the Acki Nacki Node License (host/LICENSE.md of that repository), not
+under Apache-2.0, and are not part of this repository.
+
+- crates/tee-event-proof/wasmtime-release-profile.v1: a byte copy of
+  profiles/wasmtime-release-profile.v1 of the same AVM SDK commit, under the terms that repository
+  gives it.

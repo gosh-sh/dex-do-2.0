@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "mamaboard-catalog"
+license = "Apache-2.0"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7", features = ["event-rings"] }
+tee-market-api = { path = "../../crates/tee-market-api" }
+common = { path = "../common" }
+
+[dev-dependencies]
+common = { path = "../common", features = ["testing"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

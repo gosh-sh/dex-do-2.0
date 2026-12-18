@@ -1,0 +1,366 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "fef59bd0282c7ad9d92583c76796e1624727e18ec298f276b60c5181510f4ea9"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "book_state_v9"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "market.sell"
+input_type_id = 5
+
+[[abi.methods]]
+name = "market.withdraw"
+input_type_id = 5
+
+[[abi.methods]]
+name = "market.order"
+input_type_id = 5
+
+[[abi.methods]]
+name = "market.next"
+input_type_id = 5
+
+[[abi.methods]]
+name = "market.closed"
+input_type_id = 5
+
+[[abi.methods]]
+name = "market.ended"
+input_type_id = 5
+
+[[abi.methods]]
+name = "market.reclaim"
+input_type_id = 5
+
+[[abi.methods]]
+name = "market.sandbox_referral"
+input_type_id = 5
+
+[[abi.methods]]
+name = "book.eligibility_page"
+input_type_id = 5
+
+[[abi.methods]]
+name = "book.eligibility_sync"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.book.created"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "flags"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "model_hash"
+
+[[abi.events]]
+name = "tee.offer.stored"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "context_length"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "expires_at"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "miner_pubkey"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "offer_sig"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "prices"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "provider"
+
+[[abi.events.fields]]
+id = 7
+type_id = 4
+name = "seller_wallet"
+
+[[abi.events.fields]]
+id = 8
+type_id = 2
+name = "signed_at"
+
+[[abi.events.fields]]
+id = 9
+type_id = 5
+name = "tls_spki_sha256"
+
+[[abi.events.fields]]
+id = 10
+type_id = 5
+name = "wallet_pubkey"
+
+[[abi.events]]
+name = "tee.offer.deleted"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "provider"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "seller_wallet"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "signed_at"
+
+[[abi.events]]
+name = "tee.stream.deployed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "terms"
+
+[[abi.events]]
+name = "tee.offer.protected"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "offer_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "provider"
+
+[[abi.events.fields]]
+id = 3
+type_id = 4
+name = "seller_wallet"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "signed_at"
+
+[[abi.events]]
+name = "tee.stream.extended"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "counter"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "init_data_hash"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "mask"
+
+[[abi.events.fields]]
+id = 4
+type_id = 4
+name = "stream"
+
+[[abi.events]]
+name = "tee.stream.failed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "stream"
+
+[[abi.events]]
+name = "tee.stream.reclaimed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 4
+name = "stream"
+
+[[abi.events]]
+name = "tee.request.closed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "cached"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "code"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "commission"
+
+[[abi.events.fields]]
+id = 5
+type_id = 2
+name = "first_token_ms"
+
+[[abi.events.fields]]
+id = 6
+type_id = 2
+name = "generation_ms"
+
+[[abi.events.fields]]
+id = 7
+type_id = 2
+name = "input"
+
+[[abi.events.fields]]
+id = 8
+type_id = 2
+name = "n"
+
+[[abi.events.fields]]
+id = 9
+type_id = 2
+name = "output"
+
+[[abi.events.fields]]
+id = 10
+type_id = 4
+name = "seller_wallet"
+
+[[abi.events.fields]]
+id = 11
+type_id = 2
+name = "status"
+
+[[abi.events.fields]]
+id = 12
+type_id = 4
+name = "stream"
+
+[[abi.events]]
+name = "tee.stream.ended"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "handover"
+
+[[abi.events.fields]]
+id = 2
+type_id = 4
+name = "seller_wallet"
+
+[[abi.events.fields]]
+id = 3
+type_id = 4
+name = "stream"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[[abi.errors]]
+status_code = 1003
+name = "not_active"
+message = "not active"
+
+[[abi.errors]]
+status_code = 1004
+name = "full"
+message = "full"
+
+[[abi.errors]]
+status_code = 1005
+name = "not_ready"
+message = "not ready"
+
+[[abi.errors]]
+status_code = 1007
+name = "not_covered"
+message = "not covered"
+
+[[abi.errors]]
+status_code = 1301
+name = "no_offer"
+message = "no offer"
+
+[[abi.errors]]
+status_code = 1302
+name = "terms_changed"
+message = "terms changed"
+
+[[abi.errors]]
+status_code = 1303
+name = "bad_offer"
+message = "bad offer"
+
+[[abi.errors]]
+status_code = 1006
+name = "closed"
+message = "closed"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 5242880
+max_memory_bytes = 12582912

@@ -1,0 +1,196 @@
+{
+  "v": 1,
+  "fixed_now_seconds": 1793463366,
+  "source_head": "898daf1f530c38c2b3d6568f0fa6cc666fc79ee2",
+  "origin": "Owner-retained VPSBG CVM 212.73.134.32 captures, 2026-10-31; KVM/Proxmox; AMD EPYC Turin 26/2/1; 1 vCPU; Ubuntu 24.04; kernel 6.8.0-147-generic; SNP_GET_REPORT via /dev/sev-guest, sev 8.0.0 Firmware::get_ext_report, VMPL 0; no hypervisor certificates",
+  "source_directory": "<scratch>/tee-verifier/hardware/2026-10-31-vpsbg-snp",
+  "qualification": "5a/5b are genuine signed miner-REPORT_DATA-bound verification vectors, not evidence of a production miner UKI, provider ownership proof, reproducible release, or SDK/runtime qualification. Other three reports are measurement-stage fixtures with unrelated placeholder manifests, never full positives.",
+  "full_binding_reports": [
+    "uki2-bound-5a.hex",
+    "uki2-bound-5b.hex"
+  ],
+  "measurement_stage_only": [
+    "report-uki2.hex",
+    "report-uki1.hex",
+    "report.hex"
+  ],
+  "firmware": {
+    "filename": "OVMF_SEV_MEASUREDBOOT_4M.fd",
+    "sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
+    "publication": "https://github.com/vpsbg/ovmf-measured-boot",
+    "source_revision": "fbe0805b2091393406952e84724188f8c1941837",
+    "build_target": "OvmfPkg/AmdSev/AmdSevX64.dsc"
+  },
+  "measured_releases": [
+    {
+      "release_id": "544c51232d828832f4256f603d068c2f20d3c4a579bf9a59be3622d65ab46978",
+      "measurement": "8d41419d87a03030244e58fe55d780bb401d2d5ca221ec059ce35c3beb7a04b668f9582b9082411d38f15689e7449d4b",
+      "guest_policy": 196608,
+      "firmware_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
+      "vcpus": 1,
+      "vcpu_type": "EPYC-Turin",
+      "guest_features": 1
+    },
+    {
+      "release_id": "2f68cdbd00774d814e5d5507145d5131352638665fac03e614a3581361f8da84",
+      "measurement": "979208c066b4e9b6c1bc4483fc79911245a595fd560fba84b8c74af7d4649b6615e82530499313816d942f8586a072e9",
+      "guest_policy": 196608,
+      "firmware_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
+      "vcpus": 1,
+      "vcpu_type": "EPYC-Turin",
+      "guest_features": 1
+    }
+  ],
+  "measurement_reproduction": {
+    "origin": "Owner-provided offline reproduction; not rerun in brief A (UKI bytes outside scope)",
+    "tool": "sev-snp-measure 0.0.13",
+    "command": "sev-snp-measure --mode snp --vcpus 1 --vcpu-type EPYC-Turin --vmm-type QEMU --ovmf OVMF_SEV_MEASUREDBOOT_4M.fd --kernel <uki>",
+    "guest_features": 1
+  },
+  "collateral": {
+    "origin": "AMD KDS, fetched by owner 2026-10-31",
+    "vcek_url": "https://kdsintf.amd.com/vcek/v1/Turin/56268bffad495e08?blSPL=3&teeSPL=2&snpSPL=6&ucodeSPL=98&fmcSPL=1",
+    "chain_order": "SEV-Turin ASK, then ARK-Turin",
+    "ark_der_sha256": "1f084161a44bb6d93778a904877d4819cafa5d05ef4193b2ded9dd9c73dd3f6a",
+    "ask_der_sha256": "5b77ef5fe7a7a004fd9032668fba9d0fda22f88c4442069a479636a6ae3b3185",
+    "crl_expires_at": 1796778000
+  },
+  "tcb_admission": "UpToDate: every REPORTED_TCB component at or above the policy minimum; floor and minimum fmc=1, bootloader=3, tee=2, snp=6, microcode=98; no exceptional/grace rules",
+  "manifest_source": {
+    "path": "../cache_preparation_call.json",
+    "file_sha256": "820b1cc8cc64ae9c9dd3aa1afdec5240bd378aed0f8af79d24327dd63082bd51",
+    "key_manifest_sha256": "885893e8c7aaac91b7e62cb0109d44e2cacaeb59d2316a3b30f2cd700d7dfb08"
+  },
+  "generator": {
+    "path": "../uki_vectors.py",
+    "sha256": "d03faa6063ea27e13f7aa5b04d7d89c624726fc1d09abb4ac22ac0c01373c2e5"
+  },
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 4572,
+      "sha256": "685d63f170b1e150d97b57b35babe5d340ffe46ebdc653414d33188eeab55a69",
+      "origin": "independent test derivation"
+    },
+    {
+      "path": "SHA256SUMS",
+      "bytes": 2011,
+      "sha256": "4ec5d809d1e1e910b6e21ed92d48a19635cb1e701ce247cd39f24b66d1000806",
+      "origin": "independent test derivation"
+    },
+    {
+      "path": "cases.json",
+      "bytes": 279390,
+      "sha256": "eb197bcf4310cd7e7123ee04a8eb461201ca03e4242d10b0066ba929c1ba9252",
+      "origin": "independent test derivation"
+    },
+    {
+      "path": "policy-debug-entry.json",
+      "bytes": 1284,
+      "sha256": "df2d78e9a396bd725916af173af9fb6bf57f5467d9bfec853234814d1bd35ce7",
+      "origin": "independent test derivation"
+    },
+    {
+      "path": "policy-different-guest-policy.json",
+      "bytes": 1284,
+      "sha256": "0a77f662b0e7fcc0bc405413df5e962074ca8cc73a18172c4ac3bfa00d486703",
+      "origin": "independent test derivation"
+    },
+    {
+      "path": "policy-empty-uki.json",
+      "bytes": 840,
+      "sha256": "c7e950d2d33c5d2edf91cafc39c28bc5c67a34a83a0468e8f207479e397cafc7",
+      "origin": "independent test derivation"
+    },
+    {
+      "path": "policy-migration-entry.json",
+      "bytes": 1284,
+      "sha256": "302f2b461c698e7bc41218785fba0452b1b271748c600d0b2e1de02bd3621535",
+      "origin": "independent test derivation"
+    },
+    {
+      "path": "policy-uki1-only.json",
+      "bytes": 1284,
+      "sha256": "83ab3e202b3819da5377e9b45cc3105c7fc2e083243cb49d7d356ea679ffc9d9",
+      "origin": "independent test derivation"
+    },
+    {
+      "path": "policy-uki2-approved.json",
+      "bytes": 1284,
+      "sha256": "f5e525c1e8ab019d12b1d2fb8448f0653b6dd604d2440b980123f2e7cf97d43c",
+      "origin": "independent test derivation"
+    },
+    {
+      "path": "preparation-call.json",
+      "bytes": 12691,
+      "sha256": "4fcc859950d1661894cda60e172af03303949d68c3521cc68b50fcef1b0e2c02",
+      "origin": "independent test derivation"
+    },
+    {
+      "path": "report-uki1.hex",
+      "bytes": 2369,
+      "sha256": "5edc10a96250dcd3ff1af4b43cf44cbb492f18c41df05188af71062f4b631cf0",
+      "origin": "hardware capture/KDS, byte-preserved"
+    },
+    {
+      "path": "report-uki2.hex",
+      "bytes": 2369,
+      "sha256": "393016b895f6dab72de0044c52c195f91498e678742048f05fbe3ecc428d048b",
+      "origin": "hardware capture/KDS, byte-preserved"
+    },
+    {
+      "path": "report.hex",
+      "bytes": 2369,
+      "sha256": "562722de56ebe9ebc406fcd925671cec6606092d73ef0d3a9463c7be02d45f46",
+      "origin": "hardware capture/KDS, byte-preserved"
+    },
+    {
+      "path": "report_data.txt",
+      "bytes": 129,
+      "sha256": "8add39acc2129ab9600d7363d9f3f19c48a548ccdca74e4ff7cc31fdc62485db",
+      "origin": "hardware capture/KDS, byte-preserved"
+    },
+    {
+      "path": "report_data_bound_5a.txt",
+      "bytes": 129,
+      "sha256": "1dfe1b7643661052247dc52b560977057ff78a3a6baa20a6b7d50b9cef138f0d",
+      "origin": "hardware capture/KDS, byte-preserved"
+    },
+    {
+      "path": "report_data_bound_5b.txt",
+      "bytes": 129,
+      "sha256": "9c24938a26bdebfd0eb92aae8a0b513c836e9620045df7fc9ecfa3d103044104",
+      "origin": "hardware capture/KDS, byte-preserved"
+    },
+    {
+      "path": "turin_cert_chain.pem",
+      "bytes": 4676,
+      "sha256": "cc9a52fbed3fbc6e4a0a50149a541a75938f975658909c2a6084767829b36e85",
+      "origin": "hardware capture/KDS, byte-preserved"
+    },
+    {
+      "path": "turin_crl.der",
+      "bytes": 866,
+      "sha256": "949c93ca3adad3846ed4ab713cf418b751290dfacdfd0e8b1c2bec5d8dc7bdd7",
+      "origin": "hardware capture/KDS, byte-preserved"
+    },
+    {
+      "path": "uki2-bound-5a.hex",
+      "bytes": 2369,
+      "sha256": "fecb84d8fb2ef8350574bc76ed20ba520e9d8148f571651d7acf68609353869f",
+      "origin": "hardware capture/KDS, byte-preserved"
+    },
+    {
+      "path": "uki2-bound-5b.hex",
+      "bytes": 2369,
+      "sha256": "abd8e609f2a526eeca3608bd44fa06d607786a2552d38d727e496c7fa8ffec73",
+      "origin": "hardware capture/KDS, byte-preserved"
+    },
+    {
+      "path": "vcek_turin.der",
+      "bytes": 1289,
+      "sha256": "6cd41581458517f61276d9357fc2bf2191283cdbb63bdf809ddee8f46a573289",
+      "origin": "hardware capture/KDS, byte-preserved"
+    }
+  ]
+}

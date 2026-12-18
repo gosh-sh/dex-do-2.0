@@ -1,0 +1,71 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "468bb66135ffd48427795032f2ce10db565af2bd4d9c895445d46031f33b35db"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "mamaboard_catalog_state_v1"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "mamaboard.set_series"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.mamaboard.series"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "levels"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "series"
+
+[[abi.events]]
+name = "tee.code.locked"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "selected_code_id"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 1048576
+max_memory_bytes = 8388608

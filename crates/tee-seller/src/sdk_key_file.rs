@@ -1,0 +1,77 @@
+//! One pinned AVM SDK command with a key passed in a file (technical specification §16, item 1): for
+//! the call, the key is written to a temporary file on a memory-only filesystem inside the TEE, never
+//! on a disk, readable only by the SDK process, and the file is removed right after the call.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Output,
+};
+
+use rand_core::{OsRng, RngCore};
+use tokio::process::Command;
+use zeroize::Zeroizing;
+
+/// The statfs(2) `f_type` of tmpfs and of ramfs (`linux/magic.h`), the memory-only filesystems.
+const MEMORY_ONLY: [u32; 2] = [0x0102_1994, 0x8584_58f6];
+
+/// Runs `command` with `--key <file>` appended and returns its output. The file holds `seed`, an
+/// ed25519 secret seed, as 64 hex digits, the AVM SDK's key file format. It is created with mode
+/// 0600 in `dir`, and the call is refused before anything is written to it unless the file is on a
+/// memory-only filesystem. The file is removed when the call ends, however it ends; dropping the
+/// call also kills the SDK process.
+pub async fn run(mut command: Command, seed: &[u8; 32], dir: &Path) -> io::Result<Output> {
+    let file = KeyFile::create(dir, seed)?;
+    command.arg("--key").arg(&file.0).kill_on_drop(true);
+    command.output().await
+}
+
+/// A key file, removed when dropped.
+struct KeyFile(PathBuf);
+
+impl KeyFile {
+    fn create(dir: &Path, seed: &[u8; 32]) -> io::Result<Self> {
+        let mut name = [0; 16];
+        OsRng.fill_bytes(&mut name);
+        let path = dir.join(format!("key-{}", hex::encode(name)));
+        let mut handle = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let file = Self(path);
+        if !memory_only(&handle)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the key file is not on a memory-only filesystem",
+            ));
+        }
+        let mut text = Zeroizing::new([0; 64]);
+        hex::encode_to_slice(seed, &mut text[..]).map_err(io::Error::other)?;
+        handle.write_all(&text[..])?;
+        Ok(file)
+    }
+}
+
+impl Drop for KeyFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Whether the open `file` is on tmpfs or ramfs.
+fn memory_only(file: &File) -> io::Result<bool> {
+    // SAFETY: an all-zero `statfs` is a valid value of this plain C struct.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor stays open during the call and fstatfs(2) writes only into `stat`.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // `f_type` is signed with glibc and unsigned with musl; i128 holds both.
+    let kind = i128::from(stat.f_type);
+    Ok(MEMORY_ONLY
+        .into_iter()
+        .any(|memory| kind == i128::from(memory)))
+}

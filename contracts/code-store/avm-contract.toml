@@ -1,0 +1,277 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "d21ce9ef1985d9b115483cedd0877b6b29453f8f27efd1834a83f9d62bfa5679"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "code_store_state_v5"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "code_store.add"
+input_type_id = 5
+
+[[abi.methods]]
+name = "code_store.retire"
+input_type_id = 5
+
+[[abi.methods]]
+name = "code_store.add_daughter"
+input_type_id = 5
+
+[[abi.methods]]
+name = "code_store.retire_daughter"
+input_type_id = 5
+
+[[abi.methods]]
+name = "code_store.allow_daughter_order"
+input_type_id = 5
+
+[[abi.methods]]
+name = "miner.order.daughter_delivered"
+input_type_id = 5
+
+[[abi.methods]]
+name = "miner.order.transfer"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.release.added"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "module_release_id"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "snapshot_hash"
+
+[[abi.events]]
+name = "tee.release.admitted"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "measurements_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "platform"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "release_id"
+
+[[abi.events]]
+name = "tee.release.retiring"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "retire_at"
+
+[[abi.events]]
+name = "tee.daughter_release.admitted"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "manifest_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "platform"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "vlek_miner_release"
+
+[[abi.events]]
+name = "tee.daughter_release.retiring"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "retire_at"
+
+[[abi.events]]
+name = "tee.daughter_order.allowed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "hosting_profile_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "module_generation"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "module_release_id"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "operator"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "provider_name"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 7
+type_id = 5
+name = "service_binding_sha256"
+
+[[abi.events]]
+name = "deploy.daughter.delivered"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "answer_sha256"
+
+[[abi.events]]
+name = "deploy.daughter.refund_authorized"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "module_generation"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "order"
+
+[[abi.events.fields]]
+id = 3
+type_id = 4
+name = "order_contract"
+
+[[abi.events]]
+name = "tee.call.failed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "cause_msg_hash"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "method"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "status"
+
+[[abi.events.fields]]
+id = 4
+type_id = 4
+name = "to"
+
+[[abi.events]]
+name = "tee.code.locked"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "selected_code_id"
+
+[[abi.events]]
+name = "tee.code.selected"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "code_hash"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "selected_code_id"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[[abi.errors]]
+status_code = 1004
+name = "full"
+message = "full"
+
+[[abi.errors]]
+status_code = 1005
+name = "not_ready"
+message = "not ready"
+
+[[abi.errors]]
+status_code = 1006
+name = "closed"
+message = "closed"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 6291456
+max_memory_bytes = 12582912

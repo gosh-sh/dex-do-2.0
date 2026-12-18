@@ -1,0 +1,137 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "a7ae32bae91e8325dfccf056876284a3749998d5ae338a71ab8c69247c3f8ae2"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "mining_vote_state_v2"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "mining_vote.vote"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_vote.reclaim"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_vote.finalize"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.mining_vote.opened"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "closes_at"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "id"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "init_hash"
+
+[[abi.events]]
+name = "tee.mining_vote.vote"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "choice"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "id"
+
+[[abi.events.fields]]
+id = 4
+type_id = 4
+name = "voter"
+
+[[abi.events]]
+name = "tee.mining_vote.returned"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "id"
+
+[[abi.events.fields]]
+id = 3
+type_id = 4
+name = "voter"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[[abi.errors]]
+status_code = 1004
+name = "full"
+message = "full"
+
+[[abi.errors]]
+status_code = 1006
+name = "closed"
+message = "closed"
+
+[[abi.errors]]
+status_code = 1007
+name = "not_covered"
+message = "not covered"
+
+[[abi.errors]]
+status_code = 1005
+name = "not_ready"
+message = "not ready"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 1048576
+max_memory_bytes = 8388608

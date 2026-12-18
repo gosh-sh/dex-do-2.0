@@ -1,0 +1,37 @@
+[descriptor]
+execution_mode = "message_isolated"
+owner_key_offset = 4
+state_schema_id = "6565656565656565656565656565656565656565656565656565656565656565"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "test_bytes"
+
+[[abi.methods]]
+name = "test.send"
+input_type_id = 1
+
+[[abi.methods]]
+name = "test.send_raw"
+input_type_id = 1
+
+[[abi.methods]]
+name = "tee.verified"
+input_type_id = 1
+
+[[abi.methods]]
+name = "deploy.order.success"
+input_type_id = 1
+
+[[abi.methods]]
+name = "deploy.order.failure"
+input_type_id = 1
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 4194304
+max_memory_bytes = 16777216

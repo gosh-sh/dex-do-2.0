@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "common"
+license = "Apache-2.0"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+testing = ["crypto"]
+crypto = ["dep:sha2", "dep:ed25519-dalek"]
+
+[dependencies]
+avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
+tee-market-api = { path = "../../crates/tee-market-api" }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft-compact"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"], optional = true }
+
+[dev-dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }

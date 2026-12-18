@@ -1,0 +1,2323 @@
+//! Chain-event deployment coordination (market D1-D4).
+
+use crate::{
+    answer::{self, Answer, AnswerBody, DeleteFailure, Resource, Step},
+    certificate,
+    daughter::{self, Facts, Gate},
+    Deployment, Error,
+};
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use futures_util::FutureExt;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use tee_miner_provider_api::{ConsoleResources, DeployProgress, DeployStep, OrderLabel, Session};
+use tokio::time::Instant;
+
+pub const DEPLOY_RETRY: Duration = Duration::from_secs(600);
+/// M D3: the module's W1 ingress lifetime, the seller's existing 300 s (`EXTERNAL_EXPIRE_S`).
+pub const INGRESS_LIFETIME_S: u64 = 300;
+/// M §3.2 `not_active`: the only refusal status after which D4 sends the same answer again.
+pub const NOT_ACTIVE: u64 = 1003;
+/// Market section 6: the machines of one attempt that may land on a
+/// host the policy does not admit before the attempt fails (technical section
+/// 22.2, wrong host). The value is the owner's.
+pub const WRONG_HOST_LIMIT: u32 = 3;
+/// Test builds only: a console profile whose default plan pins an existing
+/// machine takes at most one deployment attempt onto it per this interval; an
+/// earlier order waits, open (D4), without console work or an answer. The value
+/// is the owner's (2026-12-16).
+#[cfg(feature = "test-certificates")]
+pub const PINNED_MACHINE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Default, serde::Serialize)]
+pub(crate) struct WorkerStatus {
+    snapshot_error: Option<&'static str>,
+    wait_error: Option<&'static str>,
+}
+
+#[cfg(any(test, feature = "test-certificates"))]
+use crate::local_stand::safe_chain_error;
+
+/// Release builds have no local stand (technical section 8.1): every chain
+/// error keeps its fallback name.
+#[cfg(not(any(test, feature = "test-certificates")))]
+fn safe_chain_error(_error: &str, fallback: &'static str) -> &'static str {
+    fallback
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeployOrder {
+    /// The authenticated event envelope's emitter.
+    pub order_contract: [u8; 64],
+    pub order: u64,
+    pub wallet: [u8; 64],
+    /// The event's `name` (console plugin id), not its numeric `provider` field.
+    pub provider: String,
+    pub release_id: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeployAnswer {
+    /// The authenticated result emitter, or the target for an outgoing answer.
+    pub nitro_verifier: [u8; 64],
+    /// The signed answer (T §22.6); it alone names the order, the wallet and the module key.
+    pub answer: Vec<u8>,
+    pub answer_sig: [u8; 64],
+    /// The V12 `relay` mode of a historical relay with the current `module_pubkey`; absent
+    /// for a new answer.
+    pub relay: Option<(&'static str, [u8; 32])>,
+}
+
+impl DeployAnswer {
+    /// The JSON object of `deploy_answer` (M V12): the signed answer and its signature; a
+    /// historical relay adds the current `module_pubkey` and its `relay` mode.
+    pub fn fields(&self) -> String {
+        let mut fields = json!({"answer": hex::encode(&self.answer), "answer_sig": hex::encode(self.answer_sig)});
+        if let Some((relay, module_pubkey)) = self.relay {
+            fields["module_pubkey"] = hex::encode(module_pubkey).into();
+            fields["relay"] = relay.into();
+        }
+        fields.to_string()
+    }
+
+    /// The body of `deploy_answer` (M V12): 72 bytes of room for the registration that the module's
+    /// wallet writes (W4), then the fields as one ABI `bytes` value.
+    pub fn body(&self) -> Vec<u8> {
+        let fields = self.fields();
+        let mut body = vec![0; 72];
+        body.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+        body.extend_from_slice(fields.as_bytes());
+        body
+    }
+
+    /// D2 and W1: arguments encoded for the module wallet's `wallet.send`. The SDK
+    /// supplies the outer ABI length. The internal call carries the fixed verifier
+    /// tariff and its native execution funding.
+    pub fn wallet_arguments(&self, fuel: u64) -> Vec<u8> {
+        wallet_send_arguments(
+            &self.nitro_verifier,
+            "tee.deploy_answer",
+            tee_seller::VERIFIER_CALL_FEE,
+            fuel,
+            &self.body(),
+        )
+    }
+}
+
+/// W1 wallet arguments as encoded by the AVM SDK.
+pub(crate) fn wallet_send_arguments(
+    to: &[u8; 64],
+    method: &str,
+    value: u128,
+    fuel: u64,
+    body: &[u8],
+) -> Vec<u8> {
+    const SHELL: u32 = 2;
+    let mut args = to.to_vec();
+    args.extend(tee_seller::method_id(method).to_le_bytes());
+    args.extend(u32::from(value > 0).to_le_bytes());
+    if value > 0 {
+        args.extend(SHELL.to_le_bytes());
+        args.extend(value.to_le_bytes());
+    }
+    args.extend(u128::from(fuel).to_le_bytes());
+    args.extend((body.len() as u32).to_le_bytes());
+    args.extend_from_slice(body);
+    args
+}
+
+/// Compact, verifier-authenticated event summary. The signed TDA1 payload
+/// remains in the wallet message; resource references match labelled IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeployResult {
+    pub nitro_verifier: [u8; 64],
+    pub order: u64,
+    pub wallet: [u8; 64],
+    /// The account id of the module operator whose module answered.
+    pub operator: [u8; 32],
+    pub attempt: u32,
+    pub kind: u64,
+    pub step: Step,
+    pub code: String,
+    pub machine_id_sha256: [u8; 32],
+    pub image_id_sha256: [u8; 32],
+    pub answer_sha256: [u8; 32],
+    /// Proposed M V10 `failed_ids`: `answer::failed_id` of each deletion failure.
+    pub failed_ids: Vec<[u8; 4]>,
+}
+
+impl DeployResult {
+    pub fn from_answer(envelope: &DeployAnswer, operator: [u8; 32]) -> Result<Self, String> {
+        // V12 summarises a TDA1 answer and a mode 0 TDA2 alike (technical section 22.6).
+        let answer = if envelope.answer.starts_with(b"TDA2") {
+            answer::decode_daughter(&envelope.answer)?.0
+        } else {
+            answer::decode(&envelope.answer)?
+        };
+        let (kind, step, code, machine, image) = match &answer.body {
+            AnswerBody::Success {
+                machine_id,
+                image_id,
+                ..
+            } => (0, Step::Certify, String::new(), machine_id, image_id),
+            AnswerBody::Failure {
+                step,
+                code,
+                machine_id,
+                image_id,
+            } => (1, *step, code.clone(), machine_id, image_id),
+        };
+        Ok(Self {
+            nitro_verifier: envelope.nitro_verifier,
+            order: answer.order,
+            wallet: answer.wallet,
+            operator,
+            attempt: answer.attempt,
+            kind,
+            step,
+            code,
+            machine_id_sha256: Sha256::digest(machine.as_bytes()).into(),
+            image_id_sha256: Sha256::digest(image.as_bytes()).into(),
+            answer_sha256: Sha256::digest(&envelope.answer).into(),
+            failed_ids: answer
+                .delete_failures
+                .iter()
+                .map(answer::failed_id)
+                .collect(),
+        })
+    }
+
+    fn names_failure(&self, entry: &DeleteFailure) -> bool {
+        self.failed_ids.contains(&answer::failed_id(entry))
+    }
+
+    fn matches_resource(&self, resource: Resource, id: &str) -> bool {
+        let digest: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+        !id.is_empty()
+            && digest
+                == match resource {
+                    Resource::Machine => self.machine_id_sha256,
+                    Resource::Image => self.image_id_sha256,
+                }
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.attempt > 0
+            && self.failed_ids.len() <= 16
+            && match self.kind {
+                0 => {
+                    self.step == Step::Certify
+                        && self.code.is_empty()
+                        && self.machine_id_sha256 != Sha256::digest([]).as_slice()
+                        && self.image_id_sha256 != Sha256::digest([]).as_slice()
+                }
+                1 => {
+                    !self.code.is_empty()
+                        && self.code.len() <= 32
+                        && self.code.is_ascii()
+                        && !self.code.contains('\0')
+                }
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChainSnapshot {
+    /// The `deploy.order` events of every emitter.
+    pub orders: Vec<DeployOrder>,
+    pub results: Vec<DeployResult>,
+    /// The current module key and release have an active registration.
+    pub registration_active: bool,
+    /// The operator of the module wallet's own `tee.module.active` (W3).
+    pub operator: Option<[u8; 32]>,
+    /// The newest block that this read brought (P10).
+    pub block_height: u64,
+    /// The time of that block, the chain time of this read (D1).
+    pub block_time: u64,
+    /// The events of this complete read; a later complete read holds no fewer.
+    pub event_count: usize,
+    /// The original W1 ingress nonce and the status of each module wallet's
+    /// `tee.call.failed{to, nonce, status}` with `to` = the Nitro verifier contract (G11): each
+    /// proves the refusal of exactly the answer sent with that nonce (D3).
+    pub answer_refusals: Vec<(u64, u64)>,
+    /// The wallet and the operator of each earlier module wallet's `tee.module.active` (W3, V8),
+    /// emitted by the canonical wallet of its `module_pubkey`, other than the module's own wallet.
+    pub prior_module_wallets: Vec<([u8; 64], [u8; 32])>,
+    /// The executed `deploy_answer` sends of those wallets, read from their proved original W1
+    /// inputs (`prior_send`); `None` when that complete history cannot be established (D3).
+    pub prior_sends: Option<Vec<PriorSend>>,
+    /// `challenge_s` of the Nitro verifier contract's latest valid
+    /// `tee.verifier.times` (D1, V11).
+    pub challenge_s: Option<u32>,
+    /// The module release of the latest `tee.release.added` (K3).
+    pub module_release: Option<[u8; 32]>,
+    /// The `effective_at` of each critical `nitro` change that the Nitro
+    /// verifier contract's `tee.policy` events announce (D1, K4).
+    pub critical_nitro: Vec<u64>,
+    /// The proved facts of each daughter order of the operator's order contract (D5).
+    pub daughters: Vec<Facts>,
+    /// The `code_hash` of the Nitro verifier contract's latest successful
+    /// native code selection, `tee.code.selected` (K4).
+    pub nitro_selection: Option<[u8; 32]>,
+}
+
+/// A successful recheck answer the order worker sends once (D2): a TDA1 with order 0, or a
+/// mode 1 TDA2 with the original order (technical section 22.6).
+pub(crate) struct Recheck {
+    wallet: [u8; 64],
+    order: u64,
+    body: AnswerBody,
+    daughter: Option<answer::Daughter>,
+}
+
+/// One executed `deploy_answer` send of an earlier module wallet (M D3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriorSend {
+    /// The operator of the wallet's `tee.module.active`.
+    pub operator: [u8; 32],
+    pub order: u64,
+    pub wallet: [u8; 64],
+    pub answer_sha256: [u8; 32],
+    /// The status of the same wallet's `tee.call.failed{to, nonce, status}` with this send's nonce.
+    pub refusal: Option<u64>,
+}
+
+/// The `deploy_answer` send of a proved `tee.wallet.sent` of `wallet` and its executed inbound
+/// message, which `tee_event_proof::prove_event_message` returns (M D3, W1): `None` for another
+/// event, sender, target or method. `refusal` is the status of the wallet's
+/// `tee.call.failed{to, nonce, status}` with the event's nonce, if any.
+pub fn prior_send(
+    event: &tee_event_proof::Event,
+    inbound: &tee_event_proof::Inbound,
+    wallet: &[u8; 64],
+    nitro_verifier: &[u8; 64],
+    operator: [u8; 32],
+    refusals: &[(u64, u64)],
+) -> Option<PriorSend> {
+    let (dapp, account) = (&wallet[..32], &wallet[32..]);
+    if event.event_name != "tee.wallet.sent"
+        || event.src_dapp_id != hex::encode(dapp)
+        || event.src_account != hex::encode(account)
+        || inbound.source.is_some()
+        || inbound.destination != (dapp.try_into().ok()?, account.try_into().ok()?)
+    {
+        return None;
+    }
+    let field = |name: &str| {
+        event
+            .fields
+            .iter()
+            .find(|field| field.name == name)?
+            .value
+            .as_deref()
+    };
+    let nonce: u64 = field("nonce")?.parse().ok()?;
+    // W1 `send` arguments: to, method, value, fuel, body.
+    let args = inbound.body.as_slice();
+    let (to, rest) = args.split_at_checked(64)?;
+    let (method, rest) = rest.split_at_checked(8)?;
+    // `value`: a u32 count of 20-byte amounts (currency u32, amount u128).
+    let (count, rest) = rest.split_at_checked(4)?;
+    let amounts = (u32::from_le_bytes(count.try_into().ok()?) as usize).checked_mul(20)?;
+    let rest = rest.get(amounts..)?;
+    let (_fuel, rest) = rest.split_at_checked(16)?;
+    let (length, body) = rest.split_at_checked(4)?;
+    if to != nitro_verifier
+        || method != &blake3::hash(b"tee.deploy_answer").as_bytes()[..8]
+        || body.len() != u32::from_le_bytes(length.try_into().ok()?) as usize
+    {
+        return None;
+    }
+    // V12: 72 bytes of the W4 stamp, then {answer, answer_sig} as one ABI `bytes` value.
+    let (length, fields) = body.get(72..)?.split_at_checked(4)?;
+    if fields.len() != u32::from_le_bytes(length.try_into().ok()?) as usize {
+        return None;
+    }
+    let fields: Value = serde_json::from_slice(fields).ok()?;
+    let answer = hex::decode(fields["answer"].as_str()?).ok()?;
+    let decoded = answer::decode(&answer).ok()?;
+    Some(PriorSend {
+        operator,
+        order: decoded.order,
+        wallet: decoded.wallet,
+        answer_sha256: Sha256::digest(&answer).into(),
+        refusal: refusals
+            .iter()
+            .find(|(refused, _)| *refused == nonce)
+            .map(|(_, status)| *status),
+    })
+}
+
+/// The exit on a `tee.release.added` that names another module release (D1).
+pub(crate) const MODULE_RELEASE_ADDED: &str = "a new deployment module image has been admitted";
+
+/// The exit on a passed critical `nitro` change with an `effective_at` later
+/// than the module's start (D1).
+pub(crate) const CRITICAL_NITRO_CHANGE: &str = "a critical nitro change has passed since the start";
+
+/// The accepted event view, which `POST /v1/attest` checks (D1).
+#[derive(Default)]
+pub(crate) struct EventView {
+    snapshot: Option<Arc<ChainSnapshot>>,
+    inputs: Option<ChainInputs>,
+    /// The newest block of all reads and when the read that brought it arrived (P10).
+    newest_block: Option<(u64, Instant)>,
+    /// The module's start: the newest block time of the first event view it
+    /// accepted (D1).
+    start: Option<u64>,
+}
+
+impl EventView {
+    /// Whether the view is at most the current `challenge_s` behind (D1).
+    pub(crate) fn is_fresh(&self) -> bool {
+        let limit = self.snapshot.as_ref().and_then(|view| view.challenge_s);
+        match (self.newest_block, limit) {
+            (Some((_, arrived)), Some(limit)) => {
+                arrived.elapsed() <= Duration::from_secs(limit.into())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Trusted, image-owned K1 inputs. Runtime requests cannot supply them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainInputs {
+    pub nitro_verifier: [u8; 64],
+    /// The contract with the deployer and miner code (K3).
+    pub code_store: [u8; 64],
+    /// The package ids, the init data of the order contracts.
+    pub package_ids: PackageIds,
+}
+
+pub use tee_seller::k1::PackageIds;
+
+impl ChainInputs {
+    /// The K1 address of a module operator's order contract.
+    pub fn order_contract(&self, operator: &[u8; 32]) -> [u8; 64] {
+        // The fourth package id is that of `miner_order`.
+        let package_ids = self.package_ids.as_ref();
+        let package = &package_ids[96..128];
+        let salt = b"miner.order";
+        let account = blake3::hash(
+            &[
+                b"AVM_ACCOUNT_ID\0\0".as_slice(),
+                package,
+                operator,
+                &(salt.len() as u16).to_le_bytes(),
+                salt,
+                blake3::hash(package_ids).as_bytes(),
+            ]
+            .concat(),
+        );
+        let mut address = self.code_store;
+        address[32..].copy_from_slice(account.as_bytes());
+        address
+    }
+
+    /// The canonical wallet of a key (K1 `wallet`): its own DApp, owner the GOSH DApp, salt the
+    /// key, init the package ids.
+    pub fn wallet_of(&self, key: &[u8; 32]) -> [u8; 64] {
+        let package_ids = self.package_ids.as_ref();
+        let account = blake3::hash(
+            &[
+                b"AVM_ACCOUNT_ID\0\0".as_slice(),
+                &package_ids[288..320],
+                &self.code_store[..32],
+                &32u16.to_le_bytes(),
+                key,
+                blake3::hash(package_ids).as_bytes(),
+            ]
+            .concat(),
+        );
+        [*account.as_bytes(); 2]
+            .concat()
+            .try_into()
+            .expect("64 bytes")
+    }
+}
+
+/// Trusted construction-time chain capability. `snapshot` reads the followed
+/// event view; `next_event` waits for the next read. The network adapter
+/// (`network::NetworkDeploymentChain`) reads proved events from the Block Manager
+/// that the release names (D1); the local SDK stand adapter of test builds uses
+/// its state file and development identity.
+#[async_trait]
+pub trait DeploymentChain: Send + Sync {
+    async fn snapshot(&self) -> Result<ChainSnapshot, String>;
+    async fn next_event(&self) -> Result<(), String>;
+    /// `Ok` holds the original W1 ingress nonce of the consumed input when known (G11).
+    /// D3 still reads the committed wallet and verifier results. A transport observation
+    /// keeps the original nonce when known so a proved refusal can identify the exact W1.
+    async fn send(
+        &self,
+        target: [u8; 64],
+        answer: DeployAnswer,
+    ) -> Result<Option<u64>, SendFailure>;
+}
+
+/// A send without an executed answer (D3). `NotExecuted` is a definitive native rejection
+/// or no submission at all; `Unknown` is a transport observation, never a native result, so
+/// the answer stays pending until a native result or refusal names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendFailure {
+    NotExecuted(String),
+    Unknown(String, Option<u64>),
+}
+
+impl From<SendFailure> for String {
+    fn from(failure: SendFailure) -> String {
+        match failure {
+            SendFailure::NotExecuted(error) | SendFailure::Unknown(error, _) => error,
+        }
+    }
+}
+
+/// D3: only a proved non-execution lets the same answer go again.
+fn not_executed(sent: &Result<Option<u64>, SendFailure>) -> bool {
+    matches!(sent, Err(SendFailure::NotExecuted(_)))
+}
+
+fn ingress_nonce(sent: &Result<Option<u64>, SendFailure>) -> Option<u64> {
+    match sent {
+        Ok(nonce) | Err(SendFailure::Unknown(_, nonce)) => *nonce,
+        Err(SendFailure::NotExecuted(_)) => None,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct OrderState {
+    snapshot_seen: bool,
+    orders: BTreeMap<([u8; 64], u64), Order>,
+    registration_active: bool,
+}
+
+/// The session for console work on an order's resources: a daughter uses the verified
+/// active session (canon change C6.1, daughter console scope); a miner order keeps that of
+/// its earlier attempt.
+fn order_session(order: &Order, active: Arc<Session>) -> Arc<Session> {
+    match order.daughter {
+        Some(_) => active,
+        None => order.previous_session.clone().unwrap_or(active),
+    }
+}
+
+/// Market D4: `DEPLOY_RETRY` is only provider pacing. An order that an early return leaves
+/// waiting moves each due provider deadline to now + `DEPLOY_RETRY`; a sent answer is never
+/// paced by time (D3).
+fn defer_due(order: &mut Order) {
+    let now = Instant::now();
+    for deadline in [&mut order.next_attempt, &mut order.next_cleanup]
+        .into_iter()
+        .flatten()
+    {
+        if *deadline <= now {
+            *deadline = now + DEPLOY_RETRY;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Order {
+    startup: bool,
+    initialized: bool,
+    completed: bool,
+    last: Option<DeployResult>,
+    pending: Option<Pending>,
+    next_attempt: Option<Instant>,
+    resources: Vec<OwnedResource>,
+    deletions: Vec<OwnedResource>,
+    next_cleanup: Option<Instant>,
+    previous_session: Option<Arc<Session>>,
+    /// The proved daughter facts of this order in the current view.
+    daughter: Option<Facts>,
+    /// The signed TDD1 until R7 completes the deletion.
+    disposal: Option<Pending>,
+    /// The V12 historical relay while the chain read proves it required.
+    relay: Option<Pending>,
+}
+
+struct Pending {
+    answer: DeployAnswer,
+    first_sent: Instant,
+    /// A retryable refusal or non-execution of the last send is proved; only then is it sent
+    /// again (D3, D4).
+    refused: bool,
+    /// A refusal with another status than `not_active` is proved: never sent again (D4).
+    stopped: bool,
+    /// The original W1 ingress nonce of the last send, which alone matches its refusal (G11).
+    nonce: Option<u64>,
+}
+
+impl Pending {
+    /// A signed answer just sent; only a proved non-execution may go again (D3).
+    fn sent(answer: DeployAnswer, sent: Result<Option<u64>, SendFailure>) -> Self {
+        let now = Instant::now();
+        Pending {
+            answer,
+            first_sent: now,
+            refused: not_executed(&sent),
+            stopped: false,
+            nonce: ingress_nonce(&sent),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct OwnedResource {
+    entry: DeleteFailure,
+    session: Arc<Session>,
+}
+
+#[derive(Default)]
+struct Progress {
+    step: Option<Step>,
+    machine_id: String,
+    image_id: String,
+    session: Option<Arc<Session>>,
+    /// Failed deletions of this attempt's wrong-host machines and images, each
+    /// with the session of the account that owns it.
+    deletions: Vec<OwnedResource>,
+    /// The checked Boot of a certified daughter.
+    boot: [u8; 32],
+}
+
+struct ConsoleProgress<'a>(&'a std::sync::Mutex<Progress>);
+
+impl DeployProgress for ConsoleProgress<'_> {
+    fn record(&self, step: DeployStep, machine_id: Option<&str>, image_id: Option<&str>) {
+        let mut progress = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        progress.step = Some(match step {
+            DeployStep::Request => Step::Request,
+            DeployStep::Order => Step::Order,
+            DeployStep::Upload => Step::Upload,
+            DeployStep::Start => Step::Start,
+        });
+        progress.machine_id = machine_id.unwrap_or_default().to_owned();
+        progress.image_id = image_id.unwrap_or_default().to_owned();
+    }
+}
+
+impl Deployment {
+    /// One serialized transition over the trusted followed event view. The
+    /// production loop makes it only for new events or a retry deadline.
+    pub async fn process_chain(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+    ) -> Result<(), String> {
+        let mut state = self.orders.lock().await;
+        let snapshot = self.read_view(chain, inputs).await??;
+        self.process_view(chain, inputs, &snapshot, &mut state)
+            .await
+    }
+
+    /// Reads the event view and returns the accepted one: a read that holds
+    /// fewer events than the accepted view leaves that view in use. The inner
+    /// error ends the module with its reason: its image is not the latest
+    /// admitted one, or a critical `nitro` change passed after its start (D1).
+    async fn read_view(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+    ) -> Result<Result<Arc<ChainSnapshot>, &'static str>, String> {
+        let read = chain.snapshot().await;
+        self.order_worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .snapshot_error = read
+            .as_ref()
+            .err()
+            .map(|error| safe_chain_error(error, "chain_snapshot_failed"));
+        let mut read = read?;
+        // A bound module keeps only its operator's orders (D1).
+        if let Some(operator) = self.core.owner_account() {
+            let order_contract = inputs.order_contract(&operator);
+            read.orders
+                .retain(|event| event.order_contract == order_contract);
+        }
+        let read = Arc::new(read);
+        let mut view = self
+            .event_view
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(accepted) = &view.snapshot {
+            if read.event_count < accepted.event_count {
+                return Ok(Ok(accepted.clone()));
+            }
+        }
+        if read
+            .module_release
+            .is_some_and(|release| release != self.module_release_id)
+        {
+            return Ok(Err(MODULE_RELEASE_ADDED));
+        }
+        let start = *view.start.get_or_insert(read.block_time);
+        if read
+            .critical_nitro
+            .iter()
+            .any(|&effective_at| start < effective_at && effective_at <= read.block_time)
+        {
+            return Ok(Err(CRITICAL_NITRO_CHANGE));
+        }
+        // K4, T §15: the current selection applies its opening from the
+        // packaged executable, with no historical notice; without a matching
+        // `nitro` opening the view is refused and no order is answered.
+        if let Some(code_hash) = read.nitro_selection {
+            let opening = self
+                .verifier_openings
+                .get(&code_hash)
+                .filter(|opening| opening.scope.split(':').next() == Some("nitro"))
+                .ok_or("unopened verifier selection")?;
+            if opening.critical
+                && start < opening.effective_at
+                && opening.effective_at <= read.block_time
+            {
+                return Ok(Err(CRITICAL_NITRO_CHANGE));
+            }
+        }
+        if view
+            .newest_block
+            .is_none_or(|(newest, _)| read.block_height > newest)
+        {
+            view.newest_block = Some((read.block_height, Instant::now()));
+        }
+        view.snapshot = Some(read.clone());
+        view.inputs = Some(inputs.clone());
+        Ok(Ok(read))
+    }
+
+    /// How many orders the module keeps, and how many its event view holds.
+    #[cfg(test)]
+    pub(crate) async fn kept_orders(&self) -> (usize, usize) {
+        let kept = self.orders.lock().await.orders.len();
+        let view = self.event_view.lock().unwrap();
+        (kept, view.snapshot.as_ref().unwrap().orders.len())
+    }
+
+    /// The wallet of the module operator's one paid order that delivered this machine; `None`
+    /// for incomplete or ambiguous lineage after identical successes are deduplicated (T §22,
+    /// `POST /v1/recheck`).
+    pub(crate) fn delivered_to(&self, provider: &str, machine_id: &str) -> Option<[u8; 64]> {
+        let operator = self.core.owner_account()?;
+        let view = self
+            .event_view
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (snapshot, inputs) = (view.snapshot.as_ref()?, view.inputs.as_ref()?);
+        let order_contract = inputs.order_contract(&operator);
+        let mut delivered: Option<&DeployResult> = None;
+        for event in snapshot.orders.iter().filter(|event| {
+            // A daughter is rechecked only through its recorded delivery (TDA2 mode 1).
+            !snapshot.daughters.iter().any(|facts| {
+                facts.order.order_contract == event.order_contract
+                    && facts.order.order == event.order
+            }) && event.order_contract == order_contract
+                && event.order != 0
+        }) {
+            for result in checked_results(snapshot, event, inputs, &operator) {
+                if result.kind != 0 || !result.matches_resource(Resource::Machine, machine_id) {
+                    continue;
+                }
+                // Conflicting originals of one paid order are ambiguous lineage.
+                if snapshot.orders.iter().any(|other| {
+                    other.order_contract == order_contract
+                        && other.order == event.order
+                        && other != event
+                }) {
+                    return None;
+                }
+                if event.provider != provider {
+                    continue;
+                }
+                // Identical successes are one; different ones are ambiguous lineage.
+                if delivered.is_some_and(|earlier| earlier != result) {
+                    return None;
+                }
+                delivered = Some(result);
+            }
+        }
+        delivered.map(|result| result.wallet)
+    }
+
+    async fn process_view(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        snapshot: &ChainSnapshot,
+        state: &mut OrderState,
+    ) -> Result<(), String> {
+        if !state.snapshot_seen {
+            // Classify every startup order before processing can fail or defer.
+            for event in &snapshot.orders {
+                state
+                    .orders
+                    .entry((event.order_contract, event.order))
+                    .or_default()
+                    .startup = true;
+            }
+            state.snapshot_seen = true;
+        }
+        state.registration_active = snapshot.registration_active;
+        // No order is taken before the module is bound (D1).
+        let Some(operator) = self.core.owner_account() else {
+            return Ok(());
+        };
+        let order_contract = inputs.order_contract(&operator);
+        state
+            .orders
+            .retain(|(contract, _), _| *contract == order_contract);
+        // D3: a refusal in this read is a native result this pass acts on, never a later timer.
+        explain_refusals(snapshot, state);
+        for event in &snapshot.orders {
+            if event.order_contract != order_contract {
+                continue;
+            }
+            let key = (event.order_contract, event.order);
+            let mut order = state.orders.remove(&key).unwrap_or_default();
+            let result = self
+                .process_order(chain, inputs, &operator, snapshot, event, &mut order)
+                .await;
+            state.orders.insert(key, order);
+            result?;
+        }
+        Ok(())
+    }
+
+    pub async fn run_orders(
+        self: Arc<Self>,
+        chain: Arc<dyn DeploymentChain>,
+        inputs: ChainInputs,
+    ) -> Result<(), String> {
+        loop {
+            self.send_rechecks(chain.as_ref(), &inputs).await;
+            let mut followed = false;
+            let processed = {
+                let mut state = self.orders.lock().await;
+                match self.read_view(chain.as_ref(), &inputs).await {
+                    Ok(Ok(snapshot)) => tokio::select! {
+                        biased;
+                        processed = self.process_view(
+                            chain.as_ref(),
+                            &inputs,
+                            &snapshot,
+                            &mut state,
+                        ) => processed,
+                        ended = self.follow_view(chain.as_ref(), &inputs, &mut followed) => {
+                            return Err(ended.to_owned());
+                        }
+                    },
+                    Ok(Err(ended)) => return Err(ended.to_owned()),
+                    Err(error) => Err(error),
+                }
+            };
+            if followed {
+                // The pass worked on the view before the followed events.
+                continue;
+            }
+            let deadline = if processed.is_err() {
+                Some(Instant::now() + DEPLOY_RETRY)
+            } else {
+                let state = self.orders.lock().await;
+                // D4: only provider pacing has a deadline; a refused answer goes again on
+                // the chain read that follows its refusal (D3).
+                state
+                    .orders
+                    .values()
+                    .flat_map(|order| [order.next_attempt, order.next_cleanup])
+                    .flatten()
+                    .min()
+            };
+            tokio::select! {
+                // Keep backoff cancellable by credentials and earlier retry deadlines.
+                _ = self.next_chain_event(chain.as_ref()) => {},
+                _ = self.orders_changed.notified() => {},
+                _ = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {},
+            }
+        }
+    }
+
+    /// Waits for the next chain event; a failed wait backs off.
+    async fn next_chain_event(&self, chain: &dyn DeploymentChain) {
+        let event = chain.next_event().await;
+        self.order_worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .wait_error = event
+            .as_ref()
+            .err()
+            .map(|error| safe_chain_error(error, "chain_wait_failed"));
+        if event.is_err() {
+            tokio::time::sleep(DEPLOY_RETRY).await;
+        }
+    }
+
+    /// Follows the event view in the background while a pass works (D1) and
+    /// returns only to end the module, with the reason. `followed` then asks
+    /// for another pass.
+    async fn follow_view(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        followed: &mut bool,
+    ) -> &'static str {
+        let mut read_failed = false;
+        loop {
+            tokio::select! {
+                _ = self.next_chain_event(chain) => {},
+                _ = tokio::time::sleep(DEPLOY_RETRY), if read_failed => {},
+            }
+            *followed = true;
+            match self.read_view(chain, inputs).await {
+                Ok(Err(ended)) => return ended,
+                read => read_failed = read.is_err(),
+            }
+        }
+    }
+
+    /// Queues a successful recheck's answer (D2) for the order worker.
+    pub(crate) fn queue_recheck(
+        &self,
+        wallet: [u8; 64],
+        certified: &Value,
+        machine_id: String,
+        image_id: String,
+    ) -> Result<(), Error> {
+        let body = AnswerBody::Success {
+            certificate: serde_json::from_value(certified["deploy_cert"].clone())
+                .map_err(|_| Error::internal())?,
+            machine_id,
+            address: certified["address"].as_str().unwrap_or_default().to_owned(),
+            image_id,
+        };
+        self.push_recheck(Recheck {
+            wallet,
+            order: 0,
+            body,
+            daughter: None,
+        });
+        Ok(())
+    }
+
+    fn push_recheck(&self, recheck: Recheck) {
+        self.rechecks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(recheck);
+        self.orders_changed.notify_one();
+    }
+
+    /// The recorded delivery of this operator whose original TDA2 names this console
+    /// machine of this provider (technical section 22, `POST /v1/recheck`).
+    pub(crate) fn delivered_daughter(&self, provider: &str, machine_id: &str) -> Option<Facts> {
+        let operator = self.core.owner_account()?;
+        let view = self
+            .event_view
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (snapshot, inputs) = (view.snapshot.as_ref()?, view.inputs.as_ref()?);
+        let order_contract = inputs.order_contract(&operator);
+        snapshot
+            .daughters
+            .iter()
+            .find(|facts| {
+                facts.order.order_contract == order_contract
+                    && facts.order.provider_name == provider
+                    && original_delivery(facts).is_some_and(|answer| {
+                        matches!(&answer.body, AnswerBody::Success { machine_id: id, .. } if id == machine_id)
+                    })
+            })
+            .cloned()
+    }
+
+    /// Queues a successful daughter recheck (technical section 22.6 mode 1): the original
+    /// paid order and its original certified delivery hash, the new DeployCert and Boot.
+    pub(crate) fn queue_daughter_recheck(
+        &self,
+        facts: &Facts,
+        certified: &Value,
+        image_id: String,
+        boot: [u8; 32],
+    ) -> Result<(), Error> {
+        let original = original_delivery(facts).ok_or_else(Error::internal)?;
+        let AnswerBody::Success { machine_id, .. } = original.body else {
+            return Err(Error::internal());
+        };
+        self.push_recheck(Recheck {
+            wallet: facts.order.ordering_wallet,
+            order: facts.order.order,
+            body: AnswerBody::Success {
+                certificate: serde_json::from_value(certified["deploy_cert"].clone())
+                    .map_err(|_| Error::internal())?,
+                machine_id,
+                address: certified["address"].as_str().unwrap_or_default().to_owned(),
+                image_id,
+            },
+            daughter: Some(answer::Daughter {
+                order_contract: facts.order.order_contract,
+                provider: facts.order.provider,
+                release_id: facts.order.release_id,
+                generation: facts.order.module_generation,
+                mode: 1,
+                original_answer_sha256: facts.recorded.ok_or_else(Error::internal)?,
+                boot_sha256: boot,
+            }),
+        });
+        Ok(())
+    }
+
+    /// Sends each queued recheck answer once; D3 does not resend it (D2).
+    pub(crate) async fn send_rechecks(&self, chain: &dyn DeploymentChain, inputs: &ChainInputs) {
+        let rechecks = std::mem::take(
+            &mut *self
+                .rechecks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        for recheck in rechecks {
+            let answer = Answer {
+                module_pubkey: self.core.signing_pubkey(),
+                module_release_id: self.module_release_id,
+                wallet: recheck.wallet,
+                order: recheck.order,
+                attempt: 1,
+                delete_failures: vec![],
+                body: recheck.body,
+            };
+            if let Ok(answer) = self.sign_answer(inputs, &answer, recheck.daughter.as_ref()) {
+                let _ = chain.send(inputs.nitro_verifier, answer).await;
+            }
+        }
+    }
+
+    async fn process_order(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        operator: &[u8; 32],
+        snapshot: &ChainSnapshot,
+        event: &DeployOrder,
+        order: &mut Order,
+    ) -> Result<(), String> {
+        order.daughter = snapshot
+            .daughters
+            .iter()
+            .find(|facts| {
+                facts.order.order_contract == event.order_contract
+                    && facts.order.order == event.order
+            })
+            .cloned();
+        // An order of a packaged daughter release whose facts this read does not prove is
+        // unknown (C5.4): pending, never the miner path.
+        if order.daughter.is_none() && self.daughters.contains_key(&event.release_id) {
+            defer_due(order);
+            return Ok(());
+        }
+        if let Some(facts) = order.daughter.clone() {
+            self.relay(chain, inputs, &facts, order, snapshot.registration_active)
+                .await;
+            // Technical section 22.6, daughter console scope: no console work on the order,
+            // including recovery, without the frozen tenant's scope. Each console use below
+            // checks it again on the session it uses.
+            if self.console(&event.provider, Some(&facts)).is_err() {
+                defer_due(order);
+                return Ok(());
+            }
+            if facts.delete.is_some() {
+                // R7 `delete_machine` freezes the case and "forecloses later recording":
+                // no delivery answer or new attempt of this order remains due.
+                order.pending = None;
+                order.next_attempt = None;
+                return self
+                    .dispose(
+                        chain,
+                        inputs,
+                        event,
+                        &facts,
+                        order,
+                        snapshot.registration_active,
+                    )
+                    .await;
+            }
+        }
+        let results = checked_results(snapshot, event, inputs, operator);
+        if results.iter().any(|answer| answer.kind == 0) {
+            order.completed = true;
+            order.pending = None;
+            order.next_attempt = None;
+            if !order.initialized {
+                if order
+                    .next_cleanup
+                    .is_some_and(|deadline| Instant::now() < deadline)
+                {
+                    return Ok(());
+                }
+                if let Ok((provider, active)) =
+                    self.console(&event.provider, order.daughter.as_ref())
+                {
+                    let session = order_session(order, active);
+                    order.previous_session = Some(session.clone());
+                    let resources = match provider
+                        .plugin
+                        .find(
+                            &provider.net,
+                            &session,
+                            &order_label(&event.order_contract, event.order),
+                        )
+                        .await
+                    {
+                        Ok(resources) => resources,
+                        Err(_) => {
+                            order.next_cleanup = Some(Instant::now() + DEPLOY_RETRY);
+                            return Ok(());
+                        }
+                    };
+                    collect_resources(order, &resources, session);
+                    for resource in std::mem::take(&mut order.resources) {
+                        add_resource(&mut order.deletions, resource.entry, resource.session);
+                    }
+                    order.next_cleanup = Some(Instant::now());
+                    order.initialized = true;
+                }
+            }
+            order.deletions.retain(|resource| {
+                !results.iter().any(|answer| {
+                    answer.kind == 0
+                        && answer
+                            .matches_resource(resource.entry.resource, &resource.entry.resource_id)
+                })
+            });
+        }
+        if let Some(pending) = &order.pending {
+            if results.iter().any(|result| {
+                order
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| result.attempt == last.attempt)
+                    && result.answer_sha256 == Sha256::digest(&pending.answer.answer).as_slice()
+            }) {
+                order.next_attempt = Some(pending.first_sent + DEPLOY_RETRY);
+                order.pending = None;
+            }
+        }
+        self.retry_deletions(event, order).await;
+        if order.completed {
+            return Ok(());
+        }
+        if order.startup && self.prior_outcome_unknown(snapshot, event, operator, &results) {
+            // D3: an unknown earlier answer keeps the order pending.
+            return Ok(());
+        }
+        // Test builds: a new order waits for the pinned machine before its first
+        // console discovery.
+        #[cfg(feature = "test-certificates")]
+        if !order.initialized {
+            if let Some(due) = self.pinned_machine_due(&event.provider, false) {
+                order.next_attempt = Some(due);
+                return Ok(());
+            }
+        }
+        if self
+            .recover_order(chain, inputs, snapshot, event, order, &results)
+            .await?
+        {
+            return Ok(());
+        }
+        // D3: silence never resends; only a proved refusal or non-execution does, read
+        // again with current registration (D4), never paced by time.
+        if let Some(pending) = &mut order.pending {
+            if pending.refused && snapshot.registration_active {
+                if order.last.as_ref().is_some_and(|last| last.kind == 0) {
+                    if let Some(facts) = &order.daughter {
+                        match daughter::delivery(facts, &self.module_release_id) {
+                            Gate::Start => {}
+                            // Read again at the next chain read.
+                            Gate::Pending => return Ok(()),
+                            // "If a release retires without such certification, the module
+                            // stops delivery" (market D5).
+                            Gate::Refused => {
+                                order.pending = None;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                let sent = chain
+                    .send(inputs.nitro_verifier, pending.answer.clone())
+                    .await;
+                pending.refused = not_executed(&sent);
+                pending.nonce = ingress_nonce(&sent);
+            }
+            return Ok(());
+        }
+        if order
+            .next_attempt
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return Ok(());
+        }
+        // Market D5: a new provisioning attempt, creation or reuse, needs the proved
+        // eligible R2 order and funded pending buyer order.
+        let tenant = self
+            .provider(&event.provider)
+            .ok()
+            .and_then(|(provider, session)| provider.tenant_of(&session));
+        if order.daughter.as_ref().is_some_and(|facts| {
+            daughter::gate(facts, event, &self.module_release_id, tenant) != Gate::Start
+        }) {
+            defer_due(order);
+            return Ok(());
+        }
+        self.deploy_attempt(chain, inputs, event, order).await
+    }
+
+    /// Test builds: when a provider whose default plan pins an existing machine
+    /// (`{"server_id":..}`) may next deploy onto it (`PINNED_MACHINE_INTERVAL`);
+    /// `None` when it may now, and then an `attempt` that begins now is recorded.
+    #[cfg(feature = "test-certificates")]
+    fn pinned_machine_due(&self, provider: &str, attempt: bool) -> Option<Instant> {
+        let provider = self.providers.get(provider)?;
+        provider.profile.params.get("plan")?.get("server_id")?;
+        let mut last = provider
+            .pinned_attempt
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        let due = last
+            .map(|last| last + PINNED_MACHINE_INTERVAL)
+            .filter(|due| now < *due);
+        if due.is_none() && attempt {
+            *last = Some(now);
+        }
+        due
+    }
+
+    /// D3 restart: whether the native history of the earlier module wallets is not read, or
+    /// one of their answers to this order has neither a native refusal nor a result. No timer
+    /// or ingress bound decides that outcome; it stays pending until the native fact.
+    fn prior_outcome_unknown(
+        &self,
+        snapshot: &ChainSnapshot,
+        event: &DeployOrder,
+        operator: &[u8; 32],
+        results: &[&DeployResult],
+    ) -> bool {
+        // No visible earlier wallet does not establish their absence: the history is required.
+        let Some(sends) = &snapshot.prior_sends else {
+            return true;
+        };
+        sends.iter().any(|send| {
+            send.operator == *operator
+                && send.order == event.order
+                && send.wallet == event.wallet
+                && send.refusal.is_none()
+                && !results
+                    .iter()
+                    .any(|result| result.answer_sha256 == send.answer_sha256)
+        })
+    }
+
+    async fn recover_order(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        snapshot: &ChainSnapshot,
+        event: &DeployOrder,
+        order: &mut Order,
+        results: &[&DeployResult],
+    ) -> Result<bool, String> {
+        let latest = results.iter().max_by_key(|answer| answer.attempt);
+        if !order.initialized {
+            if order
+                .next_attempt
+                .is_some_and(|deadline| Instant::now() < deadline)
+            {
+                return Ok(true);
+            }
+            if !snapshot.registration_active {
+                // Registration events wake recovery; an expired discovery
+                // deadline must not keep the worker polling while inactive.
+                order.next_attempt = None;
+                return Ok(true);
+            }
+            let provider_session = match self.console(&event.provider, order.daughter.as_ref()) {
+                Ok(provider_session) => Some(provider_session),
+                Err(_) if self.providers.contains_key(&event.provider) => {
+                    defer_due(order);
+                    return Ok(true);
+                }
+                Err(_) => None,
+            };
+            order.initialized = true;
+            if let Some(answer) = latest {
+                order.last = Some((*answer).clone());
+                order.next_attempt = Some(Instant::now() + DEPLOY_RETRY);
+            }
+            if let Some((provider, active)) = provider_session {
+                let session = order_session(order, active);
+                order.previous_session = Some(session.clone());
+                let resources = match provider
+                    .plugin
+                    .find(
+                        &provider.net,
+                        &session,
+                        &order_label(&event.order_contract, event.order),
+                    )
+                    .await
+                {
+                    Ok(resources) => resources,
+                    Err(_) => {
+                        order.initialized = false;
+                        order.next_attempt = Some(Instant::now() + DEPLOY_RETRY);
+                        return Ok(true);
+                    }
+                };
+                // Historical attempt references identify old cleanup debts.
+                // Discovery supplies exact IDs without trusting arbitrary IDs.
+                if let Some(latest) = &order.last {
+                    let mut historical = results.to_vec();
+                    historical.sort_by_key(|answer| answer.attempt);
+                    for answer in historical {
+                        for (resource, ids) in [
+                            (Resource::Machine, &resources.machine_ids),
+                            (Resource::Image, &resources.image_ids),
+                        ] {
+                            for id in ids {
+                                if !latest.matches_resource(resource, id)
+                                    && answer.matches_resource(resource, id)
+                                {
+                                    add_resource(
+                                        &mut order.deletions,
+                                        DeleteFailure {
+                                            resource,
+                                            resource_id: id.clone(),
+                                        },
+                                        session.clone(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                // Proposed T §22.6 Restart: a labelled resource that an answer names
+                // in its deletion failures is a deletion debt, never part of an
+                // interrupted attempt.
+                let mut resources = resources;
+                for (resource, ids) in [
+                    (Resource::Machine, &mut resources.machine_ids),
+                    (Resource::Image, &mut resources.image_ids),
+                ] {
+                    ids.retain(|id| {
+                        let entry = DeleteFailure {
+                            resource,
+                            resource_id: id.clone(),
+                        };
+                        let debt = results.iter().any(|answer| answer.names_failure(&entry));
+                        if debt {
+                            add_resource(&mut order.deletions, entry, session.clone());
+                        }
+                        !debt
+                    });
+                }
+                let interrupted = interrupted_answer(&resources, results, order.last.as_ref());
+                collect_resources(order, &resources, session.clone());
+                if let Some((step, machine_id, image_id)) = interrupted {
+                    let body = AnswerBody::Failure {
+                        code: "restarted".to_owned(),
+                        step,
+                        machine_id,
+                        image_id,
+                    };
+                    self.queue_answer(chain, inputs, event, order, body, [0; 32])
+                        .await?;
+                    return Ok(true);
+                }
+            }
+            if order.startup {
+                self.queue_answer(
+                    chain,
+                    inputs,
+                    event,
+                    order,
+                    AnswerBody::Failure {
+                        code: "restarted".to_owned(),
+                        step: Step::Request,
+                        machine_id: String::new(),
+                        image_id: String::new(),
+                    },
+                    [0; 32],
+                )
+                .await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn deploy_attempt(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        event: &DeployOrder,
+        order: &mut Order,
+    ) -> Result<(), String> {
+        #[cfg(feature = "test-certificates")]
+        if let Some(due) = self.pinned_machine_due(&event.provider, true) {
+            order.next_attempt = Some(due);
+            return Ok(());
+        }
+        let mut session_override = None;
+        let mut plan = None;
+        if order.last.is_some() {
+            if let Ok((provider, active)) = self.console(&event.provider, order.daughter.as_ref()) {
+                let session = order_session(order, active);
+                let resources = match provider
+                    .plugin
+                    .find(
+                        &provider.net,
+                        &session,
+                        &order_label(&event.order_contract, event.order),
+                    )
+                    .await
+                {
+                    Ok(resources) => resources,
+                    Err(_) => {
+                        order.next_attempt = Some(Instant::now() + DEPLOY_RETRY);
+                        return Ok(());
+                    }
+                };
+                collect_resources(order, &resources, session.clone());
+                if let Some(last) = &order.last {
+                    if last.kind == 1
+                        && last.code != "measurement_mismatch"
+                        && last.code != "policy_rejected"
+                        && last.step != Step::Stop
+                    {
+                        if let Some(machine_id) = resources
+                            .machine_ids
+                            .iter()
+                            .find(|id| last.matches_resource(Resource::Machine, id))
+                        {
+                            if provider
+                                .plugin
+                                .check_reuse(&provider.net, &session, machine_id)
+                                .await
+                                .is_ok()
+                            {
+                                if let Ok(server_id) = machine_id.parse::<u64>() {
+                                    if server_id > 0 {
+                                        plan = Some(json!({"server_id":server_id}));
+                                        session_override = Some(session);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let reused = plan
+                .as_ref()
+                .and_then(|plan| plan["server_id"].as_u64())
+                .map(|id| id.to_string());
+            let resources = std::mem::take(&mut order.resources);
+            for resource in resources {
+                if resource.entry.resource == Resource::Machine
+                    && reused.as_deref() == Some(resource.entry.resource_id.as_str())
+                {
+                    order.resources.push(resource);
+                } else {
+                    add_resource(&mut order.deletions, resource.entry, resource.session);
+                }
+            }
+            order.next_cleanup = Some(Instant::now());
+            self.retry_deletions(event, order).await;
+        }
+        let progress = std::sync::Mutex::new(Progress::default());
+        let outcome = AssertUnwindSafe(self.attempt(
+            chain,
+            inputs,
+            event,
+            order.daughter.as_ref(),
+            plan,
+            session_override,
+            &progress,
+        ))
+        .catch_unwind()
+        .await;
+        let boot = progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .boot;
+        let deletions = std::mem::take(
+            &mut progress
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .deletions,
+        );
+        let (body, session) = match outcome {
+            Ok((body, session)) => (body, session),
+            Err(_) => {
+                let progress = progress.lock().unwrap_or_else(|error| error.into_inner());
+                (
+                    AnswerBody::Failure {
+                        code: "internal".to_owned(),
+                        step: progress.step.unwrap_or(Step::Request),
+                        machine_id: progress.machine_id.clone(),
+                        image_id: progress.image_id.clone(),
+                    },
+                    progress.session.clone(),
+                )
+            }
+        };
+        if let Some(session) = session {
+            order.previous_session = Some(session.clone());
+            for resource in deletions {
+                add_resource(&mut order.deletions, resource.entry, resource.session);
+            }
+            if let AnswerBody::Failure {
+                machine_id,
+                image_id,
+                ..
+            } = &body
+            {
+                for (resource, id) in [(Resource::Machine, machine_id), (Resource::Image, image_id)]
+                {
+                    if !id.is_empty() {
+                        add_resource(
+                            &mut order.resources,
+                            DeleteFailure {
+                                resource,
+                                resource_id: id.clone(),
+                            },
+                            session.clone(),
+                        );
+                    }
+                }
+            } else {
+                // A reused machine is now delivered; outstanding deletions are
+                // separate and never gain the delivered machine or image.
+                order.resources.clear();
+            }
+        }
+        self.queue_answer(chain, inputs, event, order, body, boot)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        event: &DeployOrder,
+        daughter: Option<&Facts>,
+        plan: Option<Value>,
+        session_override: Option<Arc<Session>>,
+        progress: &std::sync::Mutex<Progress>,
+    ) -> (AnswerBody, Option<Arc<Session>>) {
+        let (provider, mut session) = match self.console(&event.provider, daughter) {
+            Ok((provider, session)) => (provider, session_override.unwrap_or(session)),
+            Err(error) => return (failure_body(error.refused()), None),
+        };
+        progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .session = Some(session.clone());
+        let image = match daughter {
+            Some(_) => self
+                .daughters
+                .get(&event.release_id)
+                .map(|(image, _)| image),
+            None => self.releases.get(&event.release_id),
+        };
+        let Some(image) = image else {
+            return (failure_body(Error::not_found().refused()), Some(session));
+        };
+        if !crate::valid_image(image, &event.release_id) {
+            return (failure_body(Error::internal().refused()), Some(session));
+        }
+        let default = provider
+            .profile
+            .params
+            .get("plan")
+            .unwrap_or(&provider.profile.params);
+        let mut plan = plan;
+        let label = order_label(&event.order_contract, event.order);
+        let daughter_locator = if daughter.is_some() {
+            let Some(operator) = self.core.owner_account() else {
+                return (failure_body(Error::internal()), Some(session));
+            };
+            let mut locator = [0; 40];
+            locator[..32].copy_from_slice(&operator);
+            locator[32..].copy_from_slice(&event.order.to_be_bytes());
+            Some(locator)
+        } else {
+            None
+        };
+        let observer = ConsoleProgress(progress);
+        let mut wrong_hosts = 0;
+        loop {
+            observer.record(DeployStep::Request, None, None);
+            let machine = match provider
+                .plugin
+                .deploy(
+                    &provider.net,
+                    &session,
+                    image,
+                    plan.as_ref().unwrap_or(default),
+                    OrderLabel {
+                        digest: &label,
+                        daughter_locator,
+                    },
+                    &observer,
+                )
+                .await
+            {
+                Ok(machine) => machine,
+                Err(error) => return (failure_body(Error::deploy(error)), Some(session)),
+            };
+            let machine_id = machine.machine_id.clone();
+            let image_id = machine.image_id.clone();
+            {
+                let mut progress = progress.lock().unwrap_or_else(|error| error.into_inner());
+                progress.step = Some(Step::Certify);
+                progress.machine_id = machine_id.clone();
+                progress.image_id = image_id.clone().unwrap_or_default();
+            }
+            let at =
+                |step, error: Error| error.at(step, Some(machine_id.clone()), image_id.clone());
+            if machine_id.is_empty() || image_id.as_deref().is_none_or(str::is_empty) {
+                return (
+                    failure_body(at("certify", Error::internal())),
+                    Some(session),
+                );
+            }
+            // Technical section 22: the first try of the miner comes 90 s after
+            // the start.
+            tokio::time::sleep(self.first_try()).await;
+            let certified = match daughter {
+                Some(facts) => {
+                    self.certify_ordered_daughter(event, facts, &session, machine, progress)
+                        .await
+                }
+                None => {
+                    self.certify(&event.provider, &session, machine, Some(event.release_id))
+                        .await
+                }
+            };
+            let result = match certified {
+                Err(error) if error.code == "measurement_mismatch" || error.wrong_host => {
+                    progress
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .step = Some(Step::Stop);
+                    if provider
+                        .plugin
+                        .stop(&provider.net, &session, &machine_id)
+                        .await
+                        .is_err()
+                    {
+                        Err(at("stop", Error::provider()))
+                    } else if !error.wrong_host {
+                        Err(at("certify", error))
+                    } else {
+                        // Proposed technical section 22.2, wrong host: the stopped
+                        // machine and its image are deleted at once, and the attempt
+                        // orders a new machine until WRONG_HOST_LIMIT machines failed.
+                        for (resource, id) in [
+                            (Resource::Machine, machine_id.clone()),
+                            (Resource::Image, image_id.clone().unwrap_or_default()),
+                        ] {
+                            let deleted = match resource {
+                                Resource::Machine => {
+                                    provider
+                                        .plugin
+                                        .delete_machine(&provider.net, &session, &id)
+                                        .await
+                                }
+                                Resource::Image => {
+                                    provider
+                                        .plugin
+                                        .delete_image(&provider.net, &session, &id)
+                                        .await
+                                }
+                            };
+                            if deleted.is_err() {
+                                progress
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .deletions
+                                    .push(OwnedResource {
+                                        entry: DeleteFailure {
+                                            resource,
+                                            resource_id: id,
+                                        },
+                                        session: session.clone(),
+                                    });
+                            }
+                        }
+                        wrong_hosts += 1;
+                        if wrong_hosts < WRONG_HOST_LIMIT {
+                            // A new machine, also after a reused one, is ordered
+                            // with the provider's current console credential.
+                            plan = None;
+                            session = match self.console(&event.provider, daughter) {
+                                Ok((_, current)) => current,
+                                Err(error) => {
+                                    return (failure_body(error.refused()), Some(session))
+                                }
+                            };
+                            progress
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .session = Some(session.clone());
+                            if self
+                                .may_replace(
+                                    chain,
+                                    inputs,
+                                    event,
+                                    daughter,
+                                    provider.tenant_of(&session),
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                        }
+                        Err(at(
+                            "certify",
+                            Error::new(StatusCode::BAD_GATEWAY, "policy_rejected"),
+                        ))
+                    }
+                }
+                result => result.map_err(|error| at("certify", error)),
+            };
+            let body = match result {
+                Ok(result) => match serde_json::from_value(result["deploy_cert"].clone()) {
+                    Ok(certificate) => AnswerBody::Success {
+                        certificate,
+                        machine_id,
+                        address: result["address"].as_str().unwrap_or_default().to_owned(),
+                        image_id: image_id.clone().unwrap_or_default(),
+                    },
+                    Err(_) => failure_body(at("certify", Error::internal())),
+                },
+                Err(error) => failure_body(error),
+            };
+            return (body, Some(session));
+        }
+    }
+
+    /// Market D5 and GOSH Sandbox §2: a daughter's replacement machine is a new provider
+    /// create, so it needs the order's current proved facts to pass the gate; an unknown
+    /// read creates nothing. A miner order is replaced as before.
+    async fn may_replace(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        event: &DeployOrder,
+        daughter: Option<&Facts>,
+        tenant: Option<[u8; 32]>,
+    ) -> bool {
+        if daughter.is_none() {
+            return true;
+        }
+        let Ok(Ok(view)) = self.read_view(chain, inputs).await else {
+            return false;
+        };
+        view.daughters
+            .iter()
+            .find(|facts| {
+                facts.order.order_contract == event.order_contract
+                    && facts.order.order == event.order
+            })
+            .is_some_and(|facts| {
+                daughter::gate(facts, event, &self.module_release_id, tenant) == Gate::Start
+            })
+    }
+
+    /// Certifies the daughter of this order (canon change C5.5) and records its checked Boot.
+    async fn certify_ordered_daughter(
+        &self,
+        event: &DeployOrder,
+        facts: &Facts,
+        session: &Session,
+        machine: tee_miner_provider_api::Machine,
+        progress: &std::sync::Mutex<Progress>,
+    ) -> Result<Value, Error> {
+        let operator = self.core.owner_account().ok_or_else(Error::internal)?;
+        let expected = daughter::Expected {
+            network: facts.order.network,
+            placement: sandbox_records::Placement::Module {
+                hosting_profile_sha256: facts.order.hosting_profile_sha256,
+                module_operator: operator,
+                order: event.order,
+                ordering_wallet: facts.order.ordering_wallet,
+                provider: facts.order.provider,
+            },
+            release_id: event.release_id,
+            ip: machine.address.parse().map_err(|_| Error::provider())?,
+            machine_id_sha256: Sha256::digest(machine.machine_id.as_bytes()).into(),
+        };
+        let (certified, boot) = self
+            .certify_daughter(&event.provider, session, machine, &expected)
+            .await?;
+        progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .boot = boot;
+        Ok(certified)
+    }
+
+    async fn queue_answer(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        event: &DeployOrder,
+        order: &mut Order,
+        body: AnswerBody,
+        boot: [u8; 32],
+    ) -> Result<(), String> {
+        // TDA2 for a daughter (technical section 22.6): "The Boot hash is zero only in a
+        // failed delivery".
+        let daughter = order.daughter.as_ref().map(|facts| answer::Daughter {
+            order_contract: event.order_contract,
+            provider: facts.order.provider,
+            release_id: facts.order.release_id,
+            generation: facts.order.module_generation,
+            mode: 0,
+            original_answer_sha256: [0; 32],
+            boot_sha256: if matches!(body, AnswerBody::Success { .. }) {
+                boot
+            } else {
+                [0; 32]
+            },
+        });
+        // Market D5: "Check effective retirement from the code contract before ... sending
+        // fresh delivery under V12", on a fresh read after the attempt; an unknown read holds
+        // the signed delivery for the next send.
+        let mut send = true;
+        if order.daughter.is_some() && matches!(body, AnswerBody::Success { .. }) {
+            // The fresh read never goes behind the accepted view (D1).
+            let fresh = match self.read_view(chain, inputs).await {
+                Ok(Ok(view)) => view
+                    .daughters
+                    .iter()
+                    .find(|facts| {
+                        facts.order.order_contract == event.order_contract
+                            && facts.order.order == event.order
+                    })
+                    .cloned(),
+                _ => None,
+            };
+            match fresh.as_ref().map_or(Gate::Pending, |facts| {
+                daughter::delivery(facts, &self.module_release_id)
+            }) {
+                Gate::Start => {}
+                Gate::Pending => send = false,
+                // "If a release retires without such certification, the module stops
+                // delivery."
+                Gate::Refused => return Ok(()),
+            }
+        }
+        let attempt = next_attempt(order)?;
+        let answer = Answer {
+            module_pubkey: self.core.signing_pubkey(),
+            module_release_id: self.module_release_id,
+            wallet: event.wallet,
+            order: event.order,
+            attempt,
+            delete_failures: order
+                .deletions
+                .iter()
+                .take(16)
+                .map(|resource| resource.entry.clone())
+                .collect(),
+            body,
+        };
+        let envelope = self.sign_answer(inputs, &answer, daughter.as_ref())?;
+        let operator = self.core.owner_account().ok_or("no module operator")?;
+        let now = Instant::now();
+        order.last = Some(DeployResult::from_answer(&envelope, operator)?);
+        order.next_attempt = None;
+        order.pending = Some(Pending {
+            answer: envelope.clone(),
+            first_sent: now,
+            refused: false,
+            stopped: false,
+            nonce: None,
+        });
+        // The same signed answer is retained for D3; a delivery held by the D5 read was not
+        // sent, so it goes at a later chain read once the read allows it.
+        let sent = match send {
+            true => chain.send(inputs.nitro_verifier, envelope).await,
+            false => Err(SendFailure::NotExecuted("held by the D5 read".to_owned())),
+        };
+        if let Some(pending) = &mut order.pending {
+            pending.refused = not_executed(&sent);
+            pending.nonce = ingress_nonce(&sent);
+        }
+        Ok(())
+    }
+
+    fn sign_answer(
+        &self,
+        inputs: &ChainInputs,
+        answer: &Answer,
+        daughter: Option<&answer::Daughter>,
+    ) -> Result<DeployAnswer, String> {
+        let bytes = match daughter {
+            Some(daughter) => answer::encode_daughter(answer, daughter)?,
+            None => answer::encode(answer)?,
+        };
+        Ok(self.signed(inputs, bytes))
+    }
+
+    /// `deploy_answer` with the module's Ed25519 signature over SHA-256 of `bytes`.
+    fn signed(&self, inputs: &ChainInputs, bytes: Vec<u8>) -> DeployAnswer {
+        DeployAnswer {
+            nitro_verifier: inputs.nitro_verifier,
+            answer_sig: certificate::decode_hex(
+                &self.core.sign_digest(&Sha256::digest(&bytes).into()),
+            )
+            .expect("canonical Ed25519 signature"),
+            answer: bytes,
+            relay: None,
+        }
+    }
+
+    async fn retry_deletions(&self, event: &DeployOrder, order: &mut Order) {
+        if order
+            .next_cleanup
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return;
+        }
+        if order.deletions.is_empty() {
+            order.next_cleanup = None;
+            return;
+        }
+        let Some(provider) = self.providers.get(&event.provider) else {
+            order.next_cleanup = None;
+            return;
+        };
+        let mut remaining = Vec::new();
+        for resource in std::mem::take(&mut order.deletions) {
+            let deleted = match resource.entry.resource {
+                Resource::Machine => {
+                    provider
+                        .plugin
+                        .delete_machine(
+                            &provider.net,
+                            &resource.session,
+                            &resource.entry.resource_id,
+                        )
+                        .await
+                }
+                Resource::Image => {
+                    provider
+                        .plugin
+                        .delete_image(
+                            &provider.net,
+                            &resource.session,
+                            &resource.entry.resource_id,
+                        )
+                        .await
+                }
+            };
+            if deleted.is_err() {
+                remaining.push(resource);
+            }
+        }
+        order.deletions = remaining;
+        order.next_cleanup = (!order.deletions.is_empty()).then(|| Instant::now() + DEPLOY_RETRY);
+    }
+}
+
+impl Deployment {
+    /// Signed daughter disposal (technical section 22.6, market D5): follows the proved R7
+    /// deletion request with cleanup of every order-labelled resource, confirms their
+    /// absence and sends TDD1 until R7 completes the deletion.
+    async fn dispose(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        event: &DeployOrder,
+        facts: &Facts,
+        order: &mut Order,
+        registration_active: bool,
+    ) -> Result<(), String> {
+        if facts.deleted {
+            order.disposal = None;
+            return Ok(());
+        }
+        if let Some(pending) = &mut order.disposal {
+            if pending.refused && registration_active {
+                let sent = chain
+                    .send(inputs.nitro_verifier, pending.answer.clone())
+                    .await;
+                pending.refused = not_executed(&sent);
+                pending.nonce = ingress_nonce(&sent);
+            }
+            return Ok(());
+        }
+        if order
+            .next_cleanup
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return Ok(());
+        }
+        // The signing module's serving generation at the finalized cleanup checkpoint.
+        let Some((_, generation)) = facts
+            .serving
+            .filter(|(release, _)| *release == self.module_release_id)
+        else {
+            defer_due(order);
+            return Ok(());
+        };
+        let Some(frozen) = facts.delete else {
+            return Ok(());
+        };
+        // A recorded delivery reconciles the frozen original answer and its exact machine
+        // and image; missing or conflicting history leaves the operation pending.
+        let (machine_id_sha256, image_id_sha256) = if frozen == [0; 32] {
+            ([0; 32], [0; 32])
+        } else {
+            match original_delivery(facts).map(|answer| answer.body) {
+                Some(AnswerBody::Success {
+                    machine_id,
+                    image_id,
+                    ..
+                }) if facts.recorded == Some(frozen) => (
+                    Sha256::digest(machine_id.as_bytes()).into(),
+                    Sha256::digest(image_id.as_bytes()).into(),
+                ),
+                _ => {
+                    defer_due(order);
+                    return Ok(());
+                }
+            }
+        };
+        let Ok((provider, session)) = self.console(&event.provider, Some(facts)) else {
+            defer_due(order);
+            return Ok(());
+        };
+        let label = order_label(&event.order_contract, event.order);
+        let mut absent = false;
+        if let Ok(found) = provider.plugin.find(&provider.net, &session, &label).await {
+            for id in &found.machine_ids {
+                let _ = provider
+                    .plugin
+                    .delete_machine(&provider.net, &session, id)
+                    .await;
+            }
+            for id in &found.image_ids {
+                let _ = provider
+                    .plugin
+                    .delete_image(&provider.net, &session, id)
+                    .await;
+            }
+            absent = provider
+                .plugin
+                .find(&provider.net, &session, &label)
+                .await
+                .is_ok_and(|left| left.machine_ids.is_empty() && left.image_ids.is_empty());
+        }
+        if !absent {
+            order.next_cleanup = Some(Instant::now() + DEPLOY_RETRY);
+            return Ok(());
+        }
+        let statement = answer::Disposal {
+            module_pubkey: self.core.signing_pubkey(),
+            module_release_id: self.module_release_id,
+            module_generation: generation,
+            order_contract: event.order_contract,
+            ordering_wallet: facts.order.ordering_wallet,
+            order: event.order,
+            provider: facts.order.provider,
+            daughter_release_id: facts.order.release_id,
+            delivery_answer_sha256: frozen,
+            machine_id_sha256,
+            image_id_sha256,
+            // Outcome 2 only for an undelivered order whose release retired under K3.
+            outcome: if frozen == [0; 32] && facts.retired {
+                2
+            } else {
+                0
+            },
+        };
+        let envelope = self.signed(inputs, answer::encode_disposal(&statement)?);
+        let sent = chain.send(inputs.nitro_verifier, envelope.clone()).await;
+        order.disposal = Some(Pending::sent(envelope, sent));
+        order.next_cleanup = None;
+        Ok(())
+    }
+}
+
+impl Deployment {
+    /// The V12 historical relay of a refused daughter notification (market D5, V12): sent
+    /// while the chain read proves it required, unchanged after a proved refusal (D3).
+    async fn relay(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        facts: &Facts,
+        order: &mut Order,
+        registration_active: bool,
+    ) {
+        let Some(envelope) = self.relay_answer(inputs, facts) else {
+            order.relay = None;
+            return;
+        };
+        let due = order
+            .relay
+            .as_ref()
+            .is_none_or(|pending| pending.answer != envelope || pending.refused);
+        if !registration_active || !due {
+            return;
+        }
+        let sent = chain.send(inputs.nitro_verifier, envelope.clone()).await;
+        order.relay = Some(Pending::sent(envelope, sent));
+    }
+
+    /// V12: "Before signing W1 it verifies the exact original ... original signature and
+    /// proved notification outcome, the same operator and immutable order, wallet, case and
+    /// resource lineage"; "for `certify` the new K3 transaction must meet both current K3
+    /// cutoffs and the original purchase generation"; "for `dispose` it checks the frozen R7
+    /// request". The relay keeps the original answer and signature under the current key.
+    fn relay_answer(&self, inputs: &ChainInputs, facts: &Facts) -> Option<DeployAnswer> {
+        let relay = facts.relay.as_ref()?;
+        let o = &facts.order;
+        let key = match relay.mode {
+            daughter::RelayMode::Certify | daughter::RelayMode::Record => {
+                let (answer, d) = answer::decode_daughter(&relay.answer).ok()?;
+                let original = d.mode == 0
+                    && d.order_contract == o.order_contract
+                    && d.provider == o.provider
+                    && d.release_id == o.release_id
+                    && d.generation == o.module_generation
+                    && answer.module_release_id == o.module_release_id
+                    && answer.order == o.order
+                    && answer.wallet == o.ordering_wallet
+                    && matches!(answer.body, AnswerBody::Success { .. })
+                    && facts.recorded.is_none();
+                let current = relay.mode == daughter::RelayMode::Record
+                    || daughter::delivery(facts, &self.module_release_id) == Gate::Start;
+                if !original || !current {
+                    return None;
+                }
+                answer.module_pubkey
+            }
+            daughter::RelayMode::Dispose => {
+                let t = answer::decode_disposal(&relay.answer).ok()?;
+                let original = t.outcome != 1
+                    && t.order_contract == o.order_contract
+                    && t.ordering_wallet == o.ordering_wallet
+                    && t.order == o.order
+                    && t.provider == o.provider
+                    && t.daughter_release_id == o.release_id
+                    && facts.delete == Some(t.delivery_answer_sha256)
+                    && !facts.deleted;
+                if !original {
+                    return None;
+                }
+                t.module_pubkey
+            }
+        };
+        let digest = Sha256::digest(&relay.answer);
+        ed25519_dalek::VerifyingKey::from_bytes(&key)
+            .ok()?
+            .verify_strict(
+                &digest,
+                &ed25519_dalek::Signature::from_bytes(&relay.answer_sig),
+            )
+            .ok()?;
+        Some(DeployAnswer {
+            nitro_verifier: inputs.nitro_verifier,
+            answer: relay.answer.clone(),
+            answer_sig: relay.answer_sig,
+            relay: Some((relay.mode.name(), self.core.signing_pubkey())),
+        })
+    }
+}
+
+/// The original signed TDA2 delivery of a recorded daughter: its bytes hash to the R7
+/// recorded digest and it is a successful mode 0 answer of exactly this order (C5.8).
+fn original_delivery(facts: &Facts) -> Option<Answer> {
+    let bytes = facts.delivery.as_ref()?;
+    if facts.recorded? != <[u8; 32]>::from(Sha256::digest(bytes)) {
+        return None;
+    }
+    let (answer, d) = answer::decode_daughter(bytes).ok()?;
+    let o = &facts.order;
+    (d.mode == 0
+        && d.order_contract == o.order_contract
+        && d.provider == o.provider
+        && d.release_id == o.release_id
+        && d.generation == o.module_generation
+        && answer.order == o.order
+        && answer.wallet == o.ordering_wallet
+        && matches!(answer.body, AnswerBody::Success { .. }))
+    .then_some(answer)
+}
+
+fn next_attempt(order: &Order) -> Result<u32, String> {
+    order
+        .last
+        .as_ref()
+        .map_or(Some(1), |answer| answer.attempt.checked_add(1))
+        .ok_or_else(|| "deployment attempt number exhausted".to_owned())
+}
+
+/// D3, G11: a refusal proves the refusal of exactly the answer whose send had its original nonce
+/// and destination.
+fn explain_refusals(snapshot: &ChainSnapshot, state: &mut OrderState) {
+    let in_flight = state
+        .orders
+        .values_mut()
+        .flat_map(|order| [&mut order.pending, &mut order.disposal, &mut order.relay])
+        .filter_map(|pending| {
+            pending
+                .as_mut()
+                .filter(|pending| !pending.refused && !pending.stopped)
+        });
+    for pending in in_flight {
+        let refusal = snapshot
+            .answer_refusals
+            .iter()
+            .find(|(nonce, _)| pending.nonce == Some(*nonce));
+        if let Some((_, status)) = refusal {
+            refuse(pending, *status);
+        }
+    }
+}
+
+/// D4: only a W4 `not_active` for a missing module stamp lets the same answer go again after
+/// registration; any other status, the actual V12 outcome included, stops it.
+fn refuse(pending: &mut Pending, status: u64) {
+    pending.nonce = None;
+    if status == NOT_ACTIVE {
+        pending.refused = true;
+    } else {
+        pending.stopped = true;
+    }
+}
+
+fn checked_results<'a>(
+    snapshot: &'a ChainSnapshot,
+    event: &DeployOrder,
+    inputs: &ChainInputs,
+    operator: &[u8; 32],
+) -> Vec<&'a DeployResult> {
+    snapshot
+        .results
+        .iter()
+        .filter(|result| {
+            result.nitro_verifier == inputs.nitro_verifier
+                && result.order == event.order
+                && result.wallet == event.wallet
+                && result.operator == *operator
+                && result.valid()
+        })
+        .collect()
+}
+
+fn add_resource(resources: &mut Vec<OwnedResource>, entry: DeleteFailure, session: Arc<Session>) {
+    if !entry.resource_id.is_empty() && !resources.iter().any(|resource| resource.entry == entry) {
+        resources.push(OwnedResource { entry, session });
+    }
+}
+
+fn collect_resources(order: &mut Order, resources: &ConsoleResources, session: Arc<Session>) {
+    for (resource, ids) in [
+        (Resource::Machine, &resources.machine_ids),
+        (Resource::Image, &resources.image_ids),
+    ] {
+        for id in ids {
+            add_resource(
+                &mut order.resources,
+                DeleteFailure {
+                    resource,
+                    resource_id: id.clone(),
+                },
+                session.clone(),
+            );
+        }
+    }
+}
+
+fn interrupted_answer(
+    resources: &ConsoleResources,
+    results: &[&DeployResult],
+    latest: Option<&DeployResult>,
+) -> Option<(Step, String, String)> {
+    let machine = resources.machine_ids.iter().find(|id| {
+        !results
+            .iter()
+            .any(|answer| answer.matches_resource(Resource::Machine, id))
+    });
+    let image = resources.image_ids.iter().find(|id| {
+        !results
+            .iter()
+            .any(|answer| answer.matches_resource(Resource::Image, id))
+    });
+    let machine = if let Some(machine) = machine {
+        machine.clone()
+    } else {
+        image?;
+        let last = latest?;
+        if last.kind != 1
+            || last.code == "measurement_mismatch"
+            || last.code == "policy_rejected"
+            || last.step == Step::Stop
+        {
+            return None;
+        }
+        resources
+            .machine_ids
+            .iter()
+            .find(|id| last.matches_resource(Resource::Machine, id))?
+            .clone()
+    };
+    Some((
+        if image.is_some() {
+            Step::Start
+        } else {
+            Step::Upload
+        },
+        machine,
+        image.cloned().unwrap_or_default(),
+    ))
+}
+
+fn failure_body(error: Error) -> AnswerBody {
+    let step = match error.step {
+        Some("order") => Step::Order,
+        Some("upload") => Step::Upload,
+        Some("start") => Step::Start,
+        Some("certify") => Step::Certify,
+        Some("stop") => Step::Stop,
+        _ => Step::Request,
+    };
+    AnswerBody::Failure {
+        code: error.code.to_owned(),
+        step,
+        machine_id: error.machine_id.unwrap_or_default(),
+        image_id: error.image_id.unwrap_or_default(),
+    }
+}
+
+pub fn order_label(order_contract: &[u8; 64], order: u64) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"tee-deploy/v1/order\0");
+    digest.update(order_contract);
+    digest.update(order.to_be_bytes());
+    hex::encode(digest.finalize())
+}

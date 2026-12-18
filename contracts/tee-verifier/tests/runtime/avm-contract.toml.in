@@ -1,0 +1,46 @@
+[descriptor]
+execution_mode = "message_isolated"
+owner_key_offset = 4
+state_schema_id = "7272727272727272727272727272727272727272727272727272727272727272"
+
+[abi]
+state_root_type_id = 1
+init_input_type_id = 2
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "tee_verifier_state"
+
+[[abi.types]]
+id = 2
+kind = "bytes"
+name = "tee_verifier_json"
+
+[[abi.methods]]
+name = "tee.admit"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.challenge"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.prepare_collateral"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.verify"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.set_times"
+input_type_id = 2
+
+[[abi.methods]]
+name = "tee.deploy_answer"
+
+[[abi.errors]]
+status_code = 1999
+name = "acceptance_stub"
+message = "acceptance behavior is not implemented"

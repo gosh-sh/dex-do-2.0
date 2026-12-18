@@ -1,0 +1,4 @@
+obj-m := sev-guest.o
+# No absolute path enters the module, so its bytes do not depend on the directory.
+ccflags-y := -ffile-prefix-map=$(src)/=
+UBSAN_SANITIZE := n

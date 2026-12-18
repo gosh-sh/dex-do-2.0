@@ -1,0 +1,92 @@
+{
+  "v": 1,
+  "classification": "Historical dev-image TD10 and separately reconstructed producer-normalized MessagePack TEST carrier; not fresh hardware or miner-positive",
+  "upstream_revision": "9c1a01e8862ad17453d5f6e0327d0d26aca476e9",
+  "handoff_sha256": "b342661a93a3b865f479410b5603c8750b712576d620ae12dc9018bf82ccf4c7",
+  "fixed_now_seconds": 1771459200,
+  "collateral_expires_at": 1774003275,
+  "files": [
+    {
+      "path": "original/quote-report.json",
+      "bytes": 17754,
+      "sha256": "91736754bceb1ddb2677eed951b8a42f3ca382e170fcf8961ff5de774fe09aaa"
+    },
+    {
+      "path": "original/collateral.90c06f.json",
+      "bytes": 18793,
+      "sha256": "05e91466e56352166c15a73654147c3d95d6f4ffa62bd150c3c8cbb1d75c3b15"
+    },
+    {
+      "path": "derived/reconstructed-test-carrier.msgpack",
+      "bytes": 10212,
+      "sha256": "2a3f7be32afa65f88ec4c3065b34d7d0eae79f0ca864a39c6fa9cf06987a1aa8"
+    },
+    {
+      "path": "derived/test-only-dev-policy.json",
+      "bytes": 3092,
+      "sha256": "7067b724f5ec5691b02de09291a8fa20846d928a382611acab9be70f379a20a7",
+      "derivation": "Original dev policy; its tdx section adds min_tcb_evaluation_data_number 18, the number of the fixture's signed TCB Info and QE Identity."
+    },
+    {
+      "path": "reference/independent-measurement.json",
+      "bytes": 3279,
+      "sha256": "739ca721a1b1e0653a4703db7ad81b5d315ab0fc81a12147dc4aaed4f8f1bfaf"
+    },
+    {
+      "path": "reference/image-input-provenance.json",
+      "bytes": 4134,
+      "sha256": "ae85c0b4091b587e06d0c1fa7df91df0e6fae9666a9fe721651d9381f96ce103"
+    },
+    {
+      "path": "reference/image-metadata.original.json",
+      "bytes": 529,
+      "sha256": "b1840a8e7fae52f596ca7bd4d950bf73742f5557baa8f47e89431b575e358850"
+    },
+    {
+      "path": "reference/image-sha256sum.original.txt",
+      "bytes": 312,
+      "sha256": "14ad42d0270b444eaeb53918a5a94d9b17eec7a817cd336173b17c5327541c67"
+    },
+    {
+      "path": "reference/authenticated-claims.json",
+      "bytes": 6832,
+      "sha256": "35028d8cb5c6f962cde4d53757a6cc4910f7cc52579c261a6c872755caba056c"
+    },
+    {
+      "path": "reference/original-derived-invariants.json",
+      "bytes": 140,
+      "sha256": "bcf6d9d3129647a043f4863bbf93e05fa6504eabfc3641eb6fad668ea0e33839"
+    },
+    {
+      "path": "derived/preparation-call.json",
+      "bytes": 43279,
+      "sha256": "666ab904c231b1e4f68736bb64c6057e9fc36dd367bab068523b044f7f22793c",
+      "derivation": "Original exact carrier/collateral/dev policy plus existing unrelated base binding vector; the policy's tdx section adds min_tcb_evaluation_data_number 18, the number of the fixture's signed TCB Info and QE Identity. Internal caller fixture, never a submitted authority claim."
+    }
+  ],
+  "history": [
+    {
+      "path": "history/provenance.original.json",
+      "sha256": "dcba2cf91aee567cfe5ede03fb38d1f9e708ecbf23d8e09b6f06b0ac05a11ded"
+    },
+    {
+      "path": "history/RECIPE.original.md",
+      "sha256": "ea71ea7c01f0644bbac51e70650800883681ee5d1c31c506f7442cc469c8e921"
+    }
+  ],
+  "licenses_reused": [
+    "../LICENSE.dstack",
+    "../LICENSE.dcap-qvl"
+  ],
+  "regeneration": "../../reference/legacy-carrier; isolated public helpers, no core dependency or root patch",
+  "historical_recipe_status": "Preserved receipt only; its unpublished sealed-core path is not a fresh-clone reproduction. Use the separate public-helper generator for carrier bytes and current repository Rust test for binding6.",
+  "no_large_bundle_or_binary_delivered": true,
+  "limitations": [
+    "test-only dev0.5.4.1 image approval, gitrevisionunknown; no approvedproductionrelease",
+    "no originalminer nonce/KeyManifest preimage; unrelatedexistingbindingvector deliberatelyfails6",
+    "V1runtime replay only; V2preimagepositive not exercised",
+    "cold verifier only; activecache-r7/API/runtime/renewalbudget qualification unexecuted by this experiment",
+    "no new hardware or provider identity/proof; no VM/stand/publication"
+  ],
+  "reused_binding_vectors_sha256": "72a41626f982cb4dfb72486fdd4ab2f46109d404c9f4e67012586c6f1b6a826b"
+}

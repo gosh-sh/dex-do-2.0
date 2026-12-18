@@ -1,0 +1,46 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "fee50752d9464b4e8dcfd159245068e4ecced7188c720b447b9c3a0b727baf52"
+owner_key_offset = 5
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "exchange_wallet_state_v1"
+
+[[abi.methods]]
+name = "exchange.send"
+
+[[abi.methods]]
+name = "exchange.receive"
+
+[[abi.methods]]
+name = "exchange.tick"
+
+[[abi.errors]]
+status_code = 1100
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1200
+name = "invalid_arguments"
+message = "invalid arguments"
+
+[[abi.errors]]
+status_code = 1201
+name = "invalid_state"
+message = "invalid state"
+
+[[abi.errors]]
+status_code = 1202
+name = "unsupported_operation"
+message = "unsupported operation"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 1048576
+max_memory_bytes = 8388608

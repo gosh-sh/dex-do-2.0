@@ -1,0 +1,229 @@
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "35745c5a3e87f1d225002bbdc0747d97d102b40df73f3625418578dcee0b6937"
+
+[abi]
+state_root_type_id = 1
+
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "sandbox_order_state_v5"
+
+[[abi.types]]
+id = 2
+kind = "u64"
+name = "u64"
+
+[[abi.types]]
+id = 3
+kind = "u128"
+name = "u128"
+
+[[abi.types]]
+id = 4
+kind = "address"
+name = "address"
+
+[[abi.types]]
+id = 5
+kind = "bytes"
+name = "data"
+
+[[abi.methods]]
+name = "stream.invoice"
+input_type_id = 5
+
+[[abi.methods]]
+name = "sandbox.close"
+input_type_id = 5
+
+[[abi.methods]]
+name = "sandbox.sweep"
+input_type_id = 5
+
+[[abi.methods]]
+name = "sandbox.release_daughter"
+input_type_id = 5
+
+[[abi.methods]]
+name = "sandbox.rekey"
+input_type_id = 5
+
+[[abi.methods]]
+name = "sandbox.authorize_order"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.sandbox.order_created"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "rent"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "terms_sha256"
+
+[[abi.events]]
+name = "tee.sandbox.lease_delivered"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "data_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "ends_at"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "rent"
+
+[[abi.events.fields]]
+id = 4
+type_id = 4
+name = "seller_wallet"
+
+[[abi.events.fields]]
+id = 5
+type_id = 2
+name = "starts_at"
+
+[[abi.events]]
+name = "tee.sandbox.lease_closed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "closed_at"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "delivered"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "refund"
+
+[[abi.events]]
+name = "tee.sandbox.release_requested"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "operator"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "order"
+
+[[abi.events]]
+name = "tee.sandbox.rekey"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "binding_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "generation"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "session_sha256"
+
+[[abi.events]]
+name = "tee.sandbox.order_authorized"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "order_sha256"
+
+[[abi.events]]
+name = "tee.sandbox.refund_sent"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "amount"
+
+[[abi.events]]
+name = "tee.call.failed"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "cause_msg_hash"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "method"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "status"
+
+[[abi.events.fields]]
+id = 4
+type_id = 4
+name = "to"
+
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized"
+
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "malformed"
+
+[[abi.errors]]
+status_code = 1003
+name = "not_active"
+message = "not active"
+
+[[abi.errors]]
+status_code = 1005
+name = "not_ready"
+message = "not ready"
+
+[[abi.errors]]
+status_code = 1006
+name = "closed"
+message = "closed"
+
+[[abi.errors]]
+status_code = 1007
+name = "not_covered"
+message = "not covered"
+
+[[abi.errors]]
+status_code = 1302
+name = "terms_changed"
+message = "terms changed"
+
+[[abi.errors]]
+status_code = 1401
+name = "bad_cert"
+message = "bad cert"
+
+[build]
+stack_bytes = 1048576
+arena_bytes = 1048576
+max_memory_bytes = 8388608

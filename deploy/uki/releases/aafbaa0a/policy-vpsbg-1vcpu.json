@@ -1,0 +1,48 @@
+{
+  "releases": [],
+  "tdx": {
+    "root_ca_der": "",
+    "modules": [],
+    "xfam": [],
+    "mr_config_ids": [],
+    "mr_owners": [],
+    "mr_owner_configs": []
+  },
+  "snp": {
+    "platforms": [
+      {
+        "product": "turin",
+        "key_type": "vcek",
+        "ark_sha256": "1f084161a44bb6d93778a904877d4819cafa5d05ef4193b2ded9dd9c73dd3f6a",
+        "allowed_report_versions": [
+          5
+        ],
+        "vmpl": 0,
+        "min_reported_tcb": {
+          "bootloader": 3,
+          "tee": 2,
+          "snp": 6,
+          "microcode": 98,
+          "fmc": 1
+        }
+      }
+    ],
+    "uki": [
+      {
+        "firmware_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
+        "guest_features": 1,
+        "guest_policy": 196608,
+        "measurement": "427471ee3b6aba4e0ef6d0edbad9be614a5fb90b847c7aa76a96669dd8c25da5f4356a9546343984ba9bcda4f03a44dd",
+        "release_id": "aafbaa0aac7bfdb44fe5b4d7a0df1144f088d6c5c29a084cadadc5949f3bf3b0",
+        "vcpu_type": "EPYC-Turin",
+        "vcpus": 1
+      }
+    ]
+  },
+  "tcb": {
+    "rules": []
+  },
+  "provider": {
+    "level": "a"
+  }
+}
