@@ -30,6 +30,39 @@ credited a mining reward. Those facts have different evidence.
    a paid action from this report. If the destination refused the forwarded
    reward, the draft rules describe forfeiture, not automatic repayment.
 
+## Worked examples (synthetic)
+
+The labels below stand for public message and execution references. No example
+amount, address or status refers to a production transaction.
+
+| Evidence available | Report |
+| --- | --- |
+| On the selected network, stream A request 17 returned text and has a positive `market.closed` amount of 250 SHELL base units. No linked seller execution is available. The buyer's protected receipt is `Pending`. | Answer observed; 250 SHELL base units reported sent; seller receipt and protected evidence not confirmed. |
+| The root reported forwarding 600 NACKL base units in message M1. The expected Boosts has a same-amount event for M2, or a record supplied from another network. | Forward observed; credit for M1 not confirmed. Do not join records by amount, rounded timestamp, or destination alone. |
+| M1 links to a successful execution on the intended Boosts. Its `tee.boosts.nackl` event shows 600 NACKL base units and a resulting locked balance of 1,600. Independent finality evidence has not been checked. | Credit observed in the locked balance; finality not checked. Neither the 1,600 balance nor this credit establishes a spendable wallet balance. |
+
+Keep finality separate from execution and event matching. If sources disagree on
+the block or message reference, record the conflict and which source reported
+each result. Do not choose the result merely because it arrived later. For a
+finality claim, also record the network, block reference and how finality for it
+was established; otherwise report it as unchecked.
+
+## Support report template
+
+- Network and observation time (UTC):
+- SDK version / relevant contract release, if known:
+- Public stream and request number, if this concerns an inference:
+- Buyer response and local receipt state (including I/O error, if applicable):
+- Book event reference and reported payment (currency and base units):
+- Root execution, forwarding message, expected Boosts and amount:
+- Linked destination execution, credit event and resulting locked balance:
+- Finality evidence and source conflicts:
+- Conclusion: observed / not confirmed / conflicting (separately for each stage).
+
+Use only references safe to share with the recipient. Do not include seed
+phrases, keys, API credentials, prompts, response bodies, receipt package bytes
+or a copy of the buyer's state directory.
+
 Use [the buyer SDK reference](../README.md) for receipt states,
 [the market specification](../../../specs/TEE_Market.md) for settlement and
 [the Boosts draft](../../../specs/TEE_Boosts_NACKL.md) for reward rules.
