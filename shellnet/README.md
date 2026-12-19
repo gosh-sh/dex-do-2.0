@@ -17,7 +17,7 @@ Everything on Shellnet is a test: its SHELL is free, and the network can be rest
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-19 09:59 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-19 10:26 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -269,9 +269,10 @@ To write an application, start with the [buyer SDK](../crates/tee-buyer/README.m
 
 ## Miners and sandboxes on the shared machine
 
-**Ordering is not open on Shellnet yet, so do not send orders.** The order contract is active, but no deployment module
-answers it. [What is missing](#what-is-missing) lists the open parts. This section describes the test deployment that
-is already implemented and that Shellnet orders will use.
+**Nobody answers orders on Shellnet yet.** The order contract accepts and keeps the payment for `vpsbg`, but no
+deployment module runs there permanently, so an order sent now stays without an answer. [What is
+missing](#what-is-missing) lists the open parts. This section describes the test deployment that is already implemented
+and that Shellnet orders will use.
 
 The test deployment has one AMD SEV-SNP machine for everyone. Miners and sandbox hosts take turns on it:
 
@@ -302,9 +303,13 @@ build inputs from [deploy](../deploy/README.md).
 
 ## What is missing
 
-- **Orders on the shared machine.** No deployment module follows Shellnet. The test build of the module reads only a
-  local network, and the release build needs real release approvals and buys a new machine for each order.
-- **A live seller.** No attested miner sells on Shellnet, so there is no inference to buy.
+- **Orders on the shared machine.** No deployment module follows Shellnet permanently. On 2026-12-19 a test module
+  followed one paid order there, and the network accepted its signed answer. That module used a dummy hosting console,
+  so the answer was a refusal and no machine was started. The contract keeps the price of an order that a module
+  refuses, and returns only the change.
+- **A live seller.** No attested miner sells on Shellnet, so there is no inference to buy. On 2026-12-19 a test deal
+  with synthetic miner evidence ran there from the offer to the close: three paid requests, one refused request, and
+  the rest of the money returned to the buyer.
 - **Mining rewards.** Only the owner of the network's NACKL minter can connect a mining root to it.
 - **Test NACKL and USDC.** The ECC minter works, but its ABI file is not published yet.
 - **The bridge from the TVM.** It is closed at the moment.
