@@ -33,7 +33,10 @@ expected_build() {
 expected_test() {
     target=$1
     shift
-    printf '%s\n' call "$root" "$target" "$offline" "$((3 + $#))" test --workspace --locked "$@"
+    if [ "$selection" = workspace ]; then
+        set -- --workspace "$@"
+    fi
+    printf '%s\n' call "$root" "$target" "$offline" "$((2 + $#))" test --locked "$@"
 }
 
 run_case() {
@@ -44,7 +47,8 @@ run_case() {
     test_status=$5
     status=$6
     offline=$7
-    shift 7
+    selection=$8
+    shift 8
     : > "$CARGO_STUB_LOG"
     result=0
     CARGO_TARGET_DIR="$requested" BUILD_EXIT="$build_status" TEST_EXIT="$test_status" \
@@ -63,11 +67,16 @@ run_case() {
     printf 'ok - %s\n' "$name"
 }
 
-run_case default '' "$root/target" 0 0 0 unset
-run_case relative 'relative target' "$base/caller dir/relative target" 0 0 0 unset -p tee-miner -- 'filter with spaces'
-run_case absolute "$base/absolute target" "$base/absolute target" 0 0 0 unset
-run_case build-failure '' "$root/target" 19 0 19 unset
-run_case test-failure '' "$root/target" 0 23 23 unset
-run_case offline '' "$root/target" 0 0 0 true -p tee-miner --offline -- 'filter with spaces'
-run_case harness-offline '' "$root/target" 0 0 0 unset -- --offline
-CARGO_NET_OFFLINE=true run_case env-offline '' "$root/target" 0 0 0 true -p tee-miner
+run_case default '' "$root/target" 0 0 0 unset workspace
+run_case relative 'relative target' "$base/caller dir/relative target" 0 0 0 unset explicit -p tee-miner -- 'filter with spaces'
+run_case absolute "$base/absolute target" "$base/absolute target" 0 0 0 unset workspace
+run_case build-failure '' "$root/target" 19 0 19 unset workspace
+run_case test-failure '' "$root/target" 0 23 23 unset workspace
+run_case offline '' "$root/target" 0 0 0 true explicit -p tee-miner --offline -- 'filter with spaces'
+run_case harness-offline '' "$root/target" 0 0 0 unset workspace -- --offline
+CARGO_NET_OFFLINE=true run_case env-offline '' "$root/target" 0 0 0 true explicit -p tee-miner
+run_case package-equals '' "$root/target" 0 0 0 unset explicit --package=tee-miner
+run_case package-short-attached '' "$root/target" 0 0 0 unset explicit -ptee-miner
+run_case explicit-workspace '' "$root/target" 0 0 0 unset explicit --workspace --exclude tee-miner
+run_case harness-package '' "$root/target" 0 0 0 unset workspace -- -p tee-miner
+run_case package-after-offline '' "$root/target" 0 0 0 true explicit --offline --package tee-miner

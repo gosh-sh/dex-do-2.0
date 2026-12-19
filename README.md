@@ -40,8 +40,9 @@ fixture. The script defaults to `target/` under the repository root; if you set
 invoke the script from. The target directory's parent must be writable: the
 tests also create their temporary files there.
 
-Arguments are forwarded to `cargo test`. For example, to run only the miner's
-tests:
+Arguments are forwarded to `cargo test`. The wrapper selects the whole workspace
+by default, or respects an explicit package or workspace selection. For example,
+to select only the miner's tests:
 
 ```sh
 ./scripts/test-workspace.sh -p tee-miner
