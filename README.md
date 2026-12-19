@@ -62,6 +62,16 @@ The local HTTPS fixture still needs loopback networking. The seller-to-miner
 end-to-end tests also need local Unix sockets. A failure to bind one prevents
 that test from exercising the seller flow.
 
+On Linux, optionally check the local socket prerequisites before compiling
+the tests (requires Python 3; opens only local listeners):
+
+```sh
+python3 scripts/check-seller-test-env.py
+```
+
+A successful preflight only confirms that the listeners can start. It does
+not run any Rust tests or verify a live provider.
+
 The fixture is built by default. When running only a test target known not to
 need it, set `DEXDO_TEST_SKIP_HTTPS_FIXTURE=1` explicitly. For example:
 
