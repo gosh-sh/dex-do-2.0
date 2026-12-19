@@ -58,7 +58,21 @@ fixture compilation and test preparation:
 
 Setting `CARGO_NET_OFFLINE=true` also applies to both Cargo commands. This
 controls Cargo's dependency resolution, not the tests' own network access.
-The local HTTPS fixture still needs loopback networking.
+The local HTTPS fixture still needs loopback networking. The seller-to-miner
+end-to-end tests also need local Unix sockets. A failure to bind one prevents
+that test from exercising the seller flow.
+
+The fixture is built by default. When running only a test target known not to
+need it, set `DEXDO_TEST_SKIP_HTTPS_FIXTURE=1` explicitly. For example:
+
+```sh
+DEXDO_TEST_SKIP_HTTPS_FIXTURE=1 ./scripts/test-workspace.sh -p sandbox-client --test subscription \
+  codex_api_key_login_is_not_a_subscription
+```
+
+This skips only the fixture build, not the selected tests or their Cargo
+dependencies. Leave the override unset (or set to `0`) for fixture-dependent
+tests and for ordinary workspace validation.
 
 To check the wrapper itself without Rust or downloads, run:
 

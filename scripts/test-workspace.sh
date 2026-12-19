@@ -23,7 +23,11 @@ for arg in "$@"; do
 done
 
 cd "$root"
-cargo build --locked --manifest-path bench/Cargo.toml --bin mock --target-dir "$CARGO_TARGET_DIR"
+case ${DEXDO_TEST_SKIP_HTTPS_FIXTURE:-0} in
+    0) cargo build --locked --manifest-path bench/Cargo.toml --bin mock --target-dir "$CARGO_TARGET_DIR" ;;
+    1) ;;
+    *) printf '%s\n' 'DEXDO_TEST_SKIP_HTTPS_FIXTURE must be 0 or 1' >&2; exit 2 ;;
+esac
 if [ "$workspace" = true ]; then
     set -- --workspace "$@"
 fi

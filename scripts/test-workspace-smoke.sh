@@ -23,7 +23,7 @@ chmod +x "$base/bin/cargo"
 PATH="$base/bin:$PATH"
 CARGO_STUB_LOG="$base/actual"
 export PATH CARGO_STUB_LOG
-unset CARGO_NET_OFFLINE
+unset CARGO_NET_OFFLINE DEXDO_TEST_SKIP_HTTPS_FIXTURE
 cd "$base/caller dir"
 
 expected_build() {
@@ -58,8 +58,10 @@ run_case() {
         exit 1
     fi
     {
-        expected_build "$expected"
-        if [ "$build_status" -eq 0 ]; then
+        if [ "${DEXDO_TEST_SKIP_HTTPS_FIXTURE:-0}" != 1 ]; then
+            expected_build "$expected"
+        fi
+        if [ "${DEXDO_TEST_SKIP_HTTPS_FIXTURE:-0}" = 1 ] || [ "$build_status" -eq 0 ]; then
             expected_test "$expected" "$@"
         fi
     } > "$base/expected"
@@ -80,3 +82,16 @@ run_case package-short-attached '' "$root/target" 0 0 0 unset explicit -ptee-min
 run_case explicit-workspace '' "$root/target" 0 0 0 unset explicit --workspace --exclude tee-miner
 run_case harness-package '' "$root/target" 0 0 0 unset workspace -- -p tee-miner
 run_case package-after-offline '' "$root/target" 0 0 0 true explicit --offline --package tee-miner
+
+DEXDO_TEST_SKIP_HTTPS_FIXTURE=1 run_case skip-fixture '' "$root/target" 19 0 0 true explicit --offline -p sandbox-client
+DEXDO_TEST_SKIP_HTTPS_FIXTURE=1 run_case skip-fixture-test-failure '' "$root/target" 0 23 23 unset explicit -p sandbox-client
+DEXDO_TEST_SKIP_HTTPS_FIXTURE=0 run_case explicit-fixture '' "$root/target" 0 0 0 unset explicit -p sandbox-client
+
+: > "$CARGO_STUB_LOG"
+result=0
+DEXDO_TEST_SKIP_HTTPS_FIXTURE=unexpected "$root/scripts/test-workspace.sh" \
+    2>"$base/invalid.err" || result=$?
+[ "$result" -eq 2 ]
+[ ! -s "$CARGO_STUB_LOG" ]
+grep -qx 'DEXDO_TEST_SKIP_HTTPS_FIXTURE must be 0 or 1' "$base/invalid.err"
+printf '%s\n' 'ok - invalid-fixture-setting'
