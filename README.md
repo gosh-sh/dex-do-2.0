@@ -4,6 +4,9 @@ The Rust TEE miner, the shared TEE attestation verifier with its AVM SDK library
 module and the market contracts. Every contract is written in Rust for WASM and is built, tested
 and measured with the [AVM SDK](https://github.com/gosh-sh/avm-sdk).
 
+**Try it on the test network:** [DEX.DO 2.0 on Shellnet](shellnet/README.md) has the current contract addresses,
+their live status and the steps to get test SHELL, create a wallet and deploy a contract.
+
 ## Layout
 
 - `crates/`: the miner, its init, the provider plugins, the verifier and its AVM adapter, the
@@ -12,6 +15,7 @@ and measured with the [AVM SDK](https://github.com/gosh-sh/avm-sdk).
 - `deploy/`: the release build inputs of the miner images.
 - `vendor/`: patched third-party crates under their own licenses.
 - `specs/`: the specifications.
+- `shellnet/`: the page of the public test network and its tools.
 - `tests/`: inputs that the published crates' tests read.
 - `bench/`: the local HTTPS provider fixture and the inputs that the published crates' tests read.
 
