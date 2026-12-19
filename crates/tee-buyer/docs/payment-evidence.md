@@ -7,7 +7,7 @@ credited a mining reward. Those facts have different evidence.
 | Observation | Supported conclusion | Do not infer |
 | --- | --- | --- |
 | The buyer received an answer or saved `Receipt::Kept` | An application response arrived, or the client retained a verified protected package, respectively. | Buyer or seller balance changes, native finality, or mining eligibility. |
-| An authenticated Book `market.closed` event contains a positive `entry.amount` for the request | The Stream reported sending that amount for this request. | The seller received it, or this request earned NACKL. |
+| An authenticated Book `tee.request.closed` event contains a positive `amount` for the request | The Stream reported sending that amount for this request. | The seller received it, or this request earned NACKL. |
 | An authenticated Mining Root `tee.mining_root.reward_forwarded` event names the intended Boosts | The root emitted a NACKL forward for that Boosts address and amount. | The destination accepted the message or the reward is spendable in a wallet. |
 | The linked destination execution succeeds and the expected Boosts emits `tee.boosts.nackl` | That Boosts credited the attached amount to its locked balance. | A wallet withdrawal occurred, or the whole amount came from one inference request. |
 
@@ -30,6 +30,28 @@ credited a mining reward. Those facts have different evidence.
    a paid action from this report. If the destination refused the forwarded
    reward, the draft rules describe forfeiture, not automatic repayment.
 
+## Reading a Book result
+
+Use the `tee.request.closed` event from the expected Book. `market.closed`
+is the internal Stream-to-Book message, not the public event name.
+The Book authenticates the Stream before emitting the event: match the event's
+full `stream` address and `n` to the SDK request on the same network. Use
+`seller_wallet` to identify the intended recipient for a separate delivery
+check. See the [Book implementation](../../../contracts/book/src/lib.rs) and
+[market specification](../../../specs/TEE_Market.md) (B6).
+
+- `amount` is the seller payment the Stream reported sending; `commission`
+  is the actual SHELL attached to the Book report. Keep them separate. Neither
+  field is a receipt from the seller or a statement of all wallet debits.
+- A matching event with `amount = 0` reports zero seller payment for that
+  request. A missing event or missing `amount` is unknown, not zero. Do not
+  turn a missing indexer record into an execution result.
+- Read `status` and `code` separately from the reported amount. A positive
+  amount can be capped, and a paid request need not qualify for mining.
+- Both amounts are unsigned 128-bit integers in SHELL base units. Preserve
+  them exactly; when copying them into JSON support reports, use decimal
+  strings to avoid rounding in clients that parse JSON numbers as floats.
+
 ## Worked examples (synthetic)
 
 The labels below stand for public message and execution references. No example
@@ -37,7 +59,7 @@ amount, address or status refers to a production transaction.
 
 | Evidence available | Report |
 | --- | --- |
-| On the selected network, stream A request 17 returned text and has a positive `market.closed` amount of 250 SHELL base units. No linked seller execution is available. The buyer's protected receipt is `Pending`. | Answer observed; 250 SHELL base units reported sent; seller receipt and protected evidence not confirmed. |
+| On the selected network, stream A request 17 returned text and has a positive `tee.request.closed` amount of 250 SHELL base units. No linked seller execution is available. The buyer's protected receipt is `Pending`. | Answer observed; 250 SHELL base units reported sent; seller receipt and protected evidence not confirmed. |
 | The root reported forwarding 600 NACKL base units in message M1. The expected Boosts has a same-amount event for M2, or a record supplied from another network. | Forward observed; credit for M1 not confirmed. Do not join records by amount, rounded timestamp, or destination alone. |
 | M1 links to a successful execution on the intended Boosts. Its `tee.boosts.nackl` event shows 600 NACKL base units and a resulting locked balance of 1,600. Independent finality evidence has not been checked. | Credit observed in the locked balance; finality not checked. Neither the 1,600 balance nor this credit establishes a spendable wallet balance. |
 
@@ -53,7 +75,8 @@ was established; otherwise report it as unchecked.
 - SDK version / relevant contract release, if known:
 - Public stream and request number, if this concerns an inference:
 - Buyer response and local receipt state (including I/O error, if applicable):
-- Book event reference and reported payment (currency and base units):
+- Book event reference, reported seller payment and Book commission (separate
+  SHELL base-unit amounts), and request status/code:
 - Root execution, forwarding message, expected Boosts and amount:
 - Linked destination execution, credit event and resulting locked balance:
 - Finality evidence and source conflicts:
