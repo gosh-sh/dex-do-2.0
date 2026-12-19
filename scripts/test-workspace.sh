@@ -11,6 +11,14 @@ case ${CARGO_TARGET_DIR:-} in
 esac
 export CARGO_TARGET_DIR
 
+# Apply Cargo's offline flag to the fixture too, but leave test-harness args alone.
+for arg in "$@"; do
+    case $arg in
+        --) break ;;
+        --offline) export CARGO_NET_OFFLINE=true; break ;;
+    esac
+done
+
 cd "$root"
 cargo build --locked --manifest-path bench/Cargo.toml --bin mock --target-dir "$CARGO_TARGET_DIR"
 exec cargo test --workspace --locked "$@"

@@ -47,6 +47,18 @@ tests:
 ./scripts/test-workspace.sh -p tee-miner
 ```
 
+If the pinned toolchain and dependencies for both manifests are already cached,
+add `--offline` before any `--` separator to keep Cargo offline during both
+fixture compilation and test preparation:
+
+```sh
+./scripts/test-workspace.sh --offline -p tee-miner
+```
+
+Setting `CARGO_NET_OFFLINE=true` also applies to both Cargo commands. This
+controls Cargo's dependency resolution, not the tests' own network access.
+The local HTTPS fixture still needs loopback networking.
+
 To check the wrapper itself without Rust or downloads, run:
 
 ```sh

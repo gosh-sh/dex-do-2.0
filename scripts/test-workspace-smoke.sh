@@ -11,7 +11,7 @@ mkdir "$base/bin" "$base/caller dir"
 cat > "$base/bin/cargo" <<'STUB'
 #!/bin/sh
 set -eu
-printf '%s\n' call "$PWD" "$CARGO_TARGET_DIR" "$#" "$@" >> "$CARGO_STUB_LOG"
+printf '%s\n' call "$PWD" "$CARGO_TARGET_DIR" "${CARGO_NET_OFFLINE:-unset}" "$#" "$@" >> "$CARGO_STUB_LOG"
 case "$1" in
     build) exit "${BUILD_EXIT:-0}" ;;
     test) exit "${TEST_EXIT:-0}" ;;
@@ -23,16 +23,17 @@ chmod +x "$base/bin/cargo"
 PATH="$base/bin:$PATH"
 CARGO_STUB_LOG="$base/actual"
 export PATH CARGO_STUB_LOG
+unset CARGO_NET_OFFLINE
 cd "$base/caller dir"
 
 expected_build() {
-    printf '%s\n' call "$root" "$1" 8 build --locked --manifest-path bench/Cargo.toml --bin mock --target-dir "$1"
+    printf '%s\n' call "$root" "$1" "$offline" 8 build --locked --manifest-path bench/Cargo.toml --bin mock --target-dir "$1"
 }
 
 expected_test() {
     target=$1
     shift
-    printf '%s\n' call "$root" "$target" "$((3 + $#))" test --workspace --locked "$@"
+    printf '%s\n' call "$root" "$target" "$offline" "$((3 + $#))" test --workspace --locked "$@"
 }
 
 run_case() {
@@ -42,7 +43,8 @@ run_case() {
     build_status=$4
     test_status=$5
     status=$6
-    shift 6
+    offline=$7
+    shift 7
     : > "$CARGO_STUB_LOG"
     result=0
     CARGO_TARGET_DIR="$requested" BUILD_EXIT="$build_status" TEST_EXIT="$test_status" \
@@ -61,8 +63,11 @@ run_case() {
     printf 'ok - %s\n' "$name"
 }
 
-run_case default '' "$root/target" 0 0 0
-run_case relative 'relative target' "$base/caller dir/relative target" 0 0 0 -p tee-miner -- 'filter with spaces'
-run_case absolute "$base/absolute target" "$base/absolute target" 0 0 0
-run_case build-failure '' "$root/target" 19 0 19
-run_case test-failure '' "$root/target" 0 23 23
+run_case default '' "$root/target" 0 0 0 unset
+run_case relative 'relative target' "$base/caller dir/relative target" 0 0 0 unset -p tee-miner -- 'filter with spaces'
+run_case absolute "$base/absolute target" "$base/absolute target" 0 0 0 unset
+run_case build-failure '' "$root/target" 19 0 19 unset
+run_case test-failure '' "$root/target" 0 23 23 unset
+run_case offline '' "$root/target" 0 0 0 true -p tee-miner --offline -- 'filter with spaces'
+run_case harness-offline '' "$root/target" 0 0 0 unset -- --offline
+CARGO_NET_OFFLINE=true run_case env-offline '' "$root/target" 0 0 0 true -p tee-miner
