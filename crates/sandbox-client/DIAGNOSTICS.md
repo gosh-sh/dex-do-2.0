@@ -21,3 +21,9 @@ the original client or share them only via an authorized private support channel
 A code is a classification of an observation, not a transaction receipt or
 a retry decision. This reporting API does not perform reconciliation or change
 what the client does.
+
+Process operations can also return `Ok(envd::Outcome::Unknown { .. })` when the
+client cannot confirm how a process ended. This is separate from an `Error`:
+report an unknown process outcome and do not infer success, failure, or that it
+is safe to run the command again. Do not copy process output or the process ID
+into a public report.
