@@ -33,55 +33,56 @@
   "market": [
     {
       "name": "GOSH multisig",
-      "address": "9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766",
+      "address": "e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0",
       "use": "Owns the market; the owner id of every market wallet"
     },
     {
       "name": "order contract",
-      "address": "9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:1405fb015406821e827c5aedf7d9cc9864738c568d85bf1855f69b3cb9869a2b",
+      "address": "e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:9a02de2d3068f955c8ee3e91836b60ea844a8c9b64dd3563665f873b52450d16",
       "use": "Orders of miners and sandbox hosts"
     },
     {
       "name": "book gpt-oss-120b",
-      "address": "d06d2d3e1c8fa9090efb4d5439cbc42512b08fc9001148f6572dfddf6528bad2:d06d2d3e1c8fa9090efb4d5439cbc42512b08fc9001148f6572dfddf6528bad2",
+      "address": "c9e7aed7f3221197c66e53f8ca35ea12d96e910c60b961d076d4395974afa0ef:c9e7aed7f3221197c66e53f8ca35ea12d96e910c60b961d076d4395974afa0ef",
       "use": "Offers and orders of the model gpt-oss-120b"
     },
     {
       "name": "code store",
-      "address": "9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:34b7939097575bbcfcc88d1354919552459538b64b9d1b45344b64b8f1872f4e",
-      "use": "Admitted releases; holds synthetic test releases"
+      "address": "e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:e3340cab0d5aa52b3315cbb14ba01979e3fb0af500df9582f23c3ece54013813",
+      "use": "Admitted releases of the miner and the deployment module"
     },
     {
       "name": "parameters",
-      "address": "9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:544fe67c8d9d3ff33a15618364e8ad3f3dc9ef3cf5de0b1c4dc298708983b74d",
+      "address": "e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:1ef353609c85b52a913d7ea9165e029bfb9e7a1050e1fb6aeec2c02397b5ce0c",
       "use": "Market parameters"
     },
     {
       "name": "mining root",
-      "address": "9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:868623786b9ee1c15228a3b1c31e6cd3bb42565574059997d8a680856cdb261e",
+      "address": "e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:66dfacc69e0ecbde53ecad752c85e63b8145d0dc6c61424d3c3b48561aa7d5bd",
       "use": "Mining root; not connected to the NACKL minter"
     },
     {
       "name": "mamaboard catalog",
-      "address": "9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:85d9f5b31cc505792be8cc641c765f0bf97b6a4c9330ec3a0542079cd0c4eee1",
+      "address": "e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:d9c6d924775c17889cf9df65441d6e7bd6afd14515e8a59f6cb45c6333f03440",
       "use": "Mamaboard prices"
     },
     {
       "name": "SNP verifier",
-      "address": "9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:3b19f50851d93b127c9e43662d110f7901a4b9e494da730c1f845a6611ac81de",
-      "use": "Test policy"
+      "address": "e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:adc41cff2891cc1f4badc368e845df21de4eea64284f8e1b76709d54346b4d1f",
+      "use": "Checks AMD SEV-SNP miners"
     },
     {
       "name": "TDX verifier",
-      "address": "9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:0adde69c9052ee1e8dd974b285af01f3a2f6a6746caf7f2765d436740b456e8c",
-      "use": "Test policy"
+      "address": "e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:b3a63d410e70f122fdb8648bcfe9058315aa9a9c32f06914d51a4065c9666fd4",
+      "use": "Checks Intel TDX miners"
     },
     {
       "name": "Nitro verifier",
-      "address": "9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:56fa49d254b7cdfed19cdf8a446c764d73efa36cf412040c81af51eb0820eddb",
-      "use": "Test policy"
+      "address": "e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:90b8f51f662e255f599309e49a0dfe8f35df725902f3c54cce9573b8ebb4ae80",
+      "use": "Checks the deployment module"
     }
   ],
+  "miner_release": "b1c0e94a16703708d620b6056cb628c578390b3a06a373fc04b396a40ed39358",
   "contracts": [
     {
       "name": "wallet",
@@ -142,26 +143,26 @@
     {
       "name": "tee-verifier-snp",
       "source": "contracts/tee-verifier",
-      "use": "AMD SEV-SNP verifier, test policy",
-      "account": "1eba94686e6f11cd683c946fbeac5cb28ee400203d69584f6efdc16fc7e11dcd",
-      "package_id": "d9aa9881c01e63acf9d796a89ac1e0e4c20798b67a349d4be50a7ab8e6316d76",
-      "selected_code_id": "acda9a9972f22b28e3d38a16577c84b1c4adb887c0a01a5ab0fe866ff31ead6e"
+      "use": "AMD SEV-SNP verifier",
+      "account": "fbea4e60bdc1d6ce3709b6a0e779b31007ccf70ee7d70001372864de7958e662",
+      "package_id": "b1326cf3cd8f03e463cf0c9e81ee0fc36de5e5e8fd6425548c81f5e0cbf48b75",
+      "selected_code_id": "c4f58fc5922ac1ef88b77e8112352d8e43b7c0e4ba1a271db9b2186d333568ab"
     },
     {
       "name": "tee-verifier-tdx",
       "source": "contracts/tee-verifier",
-      "use": "Intel TDX verifier, test policy",
-      "account": "90a18415b1880fde2c4a6569c3a05e9520e6a0bf2faa6d3f4986f489cee13c7e",
-      "package_id": "7fa7aa22cd9ae6f7c15ed2cbbd31a4371b8080f10debc059dbfd314b73a7e2ef",
-      "selected_code_id": "e578beb441e1e75d609c284ba0b6b250626516b67638ba0d63775e7c429aba82"
+      "use": "Intel TDX verifier",
+      "account": "f4c8bab6c0e8bb39af436aaa63d16cacfb6d07d897e3feaf7e47cf0f4a6de470",
+      "package_id": "ef21f61be57fbb25fe128cd1b2f9744d850145fb3deca7c06fef271a326f589d",
+      "selected_code_id": "3a2324bea27859e9c2fa0f97867193584c977b2b4765e1a2315d649aaab82c62"
     },
     {
       "name": "tee-verifier-nitro",
       "source": "contracts/tee-verifier",
-      "use": "AWS Nitro verifier, test policy",
-      "account": "4311ed2aaec4fe6f0492a79da634fbeb77b236315ef280c4a6203704bbe26bce",
-      "package_id": "b1a48fe259c3530e4950715d6ed30546bdf696d00211910b0f9d8a23fd84f96a",
-      "selected_code_id": "239ad497386c299f917449abbbb6c78fded824d25fff4f9293cfac7f38727e73"
+      "use": "AWS Nitro verifier",
+      "account": "7036090723a3ed36669a5ef2a589b3fb4fdc0b7c0dedf407c99469212680069d",
+      "package_id": "70038b09ef057364facddc190ceba70c166d37f21eb12d2d605850fdbc2bc921",
+      "selected_code_id": "c5610858738d17e00e05deb9f002b4cb15ca9c279df3e4841e97f45f39b53b5c"
     },
     {
       "name": "code-store",

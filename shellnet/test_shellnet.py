@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import forward
+import order_miner
 import status
 
 HERE = Path(__file__).resolve().parent
@@ -141,6 +142,39 @@ class Forward(unittest.TestCase):
     def test_other_paths_are_refused(self):
         self.assertEqual(self.send([], path="/v2/account", method="GET", body=None)[0], 404)
         self.assertEqual(self.calls, [])
+
+
+class OrderMiner(unittest.TestCase):
+    WALLET, OTHER = f"{ACCOUNT}:{ACCOUNT}", f"{CODE}:{CODE}"
+
+    def event(self, name, wallet=WALLET, **fields):
+        return 0, name, dict(fields, wallet=wallet.replace(":", ""))
+
+    def test_call_names_the_order_contract_the_price_and_the_release(self):
+        call = order_miner.order_call(self.OTHER, "ef" * 32)
+        order = b'{"provider":1,"release_id":"' + b"ef" * 32 + b'"}'
+        self.assertEqual(call[:72], bytes.fromhex(CODE * 2) + order_miner.ORDER_METHOD.to_bytes(8, "little"))
+        self.assertEqual(call[72:96], b"\x01\0\0\0\x02\0\0\0" + (5_000_000).to_bytes(16, "little"))
+        self.assertEqual(call[96:112], (10_000).to_bytes(16, "little"))
+        self.assertEqual(call[112:], order_miner.sized(order_miner.sized(order)))
+
+    def test_only_the_wallet_s_own_new_order_counts(self):
+        listed = [self.event("deploy.order", order="1"), self.event("deploy.order", self.OTHER, order="2"),
+                  self.event("miner.order.hosting")]
+        self.assertEqual(order_miner.last_order(listed, self.WALLET), 1)
+        self.assertIsNone(order_miner.last_order(listed, self.WALLET, 1))
+        self.assertIsNone(order_miner.last_order(None, self.WALLET))
+
+    def test_a_failed_attempt_is_not_the_answer(self):
+        code = b"hosting_refused".ljust(32, b"\0").hex()
+        failed = self.event("deploy.result", order="3", kind="1", step="2", attempt="1", code=code)
+        address = b"192.0.2.1".hex()
+        foreign = self.event("deploy.success", self.OTHER, order="3", address=address)
+        text = ["attempt 1 failed at step 2: hosting_refused"]
+        self.assertEqual(order_miner.answers([failed, foreign], self.WALLET, 3), (None, text))
+        done = self.event("deploy.success", order="3", address=address)
+        result = self.event("deploy.result", order="3", kind="0", step="4", attempt="2", code="00" * 32)
+        self.assertEqual(order_miner.answers([failed, result, done], self.WALLET, 3), ("192.0.2.1", text))
 
 
 if __name__ == "__main__":

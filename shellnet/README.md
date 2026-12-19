@@ -1,7 +1,7 @@
 # DEX.DO 2.0 on Shellnet
 
 Shellnet is the public Acki Nacki test network. This page shows what DEX.DO 2.0 runs there now and how to use it.
-Everything on Shellnet is a test: its SHELL is free, and the network can be restarted, which removes every account.
+Everything on Shellnet is a test and its SHELL is free.
 
 | I want to | State | Where |
 |---|---|---|
@@ -9,15 +9,16 @@ Everything on Shellnet is a test: its SHELL is free, and the network can be rest
 | Deploy my own copy of a market contract | Works | [Deploy a contract](#deploy-a-contract) |
 | Read accounts and events | Works | [Read the network](#read-the-network) |
 | Run the miner, the seller and the buyer | Works on your computer | [Run the miner locally](#run-the-miner-locally) |
-| Order a miner or a sandbox host on the shared machine | Not open yet | [Miners and sandboxes](#miners-and-sandboxes-on-the-shared-machine) |
-| Buy inference from a live seller | Not open yet | [What is missing](#what-is-missing) |
+| Order a miner on the shared TEE machine | Works, one deployment every 30 minutes | [Order a miner](#order-a-miner-on-the-shared-machine) |
+| Sell and buy inference through that miner | Proved on 2026-12-19; the programs are not published yet | [What is missing](#what-is-missing) |
+| Order a sandbox host | Not available yet | [What is missing](#what-is-missing) |
 
 ## Current status
 
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-19 10:26 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-19 12:24 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -42,16 +43,16 @@ Run `python3 -I shellnet/status.py` for the status at this moment. The block bel
 
 | Contract | Address | State | Use |
 |---|---|---|---|
-| GOSH multisig | `9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766` | active | Owns the market; the owner id of every market wallet |
-| order contract | `9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:1405fb015406821e827c5aedf7d9cc9864738c568d85bf1855f69b3cb9869a2b` | active | Orders of miners and sandbox hosts |
-| book gpt-oss-120b | `d06d2d3e1c8fa9090efb4d5439cbc42512b08fc9001148f6572dfddf6528bad2` | active | Offers and orders of the model gpt-oss-120b |
-| code store | `9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:34b7939097575bbcfcc88d1354919552459538b64b9d1b45344b64b8f1872f4e` | active | Admitted releases; holds synthetic test releases |
-| parameters | `9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:544fe67c8d9d3ff33a15618364e8ad3f3dc9ef3cf5de0b1c4dc298708983b74d` | active | Market parameters |
-| mining root | `9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:868623786b9ee1c15228a3b1c31e6cd3bb42565574059997d8a680856cdb261e` | active | Mining root; not connected to the NACKL minter |
-| mamaboard catalog | `9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:85d9f5b31cc505792be8cc641c765f0bf97b6a4c9330ec3a0542079cd0c4eee1` | active | Mamaboard prices |
-| SNP verifier | `9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:3b19f50851d93b127c9e43662d110f7901a4b9e494da730c1f845a6611ac81de` | active | Test policy |
-| TDX verifier | `9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:0adde69c9052ee1e8dd974b285af01f3a2f6a6746caf7f2765d436740b456e8c` | active | Test policy |
-| Nitro verifier | `9536d30d73e2fb1aa5e5426cedfbb4df7c49c539a85138863dc611fe3bfc9766:56fa49d254b7cdfed19cdf8a446c764d73efa36cf412040c81af51eb0820eddb` | active | Test policy |
+| GOSH multisig | `e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0` | active | Owns the market; the owner id of every market wallet |
+| order contract | `e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:9a02de2d3068f955c8ee3e91836b60ea844a8c9b64dd3563665f873b52450d16` | active | Orders of miners and sandbox hosts |
+| book gpt-oss-120b | `c9e7aed7f3221197c66e53f8ca35ea12d96e910c60b961d076d4395974afa0ef` | active | Offers and orders of the model gpt-oss-120b |
+| code store | `e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:e3340cab0d5aa52b3315cbb14ba01979e3fb0af500df9582f23c3ece54013813` | active | Admitted releases of the miner and the deployment module |
+| parameters | `e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:1ef353609c85b52a913d7ea9165e029bfb9e7a1050e1fb6aeec2c02397b5ce0c` | active | Market parameters |
+| mining root | `e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:66dfacc69e0ecbde53ecad752c85e63b8145d0dc6c61424d3c3b48561aa7d5bd` | active | Mining root; not connected to the NACKL minter |
+| mamaboard catalog | `e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:d9c6d924775c17889cf9df65441d6e7bd6afd14515e8a59f6cb45c6333f03440` | active | Mamaboard prices |
+| SNP verifier | `e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:adc41cff2891cc1f4badc368e845df21de4eea64284f8e1b76709d54346b4d1f` | active | Checks AMD SEV-SNP miners |
+| TDX verifier | `e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:b3a63d410e70f122fdb8648bcfe9058315aa9a9c32f06914d51a4065c9666fd4` | active | Checks Intel TDX miners |
+| Nitro verifier | `e35c11e352484708170d11d06010e9843a43aaddcf3f716a4b5b2702cc9960d0:90b8f51f662e255f599309e49a0dfe8f35df725902f3c54cce9573b8ebb4ae80` | active | Checks the deployment module |
 
 ### Published contract code
 
@@ -64,9 +65,9 @@ Run `python3 -I shellnet/status.py` for the status at this moment. The block bel
 | miner-order | [`contracts/miner-order`](../contracts/miner-order) | `016d90b2c7fb1892e755b4a663c15cbeca22cc45372a2e248a3848c6a9522945` | active | Orders of miners and sandbox hosts |
 | sandbox-order | [`contracts/sandbox-order`](../contracts/sandbox-order) | `10037a53973d8bf5b5ae66ec7ede6f3e43e64702ee48d88b591b817af83dd572` | active | One sandbox rental |
 | sandbox-service | [`contracts/sandbox-service`](../contracts/sandbox-service) | `3c89a026dd5bba3235bc924f9e3f4766759121120ea083182ddc887d9879fa28` | active | A seller's sandbox settings |
-| tee-verifier-snp | [`contracts/tee-verifier`](../contracts/tee-verifier) | `1eba94686e6f11cd683c946fbeac5cb28ee400203d69584f6efdc16fc7e11dcd` | active | AMD SEV-SNP verifier, test policy |
-| tee-verifier-tdx | [`contracts/tee-verifier`](../contracts/tee-verifier) | `90a18415b1880fde2c4a6569c3a05e9520e6a0bf2faa6d3f4986f489cee13c7e` | active | Intel TDX verifier, test policy |
-| tee-verifier-nitro | [`contracts/tee-verifier`](../contracts/tee-verifier) | `4311ed2aaec4fe6f0492a79da634fbeb77b236315ef280c4a6203704bbe26bce` | active | AWS Nitro verifier, test policy |
+| tee-verifier-snp | [`contracts/tee-verifier`](../contracts/tee-verifier) | `fbea4e60bdc1d6ce3709b6a0e779b31007ccf70ee7d70001372864de7958e662` | active | AMD SEV-SNP verifier |
+| tee-verifier-tdx | [`contracts/tee-verifier`](../contracts/tee-verifier) | `f4c8bab6c0e8bb39af436aaa63d16cacfb6d07d897e3feaf7e47cf0f4a6de470` | active | Intel TDX verifier |
+| tee-verifier-nitro | [`contracts/tee-verifier`](../contracts/tee-verifier) | `7036090723a3ed36669a5ef2a589b3fb4fdc0b7c0dedf407c99469212680069d` | active | AWS Nitro verifier |
 | code-store | [`contracts/code-store`](../contracts/code-store) | `9295c8e49f7b3739292452b05e84330cec1d44f752cd819c96361aebdfa37437` | active | Admitted releases |
 | parameters | [`contracts/parameters`](../contracts/parameters) | `3cf288de606066c1e1501acf6a6a84fd7eb08d805b33220735308e2056fe4128` | active | Market parameters |
 | mining_root | [`contracts/mining_root`](../contracts/mining_root) | `64a148b84b9e7b85afbe46c6b1f838f09234397d3fd19ce4f1b4f599cc05af69` | active | Mining root |
@@ -87,9 +88,9 @@ Run `python3 -I shellnet/status.py` for the status at this moment. The block bel
 | miner-order | `535088a16451e7e992769d608950e529bb41f9122defe366612448528e6e9fc8` | `37edaf8f70eb1214d641870a8a98a43acc83aae4ca5f286e0063d81bcae34537` | `563e1814db312ee9e2c116e89b5fb3e6cb062411a8e9b16063219f18cad7bfac` |
 | sandbox-order | `3b45d6c9ffe60186327800f9a3549bd2d48d74dfb1479f9df53f3028fcb43a19` | `b136c579ab061fca29ce1e1ae70326fd7b573ad095cb6dacc30b0acff65de2e8` | `dc8e674662f15392cb392612d5ae5fe18610332b2eea5118db783aef46950967` |
 | sandbox-service | `a8156ac55201120cf33ebf9ddb0a04a79bd282fe853666c370a4ef71ce094973` | `dc09ceebe57605963f67c25265904863042106a7e9c1338527ca6615b91e8815` | `88c76ac40e6edb1fe87a500ed37e71b3d98ae4a837d1402ba9788de4142d8202` |
-| tee-verifier-snp | `d9aa9881c01e63acf9d796a89ac1e0e4c20798b67a349d4be50a7ab8e6316d76` | `acda9a9972f22b28e3d38a16577c84b1c4adb887c0a01a5ab0fe866ff31ead6e` | `4686787c75e8cabae6e17aaebe062bce5cab7b23dbaa32cd5b5b1c5067a0de8a` |
-| tee-verifier-tdx | `7fa7aa22cd9ae6f7c15ed2cbbd31a4371b8080f10debc059dbfd314b73a7e2ef` | `e578beb441e1e75d609c284ba0b6b250626516b67638ba0d63775e7c429aba82` | `e47c21af1a6311ffd33b5fa2145332241c1b15b0fecfade5c63ecb874dcb7d03` |
-| tee-verifier-nitro | `b1a48fe259c3530e4950715d6ed30546bdf696d00211910b0f9d8a23fd84f96a` | `239ad497386c299f917449abbbb6c78fded824d25fff4f9293cfac7f38727e73` | `74b29d6863ea2f058c6e1a6405c9d9bd87354d24258b5cd6b66d30fe699bf105` |
+| tee-verifier-snp | `b1326cf3cd8f03e463cf0c9e81ee0fc36de5e5e8fd6425548c81f5e0cbf48b75` | `c4f58fc5922ac1ef88b77e8112352d8e43b7c0e4ba1a271db9b2186d333568ab` | `79c6df891004509f0c548ba8fb6ab8ac2dd77cbce692dff21d0334cc772895d9` |
+| tee-verifier-tdx | `ef21f61be57fbb25fe128cd1b2f9744d850145fb3deca7c06fef271a326f589d` | `3a2324bea27859e9c2fa0f97867193584c977b2b4765e1a2315d649aaab82c62` | `2bd8b77a1c1a17285e8edd736119a0e711202121ab11ff37acff5e6f1ca8b784` |
+| tee-verifier-nitro | `70038b09ef057364facddc190ceba70c166d37f21eb12d2d605850fdbc2bc921` | `c5610858738d17e00e05deb9f002b4cb15ca9c279df3e4841e97f45f39b53b5c` | `c7ab79c7b88aecf74d453274616340615928088a104eca69aad652b94d209dc1` |
 | code-store | `92495a3f2d58f7622eb8e7af5685974b316eb901451d2ba81467ce22034152ec` | `b04f6745097e413dd65ea12d8c6b08120a527bbd871efe4b5e23d653c00b1550` | `645777f22c8123ecb52fa99cc53f8e0c7f7fdd9506354cbbb80d2f23e262f72e` |
 | parameters | `2ea830e1c6e71cc9ca3569fbedb505421de8184ee5d640a5af736d338c783eb8` | `61c6cbbcc2394f0141dc638783e67413d23a45ad616bfdfc911f948eda4567cb` | `cc927e676b57105144cac870cb46adf7f5f53298ac244898f983dda8103e00ca` |
 | mining_root | `7c52811530cab5bfab7f9532aa1cbc4b4859902781bbb8b9a89e16914d95a3a4` | `80289ad6c437eb5b79a44415d34cf75a37b0b8ac7c2577fe4aece8d03be8c963` | `0cd0f52f158dd429f3ce1cd1c0371612ff49269d02bc480024d00d11609e128a` |
@@ -103,8 +104,9 @@ Run `python3 -I shellnet/status.py` for the status at this moment. The block bel
 <!-- status:end -->
 
 **The test market** is one complete DEX.DO 2.0 market: the GOSH multisig deployed its contracts, and a wallet made on
-this page belongs to it. Its TEE verifiers are built with a test policy: they accept synthetic evidence and prove
-nothing about real hardware.
+this page belongs to it. Its TEE verifiers accept only genuine evidence of AMD, Intel and AWS hardware that runs an
+admitted release. Until 2026-12-19 this page listed another market with test verifiers. Wallets of that market do not
+work in this one: create a new wallet.
 
 **Published contract code** lists publication copies. They put the exact code of this repository on the network, so that
 your deploy can name that code instead of sending it. They do not form a market together.
@@ -218,7 +220,9 @@ avm-contract-build build --manifest-path Cargo.toml
 ```
 
 The build writes `contract.wasm`, `contract.acab` and `contract.descriptor` to `target/avm`. A build of unchanged code
-gives the same WASM hash as the status table. Then deploy in three steps:
+gives the same WASM hash as the status table. The three TEE verifiers share one source, which
+`contracts/tee-verifier/tests/runtime/prepare.py` prepares for one platform before the build. Then deploy in three
+steps:
 
 ```sh
 deploy() {
@@ -267,49 +271,59 @@ cargo test --locked -p tee-miner
 To write an application, start with the [buyer SDK](../crates/tee-buyer/README.md) or the
 [seller SDK](../crates/tee-seller-client/README.md).
 
-## Miners and sandboxes on the shared machine
+## Order a miner on the shared machine
 
-**Nobody answers orders on Shellnet yet.** The order contract accepts and keeps the payment for `vpsbg`, but no
-deployment module runs there permanently, so an order sent now stays without an answer. [What is
-missing](#what-is-missing) lists the open parts. This section describes the test deployment that is already implemented
-and that Shellnet orders will use.
+One AMD SEV-SNP server serves everyone. A deployment module in an AWS Nitro enclave reads the orders of the test market
+and installs the miner on that server.
 
-The test deployment has one AMD SEV-SNP machine for everyone. Miners and sandbox hosts take turns on it:
+```sh
+python3 -I shellnet/order_miner.py
+```
 
-- The deployment module starts **at most one deployment every 30 minutes** on this machine.
-- An order that arrives earlier stays open. It is not refused and needs no new payment. The module deploys it once the
-  30 minutes have passed.
-- A new deployment replaces what ran on the machine. Use your miner or sandbox before the next order is deployed, and
-  do not keep anything on it that you need later.
-- Miners and sandbox hosts share this one interval.
+The script pays from the wallet that `create_wallet.sh` made, waits for the module's answer and prints the address of
+the machine:
 
-The steps of an order:
+```text
+the order is sent from 35b5...9ba1:35b5...9ba1
+order 2 is open; the module starts at most one deployment every 30 minutes
+order 2 is deployed: https://<address>:8700
+```
 
-1. Create a wallet and keep enough SHELL in it for the order price.
-2. From the wallet, send `miner.order.order` to the market's order contract with the hosting provider, the release id
-   and the price. A sandbox host is another release id in the same call.
-3. The order contract emits `deploy.order`. The deployment module, which runs in an AWS Nitro enclave, reads it and
-   installs the release on the machine.
-4. The module sends its signed answer through the Nitro verifier. Your wallet then receives `tee.machine` with the
-   machine's address, or `deploy.order.failure`.
-5. Check the machine's attestation with the [seller SDK](../crates/tee-seller-client/README.md), give it your provider
-   key and publish an offer. For a sandbox host, configure the rentals with the same SDK.
+An order costs 5,000,000 SHELL base units; a new wallet holds enough for hundreds of them. The installation takes about
+three minutes.
 
-The order contract is described in [its README](../contracts/miner-order/README.md), the sandbox in
-[GOSH Sandbox](../specs/GOSH_Sandbox.md) and the machine images in [deploy](../deploy/README.md).
+- The module starts **at most one deployment every 30 minutes** on this server.
+- An order that arrives earlier stays open. It is not refused and needs no new payment. The module installs it once the
+  30 minutes have passed. You can stop the script and continue later with `--wait`.
+- A new deployment replaces what ran on the server, with its keys. Use your miner before the next order is installed,
+  and do not keep anything on it that you need later.
 
-To deploy on your own machine instead, you need a server with AMD SEV-SNP, your own hosting account and the release
-build inputs from [deploy](../deploy/README.md).
+What happens on the network:
+
+1. Your wallet sends `miner.order.order` to the order contract with the hosting provider, the release id and the price.
+   `shellnet/contracts.json` holds the release id of the miner.
+2. The order contract emits `deploy.order` with the number of the order.
+3. The module installs the release and sends its signed answer through the Nitro verifier, which emits
+   `deploy.success` with the address. A failed attempt emits only `deploy.result`, and the order stays open.
+4. Your wallet emits `tee.machine`. It now accepts the registration of a miner on this server.
+
+Look at the miner with `curl -k https://<address>:8700/v1/status`. Its certificate comes from a test authority, hence
+`-k`. The [seller SDK](../crates/tee-seller-client/README.md) checks the attestation, binds the miner to your key and
+publishes offers. Bind the miner at once: the first key that binds it owns it until the next deployment. The SDK refuses
+a miner that somebody else has bound.
+
+The order contract is described in [its README](../contracts/miner-order/README.md) and the machine images in
+[deploy](../deploy/README.md). To deploy on your own machine instead, you need a server with AMD SEV-SNP, your own
+hosting account and the release build inputs from [deploy](../deploy/README.md).
 
 ## What is missing
 
-- **Orders on the shared machine.** No deployment module follows Shellnet permanently. On 2026-12-19 a test module
-  followed one paid order there, and the network accepted its signed answer. That module used a dummy hosting console,
-  so the answer was a refusal and no machine was started. The contract keeps the price of an order that a module
-  refuses, and returns only the change.
-- **A live seller.** No attested miner sells on Shellnet, so there is no inference to buy. On 2026-12-19 a test deal
-  with synthetic miner evidence ran there from the offer to the close: three paid requests, one refused request, and
-  the rest of the money returned to the buyer.
+- **Programs that sell and buy on Shellnet.** On 2026-12-19 two miners, the second one ordered exactly as above, were
+  registered by the SNP verifier with their genuine hardware evidence and offered a model in the book. The first one
+  also answered a paid request of a buyer. The two programs that did it, with the fixes of the seller SDK that they
+  needed, are not in this repository yet, so the book usually has no offer to buy.
+- **Sandbox hosts.** Do not order one: the seller program cannot place a sandbox host through the deployment module
+  yet, and a sandbox host needs a second server beside the miner that rents it out.
 - **Mining rewards.** Only the owner of the network's NACKL minter can connect a mining root to it.
 - **Test NACKL and USDC.** The ECC minter works, but its ABI file is not published yet.
 - **The bridge from the TVM.** It is closed at the moment.
@@ -324,11 +338,11 @@ build inputs from [deploy](../deploy/README.md).
 | The minted SHELL does not arrive | The destination is a deployed market contract, which refuses the minter's message. Mint before the deploy. |
 | `NonceReplay` | This key already deployed to this address. Read the account. |
 | The account stays `no_code` | Init failed. Repeat the deploy on the local stand to see the status. |
-| An account in the table is `absent` | The network was restarted. The contracts must be published again. |
+| `order_miner.py` waits for a long time | Another order was installed less than 30 minutes ago. Your order stays open. |
 
 ## Update this page
 
-`shellnet/contracts.json` lists the contracts. After a change, or to refresh the status block:
+`shellnet/contracts.json` lists the contracts and the miner release. After a change, or to refresh the status block:
 
 ```sh
 python3 -I shellnet/status.py --write
