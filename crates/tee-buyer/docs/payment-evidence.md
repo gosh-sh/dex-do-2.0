@@ -52,6 +52,21 @@ check. See the [Book implementation](../../../contracts/book/src/lib.rs) and
   them exactly; when copying them into JSON support reports, use decimal
   strings to avoid rounding in clients that parse JSON numbers as floats.
 
+## Matching a reward forward to a Boosts credit
+
+1. On the chosen network, identify `tee.mining_root.reward_forwarded` from the
+   expected Mining Root. Record its `boosts` address, NACKL `amount`, and the
+   reference of the actual outgoing message from the same execution. The
+   event alone contains no outgoing message reference.
+2. Follow that exact message to its receiving execution at `boosts`. For a
+   successful execution, check that its `tee.boosts.nackl` event agrees on
+   the credited `amount`. The Boosts event's `locked` field is the resulting
+   balance, not the credit to compare with the forward.
+3. If the receiving execution or credit event is missing, record **credit not
+   confirmed**. If linked records disagree on the destination or credited
+   amount, record **conflicting evidence** rather than choosing an amount.
+   Keep the finality result separate from either conclusion.
+
 ## Worked examples (synthetic)
 
 The labels below stand for public message and execution references. No example
