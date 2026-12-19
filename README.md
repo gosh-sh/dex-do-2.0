@@ -35,9 +35,10 @@ cargo test --workspace --locked
 This builds the local HTTPS provider fixture first, then runs the locked workspace
 tests. The seller tests of `tee-miner` start that fixture from
 `$CARGO_TARGET_DIR/debug/mock`. No live provider credentials are needed for the
-fixture. The script defaults to `target/` under the repository root; if you set
-`CARGO_TARGET_DIR` to a relative path, it is resolved from the directory you
-invoke the script from. The target directory's parent must be writable: the
+fixture. The script defaults to `target/` under the repository root. A single
+`--target-dir PATH` (or `--target-dir=PATH`) overrides `CARGO_TARGET_DIR` for
+both compilation steps and the test process. Relative paths from either form are
+resolved from the directory you invoke the script from. The target directory's parent must be writable: the
 tests also create their temporary files there.
 
 Arguments are forwarded to `cargo test`. The wrapper selects the whole workspace
@@ -91,7 +92,10 @@ To check the wrapper itself without Rust or downloads, run:
 ```
 
 This uses a temporary Cargo stub to check fixture ordering, target paths, argument
-forwarding, and failure handling. It does not run Rust tests.
+forwarding, and failure handling. It does not run Rust tests. The wrapper
+always builds the fixture in the debug directory expected by the tests, even
+when a test profile flag is forwarded. Only the default Rust test profile has
+been validated end to end.
 
 Each contract is its own Cargo package with its own `Cargo.lock`; it builds and tests from its
 manifest, for example:

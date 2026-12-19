@@ -36,7 +36,7 @@ expected_test() {
     if [ "$selection" = workspace ]; then
         set -- --workspace "$@"
     fi
-    printf '%s\n' call "$root" "$target" "$offline" "$((2 + $#))" test --locked "$@"
+    printf '%s\n' call "$root" "$target" "$offline" "$((4 + $#))" test --locked --target-dir "$target" "$@"
 }
 
 run_case() {
@@ -95,3 +95,43 @@ DEXDO_TEST_SKIP_HTTPS_FIXTURE=unexpected "$root/scripts/test-workspace.sh" \
 [ ! -s "$CARGO_STUB_LOG" ]
 grep -qx 'DEXDO_TEST_SKIP_HTTPS_FIXTURE must be 0 or 1' "$base/invalid.err"
 printf '%s\n' 'ok - invalid-fixture-setting'
+
+# Exercise wrapper-owned options using the same stub and log comparison.
+run_target_case() {
+    name=$1
+    requested=$2
+    expected=$3
+    shift 3
+    : > "$CARGO_STUB_LOG"
+    CARGO_TARGET_DIR="$requested" "$root/scripts/test-workspace.sh" "$@"
+    offline=unset
+    selection=explicit
+    {
+        expected_build "$expected"
+        expected_test "$expected" -p tee-miner -- --target-dir 'harness value'
+    } > "$base/expected"
+    diff -u "$base/expected" "$CARGO_STUB_LOG"
+    printf 'ok - %s\n' "$name"
+}
+run_target_case target-separated 'ignored env' "$base/caller dir/relative target" \
+    -p tee-miner --target-dir 'relative target' -- --target-dir 'harness value'
+run_target_case target-equals 'ignored env' "$base/absolute target" \
+    "--target-dir=$base/absolute target" -p tee-miner -- --target-dir 'harness value'
+
+run_rejected_case() {
+    name=$1
+    shift
+    : > "$CARGO_STUB_LOG"
+    result=0
+    "$root/scripts/test-workspace.sh" "$@" 2>"$base/invalid.err" || result=$?
+    [ "$result" -eq 2 ]
+    [ ! -s "$CARGO_STUB_LOG" ]
+    grep -q -e '^--target-dir' "$base/invalid.err"
+    printf 'ok - %s\n' "$name"
+}
+run_rejected_case target-missing --target-dir
+run_rejected_case target-empty --target-dir=
+run_rejected_case target-duplicate --target-dir=one --target-dir two
+run_case harness-target '' "$root/target" 0 0 0 unset workspace -- --target-dir 'argument with spaces'
+run_case release-forwarded '' "$root/target" 0 0 0 unset explicit -p tee-miner --release
+run_case profile-forwarded '' "$root/target" 0 0 0 unset explicit -p tee-miner --profile=dev
