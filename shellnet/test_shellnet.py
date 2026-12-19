@@ -1,14 +1,10 @@
 """Offline tests of the Shellnet tools: python3 -m unittest discover -s shellnet -p 'test_*.py'"""
 import base64
 import json
-import threading
 import unittest
-from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-import forward
 import order_miner
 import status
 
@@ -85,63 +81,6 @@ class Status(unittest.TestCase):
             self.assertTrue((HERE.parent / entry["source"]).is_dir(), entry["source"])
             for field in ("account", "package_id", "selected_code_id"):
                 self.assertRegex(entry[field], r"\A[0-9a-f]{64}\Z")
-
-
-class Forward(unittest.TestCase):
-    def setUp(self):
-        self.calls = []
-        server = ThreadingHTTPServer(("127.0.0.1", 0), forward.Forwarder)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        self.port = server.server_address[1]
-        for patch in (mock.patch.object(forward.Forwarder, "node", forward.NODES[3]),
-                      mock.patch.object(forward.Forwarder, "log_message", lambda *args: None)):
-            patch.start()
-            self.addCleanup(patch.stop)
-
-    def send(self, answers, path="/v2/avm/messages", method="POST", body=b"[]"):
-        answers = iter(answers)
-
-        def exchange(host, method, path, body):
-            self.calls.append(host)
-            answer = next(answers)
-            if isinstance(answer, OSError):
-                raise answer
-            return answer
-
-        with mock.patch.object(forward, "exchange", exchange):
-            connection = HTTPConnection("127.0.0.1", self.port, timeout=5)
-            connection.request(method, path, body=body)
-            answer = connection.getresponse()
-            result = answer.status, json.loads(answer.read())
-            connection.close()
-        return result
-
-    @staticmethod
-    def redirect(producer, code="WRONG_PRODUCER"):
-        return 400, json.dumps({"error": {"code": code, "data": {"producers": [producer]}}}).encode()
-
-    def test_follows_the_named_producer(self):
-        for code in sorted(forward.REDIRECTS):
-            self.calls.clear()
-            forward.Forwarder.node = forward.NODES[3]
-            answer = self.send([self.redirect("http://" + forward.NODES[1] + ":80", code), (200, b'{"result":1}')])
-            self.assertEqual(answer, (200, {"result": 1}))
-            self.assertEqual(self.calls, [forward.NODES[3], forward.NODES[1]])
-            self.assertEqual(forward.Forwarder.node, forward.NODES[1])
-
-    def test_never_follows_another_host(self):
-        self.assertEqual(self.send([self.redirect("evil.example")])[0], 400)
-        self.assertEqual(self.calls, [forward.NODES[3]])
-
-    def test_a_lost_connection_is_not_resent(self):
-        self.assertEqual(self.send([OSError("reset")])[0], 502)
-        self.assertEqual(len(self.calls), 1)
-
-    def test_other_paths_are_refused(self):
-        self.assertEqual(self.send([], path="/v2/account", method="GET", body=None)[0], 404)
-        self.assertEqual(self.calls, [])
 
 
 class OrderMiner(unittest.TestCase):

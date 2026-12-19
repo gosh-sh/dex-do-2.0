@@ -5,9 +5,9 @@
     python3 -I shellnet/order_miner.py --wait [<work directory>]  # only wait for the last order
 
 The work directory is the one of create_wallet.sh: the wallet in it pays and
-receives the machine. AVM_SDK names the unpacked AVM SDK bundle and AVM_ENDPOINT
-the node address for the SDK. An order stays open until the deployment module
-answers it, so an interrupted wait loses nothing.
+receives the machine. AVM_SDK names the unpacked AVM SDK bundle, 0.7.5 or
+later, and AVM_ENDPOINT another node. An order stays open until the deployment
+module answers it, so an interrupted wait loses nothing.
 """
 
 import argparse
@@ -104,7 +104,7 @@ def main():
         sdk = Path(os.environ.get("AVM_SDK") or sys.exit("set AVM_SDK to the unpacked AVM SDK bundle"))
         sent = subprocess.run(
             [sdk / "bin/avm-local-stand", "network-call",
-             "--endpoint", os.environ.get("AVM_ENDPOINT", "http://127.0.0.1:18603"),
+             "--endpoint", os.environ.get("AVM_ENDPOINT", "https://shellnet-3.testbk.ackinacki.org"),
              "--wasmtime-profile", sdk / "profiles/wasmtime-release-profile.v1", "--key", options.work / "wallet.key",
              "--address", wallet, "--acab", HERE.parent / "contracts/wallet/target/avm/contract.acab",
              "--method", "wallet.send", "--args-json", json.dumps(call),

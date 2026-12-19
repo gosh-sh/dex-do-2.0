@@ -7,7 +7,7 @@
 # The work directory keeps the keys and every command's JSON output; the same
 # directory continues an interrupted run and a new one gives a new wallet. The
 # default is ~/.local/share/dex-do-shellnet. AVM_SDK names the unpacked AVM SDK
-# bundle; AVM_ENDPOINT names the node address for the SDK; SHELL_AMOUNT is the
+# bundle, 0.7.5 or later; AVM_ENDPOINT names another node; SHELL_AMOUNT is the
 # amount to mint, which the minter can add only before the wallet is deployed.
 set -euo pipefail
 
@@ -15,7 +15,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(dirname "$here")
 work=${1:-$HOME/.local/share/dex-do-shellnet}
 sdk=${AVM_SDK:?set AVM_SDK to the unpacked AVM SDK bundle}
-endpoint=${AVM_ENDPOINT:-http://127.0.0.1:18603}
+endpoint=${AVM_ENDPOINT:-https://shellnet-3.testbk.ackinacki.org}
 api=https://shellnet.ackinacki.org
 minter=51f87c509122d9596d67f96e05f84bfdeb506ffa7cd70426a2d9109be3409896
 amount=${SHELL_AMOUNT:-10000000000}

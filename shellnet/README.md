@@ -18,7 +18,7 @@ Everything on Shellnet is a test and its SHELL is free.
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-19 12:24 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-19 13:20 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -128,30 +128,22 @@ the one that does, and the tools below follow it.
 
 ### Install the tools
 
-You need Linux x86-64, Python 3.11 or later, `curl`, `jq`, `openssl` and [rustup](https://rustup.rs). The contracts of
-this repository are pinned to AVM SDK 0.7.2:
+You need Linux x86-64, Python 3.11 or later, `curl`, `jq`, `openssl` and [rustup](https://rustup.rs). Use AVM SDK
+0.7.5 or later: earlier versions cannot send to the HTTPS nodes.
 
 ```sh
 git clone https://github.com/gosh-sh/dex-do-2.0.git
 cd dex-do-2.0
-curl -fLO https://github.com/gosh-sh/avm-sdk/releases/download/avm-dev-8fd9a745b2cd-sdk-5f7d218ca7d9/avm-sdk-linux-x86_64.tar.gz
-echo "d1d4f8ed58d0a28bf16bcf6d952852d3356add70738ba40155f85b8847e07d17  avm-sdk-linux-x86_64.tar.gz" | sha256sum -c -
-export AVM_SDK="$HOME/avm-sdk-0.7.2"
+curl -fLO https://github.com/gosh-sh/avm-sdk/releases/download/avm-dev-7df503c0d9af-sdk-9e56dad96f38/avm-sdk-linux-x86_64.tar.gz
+echo "e1be1de223e43bd817167f8ec350fef639ca3b9e8438d7c74aadafdbfddb5c30  avm-sdk-linux-x86_64.tar.gz" | sha256sum -c -
+export AVM_SDK="$HOME/avm-sdk-0.7.5"
 mkdir -p "$AVM_SDK"
 tar xzf avm-sdk-linux-x86_64.tar.gz -C "$AVM_SDK" --strip-components=1
 export PATH="$AVM_SDK/bin:$PATH"
 rustup toolchain install 1.99.1 --target wasm32-unknown-unknown
 ```
 
-This SDK sends plain HTTP and the nodes serve HTTPS, so keep the forwarder running in a second terminal. It listens on
-`127.0.0.1:18603` only, sends each message over HTTPS and follows the block producer:
-
-```sh
-python3 -I shellnet/forward.py
-```
-
-AVM SDK 0.7.5 will send HTTPS itself. With it, skip the forwarder and use
-`AVM_ENDPOINT=https://shellnet-3.testbk.ackinacki.org`.
+The scripts send to `https://shellnet-3.testbk.ackinacki.org`. To use another node, set `AVM_ENDPOINT` to its address.
 
 ## Create a wallet
 
@@ -199,7 +191,7 @@ Anyone can call the SHELL minter with any key, for example to fund a contract be
 
 ```sh
 M=51f87c509122d9596d67f96e05f84bfdeb506ffa7cd70426a2d9109be3409896
-avm-local-stand network-call --endpoint http://127.0.0.1:18603 \
+avm-local-stand network-call --endpoint https://shellnet-3.testbk.ackinacki.org \
   --wasmtime-profile "$AVM_SDK/profiles/wasmtime-release-profile.v1" \
   --key ~/.local/share/dex-do-shellnet/wallet.key \
   --address "$M:$M" --acab "$AVM_SDK/examples/wallet/shellnet-shell-minter.acab" --method shellnet.mint \
@@ -226,7 +218,7 @@ steps:
 
 ```sh
 deploy() {
-  avm-local-stand network-deploy --endpoint http://127.0.0.1:18603 \
+  avm-local-stand network-deploy --endpoint https://shellnet-3.testbk.ackinacki.org \
     --wasmtime-profile "$AVM_SDK/profiles/wasmtime-release-profile.v1" --key dev.key \
     --wasm target/avm/contract.wasm --acab target/avm/contract.acab --descriptor target/avm/contract.descriptor \
     --salt-hex "$SALT" --init-json "\"0x$INIT\"" --fuel-fee-shells 100000 "$@"
@@ -332,7 +324,7 @@ hosting account and the release build inputs from [deploy](../deploy/README.md).
 
 | You see | Reason and action |
 |---|---|
-| `invalid socket address` | The SDK before 0.7.5 was pointed at a node directly. Use the forwarder. |
+| `invalid socket address` | The SDK is older than 0.7.5. Install the current one. |
 | HTTP 404 from `/v2/avm/messages` | You sent to `shellnet.ackinacki.org`. Send to a node. |
 | The message stays `queued` | It was sent with `--bm-endpoint`. Send it without that option. |
 | The minted SHELL does not arrive | The destination is a deployed market contract, which refuses the minter's message. Mint before the deploy. |
