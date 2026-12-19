@@ -7,7 +7,8 @@
 # The work directory keeps the keys and every command's JSON output; the same
 # directory continues an interrupted run and a new one gives a new wallet. The
 # default is ~/.local/share/dex-do-shellnet. AVM_SDK names the unpacked AVM SDK
-# bundle; AVM_ENDPOINT names the node address for the SDK.
+# bundle; AVM_ENDPOINT names the node address for the SDK; SHELL_AMOUNT is the
+# amount to mint, which the minter can add only before the wallet is deployed.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -17,12 +18,14 @@ sdk=${AVM_SDK:?set AVM_SDK to the unpacked AVM SDK bundle}
 endpoint=${AVM_ENDPOINT:-http://127.0.0.1:18603}
 api=https://shellnet.ackinacki.org
 minter=51f87c509122d9596d67f96e05f84bfdeb506ffa7cd70426a2d9109be3409896
-amount=10000000000 # the wallet deploys its Boosts contract at init: less than 8e9 is not enough
+amount=${SHELL_AMOUNT:-10000000000}
 
 fail() {
   echo "create_wallet.sh: $*" >&2
   exit 1
 }
+# The wallet deploys its Boosts contract at init, which needs more than 5e9.
+[[ "$amount" =~ ^[0-9]{10,18}$ ]] && [ "$amount" -ge 8000000000 ] || fail "SHELL_AMOUNT must be at least 8000000000"
 for tool in jq openssl python3; do
   command -v "$tool" >/dev/null || fail "$tool is not installed"
 done

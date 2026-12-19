@@ -17,7 +17,7 @@ Everything on Shellnet is a test: its SHELL is free, and the network can be rest
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-19 09:53 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-19 09:59 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -182,7 +182,18 @@ What to know when you deploy a wallet yourself:
 
 ### Get more SHELL
 
-Anyone can call the SHELL minter with any key:
+Ask for the whole amount when you create the wallet. The minter cannot add SHELL to a deployed wallet: the wallet takes
+incoming SHELL only with a message body, which the minter does not send.
+
+```sh
+SHELL_AMOUNT=200000000000 bash shellnet/create_wallet.sh ~/.local/share/dex-do-shellnet-2
+```
+
+A seller needs a large balance: one check of the chip vendor's certificates costs 100,000,000,000 SHELL.
+
+### Mint to another address
+
+Anyone can call the SHELL minter with any key, for example to fund a contract before its deploy:
 
 ```sh
 M=51f87c509122d9596d67f96e05f84bfdeb506ffa7cd70426a2d9109be3409896
@@ -258,8 +269,9 @@ To write an application, start with the [buyer SDK](../crates/tee-buyer/README.m
 
 ## Miners and sandboxes on the shared machine
 
-**Ordering is not open on Shellnet yet.** [What is missing](#what-is-missing) lists the open parts. This section
-describes the test deployment that is already implemented and that Shellnet orders will use.
+**Ordering is not open on Shellnet yet, so do not send orders.** The order contract is active, but no deployment module
+answers it. [What is missing](#what-is-missing) lists the open parts. This section describes the test deployment that
+is already implemented and that Shellnet orders will use.
 
 The test deployment has one AMD SEV-SNP machine for everyone. Miners and sandbox hosts take turns on it:
 
@@ -304,6 +316,7 @@ build inputs from [deploy](../deploy/README.md).
 | `invalid socket address` | The SDK before 0.7.5 was pointed at a node directly. Use the forwarder. |
 | HTTP 404 from `/v2/avm/messages` | You sent to `shellnet.ackinacki.org`. Send to a node. |
 | The message stays `queued` | It was sent with `--bm-endpoint`. Send it without that option. |
+| The minted SHELL does not arrive | The destination is a deployed market contract, which refuses the minter's message. Mint before the deploy. |
 | `NonceReplay` | This key already deployed to this address. Read the account. |
 | The account stays `no_code` | Init failed. Repeat the deploy on the local stand to see the status. |
 | An account in the table is `absent` | The network was restarted. The contracts must be published again. |
