@@ -27,3 +27,18 @@ client cannot confirm how a process ended. This is separate from an `Error`:
 report an unknown process outcome and do not infer success, failure, or that it
 is safe to run the command again. Do not copy process output or the process ID
 into a public report.
+
+## Example report
+
+Build the report by selecting safe fields, not by formatting `Error` and then
+trying to remove sensitive values. Use an operation label fixed by the
+application rather than a user-supplied path, command, or URL. For example, an
+allowlisted log record for a deploy attempt might be:
+
+```text
+operation=deploy_order diagnostic=submission_unresolved
+```
+
+Keep the original context private for reconciliation. Do not send an entire
+error or its source chain to the same public logger. For metrics, count by
+operation and diagnostic category; do not use request IDs as labels.
