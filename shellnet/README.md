@@ -18,7 +18,7 @@ Everything on Shellnet is a test and its SHELL is free.
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-19 19:39 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-19 13:20 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -314,8 +314,10 @@ hosting account and the release build inputs from [deploy](../deploy/README.md).
   registered by the SNP verifier with their genuine hardware evidence and offered a model in the book. The first one
   also answered a paid request of a buyer. The two programs that did it, with the fixes of the seller SDK that they
   needed, are not in this repository yet, so the book usually has no offer to buy.
-- **Sandbox hosts.** Do not order one: the seller program cannot place a sandbox host through the deployment module
-  yet, and a sandbox host needs a second server beside the miner that rents it out.
+- **Sandbox hosts.** Do not order one yet. On 2026-12-19 a buyer paid for a sandbox on Shellnet, and the miner ordered
+  its host through the deployment module without any manual step. The host started on a second server and gave its
+  hardware evidence, but the module refused it: the firmware of that server's AMD processor is older than the security
+  policy permits. The buyer got the money back. Sandbox hosts become available when that server has newer firmware.
 - **Mining rewards.** Only the owner of the network's NACKL minter can connect a mining root to it.
 - **Test NACKL and USDC.** The ECC minter works, but its ABI file is not published yet.
 - **The bridge from the TVM.** It is closed at the moment.
