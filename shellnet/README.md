@@ -11,14 +11,14 @@ Everything on Shellnet is a test and its SHELL is free.
 | Run the miner, the seller and the buyer | Works on your computer | [Run the miner locally](#run-the-miner-locally) |
 | Order a miner on the shared TEE machine | Works, one deployment every 30 minutes | [Order a miner](#order-a-miner-on-the-shared-machine) |
 | Sell and buy inference through that miner | Proved on 2026-12-19; the programs are not published yet | [What is missing](#what-is-missing) |
-| Order a sandbox host | Not available yet | [What is missing](#what-is-missing) |
+| Rent a sandbox from that miner | Proved on 2026-12-20; the programs are not published yet | [Sandboxes](#sandboxes) |
 
 ## Current status
 
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-20 06:41 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-20 10:10 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -308,16 +308,36 @@ The order contract is described in [its README](../contracts/miner-order/README.
 [deploy](../deploy/README.md). To deploy on your own machine instead, you need a server with AMD SEV-SNP, your own
 hosting account and the release build inputs from [deploy](../deploy/README.md).
 
+## Sandboxes
+
+A miner also sells sandboxes: isolated Linux environments on a second AMD SEV-SNP server. The miner orders that server
+itself, through the same deployment module. On 2026-12-20 the whole chain ran on Shellnet without a manual step:
+
+1. A buyer paid for a sandbox of one virtual CPU, 256 MiB of memory and a 128 MiB disk.
+2. The miner on the shared machine sent the order for the sandbox host from its own wallet.
+3. The module installed the sandbox host on the second server. The SNP verifier accepted the hardware evidence of that
+   server, and the order contract emitted `deploy.success`.
+4. The miner checked the host and gave it to the buyer. The buyer's program connected to the sandbox and ran commands
+   in it.
+5. The rental closed, the miner released the host and the module deleted it. The order contract emitted
+   `deploy.delete.completed`.
+
+From the order of the host to its delivery took about ten minutes.
+
+- There is one server for sandboxes, so **only one sandbox runs at a time**.
+- The module starts at most one deployment every 30 minutes on that server too. An earlier order stays open.
+- The test market's SNP verifier accepts AMD EPYC Milan processors with SNP firmware 28 or later, because the sandbox
+  server has 29. The source in this repository requires 30, so its build has another WASM hash than that verifier.
+
 ## What is missing
 
 - **Programs that sell and buy on Shellnet.** On 2026-12-19 two miners, the second one ordered exactly as above, were
   registered by the SNP verifier with their genuine hardware evidence and offered a model in the book. The first one
   also answered a paid request of a buyer. The two programs that did it, with the fixes of the seller SDK that they
   needed, are not in this repository yet, so the book usually has no offer to buy.
-- **Sandbox hosts.** Do not order one yet. On 2026-12-19 a buyer paid for a sandbox on Shellnet, and the miner ordered
-  its host through the deployment module without any manual step. The host started on a second server and gave its
-  hardware evidence, but the module refused it: the firmware of that server's AMD processor is older than the security
-  policy permits. The buyer got the money back. Sandbox hosts become available when that server has newer firmware.
+- **Programs that sell and rent sandboxes on Shellnet.** They ran the rental described in [Sandboxes](#sandboxes) and
+  are not in this repository yet, so you cannot rent one with the tools of this page. Do not send an order for a sandbox
+  host yourself: only a miner can use that host.
 - **Mining rewards.** Only the owner of the network's NACKL minter can connect a mining root to it.
 - **Test NACKL and USDC.** The ECC minter works, but its ABI file is not published yet.
 - **The bridge from the TVM.** It is closed at the moment.
