@@ -2797,15 +2797,16 @@ async fn signed_answer_follows_a_producer_named_without_a_port() {
 /// the AVM SDK's `network-deploy --committed` makes it for the same key, time and nonce.
 #[tokio::test]
 async fn status_serves_the_native_deploy_of_the_modules_own_wallet() {
-    use avm_test_harness::network_client::{
-        build_network_deploy, network_client_config, NetworkDeploy, NetworkDeployCode,
-    };
-    use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+    use ed25519_dalek::{Signature, VerifyingKey};
 
     let (_, root) = localhost_tls();
     let directory = socket_directory();
     let relays = Relays::for_test(directory.path().to_owned(), "127.0.0.1:1".parse().unwrap());
-    let module = tls_module();
+    let mut module = tls_module();
+    Arc::get_mut(&mut module)
+        .unwrap()
+        .core
+        .set_test_signing_key(&[0x55; 32]);
     assert!(module.status().get("wallet_deploy").is_none());
     let (_, inputs) = answer_chain("https://localhost:8601", &root, &relays, &module);
     let key = module.core.signing_pubkey();
@@ -2824,38 +2825,16 @@ async fn status_serves_the_native_deploy_of_the_modules_own_wallet() {
         crate::orders::INGRESS_LIFETIME_S
     );
 
-    // The SDK signs with a key that it holds, so the public key and the signature differ.
-    let profile = directory.path().join("profile");
-    std::fs::write(&profile, b"profile").unwrap();
-    let config = network_client_config(&profile, Some([0x33; 32])).unwrap();
-    let code = tee_market_api::k1::child_code(&WALLET_CODE[0], &WALLET_CODE[1]);
-    let sdk_key = [0x55; 32];
-    let sdk = build_network_deploy(
-        &config,
-        sdk_key,
-        &NetworkDeploy {
-            dapp_id: [1; 32],
-            code: NetworkDeployCode::Committed {
-                package_id: code.package_id,
-                selected_code_id: code.selected_code_id,
-                code_hash: code.wasm_hash,
-                descriptor_hash: code.descriptor_hash,
-            },
-            salt: key.to_vec(),
-            init_data: package_ids().to_vec(),
-            owner_id: [9; 32],
-            fuel_fee_shells: 1_000_000,
-            created_at,
-            expire_at,
-        },
-    )
-    .unwrap()
-    .canonical_message;
+    // AVM SDK `network-deploy --committed` vector for the 0x55 repeated test seed, nonce 1,
+    // network ID [0x33; 32], DApp ID [1; 32], owner ID [9; 32], and 1,000,000 shells.
+    // Code and descriptor hashes are WALLET_CODE, the salt is the signing public key, and
+    // package_ids() is the init data. The fixed creation and expiry are 1700000000 and 1700000300.
+    let sdk = hex::decode(include_str!("wallet_deploy_vector.hex").trim()).unwrap();
     let (unsigned, signature) = message.split_at(message.len() - 64);
     let mut expected = sdk[..sdk.len() - 64].to_vec();
-    let sdk_public = SigningKey::from_bytes(&sdk_key).verifying_key().to_bytes();
-    assert_eq!(expected[112..144], sdk_public);
-    expected[112..144].copy_from_slice(&key);
+    // Use the live timestamps for the byte comparison and verify the live signature below.
+    expected[40..44].copy_from_slice(&created_at.to_le_bytes());
+    expected[44..48].copy_from_slice(&expire_at.to_le_bytes());
     assert_eq!(unsigned, expected);
 
     let verify = |unsigned: &[u8]| {

@@ -58,6 +58,8 @@ serde_bytes = "0.11"
 tokio-vsock = { version = "=0.7.2", features = ["axum08"] }
 
 [dev-dependencies]
+# Use a fixed test key for the SDK wallet deploy vector.
+tee-miner = { path = "../tee-miner", features = ["test-signing-key"] }
 tokio = { version = "1", features = ["test-util"] }
 # The tests do not wait minutes for the real console inspection waits.
 tee-deploy-vpsbg = { path = "../tee-deploy-vpsbg", features = ["test-fast-inspection"] }
