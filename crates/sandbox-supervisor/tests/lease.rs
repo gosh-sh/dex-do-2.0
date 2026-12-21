@@ -3776,15 +3776,24 @@ fn module_lineage() -> Lineage {
         answer_sha256: [0xa3; 32],
         machine_id_sha256: [0x32; 32],
         boot_sha256: module_boot().sha256(),
+        endpoint: module_boot().endpoint,
         hw_identity: [0xa4; 32],
         current_hw_identity: [0xa4; 32],
+        current_nitro_epoch: 0,
+        current_answer: at(3),
+        original_nitro_epoch: 0,
+        original_nitro_lt: 0,
+        daughter_release: [0; 32],
+        module_generation: 0,
+        deployed_at: 0,
+        ordered_at: 0,
     }
 }
 
 /// GOSH Sandbox §3, Interfaces §§4.2-4.3, Security Protocol S4: on the module route the
 /// Assignment is co-signed by the original ordering-wallet key of the proved module delivery of
 /// this daughter's own machine and Boot, and the delivery evidence names exactly its K3, R7 and
-/// W6 checkpoints; without that delivery the route stays `503 not_ready`.
+/// V12 checkpoints; without that delivery the route stays `503 not_ready`.
 #[tokio::test]
 async fn a_module_daughter_is_assigned_and_delivered_under_its_proved_lineage() {
     let module = module_boot();

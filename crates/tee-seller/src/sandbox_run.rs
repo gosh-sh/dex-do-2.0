@@ -13,7 +13,7 @@
 use crate::daughter::{self, Appraiser, BootScope};
 use crate::daughter_chain::Lineage;
 use crate::sandbox::{
-    self, AssignmentData, Event, Expected, Outcome, Skip, Slots, Stage, VerifiedOrder,
+    self, AssignmentData, Event, Expected, Outcome, Rent, Skip, Slots, Stage, VerifiedOrder,
 };
 use crate::WalletCall;
 use async_trait::async_trait;
@@ -38,6 +38,25 @@ pub struct Submission {
     pub nonce: Option<u64>,
     /// The accepting node and the original message hash, when the SDK returned them.
     pub status: Option<(String, String)>,
+}
+
+impl Submission {
+    /// W1, P19: the result of one wallet call with this ingress nonce; only a node's refusal, or
+    /// nothing sent, is a refusal.
+    pub fn of(nonce: u64, sent: Result<(), crate::SendError>) -> Self {
+        let (outcome, status) = match sent {
+            Ok(()) => (Outcome::Accepted, None),
+            Err(crate::SendError::Unknown { message_hash, node }) => {
+                (Outcome::Unknown, node.zip(message_hash))
+            }
+            Err(crate::SendError::Refused(_)) => (Outcome::Refused, None),
+        };
+        Submission {
+            outcome,
+            nonce: Some(nonce),
+            status,
+        }
+    }
 }
 
 /// The chain and the measured signer, as the seller program reaches them.
@@ -77,6 +96,9 @@ pub trait Market: Send + Sync {
     async fn not_consumed(&self, _node: &str, _message_hash: &str) -> bool {
         false
     }
+    /// S8.4: the storage rent state of `account` in its current state at the network's node; `None`
+    /// without an account.
+    async fn rent(&self, account: &A64) -> Result<Option<Rent>, String>;
     /// Interfaces §4.1: `POST /v1/sandbox/sign` on the measured parent's tool socket; the exact
     /// response body of a success.
     async fn sign(&self, request: Vec<u8>) -> Option<Vec<u8>>;
@@ -91,9 +113,11 @@ pub trait Market: Send + Sync {
     /// the canonical K1 inference wallet of `key` from its external deploy signed with that key
     /// (`daughter_chain::buyer_wallet_init`); `None` without it.
     async fn buyer_wallet_init(&self, key: &[u8; 32]) -> Option<Checkpoint>;
+    /// K4: current proved Nitro epoch, or None without a complete opening.
+    async fn current_nitro_epoch(&self) -> Option<u64>;
     /// Extensions X12, T §22 mode 1: the module operator's newest proved recheck of the delivery
     /// `lineage` at `placement` for the replacement Boot `boot_sha256`
-    /// (`daughter_chain::rechecked`): its checkpoint and the W6 machine's hardware; `None`
+    /// (`daughter_chain::rechecked`): its checkpoint and the machine's hardware; `None`
     /// without one.
     async fn module_recheck(
         &self,
@@ -119,7 +143,7 @@ pub struct Rental {
 pub struct Placed {
     pub placement: Placement,
     pub endpoint: Origin,
-    /// The module route's authenticated K3, R7 and W6 lineage once R7 recorded the module
+    /// The module route's authenticated K3, R7 and V12 lineage once R7 recorded the module
     /// delivery; always `None` on the direct VLEK route.
     pub lineage: Option<Lineage>,
 }
@@ -142,6 +166,9 @@ pub enum Found {
     /// produce a resource (§3 "An empty listing while that operation can still produce a
     /// resource leaves capacity charged").
     Attempt,
+    /// An attempt whose daughter release retired before R7 recorded a delivery: the original
+    /// wallet may request its undelivered disposition, also while the order is pending (M D5).
+    Retired,
     Placed(Box<Placed>),
 }
 
@@ -157,9 +184,9 @@ pub trait Hosting: Send + Sync {
     /// §3, Interfaces §4.2: the original allocation authority's signature over H(Assignment)
     /// (the direct renter's assignment key or the dedicated ordering wallet's key).
     async fn co_sign(&self, placed: &Placed, assignment: &Assignment) -> Option<[u8; 64]>;
-    /// §5: stops the exact rental with its own hosting authority; `Ok(true)` once its absence
-    /// is confirmed.
-    async fn clean(&self, rental: &Rental, placed: &Placed) -> Result<bool, String>;
+    /// §5, Security Protocol S8.3: stops the exact rental with its own hosting authority;
+    /// `Ok(true)` once its absence is confirmed. An attempt has no placement yet.
+    async fn clean(&self, rental: &Rental, placed: Option<&Placed>) -> Result<bool, String>;
     /// Interfaces §4.2: a TLS connection to the daughter at `endpoint`.
     async fn connect(&self, endpoint: &Origin) -> Option<Box<dyn Connection>>;
 }
@@ -179,6 +206,8 @@ pub struct Inputs {
     /// address. The amount covers the wallet Init and its outbound Boosts deploy
     /// (`network::NetworkChain::wallet_init_funding`).
     pub wallet_init_funding: u128,
+    /// S8.4: the configured storage funding of a CLOSED order.
+    pub storage: sandbox::StorageFunding,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -594,7 +623,7 @@ impl Lifecycle {
                 match hosting.find(&rental).await {
                     Ok(Found::Placed(placed)) => self.set(order, Phase::Placed(*placed)),
                     // §3: an attempt of unknown result is never repeated (also after a restart).
-                    Ok(Found::Attempt) => self.set(order, Phase::Ordered),
+                    Ok(Found::Attempt | Found::Retired) => self.set(order, Phase::Ordered),
                     Ok(Found::None) if admit && self.pending(order) => {
                         // §1: a disable stops a purchase that has not started.
                         if !self.slots.still_admitted(&rental.order) {
@@ -609,12 +638,17 @@ impl Lifecycle {
                     _ => {}
                 }
             }
-            Phase::Ordered => {
-                if let Ok(Found::Placed(placed)) = hosting.find(&rental).await {
-                    self.set(order, Phase::Placed(*placed));
+            Phase::Ordered => match hosting.find(&rental).await {
+                Ok(Found::Placed(placed)) => self.set(order, Phase::Placed(*placed)),
+                Ok(Found::Retired) if hosting.clean(&rental, None).await == Ok(true) => {
+                    self.cleaned(order)
                 }
-            }
+                _ => {}
+            },
             Phase::Placed(placed) => {
+                let Some(placed) = refreshed(hosting, &rental, placed).await else {
+                    return;
+                };
                 match self
                     .exchange(market, hosting, appraiser, &rental, &placed)
                     .await
@@ -740,6 +774,13 @@ impl Lifecycle {
                     Some(outcome) => self.slots.may_retry(order, outcome),
                 };
                 if again && self.pending(order) {
+                    // S4: S2/S3 again immediately before the certificate.
+                    let Some(placed) = refreshed(hosting, &rental, placed).await else {
+                        return;
+                    };
+                    if !current_epoch(market, &placed).await {
+                        return;
+                    }
                     // X12.2: the evidence handoff needs the assigning connection.
                     let Some(mut connection) = self.held().remove(order) else {
                         return self.set(order, Phase::Stalled(placed));
@@ -858,10 +899,10 @@ impl Lifecycle {
         let (stage, phase) = match hosting.find(&work.rental).await? {
             Found::None if pending => return Ok(false),
             Found::None => (Stage::Done, Phase::Done),
-            Found::Attempt if pending => (Stage::Provisioning, Phase::Ordered),
+            Found::Attempt | Found::Retired if pending => (Stage::Provisioning, Phase::Ordered),
             Found::Placed(placed) if pending => (Stage::Provisioning, Phase::Placed(*placed)),
             // An attempt can still produce a resource even after the order closes.
-            Found::Attempt => (
+            Found::Attempt | Found::Retired => (
                 Stage::Cleanup,
                 Phase::Cleanup {
                     placed: None,
@@ -950,11 +991,18 @@ impl Lifecycle {
         let placed = match placed {
             Some(placed) => placed,
             None if !created => return self.cleaned(&order),
-            // §3: an attempt that can still produce a resource leaves the slot charged.
             None => match hosting.find(rental).await {
                 Ok(Found::Placed(placed)) => *placed,
                 Ok(Found::None) => return self.cleaned(&order),
-                Ok(Found::Attempt) | Err(_) => return,
+                // §3, S8.3: an attempt that can still produce a resource leaves the slot charged
+                // until the route confirms its disposal, also when it has no placement.
+                Ok(Found::Attempt | Found::Retired) => {
+                    if hosting.clean(rental, None).await == Ok(true) {
+                        self.cleaned(&order);
+                    }
+                    return;
+                }
+                Err(_) => return,
             },
         };
         if let (
@@ -973,10 +1021,8 @@ impl Lifecycle {
                 operator: *module_operator,
                 order: *r2,
             };
-            let committed = self
-                .work
-                .get(&order)
-                .is_some_and(|work| work.released.contains(&request));
+            let work = self.work.get(&order);
+            let committed = work.is_some_and(|work| work.released.contains(&request));
             if !committed {
                 if let Some(original) = release.as_ref().filter(|r| r.outcome != Outcome::Refused) {
                     let Some((node, hash)) = original.status.as_ref() else {
@@ -986,7 +1032,14 @@ impl Lifecycle {
                         return;
                     }
                 }
-                let call = sandbox::release_call(&order, &request);
+                // S8.4: an unknown storage state is not a paid one; nothing is sent.
+                let Ok(Some(rent)) = market.rent(&order).await else {
+                    return;
+                };
+                let Some(storage) = rent.reserve(market.now_s(), &self.inputs.storage) else {
+                    return;
+                };
+                let call = sandbox::release_call(&order, &request, storage);
                 let submission = self.submit(market, call).await;
                 self.set(
                     &order,
@@ -999,7 +1052,7 @@ impl Lifecycle {
                 return;
             }
         }
-        match hosting.clean(rental, &placed).await {
+        match hosting.clean(rental, Some(&placed)).await {
             Ok(true) => self.cleaned(&order),
             _ => self.set(
                 &order,
@@ -1133,6 +1186,9 @@ impl Lifecycle {
                 Vec::new()
             },
         };
+        if !current_epoch(market, placed).await {
+            return Exchange::Again;
+        }
         let Some(assignment_signature) = hosting.co_sign(placed, &assignment).await else {
             return Exchange::Again;
         };
@@ -1379,6 +1435,31 @@ impl Lifecycle {
     }
 }
 
+/// The historical lineage of a module placement, read again before a new authority, so a
+/// qualifying subsequent recheck can restore current epoch authority without a new purchase;
+/// `None` while it does not read as the same delivery. The direct route has none.
+async fn refreshed(hosting: &dyn Hosting, rental: &Rental, placed: Placed) -> Option<Placed> {
+    if placed.lineage.is_none() {
+        return Some(placed);
+    }
+    let Ok(Found::Placed(fresh)) = hosting.find(rental).await else {
+        return None;
+    };
+    let same = fresh.placement == placed.placement
+        && fresh.endpoint == placed.endpoint
+        && fresh.lineage.as_ref().map(|l| l.answer_sha256)
+            == placed.lineage.as_ref().map(|l| l.answer_sha256);
+    same.then_some(*fresh)
+}
+
+/// K4, S3: the latest accepted module answer of `placed` carries the current Nitro epoch.
+async fn current_epoch(market: &dyn Market, placed: &Placed) -> bool {
+    match &placed.lineage {
+        Some(l) => market.current_nitro_epoch().await == Some(l.current_nitro_epoch),
+        None => true,
+    }
+}
+
 /// The seller program's Sandbox run: a pass once per block production time, and at once after a
 /// pass that took longer (M 3.1).
 pub async fn run(
@@ -1389,6 +1470,7 @@ pub async fn run(
 ) {
     loop {
         let started = tokio::time::Instant::now();
+        appraiser.refresh().await;
         lifecycle.step(market, hosting, appraiser).await;
         tokio::time::sleep_until(started + market.block_production()).await;
     }

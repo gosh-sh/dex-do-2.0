@@ -855,7 +855,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "avm-account-codec"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -867,7 +867,7 @@ dependencies = [
 [[package]]
 name = "avm-block"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-account-codec",
  "avm-canonical",
@@ -886,7 +886,7 @@ dependencies = [
 [[package]]
 name = "avm-canonical"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "blake3",
  "rayon",
@@ -895,7 +895,7 @@ dependencies = [
 [[package]]
 name = "avm-code-registry"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -907,7 +907,7 @@ dependencies = [
 [[package]]
 name = "avm-config"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "tracing",
@@ -921,7 +921,7 @@ source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=5f7d218ca7d947fb60c00ca
 [[package]]
 name = "avm-event-binary-codec"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -931,7 +931,7 @@ dependencies = [
 [[package]]
 name = "avm-event-capnp-codec"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -944,7 +944,7 @@ dependencies = [
 [[package]]
 name = "avm-event-ring"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -957,7 +957,7 @@ dependencies = [
 [[package]]
 name = "avm-external-ingress"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -970,7 +970,7 @@ dependencies = [
 [[package]]
 name = "avm-message-codec"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -981,7 +981,7 @@ dependencies = [
 [[package]]
 name = "avm-network-client"
 version = "0.7.4"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "serde_json",
 ]
@@ -989,7 +989,7 @@ dependencies = [
 [[package]]
 name = "avm-state-index"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -1001,7 +1001,7 @@ dependencies = [
 [[package]]
 name = "avm-types"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 
 [[package]]
 name = "aws-nitro-enclaves-nsm-api"
@@ -4235,7 +4235,7 @@ dependencies = [
 [[package]]
 name = "proof-data"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "sha2 0.10.9",
 ]
@@ -4896,10 +4896,12 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "hex",
+ "hpke",
  "http",
  "p384 0.14.0",
  "rand_core 0.6.4",
  "rcgen",
+ "reqwest",
  "rmp-serde",
  "rustls",
  "sandbox-client",
@@ -4908,9 +4910,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tee-deploy",
+ "tee-deploy-vpsbg",
  "tee-event-proof",
  "tee-market-api",
  "tee-miner",
+ "tee-miner-provider-api",
  "tee-miner-verifier",
  "tee-seller",
  "tempfile",
@@ -5673,6 +5678,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "sandbox-records",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tee-confidential-verify",
@@ -6070,6 +6076,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "webpki-roots",
  "x509-parser",
  "zeroize",
 ]

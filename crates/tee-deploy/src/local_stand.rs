@@ -297,11 +297,15 @@ impl DeploymentChain for LocalStandChain {
     ) -> Result<Option<u64>, SendFailure> {
         // Every check before the stand call submits nothing.
         let checked = (|| -> Result<(), String> {
-            let decoded = answer::decode(&envelope.answer)?;
+            let module_pubkey = match envelope.answer.get(..4) {
+                Some(b"TDA2") => answer::decode_daughter(&envelope.answer)?.0.module_pubkey,
+                Some(b"TDD1") => answer::decode_disposal(&envelope.answer)?.module_pubkey,
+                _ => answer::decode(&envelope.answer)?.module_pubkey,
+            };
             if target != self.inputs.nitro_verifier || envelope.nitro_verifier != target {
                 return Err("deployment answer does not match trusted stand inputs".to_owned());
             }
-            VerifyingKey::from_bytes(&decoded.module_pubkey)
+            VerifyingKey::from_bytes(&module_pubkey)
                 .map_err(|_| "invalid module public key")?
                 .verify_strict(
                     &Sha256::digest(&envelope.answer),

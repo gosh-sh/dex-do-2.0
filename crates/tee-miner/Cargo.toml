@@ -10,7 +10,9 @@ rust-version.workspace = true
 # the committed test CA (test-ca/) instead of using ACME, and the miner
 # certificate roots are only that CA; the tests' seller's client trusts only
 # that CA too. Never enabled in a release.
-test-certificates = ["tee-seller-client/test-certificates", "dep:tee-miner-provider-openrouter"]
+test-certificates = ["tee-seller-client/test-certificates", "dep:tee-miner-provider-openrouter", "test-signing-key"]
+# The signing key of a fixed seed, for the module of the local stand. Never enabled in a release.
+test-signing-key = []
 # Explicit local binary qualification; excluded from default release builds.
 test-market = ["test-certificates"]
 # The SNP live qualification of the handoff (technical section 6.2): the image

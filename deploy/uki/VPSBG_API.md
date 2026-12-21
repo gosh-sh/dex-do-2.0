@@ -164,20 +164,20 @@ under the fixed `/v1` root.
 
 ### Daughter R2 locator
 
-`python3 deploy/uki/daughter_launch.py OPERATOR_HEX R2_ORDER_NUMBER` emits the
+`python3 deploy/uki/daughter_launch.py OPERATOR_HEX R2_ORDER_NUMBER SERVER_NUMBER` emits the
 exact frame used by the measured VPSBG adapter. It consists of these four
 LF-separated lines, with the final closing brace as the last byte.
 
 ```text
 #cloud-config
-# gosh-sandbox-r2-locator-v1
-# <80 lowercase hex characters>
+# gosh-sandbox-r2-locator-v2
+# <96 lowercase hex characters>
 {}
 ```
 
 The hex decodes to the 32-byte operator account ID followed by the original R2
-number as an unsigned 64-bit big-endian value. The empty mapping satisfies
-VPSBG's cloud-config validation. The frame carries no directives or other
+number and the nonzero console server number, each as an unsigned 64-bit
+big-endian value. The empty mapping satisfies VPSBG's cloud-config validation. The frame carries no directives or other
 fields. A stock provider cloud-config is never executed by the measured init.
 Init accepts exactly one locator across NoCloud `user-data` and `vendor-data`.
 Duplicate or malformed locator frames are refused.
@@ -186,29 +186,28 @@ In the production VPSBG adapter, the existing authenticated console provides
 the exact machine, IP and current bootstrap OS image. The adapter checks the
 order label before submitting `POST /v1/servers/{id}/reinstall` with that OS
 image, the provider-required fresh bootstrap password in the separate API
-password field, and only the inert frame in `user_data`. It confirms the
-startup-script type, byte count and SHA-256 before selecting the separately
-uploaded measured UKI. The former Measured Boot test recorded provider
+password field, and only the inert frame with that machine's number in
+`user_data`. It confirms the startup-script type, byte count and SHA-256 before
+selecting the separately uploaded measured UKI. The former Measured Boot test recorded provider
 cloud-config in `user-data` and the submitted value byte for byte in
 `vendor-data`. See the test's retained receipt for that provider observation.
 [Provider rule](../../specs/TEE_Miner_Providers.md)
 
 The module guest stages the binary locator privately at
 `/run/gosh-sandbox/r2-locator` and takes its candidate HTTPS IPv4 address from
-the configured NoCloud `network-config`. It opens the console machine identity
-from a unique positive decimal `instance-id` in NoCloud `meta-data` and uses
-the existing SNP report and AMD KDS path for public typed collateral. The
-measured native reader verifies the original funded OrderInit/Terms, paid R2 and
-exact K3 publication before constructing Boot. The independent module appraisal
+the configured NoCloud `network-config`. It stages the console server number of
+the frame as decimal `/run/gosh-sandbox/machine-id` and uses the existing SNP
+report and AMD KDS path for public typed collateral. The measured
+native reader verifies the original funded OrderInit/Terms, paid R2 and exact K3
+publication before constructing Boot. The independent module appraisal
 checks the new Boot against the console machine ID, console IP, reached TLS key
 and the SNP policy before TDA2. R7 and W6 bind the resulting allocation.
 
-The recorded VPSBG seed diagnostic established the presence of `meta-data`.
-Qualification still needs evidence that its `instance-id` delivers the exact
-console server ID used in TDA2/W6. If it does not, the provider must expose that
-same public ID in its existing NoCloud metadata. An unrelated UUID or a
-different spelling cannot open the console identity. The UKI is release-fixed
-across orders and direct VLEK uses its existing native path.
+No provider file of the seed names the console server: the `instance-id` of
+`meta-data` is an opaque digest that the guest does not read. The adapter therefore
+writes the number of the server that it reinstalls into the frame. The number is an
+untrusted observation; a number of another server fails the module appraisal. The UKI
+is release-fixed across orders and direct VLEK uses its existing native path.
 
 Local API acceptance uses synthetic tokens and HTTP responses without provider
 access:

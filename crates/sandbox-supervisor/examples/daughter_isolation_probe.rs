@@ -112,13 +112,44 @@ fn main() {
         // envd answers once its command made the homes and started it.
         let ready = client.ready(WORKLOAD_USERS[0].0, "test -d /home/user1");
         report("runsc-run", ready.ok, &ready.output);
+        // Security Protocol S7: the workspace quota is dedicated, beside the RAM. One process
+        // holds most of the RAM while the workspace is nearly full.
+        let home = "/home/user/fill";
+        let fill =
+            |of: &str, mib: u64| format!("/bin/busybox dd if=/dev/zero of={of} bs={mib}M count=1");
+        let script = format!(
+            "{} && {} && /bin/busybox rm {home}",
+            fill(home, requested.disk_mib * 9 / 10),
+            fill("/dev/null", requested.ram_mib * 9 / 10)
+        );
+        let full = client.run(WORKLOAD_USERS[0].0, &script, &[], false);
+        report("ram-and-workspace", full.ok, &full.output);
         checks(&launch(), &client);
+        out_of_memory();
     } else {
         report("runsc-run", false, &format!("{started:?}"));
     }
     let stopped = workload.stop();
     report("runsc-stop", stopped.is_ok(), &format!("{stopped:?}"));
     println!("daughter-probe: done");
+}
+
+/// This process takes the guest's whole memory, far more than the sandbox holds, as the
+/// supervisor could in the worst case: the kernel ends the sandbox and not this process.
+fn out_of_memory() {
+    let sentry = fs::read_dir("/proc").unwrap().flatten().find(|entry| {
+        fs::read_to_string(entry.path().join("comm")).is_ok_and(|name| name == "gvisor_sentry\n")
+    });
+    let Some(sentry) = sentry.map(|entry| entry.path()) else {
+        return report("oom-ends-sandbox", false, "no sandbox process");
+    };
+    let score = fs::read_to_string(sentry.join("oom_score_adj")).unwrap_or_default();
+    let mut held = Vec::new();
+    while fs::read_to_string(sentry.join("statm")).is_ok_and(|size| !size.starts_with("0 ")) {
+        held.push(std::hint::black_box(vec![1u8; 4 << 20]));
+    }
+    let detail = format!("oom_score_adj {} held {} MiB", score.trim(), held.len() * 4);
+    report("oom-ends-sandbox", true, &detail);
 }
 
 fn checks(launch: &Launch, client: &Client) {

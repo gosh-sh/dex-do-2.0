@@ -169,6 +169,10 @@ pub trait Chain: Send + Sync {
     async fn book_account(&self, _model: &str) -> Result<BookAccount, String> {
         Err("no network node".into())
     }
+    /// X1: whether the actual native account at `account` is initialized.
+    async fn initialized(&self, _account: [u8; 64]) -> Result<bool, String> {
+        Err("no network node".into())
+    }
     /// P7, K2: the approved fixed amount to fund an absent Book.
     async fn book_init_funding(&self) -> Result<u128, String> {
         Err("no network node".into())
@@ -390,9 +394,8 @@ struct PendingReceipt {
 
 type Receipts = HashMap<([u8; 64], u64), PendingReceipt>;
 
-/// The parts of the seller program's Sandbox run (GOSH Sandbox §§1-5). A release seller program
-/// has no hosting route yet (no direct VLEK provider or module route is implemented), so it
-/// serves without one.
+/// The parts of the seller program's Sandbox run (GOSH Sandbox §§1-5). Its module route is
+/// `module_hosting::ModuleHosting`.
 pub struct SandboxRun {
     pub lifecycle: crate::sandbox_run::Lifecycle,
     pub market: Arc<dyn crate::sandbox_run::Market>,
@@ -1089,18 +1092,20 @@ impl Runtime {
             return not_sent;
         };
         *nonce = next_nonce;
-        let (outcome, status) = match self.chain.wallet_send(wallet, next_nonce, call).await {
-            Ok(()) => (Outcome::Accepted, None),
-            Err(SendError::Unknown { message_hash, node }) => {
-                (Outcome::Unknown, node.zip(message_hash))
-            }
-            Err(SendError::Refused(_)) => (Outcome::Refused, None),
-        };
-        Submission {
-            outcome,
-            nonce: Some(next_nonce),
-            status,
-        }
+        Submission::of(
+            next_nonce,
+            self.chain.wallet_send(wallet, next_nonce, call).await,
+        )
+    }
+
+    /// P1: the wallet key, once the miner's tool data gave it.
+    pub(crate) async fn wallet(&self) -> Option<Zeroizing<Vec<u8>>> {
+        self.local.lock().await.wallet.clone()
+    }
+
+    /// P17: the `critical_at` of the last body that the miner accepted.
+    pub(crate) fn accepted_critical_at(&self) -> u64 {
+        self.seller.accepted_critical_at()
     }
 
     async fn run_control(&self, action: &Action) -> Result<(), SellerError> {
@@ -1352,19 +1357,22 @@ impl Runtime {
     /// returns the listener, and the caller repeats the start (P1) with it.
     /// The deals made with the old keys are not served (P3).
     /// GOSH Sandbox §§1-5: `serve` and, beside it, the seller program's Sandbox run
-    /// (`sandbox_run::run`) with the hosting route it is given. The serving ends both.
+    /// (`sandbox_run::run`) with the hosting route it is given, once `sandbox` gives it. The
+    /// serving ends both.
     pub async fn serve_with_sandbox(
         self: Arc<Self>,
         listener: TcpListener,
-        sandbox: SandboxRun,
+        sandbox: impl std::future::Future<Output = SandboxRun>,
     ) -> Result<TcpListener, String> {
-        let SandboxRun {
-            lifecycle,
-            market,
-            hosting,
-            appraiser,
-        } = sandbox;
-        let run = crate::sandbox_run::run(lifecycle, &*market, &*hosting, &*appraiser);
+        let run = async {
+            let SandboxRun {
+                lifecycle,
+                market,
+                hosting,
+                appraiser,
+            } = sandbox.await;
+            crate::sandbox_run::run(lifecycle, &*market, &*hosting, &*appraiser).await
+        };
         tokio::select! {
             served = self.serve(listener) => served,
             () = run => Err("the Sandbox run ended".into()),

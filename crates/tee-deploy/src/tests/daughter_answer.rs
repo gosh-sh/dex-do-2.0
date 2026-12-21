@@ -6,7 +6,7 @@
 use crate::answer::{self, Answer, AnswerBody, Daughter, Step};
 use crate::certificate::DeployCert;
 
-fn daughter(mode: u8) -> Daughter {
+pub(super) fn daughter(mode: u8) -> Daughter {
     Daughter {
         order_contract: [0x61; 64],
         provider: 0x0102,
@@ -18,7 +18,7 @@ fn daughter(mode: u8) -> Daughter {
     }
 }
 
-fn success() -> Answer {
+pub(super) fn success() -> Answer {
     Answer {
         module_pubkey: [0x31; 32],
         module_release_id: [0x72; 32],

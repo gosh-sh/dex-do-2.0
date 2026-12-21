@@ -10,15 +10,15 @@ rust-version = "1.98"
 publish = false
 
 [dependencies]
-# The AVM host libraries of AVM SDK 0.7.4 (`host/`, the Acki Nacki Node License).
-avm-block = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-avm-canonical = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-avm-config = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-avm-event-binary-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-avm-event-capnp-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-avm-message-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-avm-types = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-proof-data = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
+# The host crates of AVM SDK 0.7.5: the AVM's own block, event and message codecs.
+avm-block = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+avm-canonical = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+avm-config = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+avm-event-binary-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+avm-event-capnp-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+avm-message-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+avm-types = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+proof-data = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
 # The BLS library and the Poseidon sponge of acki-nacki bce992d7 (Cargo.toml:114, Cargo.lock).
 gosh_blst = { git = "https://github.com/gosh-sh/gosh_blst.git", rev = "a9da6e80b30143e04ca06ea1090525ba8cf1f299", features = ["portable"] }
 pse-poseidon = { git = "https://github.com/axiom-crypto/pse-poseidon.git", rev = "19d3b09481bda0e95e7c005906365d070fceb752" }
@@ -32,10 +32,5 @@ serde_json = "1"
 zstd = "0.13.3"
 
 [dev-dependencies]
-# The AVM SDK 0.7.4 host crates that build the AVM block part of the test fixture
-# (`src/tests/synthetic.rs`).
-avm-code-registry = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-avm-event-ring = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-avm-state-index = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-# The independent BLAKE3 of the event record test; the version that the AVM SDK avm-block locks.
+# The independent BLAKE3 of the event record test; the version that avm-block locks.
 blake3 = "1.8.7"

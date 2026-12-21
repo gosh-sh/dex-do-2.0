@@ -2714,6 +2714,372 @@ async fn c1_c5_c9_c10_what_the_client_keeps_of_the_answers_before_a_token() {
     assert!(!history.contains_key(&([1; 64], digest(BENCH))));
 }
 
+/// §2 "rank", C1 item 1: the rank is a share of requests. A request that got no answer and whose
+/// certificate the book publishes later, a refusal or a response, is one result, not two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c1_a_request_without_an_answer_and_its_later_certificate_are_one_result() {
+    for (status, code) in [(4, 504), (1, 200)] {
+        let disk = tempfile::tempdir().unwrap();
+        let (at, tls, _requests) = seller_program(disk.path(), vec![Some(String::new())]).await;
+        let (chain, book, buyer) = resumed(disk.path(), tls, 7, &at).await;
+        let body = json!({"model":"canonical","messages":[],"session_id":"kept"});
+        assert!(matches!(buyer.chat(body, None).await, Reply::Nothing));
+        assert_eq!(buyer.failures.lock().unwrap().len(), 1);
+        let closed = json!({"stream":hex::encode(stream(0x24)),"n":7,
+            "seller_wallet":hex::encode([1; 64]),"status":status,"code":code,"amount":"0"});
+        chain.push(book, "tee.request.closed", closed);
+        let view = buyer.read().await;
+        let history = buyer.history(&view, book, &offers_by_stream(&view, book));
+        let results = &history[&([1; 64], digest(BENCH))];
+        assert_eq!(results.len(), 1, "status {status}: {results:?}");
+    }
+}
+
+/// §2 "failure", C1 item 1: a break after the first token without a terminal error is a failure
+/// that the buyer client saw itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c1_a_break_after_the_first_token_is_a_failure() {
+    let disk = tempfile::tempdir().unwrap();
+    let token = json!({"id":"x","choices":[{"index":0,"delta":{"content":"a"}}]});
+    let cut = format!("HTTP/1.1 200 OK\r\ncontent-length: 9999\r\n\r\ndata: {token}\n\n");
+    let (at, tls, _requests) = seller_program(disk.path(), vec![Some(cut)]).await;
+    let (_chain, book, buyer) = resumed(disk.path(), tls, 7, &at).await;
+    let body = json!({"model":"canonical","messages":[],"session_id":"kept"});
+    let reply = buyer.chat(body, None).await;
+    assert_eq!(
+        *buyer.failures.lock().unwrap(),
+        [(book, ([1; 64], digest(BENCH)), NOW)],
+        "{reply:?}"
+    );
+}
+
+/// §2 "failure", C1, G7: a stream that breaks off after its first token is one failure, also with
+/// the later certificate of its request. A stream that the application drops and one that ends
+/// with its terminal error are none of the client's own, and nothing moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c1_g7_a_streamed_answer_that_breaks_off_is_one_failure() {
+    let disk = tempfile::tempdir().unwrap();
+    let token = json!({"id":"x","choices":[{"index":0,"delta":{"content":"a"}}]});
+    let cut = format!("HTTP/1.1 200 OK\r\ncontent-length: 9999\r\n\r\ndata: {token}\n\n");
+    let failed = http(
+        "200 OK",
+        &format!("data: {token}\n\ndata: {}\n\n", own("x")),
+    );
+    let answers = vec![Some(cut.clone()), Some(cut), Some(failed)];
+    let (at, tls, _requests) = seller_program(disk.path(), answers).await;
+    let (chain, book, buyer) = resumed(disk.path(), tls, 7, &at).await;
+    let body = json!({"model":"canonical","messages":[],"stream":true,"session_id":"kept"});
+    let rest = || async {
+        match buyer.chat(body.clone(), None).await {
+            Reply::Stream(_, rest) => rest,
+            reply => panic!("{reply:?}"),
+        }
+    };
+    assert!(rest().await.bytes().await.is_err());
+    let own = [(book, ([1; 64], digest(BENCH)), NOW)];
+    assert_eq!(*buyer.failures.lock().unwrap(), own);
+    drop(rest().await);
+    assert!(rest().await.bytes().await.is_ok());
+    assert_eq!(*buyer.failures.lock().unwrap(), own);
+    let closed = json!({"stream":hex::encode(stream(0x24)),"n":7,"status":5,"code":502});
+    chain.push(book, "tee.request.closed", closed);
+    let view = buyer.read().await;
+    let history = buyer.history(&view, book, &offers_by_stream(&view, book));
+    assert_eq!(history[&([1; 64], digest(BENCH))], [true]);
+    assert!(buyer.deal("kept", "canonical").is_some());
+    let sent = chain.sent.lock().unwrap();
+    assert!(sent.iter().all(|sent| sent.0 != "market.order"));
+}
+
+/// C0, C4, G7: without `stream`, an answer that breaks off is no answer, never a cut one with the
+/// status 200, and nothing moves; a terminal error that came before the break is the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c0_a_collected_answer_that_breaks_off_is_no_answer() {
+    let disk = tempfile::tempdir().unwrap();
+    let token = json!({"id":"x","choices":[{"index":0,"delta":{"content":"a"}}]});
+    let miner = SigningKey::from_bytes(&[1; 32]);
+    let error = refused(signed(&miner, &preimage(&deal(&miner), 5, [0; 3], 502)));
+    let cut = |events: &str| {
+        Some(format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: 9999\r\n\r\ndata: {token}\n\n{events}"
+        ))
+    };
+    let answers = vec![cut(&format!("data: {error}\n\n")), cut("")];
+    let (at, tls, _requests) = seller_program(disk.path(), answers).await;
+    let (chain, _, buyer) = resumed(disk.path(), tls, 7, &at).await;
+    let body = json!({"model":"canonical","messages":[],"session_id":"kept"});
+    let reply = buyer.chat(body.clone(), None).await;
+    assert!(
+        matches!(&reply, Reply::Json(502, body) if *body == error),
+        "{reply:?}"
+    );
+    let reply = buyer.chat(body, None).await;
+    assert!(matches!(reply, Reply::Nothing), "{reply:?}");
+    assert!(buyer.deal("kept", "canonical").is_some());
+    let sent = chain.sent.lock().unwrap();
+    assert!(sent.iter().all(|sent| sent.0 != "market.order"));
+}
+
+/// C1 item 1: only the results of the model's own book count, also for an offer whose seller
+/// wallet and provider id are in another book, and a result whose deployment that book does not
+/// have counts for no offer.
+#[tokio::test]
+async fn c1_the_history_takes_no_result_of_another_book_or_of_an_unknown_deal() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, book, offer) = chain();
+    let buyer = start(&chain, disk.path()).await;
+    let other = [0x99; 64];
+    let deal = deployed(&terms(2, &order(&offer, &Keys::fresh()), 1, TLS));
+    chain.push(book, "tee.stream.deployed", deal);
+    let closed =
+        |stream: [u8; 64]| json!({"stream":hex::encode(stream),"n":1,"status":5,"code":502});
+    chain.push(other, "tee.request.closed", closed(stream(2)));
+    let ended = json!({"stream":hex::encode(stream(2)),"handover":0});
+    chain.push(other, "tee.stream.ended", ended);
+    chain.push(book, "tee.request.closed", closed(stream(3)));
+    buyer
+        .failures
+        .lock()
+        .unwrap()
+        .push((other, offer.id(), NOW));
+    let view = buyer.read().await;
+    let history = buyer.history(&view, book, &offers_by_stream(&view, book));
+    assert!(history.is_empty(), "{history:?}");
+}
+
+/// The proof check of `c1_a_row_that_the_chain_link_gives_again_is_one_event`.
+struct Proves;
+
+impl tee_seller::network::EventProof for Proves {
+    fn held_height(&self) -> u64 {
+        1
+    }
+    fn proves(&self, _: &Value, _: tee_seller::network::EventEvidence) -> bool {
+        true
+    }
+    fn linked_input(
+        &self,
+        _: &Value,
+        _: tee_seller::network::EventEvidence,
+    ) -> Option<(u64, Vec<u8>)> {
+        None
+    }
+}
+
+/// A Block Manager at a local address with the event `rows` of one book, and its trust root.
+async fn block_manager(rows: Vec<Value>) -> (String, Vec<u8>) {
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let root = identity.cert.der().to_vec();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![identity.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reply = move |axum::Json(request): axum::Json<Value>| {
+        let query = request["query"].as_str().unwrap().to_owned();
+        let after = request["variables"]["after"].as_str().unwrap_or_default();
+        let book = !request["variables"]["account"].is_null();
+        let rows = rows.iter().filter(|row| {
+            book && row["src_account"] == request["variables"]["account"]
+                && row["chain_order"].as_str().unwrap() > after
+        });
+        let edges: Vec<_> = rows.map(|row| json!({"node":row})).collect();
+        let end = edges.last().map(|edge| edge["node"]["chain_order"].clone());
+        let blockchain = if query.contains("avm_events") {
+            json!({"avm_events":{"edges":edges,"pageInfo":{"endCursor":end,"hasNextPage":false}}})
+        } else if query.contains("bkSetUpdates") {
+            json!({"bkSetUpdates":{"edges":[],"pageInfo":{"endCursor":null,"hasNextPage":false}}})
+        } else if query.contains("blocks(") {
+            json!({"blocks":{"edges":[{"node":{"gen_utime":NOW}}]}})
+        } else {
+            json!({"block":{"height":2,"thread_id":"00"}})
+        };
+        async move { axum::Json(json!({"data":{"blockchain":blockchain}})) }
+    };
+    let app = axum::Router::new().route("/graphql", axum::routing::post(reply));
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (acceptor, app) = (acceptor.clone(), app.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = hyper_util::service::TowerToHyperService::new(app);
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    (format!("https://localhost:{port}"), root)
+}
+
+/// The buyer wallet over the chain link that reads `rows` of `book`.
+async fn linked(
+    book: [u8; 64],
+    rows: Vec<Value>,
+    proof: Arc<dyn tee_seller::network::EventProof>,
+) -> tee_buyer::network::NetworkWallet {
+    let (block_manager, root) = block_manager(rows).await;
+    let settings = tee_seller::network::Settings {
+        block_manager,
+        roots: vec![root],
+        block_production_ms: 0,
+        node: "http://node.invalid".into(),
+        sdk: "/sdk".into(),
+        wasmtime_profile: "/profile".into(),
+        network_id: None,
+        wallet_acab: "/acab".into(),
+        key_dir: "/keys".into(),
+        max_message_execution_fuel: 1,
+        fuel_per_shell: 1,
+        gosh: [8; 32],
+        packages: k1::PackageIds::Legacy([7; 320]),
+        book: tee_seller::network::BookArtifacts {
+            wasm: "/wasm".into(),
+            acab: "/acab".into(),
+            descriptor: "/descriptor".into(),
+        },
+    };
+    let link = tee_seller::network::NetworkChain::new(settings, &[book], &[], proof).unwrap();
+    let seed = hex::encode([5; 32]);
+    let link = Arc::new(link);
+    tee_seller::Chain::wallet_public_key(&*link, seed.as_bytes()).unwrap();
+    tee_buyer::network::NetworkWallet::new(link, &[5; 32], WALLET)
+}
+
+/// C1: the chain link gives the buyer wallet all retained rows at each read (C11), and the buyer
+/// wallet keeps each of them once, so that no result is counted again at the next read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c1_a_row_that_the_chain_link_gives_again_is_one_event() {
+    let book = fixture_book();
+    let data = |name: &str, value: String| json!({"name":name,"type":"data","value":value});
+    let number =
+        |name: &str, value: u64| json!({"name":name,"type":"u64","value":value.to_string()});
+    let row = |at: &str, name: &str, fields: Value| {
+        json!({"chain_order":at,"block_id":"b","src_dapp_id":hex::encode(&book[..32]),
+            "src_account":hex::encode(&book[32..]),"tx_hash":format!("{at:0>64}"),"lt":"1",
+            "time":NOW,"seq":0,"kind":"EXTERNAL","event_class":"1","event_name":name,
+            "topics":[],"fields":fields})
+    };
+    let hash = hex::encode(Sha256::digest("canonical"));
+    let rows = vec![
+        row("01", "tee.book.created", json!([data("model_hash", hash)])),
+        row(
+            "02",
+            "tee.request.closed",
+            json!([number("n", 1), number("status", 5)]),
+        ),
+    ];
+    let wallet = linked(book, rows, Arc::new(Proves)).await;
+    for read in 1..=3 {
+        let (events, _) = wallet.event_view().await.unwrap();
+        let names: Vec<_> = events.iter().map(|event| event.name.as_str()).collect();
+        let once = ["tee.book.created", "tee.request.closed"];
+        assert_eq!(names, once, "read {read}");
+    }
+}
+
+/// The proof check of `c1_b2_a_failed_sell_read_...`: a view without linked inputs, then the
+/// proved `market.sell` of each row, except that of row `03` while `fails`.
+struct Sells {
+    fails: std::sync::atomic::AtomicBool,
+}
+
+impl tee_seller::network::EventProof for Sells {
+    fn held_height(&self) -> u64 {
+        1
+    }
+    fn proves(&self, _: &Value, _: tee_seller::network::EventEvidence) -> bool {
+        true
+    }
+    fn linked_input(
+        &self,
+        _: &Value,
+        _: tee_seller::network::EventEvidence,
+    ) -> Option<(u64, Vec<u8>)> {
+        None
+    }
+    fn prove_message(
+        &self,
+        row: &Value,
+        _: tee_seller::network::EventEvidence,
+    ) -> Option<(tee_event_proof::Event, tee_event_proof::Inbound)> {
+        let at = row["chain_order"].as_str().unwrap();
+        if at == "03" && self.fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let text = |name: &str| row[name].as_str().unwrap().to_owned();
+        let event = tee_event_proof::Event {
+            block_id: text("block_id"),
+            src_dapp_id: text("src_dapp_id"),
+            src_account: text("src_account"),
+            tx_hash: text("tx_hash"),
+            lt: text("lt"),
+            time: NOW,
+            seq: 0,
+            kind: text("kind"),
+            event_class: text("event_class"),
+            event_name: text("event_name"),
+            topics: Vec::new(),
+            fields: Vec::new(),
+        };
+        let inbound = tee_event_proof::Inbound {
+            hash: hex::decode(&event.tx_hash).unwrap().try_into().unwrap(),
+            source: None,
+            destination: ([0; 32], [0; 32]),
+            signer: None,
+            method_id: method_id("market.sell"),
+            deploy: false,
+            body: at.as_bytes().to_vec(),
+            event_index: 0,
+        };
+        Some((event, inbound))
+    }
+}
+
+/// C1, B2, 3.1: the read of the linked sells that the view came without fails as a whole: it opens
+/// no offer and moves no cursor, and the next one opens every offer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c1_b2_a_failed_sell_read_opens_no_offer_and_the_next_one_opens_all() {
+    let book = fixture_book();
+    let row = |at: &str, name: &str, fields: Value| {
+        json!({"chain_order":at,"block_id":"b","src_dapp_id":hex::encode(&book[..32]),
+            "src_account":hex::encode(&book[32..]),"tx_hash":format!("{at:0>64}"),"lt":"1",
+            "time":NOW,"seq":0,"kind":"EXTERNAL","event_class":"1","event_name":name,
+            "topics":[],"fields":fields})
+    };
+    let hash = hex::encode(Sha256::digest("canonical"));
+    let created = json!([{"name":"model_hash","type":"data","value":hash}]);
+    let rows = vec![
+        row("01", "tee.book.created", created),
+        row("02", "tee.offer.stored", json!([])),
+        row("03", "tee.offer.stored", json!([])),
+    ];
+    let proof = Arc::new(Sells { fails: true.into() });
+    let wallet = linked(book, rows, proof.clone()).await;
+    let inputs = |events: Vec<Event>| -> Vec<Value> {
+        let stored = events.into_iter().filter(|e| e.name == "tee.offer.stored");
+        stored.map(|event| event.data["input"].clone()).collect()
+    };
+    let (events, _) = wallet.event_view().await.unwrap();
+    assert_eq!(inputs(events), [Value::Null, Value::Null]);
+    proof
+        .fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (events, _) = wallet.event_view().await.unwrap();
+    assert_eq!(inputs(events), ["3032", "3033"]);
+}
+
 /// C0, C11: a call without `stream`. The seller program gets its body with `"stream": true` and
 /// nothing else changed; the application gets one Chat Completions answer, or the terminal error
 /// with the status of its certificate's code. The calls neither read nor write the chain.
@@ -3824,7 +4190,9 @@ async fn c9_the_sdk_resumes_each_purchase_with_its_mode_after_a_restart() {
             .await
             .expect("market.next");
         let sent = chain.sent("market.next", nexts).await;
+        // The cancelled call still writes its deal file: wait for its end, as `disk` goes next.
         funding.abort();
+        let _ = funding.await;
         let next = (book, stream(account).to_vec(), 77 + BOOK_FEE);
         assert!(sent.contains(&next), "{session}");
     }

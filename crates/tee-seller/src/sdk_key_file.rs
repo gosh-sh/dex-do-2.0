@@ -4,10 +4,11 @@
 
 use std::{
     fs::{self, File, OpenOptions},
+    future::Future,
     io::{self, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
-    process::Output,
+    process::{Output, Stdio},
 };
 
 use rand_core::{OsRng, RngCore};
@@ -17,15 +18,31 @@ use zeroize::Zeroizing;
 /// The statfs(2) `f_type` of tmpfs and of ramfs (`linux/magic.h`), the memory-only filesystems.
 const MEMORY_ONLY: [u32; 2] = [0x0102_1994, 0x8584_58f6];
 
-/// Runs `command` with `--key <file>` appended and returns its output. The file holds `seed`, an
-/// ed25519 secret seed, as 64 hex digits, the AVM SDK's key file format. It is created with mode
+/// Starts `command` with `--key <file>` appended; the returned call gives its output. The file
+/// holds `seed`, an ed25519 secret seed, as 64 hex digits, the AVM SDK's key file format. It is created with mode
 /// 0600 in `dir`, and the call is refused before anything is written to it unless the file is on a
 /// memory-only filesystem. The file is removed when the call ends, however it ends; dropping the
-/// call also kills the SDK process.
-pub async fn run(mut command: Command, seed: &[u8; 32], dir: &Path) -> io::Result<Output> {
+/// call also kills the SDK process. An error of `start` itself means that no SDK process ran.
+pub fn start(
+    mut command: Command,
+    seed: &[u8; 32],
+    dir: &Path,
+) -> io::Result<impl Future<Output = io::Result<Output>>> {
     let file = KeyFile::create(dir, seed)?;
     command.arg("--key").arg(&file.0).kill_on_drop(true);
-    command.output().await
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = command.spawn()?;
+    Ok(async move {
+        // A dropped call drops the process, which it kills, before the file.
+        let output = child.wait_with_output().await;
+        drop(file);
+        output
+    })
+}
+
+/// `start` and its call.
+pub async fn run(command: Command, seed: &[u8; 32], dir: &Path) -> io::Result<Output> {
+    start(command, seed, dir)?.await
 }
 
 /// A key file, removed when dropped.

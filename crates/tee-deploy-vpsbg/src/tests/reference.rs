@@ -1,7 +1,7 @@
 use super::harness::*;
 use crate::{validate_upload, Console, Vpsbg};
 use serde_json::{json, Value};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use tee_miner_provider_api::{ConsolePlugin, KeyOrigin, Session};
 use zeroize::Zeroizing;
 
@@ -873,4 +873,59 @@ async fn activation_accepts_a_credential_over_16_kib() {
         .await
         .is_err());
     assert_eq!(dummy.connection_count(), 0);
+}
+
+/// Canon change C5.11, Security Protocol S8.3: activation returns the SHA-256 of the account id
+/// that the authenticated API answers, never of an operator's label or of the token; without the
+/// id there is no session and so no commitment.
+#[tokio::test]
+async fn activation_returns_the_commitment_of_the_authenticated_account() {
+    let dummy = Dummy::start(vec![]).await;
+    let net = dummy.origins();
+    let profile = profile();
+    let activate = || Vpsbg.activate(&net, &profile, Zeroizing::new(TOKEN.as_bytes().to_vec()));
+    assert_eq!(activate().await.unwrap().1, Some(tenant_sha256()));
+    {
+        let requests = dummy.account_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert!(requests[0].body.is_empty());
+        assert_eq!(
+            requests[0].headers["authorization"],
+            format!("Bearer {TOKEN}")
+        );
+    }
+    // Another account is another tenant.
+    *dummy.account.lock().unwrap() = (200, json!({"id":4712}));
+    assert_eq!(
+        activate().await.unwrap().1,
+        Some(Sha256::digest(b"4712").into())
+    );
+    for (status, body) in [
+        (401, json!({"message":"Unauthenticated."})),
+        (503, json!({"id":4711})),
+        (200, json!({"name":"synthetic"})),
+        (200, json!({"id":0})),
+        (200, json!({"id":"4711"})),
+        (200, json!([{"id":4711}])),
+    ] {
+        *dummy.account.lock().unwrap() = (status, body);
+        failed(activate().await);
+    }
+    assert_eq!(dummy.request_count(), 0);
+}
+
+/// GOSH Sandbox Extensions X14: the adapter bytes are the files that `API.md` names, in its order.
+#[test]
+fn the_adapter_is_the_files_that_the_api_manifest_names() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest = include_str!("../../API.md");
+    let command = manifest.split_once("\ncat ").unwrap().1;
+    let files = command.split_once(" > ").unwrap().0;
+    let bytes: Vec<u8> = files
+        .split_whitespace()
+        .filter(|word| *word != "\\")
+        .flat_map(|file| std::fs::read(root.join(file)).unwrap())
+        .collect();
+    assert_eq!(Vpsbg.adapter(), bytes);
 }

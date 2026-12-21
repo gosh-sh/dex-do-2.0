@@ -56,5 +56,8 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+// The tests include `examples/rent_on_network.rs`, which names this crate.
+#[cfg(test)]
+extern crate self as sandbox_client;
 #[cfg(test)]
 mod tests;

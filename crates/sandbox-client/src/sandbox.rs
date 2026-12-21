@@ -22,7 +22,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use tee_event_proof::{Event, Inbound};
-use tee_seller::daughter_chain::{self as facts, MACHINE};
+use tee_seller::daughter_chain as facts;
 use tee_seller::sandbox::{call_failed, close_call, Closed, Outcome as Submission, CALL_FAILED};
 use zeroize::Zeroizing;
 
@@ -65,6 +65,24 @@ pub trait Chain: Send + Sync {
         name: Option<&str>,
         after: Option<String>,
     ) -> Result<(Vec<(Event, Inbound)>, Option<String>)>;
+    /// V12, X12: the answers of the Nitro verifier contract `nitro` to the orders of `wallet` since
+    /// `from` (`daughter_chain::recorded_since`): its `deploy.result` and, of any order, its
+    /// `deploy.daughter.rechecked`.
+    async fn answers(
+        &self,
+        nitro: &A64,
+        _wallet: &A64,
+        from: u64,
+    ) -> Result<Vec<(Event, Inbound)>> {
+        let mut rows = self
+            .proved(nitro, Some(facts::DEPLOY_RESULT), None)
+            .await?
+            .0;
+        let rechecked = self.proved(nitro, Some(facts::DAUGHTER_RECHECKED), None);
+        rows.extend(rechecked.await?.0);
+        rows.retain(|(event, _)| event.time >= from);
+        Ok(rows)
+    }
     /// The actual account state and SHELL balance at `address` (§2).
     async fn account(&self, address: &A64) -> Result<Account>;
     /// The time of the newest block, sampled before a reading's events (M 3.1), seconds: the
@@ -184,6 +202,11 @@ impl Chain for Network {
             .map_err(Error::Transport)
     }
 
+    async fn answers(&self, nitro: &A64, wallet: &A64, from: u64) -> Result<Vec<(Event, Inbound)>> {
+        let answers = self.chain.module_answers(nitro, wallet, from).await;
+        answers.map_err(Error::Transport)
+    }
+
     async fn account(&self, address: &A64) -> Result<Account> {
         self.chain.account(address).await.map_err(Error::Transport)
     }
@@ -225,6 +248,8 @@ pub struct Client<C: Chain> {
     pub connector: Arc<dyn Connector>,
     /// The pinned policy of each daughter platform, `snp` or `tdx`.
     pub trust: BTreeMap<String, Trust>,
+    /// K4: public Nitro verifier executable openings, including historical selections.
+    pub nitro_verifier_wasms: Vec<Vec<u8>>,
     pub manifests: Vec<Vec<u8>>,
     /// The proved facts read so far; empty at the start.
     pub proved: ProvedEvents,
@@ -534,9 +559,10 @@ impl<C: Chain> Client<C> {
         )
         .ok_or(bad("daughter release"))?;
         let placement = &openings.evidence.boot.record.placement;
-        let (order_contract, wallet, nitro) = match placement {
+        let (order_contract, nitro) = match placement {
             Placement::Module {
                 module_operator,
+                order,
                 ordering_wallet,
                 ..
             } => {
@@ -545,19 +571,20 @@ impl<C: Chain> Client<C> {
                 let oc = sandbox_records::sbc3::operator_order(network, vector, module_operator)
                     .map_err(|_| bad("release"))?;
                 let nitro = facts::verifier(&self.release, "nitro").ok_or(bad("release"))?;
-                (
-                    self.proved_current(&oc, None).await?,
-                    self.proved_current(ordering_wallet, Some(MACHINE)).await?,
-                    self.proved_current(&nitro, Some(facts::DAUGHTER_RECHECKED))
-                        .await?,
-                )
+                let order_contract = self.proved_current(&oc, None).await?;
+                let from = facts::recorded_since(&oc, *order, &order_contract)
+                    .ok_or(bad("module delivery"))?;
+                let answers = self.chain.answers(&nitro, ordering_wallet, from).await?;
+                // S3: the scope of this rental's wallet, as `proved_current` keeps an account's.
+                let name = Some(facts::DEPLOY_RESULT);
+                let answers = self.remember_current(ordering_wallet, name, answers, None)?;
+                (order_contract, answers)
             }
             Placement::Vlek { .. } => Default::default(),
         };
         let chain = ModuleChain {
             code_store: &code_store,
             order_contract: &order_contract,
-            wallet: &wallet,
             nitro: &nitro,
         };
         let module = match placement {
@@ -576,6 +603,26 @@ impl<C: Chain> Client<C> {
             }),
             Placement::Vlek { .. } => None,
         };
+        if let Some(module) = &module {
+            let nitro = facts::verifier(&self.release, "nitro").ok_or(bad("release"))?;
+            let mut history = self
+                .proved_current(&nitro, Some(facts::ACCOUNT_INIT))
+                .await?;
+            history.extend(
+                self.proved_current(&nitro, Some(facts::CODE_SELECTED))
+                    .await?,
+            );
+            let epoch = facts::nitro_epoch(
+                &self.release,
+                &history,
+                self.nitro_verifier_wasms.iter().map(Vec::as_slice),
+                now,
+            )
+            .ok_or(bad("Nitro epoch opening"))?;
+            if module.lineage.current_nitro_epoch != epoch {
+                return Err(bad("stale Nitro epoch"));
+            }
+        }
         let access_record = session::check_offer(
             selected,
             &scope,

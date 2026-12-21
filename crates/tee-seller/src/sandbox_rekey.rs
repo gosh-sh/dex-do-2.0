@@ -437,7 +437,7 @@ impl Lifecycle {
             ..committed.boot.clone()
         };
         // Extensions X12: on the module route the module operator's proved recheck of the
-        // original order for exactly this Boot, on whose W6 hardware both appraisals run.
+        // original order for exactly this Boot, on whose hardware both appraisals run.
         let (boot, recheck) = match &placed.lineage {
             None => (
                 daughter::check_boot(&response, &boot_challenge, &scope, appraiser, None)?,

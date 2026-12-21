@@ -4,7 +4,9 @@
 //! profile-mismatched order never starts provisioning.
 
 use crate::daughter::{self, BuyerOrder, Gate};
-use crate::daughter_chain::{facts, Read, ORDERED, ORDER_ADMITTED, RELEASE_ADMITTED};
+use crate::daughter_chain::{
+    facts, keep_recovered, open_leases, Answers, Read, ORDERED, ORDER_ADMITTED, RELEASE_ADMITTED,
+};
 use crate::orders::DeployOrder;
 use crate::PackagedManifest;
 use ed25519_dalek::SigningKey;
@@ -73,7 +75,7 @@ fn profile_sha256() -> [u8; 32] {
     hosting_profile(sandbox_records::Route::Module).sha256()
 }
 
-fn packaged() -> PackagedManifest {
+pub(super) fn packaged() -> PackagedManifest {
     packaged_with(hosting_profile(sandbox_records::Route::Module))
 }
 
@@ -229,6 +231,7 @@ fn created(terms: &Terms) -> (VerifiedOrder, (Event, Inbound)) {
 struct Chain {
     k3: Vec<(Event, Inbound)>,
     orders: Vec<(Event, Inbound)>,
+    nitro: Vec<(Event, Inbound)>,
     leases: BTreeMap<[u8; 64], Vec<(Event, Inbound)>>,
     ordering_wallet: [u8; 64],
 }
@@ -343,6 +346,7 @@ fn chain(buyer_seller: u8) -> Chain {
             (deploy_order, inbound.clone()),
             (ordered, inbound),
         ],
+        nitro: Vec::new(),
         leases: BTreeMap::from([(verified.order, vec![created])]),
         ordering_wallet,
     }
@@ -361,6 +365,7 @@ fn read_packaged(chain: &Chain, packaged: &PackagedManifest) -> Vec<daughter::Fa
             vector: &release().market_package_vector,
             k3: &chain.k3,
             orders: &chain.orders,
+            nitro: &chain.nitro,
             leases: &chain.leases,
         },
         std::slice::from_ref(packaged),
@@ -390,9 +395,215 @@ fn an_admitted_order_of_the_fixed_seller_starts() {
     assert_eq!(f.order.hosting_profile_sha256, profile_sha256());
     assert_eq!(f.order.provider_name, NAME);
     assert!(
-        matches!(f.buyer, BuyerOrder::Pending { seller_wallet, .. } if seller_wallet == f.seller_wallet)
+        matches!(f.buyer, BuyerOrder::Pending { seller_wallet, minutes: 60, .. } if seller_wallet == f.seller_wallet)
     );
     assert_eq!(gate(&chain, f), Gate::Start);
+}
+
+#[test]
+fn sandbox_regression_unpackaged_daughter_keeps_cleanup_facts() {
+    let mut chain = chain(3);
+    let lease = *chain.leases.keys().next().unwrap();
+    let event = fx::event(
+        &lease,
+        sandbox::LEASE_CLOSED,
+        &[
+            fx::num("closed_at", NOW),
+            fx::num("delivered", 1),
+            ("refund".into(), "u128", "0".into()),
+        ],
+        9,
+    );
+    let inbound = fx::internal(&lease, &lease, "unread", fx::abi(&serde_json::json!({})));
+    chain.leases.get_mut(&lease).unwrap().push((event, inbound));
+    let f = facts(
+        &Read {
+            code_store: &CODE_STORE,
+            order_contract: &order_contract(),
+            vector: &release().market_package_vector,
+            k3: &chain.k3,
+            orders: &chain.orders,
+            nitro: &chain.nitro,
+            leases: &chain.leases,
+        },
+        &[],
+        NOW,
+    );
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].order.tenant_sha256, TENANT);
+    assert_eq!(f[0].buyer, BuyerOrder::Closed);
+    assert!(!f[0].admitted);
+}
+
+/// Market D5: only the events of the exact funded buyer order say that it is delivered until its
+/// paid end or closed. Its history is read until it has ended or R7 completed the deletion.
+#[test]
+fn the_buyer_order_of_a_daughter_is_followed_to_its_end() {
+    let mut chain = chain(3);
+    let lease = *chain.leases.keys().next().unwrap();
+    let none = || fx::internal(&lease, &lease, "unread", fx::abi(&serde_json::json!({})));
+    let ends_at = NOW + 60;
+    let delivered = [
+        fx::data("data_sha256", &[0x98; 32]),
+        fx::num("ends_at", ends_at),
+        ("rent".into(), "u128", "300".into()),
+        (
+            "seller_wallet".into(),
+            "address",
+            format!("{}:{}", "5a".repeat(32), "5b".repeat(32)),
+        ),
+        fx::num("starts_at", NOW),
+    ];
+    let closed = [
+        fx::num("closed_at", NOW),
+        fx::num("delivered", 1),
+        ("refund".into(), "u128", "0".into()),
+    ];
+    let delivered = fx::event(&lease, sandbox::LEASE_DELIVERED, &delivered, 8);
+    let closing = |source: &[u8; 64]| fx::event(source, sandbox::LEASE_CLOSED, &closed, 9);
+    let followed =
+        |chain: &Chain, now| open_leases(&order_contract(), &chain.orders, &chain.leases, now);
+    let push = |chain: &mut Chain, event| {
+        let events = chain.leases.get_mut(&lease).unwrap();
+        events.push((event, none()));
+    };
+
+    // Another account closed: the order stays PENDING.
+    push(&mut chain, closing(&[0x77; 64]));
+    assert!(matches!(read(&chain)[0].buyer, BuyerOrder::Pending { .. }));
+    push(&mut chain, delivered);
+    let active = read(&chain)[0].buyer.clone();
+    assert_eq!(active, BuyerOrder::Active { ends_at });
+    assert!(!active.ended(ends_at - 1) && active.ended(ends_at));
+    assert_eq!(followed(&chain, ends_at - 1), [lease]);
+    assert!(followed(&chain, ends_at).is_empty());
+    push(&mut chain, closing(&lease));
+    assert_eq!(read(&chain)[0].buyer, BuyerOrder::Closed);
+    assert!(followed(&chain, NOW).is_empty());
+    // Without the proof of the funded order nothing is known of it.
+    chain.leases.get_mut(&lease).unwrap().remove(0);
+    assert_eq!(read(&chain)[0].buyer, BuyerOrder::Unknown);
+
+    // An order that was never read is followed until R7 completed its deletion.
+    chain.leases.clear();
+    assert_eq!(followed(&chain, NOW), [lease]);
+    let completed = [
+        fx::data("answer_sha256", &[0x98; 32]),
+        fx::num("order", 1),
+        fx::num("outcome", 0),
+    ];
+    let completed = fx::event(&order_contract(), "deploy.delete.completed", &completed, 9);
+    chain.orders.push((completed, none()));
+    assert!(followed(&chain, NOW).is_empty());
+}
+
+/// D5, V12: the module recovers the signed delivery that R7 recorded from the proved input of the
+/// Nitro verifier's `deploy.result`; only that answer to that order names the machine to delete.
+#[test]
+fn a_recorded_delivery_is_recovered_from_its_accepted_answer() {
+    let (r, module) = (release(), key(0x92));
+    let (network, vector) = (&r.network, &r.market_package_vector);
+    let mut chain = chain(3);
+    let delivery = |order: u64| fx::ModuleDelivery {
+        operator: OPERATOR,
+        module_wallet: sbc3::wallet(network, vector, &module.verifying_key().to_bytes()).unwrap(),
+        code_store: CODE_STORE,
+        nitro: tee_seller::daughter_chain::verifier(&r, "nitro").unwrap(),
+        order_contract: order_contract(),
+        ordering: key(5),
+        ordering_wallet: chain.ordering_wallet,
+        module: module.clone(),
+        order,
+        provider: 3,
+        release_id: RELEASE,
+        module_release_id: MODULE,
+        generation: GENERATION,
+        lease: [0; 64],
+        seller_pubkey: key(3).verifying_key().to_bytes(),
+        machine_id_sha256: [0x94; 32],
+        hw_identity: [0x95; 32],
+        deployed_at: NOW,
+    };
+    let (d, other) = (delivery(1), delivery(2));
+    let answer = d.tda2(0, [0; 32], [0x96; 32]);
+    chain.nitro = vec![
+        other.answered(&other.tda2(0, [0; 32], [0x96; 32]), 4),
+        d.answered(&d.tda2(0, [0; 32], [0x97; 32]), 5),
+        d.answered(&answer, 6),
+    ];
+    assert_eq!(read(&chain)[0].delivery, None, "no recorded delivery");
+    chain.orders.push(d.recorded(&sha256(&answer)));
+    let f = read(&chain);
+    assert_eq!(f[0].recorded, Some(sha256(&answer)));
+    assert_eq!(f[0].delivery, Some(answer.clone()));
+    chain.nitro.pop();
+    assert_eq!(read(&chain)[0].delivery, None, "no accepted answer");
+    // A read without the recorded answer is repeated, also when it holds a failed attempt of the
+    // order and the recheck of another one.
+    chain.nitro[0] = other.rechecked(&other.tda2(1, [0x79; 32], [0x96; 32]), 4);
+    let mut answers = Answers::from([(1, chain.nitro.clone())]);
+    keep_recovered(&mut answers, &read(&chain));
+    assert!(answers.is_empty());
+    chain.nitro.push(d.answered(&answer, 6));
+    answers.insert(1, chain.nitro.clone());
+    keep_recovered(&mut answers, &read(&chain));
+    assert_eq!(answers[&1].len(), 3);
+}
+
+/// Test builds (FR-07): a daughter order is undisposed until R7 completes its deletion,
+/// and released only with both its recorded delivery and its release; events of another order,
+/// another account or a miner order change nothing.
+#[cfg(feature = "test-certificates")]
+#[test]
+fn an_undisposed_order_is_released_only_after_its_recorded_delivery() {
+    let c = order_contract();
+    let undisposed = |chain: &Chain| crate::daughter_chain::undisposed(&c, &chain.orders);
+    let event = |source: &[u8; 64], name: &str, first: &str, order: u64| {
+        let mut fields = vec![fx::data(first, &[0x98; 32]), fx::num("order", order)];
+        if name == "deploy.delete.completed" {
+            fields.push(fx::num("outcome", 0));
+        }
+        let body = fx::abi(&serde_json::json!({}));
+        let inbound = fx::internal(&CODE_STORE, &c, "unread", body);
+        (fx::event(source, name, &fields, 9), inbound)
+    };
+    let recorded = |order| {
+        event(
+            &c,
+            "deploy.daughter.recorded",
+            "delivery_answer_sha256",
+            order,
+        )
+    };
+    let released = |order| event(&c, "deploy.daughter.released", "allocation", order);
+    for (events, expected) in [
+        (vec![], false),
+        (vec![recorded(1)], false),
+        // The customer cancelled before a delivery.
+        (vec![released(1)], false),
+        (vec![recorded(1), released(2)], false),
+        (
+            vec![
+                recorded(1),
+                event(&[0x0d; 64], "deploy.daughter.released", "allocation", 1),
+            ],
+            false,
+        ),
+        (vec![recorded(1), released(1)], true),
+        (vec![released(1), recorded(1)], true),
+    ] {
+        let mut chain = chain(3);
+        chain.orders.extend(events);
+        assert_eq!(undisposed(&chain), [(1, expected)].into());
+        let completed = |order| event(&c, "deploy.delete.completed", "answer_sha256", order);
+        chain.orders.push(completed(2));
+        assert_eq!(undisposed(&chain), [(1, expected)].into());
+        chain.orders.push(completed(1));
+        assert!(undisposed(&chain).is_empty());
+    }
+    let mut miner = chain(3);
+    miner.orders = vec![miner.orders.remove(1)];
+    assert!(undisposed(&miner).is_empty());
 }
 
 #[test]

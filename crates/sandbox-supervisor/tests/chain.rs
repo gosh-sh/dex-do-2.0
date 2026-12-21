@@ -190,11 +190,11 @@ impl Events for Accounts {
 
 /// GOSH Sandbox §3, Interfaces §§4.2-4.3: the daughter reads its module delivery as the parent
 /// does, from the R2 order and R7 recording of the operator's order contract, the K3
-/// certification and the W6 machine of the ordering wallet; a missing fact is no delivery.
+/// certification and the Nitro verifier's accepted answer; a missing fact is no delivery.
 #[tokio::test]
-async fn the_module_lineage_is_read_from_the_proved_r2_r7_k3_and_w6_events() {
+async fn the_module_lineage_is_read_from_the_proved_r2_r7_k3_and_v12_events() {
     use sandbox_records::Placement;
-    use tee_seller::daughter_chain::{code_store, verifier, MACHINE};
+    use tee_seller::daughter_chain::{checkpoint, code_store, verifier, DEPLOY_RESULT};
     let r = NetworkRelease {
         network: [1; 32],
         market_package_vector: [2; sbc3::VECTOR_LEN],
@@ -210,13 +210,16 @@ async fn the_module_lineage_is_read_from_the_proved_r2_r7_k3_and_w6_events() {
     let ordering = ed25519_dalek::SigningKey::from_bytes(&[0x91; 32]);
     let ordering_wallet =
         sbc3::wallet(network, vector, &ordering.verifying_key().to_bytes()).unwrap();
+    let module = ed25519_dalek::SigningKey::from_bytes(&[0x92; 32]);
     let d = fx::ModuleDelivery {
+        operator,
+        module_wallet: sbc3::wallet(network, vector, &module.verifying_key().to_bytes()).unwrap(),
         code_store: code_store(&r).unwrap(),
         nitro: verifier(&r, "nitro").unwrap(),
         order_contract: sbc3::operator_order(network, vector, &operator).unwrap(),
         ordering,
         ordering_wallet,
-        module: ed25519_dalek::SigningKey::from_bytes(&[0x92; 32]),
+        module,
         order: 7,
         provider: 2,
         release_id: [0x71; 32],
@@ -226,6 +229,7 @@ async fn the_module_lineage_is_read_from_the_proved_r2_r7_k3_and_w6_events() {
         seller_pubkey: [0x61; 32],
         machine_id_sha256: [0x94; 32],
         hw_identity: [0x95; 32],
+        deployed_at: 1_000,
     };
     let seller_wallet = r.seller_wallet(&d.seller_pubkey).unwrap();
     let placement = Placement::Module {
@@ -235,27 +239,67 @@ async fn the_module_lineage_is_read_from_the_proved_r2_r7_k3_and_w6_events() {
         ordering_wallet,
         provider: d.provider,
     };
-    let (r7, k3, w6) = d.delivered([0x96; 32]);
-    let chain = |w6: Vec<fx::Proved>| {
+    let (r7, k3, answers) = d.delivered([0x96; 32]);
+    let opened = |(wasm, hash): (Vec<u8>, [u8; 32]), opens: bool, answers: Vec<fx::Proved>| {
+        let init = fx::account_init(&d.nitro, &[0x5d; 32], &hash);
+        let wasms = if opens { vec![wasm] } else { Vec::new() };
         ProvedChain::new(
             r,
             d.release_id,
             Accounts(vec![
                 (d.order_contract, None, r7.clone()),
                 (d.code_store, None, k3.clone()),
-                (ordering_wallet, Some(MACHINE), w6),
+                (d.nitro, Some(DEPLOY_RESULT), answers),
+                (
+                    d.nitro,
+                    Some(tee_seller::daughter_chain::ACCOUNT_INIT),
+                    vec![init],
+                ),
             ]),
         )
+        .with_nitro_verifiers(wasms)
     };
-    let l = chain(w6.clone())
+    let chain = |answers| opened(fx::policy_wasm("nitro:*:*", 0, false), true, answers);
+    let l = chain(answers.clone())
         .module_lineage(&placement, &d.lease, &seller_wallet)
         .await
         .unwrap();
     assert_eq!(l.ordering_pubkey, d.ordering.verifying_key().to_bytes());
     assert_eq!(l.machine_id_sha256, d.machine_id_sha256);
     assert_eq!(l.boot_sha256, [0x96; 32]);
-    // Another lease or seller, or no W6 machine: no delivery.
-    let c = chain(w6);
+    let mut stale = answers.clone();
+    stale[0].1.body[64..72].copy_from_slice(&1u64.to_le_bytes());
+    assert!(chain(stale)
+        .module_lineage(&placement, &d.lease, &seller_wallet)
+        .await
+        .is_none());
+    // K4, S3, at the chain time 1,000: a critical change in effect refuses the delivery of the
+    // older epoch and its recheck until a recheck of the new epoch; a change that is not critical
+    // or not yet effective keeps them; an unopenable selection refuses.
+    let boot = [0x98; 32];
+    let row = d.rechecked(&d.tda2(1, l.answer_sha256, boot), 14);
+    let at = checkpoint(&row.0, &row.1).unwrap();
+    for (effective_at, critical, opens, stamp, current) in [
+        (900, true, true, 0, false),
+        (900, true, true, 900, true),
+        (900, false, true, 0, true),
+        (1_001, true, true, 0, true),
+        (0, false, false, 0, false),
+    ] {
+        let mut rows = answers.clone();
+        let mut recheck = row.clone();
+        recheck.1.body[64..72].copy_from_slice(&u64::to_le_bytes(stamp));
+        rows.push(recheck);
+        let policy = fx::policy_wasm("nitro:*:*", effective_at, critical);
+        let c = opened(policy, opens, rows);
+        let lineage = c.module_lineage(&placement, &d.lease, &seller_wallet).await;
+        let case = format!("{effective_at} {critical} {opens} {stamp}");
+        assert_eq!(lineage.is_some(), current, "{case}");
+        let recheck = c.module_recheck(&placement, &l, &at, &boot).await;
+        assert_eq!(recheck.is_some(), current, "{case}");
+    }
+    // Another lease or seller, or no accepted answer: no delivery.
+    let c = chain(answers);
     assert!(c
         .module_lineage(&placement, &[0x94; 64], &seller_wallet)
         .await

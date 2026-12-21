@@ -1,7 +1,7 @@
 //! The seller SDK against a scripted operator API that serves the verifier's synthetic SNP
 //! evidence (never hardware evidence) and a scripted chain (T §§9, 14; P2; GOSH Sandbox §1).
 use crate::sdk::*;
-use crate::{Answer, OperatorApi, Seller, Vendor};
+use crate::{run_observed, Answer, CollateralInput, Failure, OperatorApi, Seller, Vendor};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signer, SigningKey};
@@ -68,6 +68,8 @@ struct MinerState {
     secrets: Vec<(String, String, u64, Vec<u8>)>,
     /// The answers of the next secret requests.
     answers: VecDeque<Next>,
+    /// The refusals of the next attest requests after the binding.
+    attest_refusals: VecDeque<(u16, &'static str)>,
     status_extra: Value,
     /// The seller wallet key the measured seller published in the manifest.
     seller_wallet: Option<[u8; 32]>,
@@ -214,6 +216,17 @@ impl OperatorApi for Miner {
         match path {
             "/v1/status" => Ok(ok(self.status())),
             "/v1/attest" => {
+                let mut state = self.state();
+                let refusal = state.operator.and(state.attest_refusals.front().copied());
+                if let Some((status, code)) = refusal {
+                    state.attest_refusals.pop_front();
+                    return Ok(Answer {
+                        status,
+                        body: json!({"error":{"code":code}}).to_string().into_bytes(),
+                        spki_sha256,
+                    });
+                }
+                drop(state);
                 let nonce = hex::decode(body.unwrap()["nonce"].as_str().unwrap()).unwrap();
                 let nonce = nonce.try_into().unwrap();
                 let evidence = snp::evidence(nonce, self.manifest(), snp::ReportCase::Good);
@@ -247,6 +260,10 @@ struct Feed {
     send_error: Mutex<Option<tee_seller::SendError>>,
     queue_seen: tokio::sync::Notify,
     queue_refusal: Mutex<Option<String>>,
+    /// The seller's Sandbox service has no account yet.
+    no_service: std::sync::atomic::AtomicBool,
+    /// The next reads that fail.
+    failing: std::sync::atomic::AtomicU64,
 }
 
 impl Feed {
@@ -262,6 +279,8 @@ impl Feed {
             send_error: Mutex::default(),
             queue_seen: tokio::sync::Notify::new(),
             queue_refusal: Mutex::default(),
+            no_service: false.into(),
+            failing: 0.into(),
         })
     }
     fn push(&self, events: Vec<Event>) {
@@ -305,7 +324,17 @@ impl Chain for Feed {
         }
         *self.balance.lock().unwrap()
     }
+    async fn initialized(&self, account: [u8; 64]) -> Result<bool, String> {
+        let service = tee_seller::sandbox::service_address(&release(), &wallet_key()).unwrap();
+        assert_eq!(account, service);
+        Ok(!self.no_service.load(std::sync::atomic::Ordering::SeqCst))
+    }
     async fn next_events(&self) -> Result<ChainUpdate, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.failing.load(SeqCst) > 0 {
+            self.failing.fetch_sub(1, SeqCst);
+            return Err("the block has no quorum".into());
+        }
         let events = self.updates.lock().await.recv().await.ok_or("closed")?;
         Ok(ChainUpdate {
             events,
@@ -347,9 +376,30 @@ impl Chain for Feed {
 struct Synthetic;
 #[async_trait]
 impl Vendor for Synthetic {
-    async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, String> {
+    async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, Failure> {
         Ok(snp::collateral())
     }
+}
+
+/// `Synthetic`, whose collateral is another one after the two checks of `connect` and the first
+/// `config`.
+#[derive(Default)]
+struct Renewing(std::sync::atomic::AtomicU64);
+#[async_trait]
+impl Vendor for Renewing {
+    async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, Failure> {
+        match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0..=2 => Ok(snp::collateral()),
+            _ => Ok(renewed()),
+        }
+    }
+}
+fn renewed() -> Collateral {
+    let Collateral::Snp(mut collateral) = snp::collateral() else {
+        unreachable!()
+    };
+    collateral.crls_der.push(vec![0x30]);
+    Collateral::Snp(collateral)
 }
 
 fn event(source: [u8; 64], name: &str, data: Value) -> Event {
@@ -408,6 +458,7 @@ fn config(owner: &SigningKey, models: Value) -> Config {
         policy: snp::policy(RELEASE),
         sandbox: Some(release()),
         restore: None,
+        on_bound: None,
     }
 }
 
@@ -421,20 +472,8 @@ async fn connect(
     let mut config = config(owner, json!({}));
     let binding = miner.state().binding.clone();
     config.restore = Some(binding).filter(|binding| !binding.is_null());
-    SellerClient::connect(config, feed.clone(), Arc::new(Synthetic), miner.clone()).await
-}
-
-/// P2, V4: the client's collateral duty reads the chain, then prepares the entry `key`
-/// through the seller wallet with its `n`-th send.
-async fn prepared(feed: &Feed, n: usize, key: u8) {
-    feed.push(Vec::new());
-    let (nonce, _) = feed.sent("tee.prepare_collateral", n).await;
-    let entry = json!({"caller":hex::encode(WALLET),"cache_key":hex::encode([key; 32]),
-        "expires_at":snp::NOW + 86_400});
-    feed.push(vec![
-        wallet_sent(nonce),
-        event(VERIFIER, "tee.collateral", entry),
-    ]);
+    let vendor = Arc::new(Renewing::default());
+    SellerClient::connect(config, feed.clone(), vendor, miner.clone()).await
 }
 
 async fn configs(miner: &Miner, n: usize) -> Vec<Value> {
@@ -562,12 +601,11 @@ async fn the_collateral_refresh_keeps_the_current_models() {
         .await
         .unwrap();
     assert_eq!(first.accepted, None);
-    prepared(&feed, 0, 0x81).await;
     let address = format!("{IP}:8701");
     let first_config = configs(&miner, 1).await;
     assert_eq!(
         first_config[0],
-        json!({"address":address,"cache_key":hex::encode([0x81; 32]),
+        json!({"address":address,"collateral":snp::collateral(),
             "models":{"m1":{ENDPOINT:pair([3, 2, 5], 4)}}})
     );
     // Two endpoints of one model and another model, each with its own prices.
@@ -587,11 +625,10 @@ async fn the_collateral_refresh_keeps_the_current_models() {
     client.withdraw("m1", OTHER_ENDPOINT).await.unwrap();
     let models = json!({"m1":{ENDPOINT:pair([5, 2, 5], 8)},"m2":{ENDPOINT:pair([7, 7, 9], 1)}});
     assert_eq!(configs_now(&miner).last().unwrap()["models"], models);
-    // K4: a policy selection prepares the entry again; the new key keeps the current models.
+    // K4: a policy selection fetches the collateral again; the new one keeps the current models.
     feed.push(vec![event(VERIFIER, "tee.code.selected", json!({}))]);
-    prepared(&feed, 1, 0x82).await;
     let refreshed = configs(&miner, 6).await.pop().unwrap();
-    assert_eq!(refreshed["cache_key"], hex::encode([0x82; 32]));
+    assert_eq!(refreshed["collateral"], json!(renewed()));
     assert_eq!(refreshed["models"], models);
 }
 
@@ -606,7 +643,6 @@ async fn a_refused_config_keeps_the_previous_one_and_an_unanswered_one_blocks_ov
     let owner = SigningKey::generate(&mut OsRng);
     let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
     let client = connect(&miner, &feed, &owner).await.unwrap();
-    prepared(&feed, 0, 0x81).await;
     configs(&miner, 1).await;
     miner.state().answers.push_back(Next::Refuse(400));
     let refused = client.sell(sale("m1", ENDPOINT, [1, 2, 1], 1)).await;
@@ -719,7 +755,6 @@ async fn models_offers_and_status_read_the_miners_report() {
     let owner = SigningKey::generate(&mut OsRng);
     let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
     let client = connect(&miner, &feed, &owner).await.unwrap();
-    prepared(&feed, 0, 0x81).await;
     configs(&miner, 1).await;
     client
         .sell(sale("m1", ENDPOINT, [3, 2, 5], 4))
@@ -822,7 +857,6 @@ async fn consolidated_offers_reject_inconsistent_prices_and_withdrawal() {
     let owner = SigningKey::generate(&mut OsRng);
     let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
     let client = connect(&miner, &feed, &owner).await.unwrap();
-    prepared(&feed, 0, 0x81).await;
     configs(&miner, 1).await;
     let seq = client
         .sell(sale("m1", ENDPOINT, [6, 2, 5], 2))
@@ -888,13 +922,30 @@ async fn consolidated_collateral_and_sandbox_allocate_distinct_wallet_nonces() {
     let initial = snp::NOW * 1000 + 1_000_000;
     feed.push(vec![wallet_sent(initial)]);
     let config = config(&owner, json!({}));
-    let client = Arc::new(
-        SellerClient::connect(config, feed.clone(), Arc::new(Synthetic), miner)
-            .await
-            .unwrap(),
-    );
+    let mut client = SellerClient::connect(config, feed.clone(), Arc::new(Synthetic), miner)
+        .await
+        .unwrap();
+    // P2: the collateral duty of a platform that goes through a cache entry.
+    client.task.abort();
+    let (chain, admin) = (client.chain.clone(), client.admin.clone());
+    let (seller, nonces) = (client.seller.clone(), client.wallet_nonce.clone());
+    client.task = tokio::spawn(async move {
+        let input = CollateralInput::Cache;
+        let ended = run_observed(
+            &*chain,
+            &*admin,
+            &Synthetic,
+            &seller,
+            input,
+            &nonces,
+            &|_, _| {},
+        );
+        let Err(_) = ended.await;
+    });
+    let client = Arc::new(client);
+    let sending = client.clone();
     let sandbox = tokio::spawn(async move {
-        client
+        sending
             .configure_sandboxes(SandboxConfigure {
                 enabled: true,
                 min_price_per_minute: 5,
@@ -927,7 +978,6 @@ async fn a_dropped_withdrawal_is_reconciled_before_the_next_refresh() {
     let owner = SigningKey::generate(&mut OsRng);
     let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
     let client = Arc::new(connect(&miner, &feed, &owner).await.unwrap());
-    prepared(&feed, 0, 0x81).await;
     configs(&miner, 1).await;
     client
         .sell(sale("m1", ENDPOINT, [3, 2, 5], 1))
@@ -949,9 +999,8 @@ async fn a_dropped_withdrawal_is_reconciled_before_the_next_refresh() {
         json!({"m1":{ENDPOINT:pair([3, 2, 5], 1)}})
     );
     feed.push(vec![event(VERIFIER, "tee.code.selected", json!({}))]);
-    prepared(&feed, 1, 0x82).await;
     let refreshed = configs(&miner, 5).await.pop().unwrap();
-    assert_eq!(refreshed["cache_key"], hex::encode([0x82; 32]));
+    assert_eq!(refreshed["collateral"], json!(renewed()));
     assert_eq!(refreshed["models"], withdrawn["models"]);
 }
 
@@ -969,7 +1018,6 @@ async fn a_refused_withdrawal_leaves_the_next_secret_sequence_available() {
         .sell(sale("m1", ENDPOINT, [3, 2, 5], 1))
         .await
         .unwrap();
-    prepared(&feed, 0, 0x81).await;
     let config = configs(&miner, 1).await.pop().unwrap();
     assert_eq!(
         config["models"],
@@ -1115,7 +1163,6 @@ async fn an_invalid_pair_is_refused_before_the_first_config() {
         .sell(sale("m1", ENDPOINT, [3, 2, 3], 1))
         .await
         .unwrap();
-    prepared(&feed, 0, 0x81).await;
     let first = configs(&miner, 1).await;
     assert_eq!(
         first[0]["models"],
@@ -1201,6 +1248,94 @@ async fn a_restore_requires_the_original_binding() {
     restoring.restore = Some(original);
     let restored = SellerClient::connect(restoring, feed, Arc::new(Synthetic), first.clone());
     assert!(restored.await.unwrap().status().await.unwrap().owner_bound);
+}
+
+/// T §14 step 4, M 5.8: a failed chain read after the one-time binding is repeated, and the owner
+/// already has the binding's proof when the miner then refuses to attest, so that the next
+/// connection restores the miner it bound.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_fails_after_the_binding_leaves_its_proof() {
+    let owner = SigningKey::generate(&mut OsRng);
+    let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
+    miner.state().attest_refusals = [(503, "not_ready"), (500, "internal")].into();
+    feed.push(Vec::new());
+    feed.push(Vec::new());
+    let kept = Arc::new(Mutex::new(None));
+    let mut binding = config(&owner, json!({}));
+    binding.on_bound = Some({
+        let (kept, feed) = (kept.clone(), feed.clone());
+        Box::new(move |proof| {
+            *kept.lock().unwrap() = Some(proof.clone());
+            feed.failing.store(2, std::sync::atomic::Ordering::SeqCst);
+        })
+    });
+    let failed =
+        SellerClient::connect(binding, feed.clone(), Arc::new(Synthetic), miner.clone()).await;
+    let error = Error::Unavailable("POST /v1/attest answered 500 Internal Server Error".into());
+    assert_eq!(failed.err(), Some(error));
+    let proof = kept.lock().unwrap().take();
+    assert_eq!(proof.as_ref(), Some(&miner.state().binding));
+    feed.push(Vec::new());
+    let mut restoring = config(&owner, json!({}));
+    restoring.restore = proof;
+    let restored = SellerClient::connect(restoring, feed, Arc::new(Synthetic), miner.clone());
+    assert!(restored.await.unwrap().status().await.unwrap().owner_bound);
+}
+
+/// P2, P19, T §9.4: a `config` that did not reach the miner goes again under its own sequence, and
+/// one whose answer alone was lost does not.
+#[tokio::test(start_paused = true)]
+async fn the_first_config_survives_a_broken_connection() {
+    for (lost, sent) in [(Next::LostRefused, 2), (Next::LostAccepted, 1)] {
+        let owner = SigningKey::generate(&mut OsRng);
+        let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
+        let client = connect(&miner, &feed, &owner).await.unwrap();
+        miner.state().answers.push_back(lost);
+        feed.push(Vec::new());
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert_eq!(miner.configs().len(), 1);
+        assert_eq!(client.status().await.unwrap().stopped, None);
+        let state = miner.state();
+        let secrets = state.requests.iter().filter(|r| r.1 == "/v1/secrets");
+        // The wallet, then the `config` requests.
+        assert_eq!(secrets.count(), 1 + sent);
+        let seqs: Vec<u64> = state.secrets.iter().map(|s| s.2).collect();
+        assert_eq!(seqs, [1, 2]);
+    }
+}
+
+/// The status says why the client's collateral duty stopped.
+#[tokio::test]
+async fn the_status_gives_the_reason_of_a_stopped_duty() {
+    /// A vendor that answers only the two checks of `connect`.
+    struct Limited(std::sync::atomic::AtomicU64);
+    #[async_trait]
+    impl Vendor for Limited {
+        async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, Failure> {
+            match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 | 1 => Ok(snp::collateral()),
+                _ => Err("the chip has no concrete identity".into()),
+            }
+        }
+    }
+    let owner = SigningKey::generate(&mut OsRng);
+    let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
+    feed.push(Vec::new());
+    let config = config(&owner, json!({}));
+    let vendor = Arc::new(Limited(0.into()));
+    let client = SellerClient::connect(config, feed.clone(), vendor, miner)
+        .await
+        .unwrap();
+    assert_eq!(client.status().await.unwrap().stopped, None);
+    feed.push(Vec::new());
+    while client.status().await.unwrap().stopped.is_none() {
+        tokio::task::yield_now().await;
+    }
+    let stopped = client.status().await.unwrap().stopped;
+    assert_eq!(
+        stopped.as_deref(),
+        Some("the chip has no concrete identity")
+    );
 }
 
 fn sandbox_settings() -> SandboxConfigure {
@@ -1321,6 +1456,111 @@ async fn a_cancelled_unknown_send_reconciles_the_original_queue_refusal() {
     );
     assert_eq!(feed.count("sandbox.configure"), 1);
     assert_eq!(client.status().await.unwrap().sandbox_pending_nonce, None);
+}
+
+/// Security Protocol (ServiceInit): the service is deployed before it is configured. A call to an
+/// address without an account runs no contract and brings no callback, so it is not sent.
+#[tokio::test]
+async fn a_configuration_is_not_sent_to_an_undeployed_service() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let owner = SigningKey::generate(&mut OsRng);
+    let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
+    let client = Arc::new(connect(&miner, &feed, &owner).await.unwrap());
+    let service = tee_seller::sandbox::service_address(&release(), &wallet_key()).unwrap();
+    let wanted = sandbox_settings();
+    feed.no_service.store(true, SeqCst);
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client.configure_sandboxes(wanted),
+    )
+    .await;
+    assert_eq!(
+        refused.expect("the client waits for an answer that never comes"),
+        Err(Error::Unavailable(
+            "the Sandbox service is not deployed".into()
+        ))
+    );
+    assert_eq!(feed.count("sandbox.configure"), 0);
+
+    feed.no_service.store(false, SeqCst);
+    let done = tokio::spawn(async move { client.configure_sandboxes(wanted).await });
+    let (nonce, _) = feed.sent("sandbox.configure", 0).await;
+    feed.push(vec![
+        sandbox_sent(service, nonce, wanted),
+        sandbox_configured(service, wanted, Some(nonce)),
+    ]);
+    assert_eq!(done.await.unwrap(), Ok(wanted));
+}
+
+/// The client sends `wanted` as its `n`-th configuration and the service commits it.
+async fn configures(client: &Arc<SellerClient>, feed: &Feed, wanted: SandboxConfigure, n: usize) {
+    let service = tee_seller::sandbox::service_address(&release(), &wallet_key()).unwrap();
+    let client_ = client.clone();
+    let done = tokio::spawn(async move { client_.configure_sandboxes(wanted).await });
+    let sent = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        feed.sent("sandbox.configure", n),
+    )
+    .await;
+    let Ok((nonce, _)) = sent else {
+        panic!("not sent: {:?}", done.await.unwrap());
+    };
+    feed.push(vec![
+        sandbox_sent(service, nonce, wanted),
+        sandbox_configured(service, wanted, Some(nonce)),
+    ]);
+    assert_eq!(done.await.unwrap(), Ok(wanted));
+    assert_eq!(client.status().await.unwrap().sandbox_pending_nonce, None);
+}
+
+/// M P19, W1: the wallet executed an earlier send that has no answer. Its messages reach the
+/// service in the order of their nonces, so a later whole configuration does not depend on it.
+#[tokio::test]
+async fn an_executed_send_without_an_answer_does_not_block_the_next_configuration() {
+    let owner = SigningKey::generate(&mut OsRng);
+    let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
+    let client = Arc::new(connect(&miner, &feed, &owner).await.unwrap());
+    let service = tee_seller::sandbox::service_address(&release(), &wallet_key()).unwrap();
+    let wanted = sandbox_settings();
+    let lost = tokio::spawn({
+        let client = client.clone();
+        async move { client.configure_sandboxes(wanted).await }
+    });
+    let (first, _) = feed.sent("sandbox.configure", 0).await;
+    lost.abort();
+    assert!(lost.await.unwrap_err().is_cancelled());
+    // Nothing shows yet that the wallet executed the send.
+    let unresolved = client.configure_sandboxes(wanted).await;
+    assert!(matches!(unresolved, Err(Error::Unresolved(_))));
+    // Another send of the wallet configures the service, which shows that the client read both.
+    let other = SandboxConfigure {
+        min_price_per_minute: 9,
+        ..wanted
+    };
+    feed.push(vec![
+        sandbox_sent(service, first, wanted),
+        sandbox_sent(service, first + 1, other),
+        sandbox_configured(service, other, Some(first + 1)),
+    ]);
+    while client.status().await.unwrap().sandbox != Some(other) {
+        tokio::task::yield_now().await;
+    }
+    configures(&client, &feed, wanted, 1).await;
+}
+
+/// The same for a new client, which reads the earlier send from the wallet's history.
+#[tokio::test]
+async fn a_replayed_send_without_an_answer_does_not_block_a_new_client() {
+    let owner = SigningKey::generate(&mut OsRng);
+    let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
+    let service = tee_seller::sandbox::service_address(&release(), &wallet_key()).unwrap();
+    let (lost, wanted) = (snp::NOW * 1000, sandbox_settings());
+    feed.push(vec![sandbox_sent(service, lost, wanted)]);
+    let client = Arc::new(connect(&miner, &feed, &owner).await.unwrap());
+    let status = client.status().await.unwrap();
+    assert_eq!(status.sandbox_pending_nonce, Some(lost));
+    configures(&client, &feed, wanted, 0).await;
+    assert!(feed.sent("sandbox.configure", 0).await.0 > lost);
 }
 
 #[tokio::test]

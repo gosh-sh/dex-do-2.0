@@ -4824,3 +4824,45 @@ fn nackl_deposits_to_boosts_are_refused_before_any_outbound_or_rent_payment() {
         assert!(out.state_update.is_none());
     }
 }
+
+/// GOSH Sandbox S8.4: the largest state of a dedicated ordering wallet, which registers no miner or
+/// module; `sandbox-order/tests/storage_footprint.py` takes its rent from this length.
+#[test]
+fn the_largest_state_of_an_ordering_wallet() {
+    let paid = Some(PaidDeployment {
+        operator: [0xff; 32],
+        order: u64::MAX,
+        provider: [0xff; 16],
+        machine_id_sha256: [0xff; 32],
+        deployed_at: u64::MAX,
+        hw_identity: [0xff; 32],
+        nitro_epoch: u64::MAX,
+    });
+    let largest = WalletState {
+        shared: shared(),
+        key: key(),
+        nonce: u64::MAX,
+        registration: None,
+        machine: Some(([0xff; 32], u64::MAX)),
+        proven_hw: None,
+        module: None,
+        boosts_at: u64::MAX,
+        boosts_portions: [u32::MAX; 3],
+        boosts_epoch: u64::MAX,
+        boosts_offers: u32::MAX,
+        boosts_deals: u32::MAX,
+        boosts_counts_due: true,
+        boosts_purchase_receipts: 24,
+        pending_deployment: Some(PendingDeployment {
+            nonce: u64::MAX,
+            destination: a(0xff),
+            order: Some(u64::MAX),
+            early: paid,
+            conflict: true,
+        }),
+        paid_deployment: paid,
+        migrate_boosts: true,
+    };
+    let state = Account::Wallet(Box::new(largest)).to_bytes();
+    assert_eq!(state.len(), 897);
+}

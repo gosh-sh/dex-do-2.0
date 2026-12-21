@@ -280,7 +280,11 @@ async fn a_restarted_module_keeps_the_interrupted_order_pending() {
     let console = state(vec![Attempt::Success, Attempt::Success]);
     console.lock().unwrap().deployment_delay = Some(RETRY);
     let program = run.start("user", 0x33, console.clone()).await;
+    // The first test's machines and the daughters of the trade step.
+    let answered = program.chain.snapshot().await.unwrap().results.len();
     run.order(&program, "developer").await;
+    let orders = program.chain.snapshot().await.unwrap().orders;
+    let number = orders.iter().map(|order| order.order).max().unwrap();
     until("an attempt", async || {
         let state = console.lock().unwrap();
         state
@@ -295,8 +299,7 @@ async fn a_restarted_module_keeps_the_interrupted_order_pending() {
         machine_ids: vec!["123".into()],
         image_ids: vec!["455".into()],
     };
-    // The first test ordered two machines.
-    let label = order_label(&run.shared("miner_order"), 3);
+    let label = order_label(&run.shared("miner_order"), number);
     console.lock().unwrap().labelled.insert(label, left);
     let deploys = || {
         let state = console.lock().unwrap();
@@ -324,7 +327,7 @@ async fn a_restarted_module_keeps_the_interrupted_order_pending() {
         .await;
     assert!(sent().is_empty());
     assert_eq!(deploys(), before);
-    assert_eq!(run.results(&program, 2).await.len(), 2);
+    run.results(&program, answered).await;
     // D1: a jump above can cut short the program's wait for the chain, which it repeats after
     // `DEPLOY_RETRY`; the clock passes that pause too.
     if !program.module.status()["order_worker"]["wait_error"].is_null() {

@@ -89,7 +89,7 @@ pub trait Chain: Send + Sync {
     async fn delivery(&self, lease: &A64) -> Option<CommittedDelivery>;
     /// GOSH Sandbox §3, Interfaces §§4.2-4.3: the authenticated module delivery of the
     /// daughter at `placement` for the order `lease` of `seller_wallet`: its original
-    /// dedicated ordering-wallet key and its K3 certification, R7 recording and W6 machine.
+    /// dedicated ordering-wallet key and its K3 certification, R7 recording and V12 answer.
     /// `None` on the direct route or while unproved.
     async fn module_lineage(
         &self,
@@ -1653,12 +1653,25 @@ async fn session_inner(lease: &Arc<Lease>, request: Request) -> Answer {
         let signature: [u8; 64] = o.key("signature").and_then(|r| r.hex()).map_err(bad)?;
         o.end().map_err(bad)?;
         reader.finish().map_err(bad)?;
+        // A new token/capsule is a fresh private effect, including after the challenge.
+        if matches!(&lease.boot.placement, Placement::Module { .. }) {
+            let seller = {
+                let state = lease.state();
+                state
+                    .assigned
+                    .as_ref()
+                    .ok_or(Refusal::NOT_READY)?
+                    .assignment
+                    .seller_wallet
+            };
+            module_lineage(lease, &scope.lease, &seller).await?;
+        }
         submit_access(lease, connection, access, scope, signature)
     }
 }
 
 async fn open_session(lease: &Arc<Lease>, connection: ConnectionId, scope: Scope) -> Answer {
-    let (session, live) = {
+    let (session, live, seller_wallet) = {
         let state = lease.state();
         if state.stopped() {
             return Err(Refusal::NOT_READY);
@@ -1672,8 +1685,15 @@ async fn open_session(lease: &Arc<Lease>, connection: ConnectionId, scope: Scope
             .get(&connection)
             .cloned()
             .ok_or(Refusal::NOT_READY)?;
-        (assigned.session.clone(), live)
+        (
+            assigned.session.clone(),
+            live,
+            assigned.assignment.seller_wallet,
+        )
     };
+    if matches!(&lease.boot.placement, Placement::Module { .. }) {
+        module_lineage(lease, &scope.lease, &seller_wallet).await?;
+    }
     let committed = lease
         .chain
         .delivery(&scope.lease)

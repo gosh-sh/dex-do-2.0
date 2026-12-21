@@ -40,6 +40,39 @@ pub const CALL_FAILED: &str = tee_market_api::event::CALL_FAILED;
 /// one callback fee, as the order contract computes it (`contracts/sandbox-order` `release`).
 pub const RELEASE_RESERVE: u128 = tee_market_api::ROUTE + tee_market_api::CALLBACK_FEE;
 
+/// S8.4: the configured storage funding of an ordering wallet or a CLOSED order
+/// (`network::Inputs`): the SHELL attachment for each started interval of unpaid storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageFunding {
+    pub attachment: u128,
+    pub interval_s: u64,
+}
+
+/// The storage rent state in the account state that the network's node currently serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rent {
+    /// The block time of the account's last storage phase, through which no new rent accrues.
+    pub last_paid: u32,
+    /// The rent that phase could not collect.
+    pub due: u128,
+}
+
+impl Rent {
+    /// The unpaid storage time at `now_s`; `None` when the node states no time.
+    pub fn unpaid_s(&self, now_s: u64) -> Option<u64> {
+        (self.last_paid != 0).then(|| now_s.saturating_sub(self.last_paid.into()))
+    }
+
+    /// S8.4: the storage funding of a message to the account at `now_s`: one attachment for each
+    /// started interval of unpaid time, and the earlier debt. The account pays its rent before
+    /// anything else, also out of the message's own SHELL.
+    pub fn reserve(&self, now_s: u64, storage: &StorageFunding) -> Option<u128> {
+        let intervals = 1 + u128::from(self.unpaid_s(now_s)? / storage.interval_s);
+        let attachments = storage.attachment.checked_mul(intervals)?;
+        attachments.checked_add(self.due)
+    }
+}
+
 /// Why an order is not acted on; nothing is reserved or spent for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Skip {
@@ -279,7 +312,7 @@ pub fn lease_delivered(event: &Event, order: &A64) -> Option<Delivered> {
 }
 
 /// An `address` field value, `<dapp>:<account>` in lowercase hex.
-fn address(value: &str) -> Option<A64> {
+pub(crate) fn address(value: &str) -> Option<A64> {
     let (dapp, account) = value.split_once(':')?;
     let mut full = [0; 64];
     full[..32].copy_from_slice(&hex32(dapp)?);
@@ -631,9 +664,12 @@ pub fn configure_call(
 
 /// GOSH Sandbox §5: `sandbox.release_daughter{operator,order}` to the exact open order, with the
 /// reserve the order debits for the release (§5 "Fee-paying caller").
-pub fn release_call(order: &A64, release: &SandboxReleaseDaughter) -> WalletCall {
+/// The closed order has paid everything out, so the call also brings its storage funding
+/// `storage` (`Rent::reserve`); the rest stays at the order, where only the customer can take it
+/// (`sandbox.sweep`).
+pub fn release_call(order: &A64, release: &SandboxReleaseDaughter, storage: u128) -> WalletCall {
     WalletCall {
-        value: RELEASE_RESERVE,
+        value: RELEASE_RESERVE.saturating_add(storage),
         ..call(order, "sandbox.release_daughter", &release.to_canonical())
     }
 }

@@ -13,6 +13,7 @@ pub mod daughter_tls;
 pub mod evidence;
 pub mod k1;
 mod mining_eligibility;
+pub mod module_hosting;
 pub mod network;
 pub mod policy_opening;
 pub mod sandbox;

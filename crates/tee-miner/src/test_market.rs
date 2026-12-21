@@ -460,7 +460,6 @@ struct Controller {
     kem: [u8; 32],
     sequence: tokio::sync::Mutex<u64>,
     profile: String,
-    model: String,
     base_url: String,
 }
 impl Controller {
@@ -518,22 +517,9 @@ impl Controller {
     }
 }
 
+/// Replaces the credential. T section 10.9: the replacement retires the latest probe; the seller
+/// claims the next one after its next status read.
 async fn rotate(State(controller): State<Arc<Controller>>) -> StatusCode {
-    let Ok(response) = controller
-        .client
-        .get(format!("{}/v1/status", controller.url))
-        .send()
-        .await
-    else {
-        return StatusCode::INTERNAL_SERVER_ERROR;
-    };
-    let Ok(status) = response.json::<Value>().await else {
-        return StatusCode::INTERNAL_SERVER_ERROR;
-    };
-    let previous = status["profiles"][&controller.profile]["probe"][&controller.model]
-        ["request_id"]
-        .as_str()
-        .map(str::to_owned);
     let credential = Zeroizing::new(
         format!(
             "{{\"base_url\":\"{}\",\"api_key\":\"{DUMMY_KEY}_ROTATED\"}}",
@@ -541,18 +527,13 @@ async fn rotate(State(controller): State<Arc<Controller>>) -> StatusCode {
         )
         .into_bytes(),
     );
-    if controller
+    match controller
         .secret("provider_credential", &controller.profile, &credential)
         .await
-        .is_err()
-        || controller
-            .ready(&controller.profile, &controller.model, previous.as_deref())
-            .await
-            .is_err()
     {
-        return StatusCode::INTERNAL_SERVER_ERROR;
+        Ok(()) => StatusCode::OK,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
-    StatusCode::OK
 }
 
 fn encrypted_secret(
@@ -828,7 +809,6 @@ async fn run(options: Options) -> Result<(), String> {
         kem,
         sequence: tokio::sync::Mutex::new(0),
         profile: id.into(),
-        model: model.into(),
         base_url: stand.base_url.clone(),
     });
     if matrix.is_none() {
@@ -878,7 +858,8 @@ async fn run(options: Options) -> Result<(), String> {
     // the profile's provider limit, so no probe group proposes a higher level
     // to the local provider.
     let deals = options.deals.unwrap_or_else(|| match options.load {
-        Some(_) => 10_000,
+        // M P8: every pair shares the local pool, and the first probed pair reserves what it requests.
+        Some(_) => (miner.slot_limit / (models.len() * ids.len())).max(1) as u64,
         None => document["profiles"][id]["max_concurrent"]
             .as_u64()
             .unwrap_or(10_000),
@@ -906,9 +887,8 @@ async fn run(options: Options) -> Result<(), String> {
         .await?;
     if let Some(matrix) = &matrix {
         matrix.grant_all(&controller).await?;
-    } else {
-        controller.ready(id, model, None).await?;
     }
+    // T section 10.9: the first probe starts on the seller's claim, which needs this readiness.
     let socket = options.directory.join("miner.sock");
     let _ = std::fs::remove_file(&socket);
     let unix = UnixListener::bind(&socket).map_err(|_| "cannot bind local miner socket")?;
@@ -984,7 +964,7 @@ mod tests {
 
     /// Technical sections 10.9 and 18.8: the offline load stand can request
     /// two deals per pair, so the probe group proposes 1 -> 2; only the load
-    /// stand takes it, and the default stays 10,000.
+    /// stand takes it, and the default is an equal share of the miner's slots.
     #[test]
     fn the_load_stand_requests_the_given_deals_only_on_request() {
         let load = [OFFLINE, &["--load-models", "1"]].concat();

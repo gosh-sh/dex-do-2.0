@@ -77,7 +77,7 @@ impl Core {
     }
 
     /// The signing key of `seed`, for the local stand, which signs a module wallet's calls with it.
-    #[cfg(feature = "test-certificates")]
+    #[cfg(feature = "test-signing-key")]
     pub fn set_test_signing_key(&mut self, seed: &[u8; 32]) {
         let kem = self.keys.secrets().1.try_into().expect("a KEM secret");
         self.keys = Keys::from_bytes(seed, kem).expect("a KEM key");

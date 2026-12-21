@@ -1076,6 +1076,8 @@ fn module_delivery() -> fx::ModuleDelivery {
     let r = release();
     let (network, vector) = (&r.network, &r.market_package_vector);
     fx::ModuleDelivery {
+        operator: OPERATOR,
+        module_wallet: sbc3::wallet(network, vector, &public(0x92)).unwrap(),
         code_store: k3(),
         nitro: tee_seller::daughter_chain::verifier(&r, "nitro").unwrap(),
         order_contract: sbc3::operator_order(network, vector, &OPERATOR).unwrap(),
@@ -1091,6 +1093,7 @@ fn module_delivery() -> fx::ModuleDelivery {
         seller_pubkey: public(SELLER),
         machine_id_sha256: [0x94; 32],
         hw_identity: synthetic::hw_identity(),
+        deployed_at: 1_000,
     }
 }
 
@@ -1129,30 +1132,23 @@ fn module_platform() -> session::DaughterAppraiser {
     .unwrap()
 }
 
-/// The proved R7, K3 and W6 events of the module delivery of `boot`.
+/// The proved R7, K3 and V12 events of the module delivery of `boot`.
 struct ModuleFacts {
     r7: Vec<fx::Proved>,
     k3: Vec<fx::Proved>,
-    w6: Vec<fx::Proved>,
     nitro: Vec<fx::Proved>,
 }
 
 impl ModuleFacts {
     fn of(d: &fx::ModuleDelivery, boot: &Boot) -> Self {
-        let (r7, k3, w6) = d.delivered(boot.sha256());
-        Self {
-            r7,
-            k3,
-            w6,
-            nitro: Vec::new(),
-        }
+        let (r7, k3, nitro) = d.delivered(boot.sha256());
+        Self { r7, k3, nitro }
     }
 
     fn module<'a>(&'a self, r: &'a NetworkRelease, boot: &Boot) -> Option<session::Module<'a>> {
         let chain = session::ModuleChain {
             code_store: &self.k3,
             order_contract: &self.r7,
-            wallet: &self.w6,
             nitro: &self.nitro,
         };
         let lineage = tee_seller::daughter_chain::module_lineage(
@@ -1180,7 +1176,7 @@ fn located(m: &session::Module<'_>) -> sandbox_records::ModuleEvidence {
 }
 
 #[test]
-fn module_evidence_names_its_k3_certification_r7_recording_and_w6_machine() {
+fn module_evidence_names_its_k3_certification_r7_recording_and_accepted_answer() {
     let d = module_delivery();
     let boot = module_boot(&d, SPKI);
     let r = release();
@@ -1202,7 +1198,7 @@ fn module_evidence_names_its_k3_certification_r7_recording_and_w6_machine() {
     // Co-signed by another key than the original dedicated ordering-wallet key.
     let w3 = world_of(boot.clone(), &key(DIRECT), Some(located(&m)));
     assert!(session::check_evidence(&w3.selected(), &w3.evidence, &a, Some(&m)).is_err());
-    // A delivery on hardware other than the W6 machine.
+    // A delivery on hardware other than that of the accepted answer.
     let foreign = fx::ModuleDelivery {
         hw_identity: [0x9b; 32],
         ..module_delivery()
@@ -1214,7 +1210,7 @@ fn module_evidence_names_its_k3_certification_r7_recording_and_w6_machine() {
         session::check_evidence(&w4.selected(), &w4.evidence, &a, Some(&om)),
         Err(Error::Unverified("module delivery"))
     );
-    // The live session runs on the ordering wallet's current W6 hardware.
+    // The live session runs on the module delivery's current hardware.
     let live = opening_on(&w.delivery.manifest, sbc3::STAGE_SESSION, [0x44; 32], true);
     let placement = &boot.placement;
     session::check_live(&live, &w.delivery.manifest, placement, &SPKI, &a, Some(&m)).unwrap();
@@ -1237,9 +1233,8 @@ fn a_module_replacement_needs_the_recheck_of_the_original_delivery() {
     );
     let new_boot = module_boot(&d, [0x71; 32]);
     let answer = d.tda2(1, original, new_boot.sha256());
-    facts.nitro.push(d.rechecked(&sha256(&answer), 14));
-    facts.w6.push(d.machine(&answer, &d.hw_identity, 15));
-    let at = tee_seller::daughter_chain::checkpoint(&facts.nitro[0].0, &facts.nitro[0].1).unwrap();
+    facts.nitro.push(d.rechecked(&answer, 14));
+    let at = tee_seller::daughter_chain::checkpoint(&facts.nitro[1].0, &facts.nitro[1].1).unwrap();
     let rekey_with = |recheck| {
         let session = Session {
             boot_sha256: new_boot.sha256(),
@@ -1271,7 +1266,8 @@ fn a_module_replacement_needs_the_recheck_of_the_original_delivery() {
     let check =
         |o: RekeyOpening| session::current_binding(&selected, &w.evidence, &[o], &a, Some(&m));
     assert!(check(rekey_with(None)).is_err());
-    let elsewhere = tee_seller::daughter_chain::checkpoint(&facts.w6[0].0, &facts.w6[0].1).unwrap();
+    let elsewhere =
+        tee_seller::daughter_chain::checkpoint(&facts.nitro[0].0, &facts.nitro[0].1).unwrap();
     assert!(check(rekey_with(Some(elsewhere))).is_err());
     // A recheck on the direct route.
     let dw = world();
@@ -1327,6 +1323,10 @@ struct ChainState {
     /// Proved K3 facts and SNP verifier events beyond the admission and the selection.
     k3_more: Vec<(Event, Inbound)>,
     verifier_more: Vec<(Event, Inbound)>,
+    /// The module route's K3 facts in place of the direct route's, and the events of its other
+    /// contracts.
+    module_k3: Option<Vec<(Event, Inbound)>>,
+    module_more: Vec<(A64, Vec<(Event, Inbound)>)>,
 }
 
 struct FakeChain {
@@ -1427,7 +1427,8 @@ impl Chain for Arc<FakeChain> {
         // A network read: other tasks of the client run meanwhile.
         tokio::task::yield_now().await;
         let all = if *account == k3() {
-            let mut all = k3_facts();
+            let module = self.state.lock().unwrap().module_k3.clone();
+            let mut all = module.unwrap_or_else(k3_facts);
             all.extend(self.state.lock().unwrap().k3_more.clone());
             all
         } else if *account == snp_verifier() {
@@ -1437,7 +1438,9 @@ impl Chain for Arc<FakeChain> {
         } else if *account == customer_wallet() {
             self.state.lock().unwrap().failures.clone()
         } else {
-            Vec::new()
+            let s = self.state.lock().unwrap();
+            let of = s.module_more.iter().find(|(a, _)| a == account);
+            of.map(|(_, rows)| rows.clone()).unwrap_or_default()
         };
         // A read names the events of one name, as on a network.
         let all: Vec<_> = all
@@ -1525,10 +1528,11 @@ impl Supervisor {
                 let mut r = Reader::new(body).unwrap();
                 let mut o = r.obj().unwrap();
                 let challenge: [u8; 32] = o.key("challenge").unwrap().hex().unwrap();
-                let live = opening(
+                let live = opening_on(
                     &self.world.delivery.manifest,
                     sbc3::STAGE_SESSION,
                     challenge,
+                    self.world.evidence.module.is_some(),
                 );
                 seen.live = Some(live.clone());
                 Some((
@@ -1678,7 +1682,10 @@ fn process_stream(events: &[serde_json::Value], end: bool) -> Vec<u8> {
 }
 
 fn client(fund: Submission, envd: Answers) -> Doubles {
-    let w = world();
+    client_of(world(), fund, envd)
+}
+
+fn client_of(w: World, fund: Submission, envd: Answers) -> Doubles {
     let chain = Arc::new(FakeChain {
         world: w.clone(),
         fund,
@@ -1693,6 +1700,7 @@ fn client(fund: Submission, envd: Answers) -> Doubles {
         spki: Mutex::new(SPKI),
     });
     let client = Client {
+        nitro_verifier_wasms: Vec::new(),
         chain: chain.clone(),
         release: release(),
         connector: opens.clone(),
@@ -2007,6 +2015,57 @@ async fn a_critical_policy_effective_at_chain_time_is_refused() {
     );
 }
 
+/// K4, GOSH Sandbox S3, §3: on the module route the customer accepts the delivery only while its
+/// latest accepted answer carries the epoch that the opened Nitro selections give; a change that is not critical or not yet effective keeps it valid.
+#[tokio::test]
+async fn a_module_delivery_is_accepted_only_in_the_current_nitro_epoch() {
+    let change = synthetic::NOW - 1;
+    let cases = [
+        (0, (0, false), true, None),
+        (0, (change, false), true, None),
+        (0, (synthetic::NOW + 1, true), true, None),
+        (change, (change, true), true, None),
+        (0, (change, true), true, Some("stale Nitro epoch")),
+        (0, (0, false), false, Some("Nitro epoch opening")),
+    ];
+    for (nitro_epoch, (effective_at, critical), opens, refused) in cases {
+        let d = module_delivery();
+        let (boot, r) = (module_boot(&d, SPKI), release());
+        let mut facts = ModuleFacts::of(&d, &boot);
+        // The `nitro_epoch` of the module's W4 registration stamp.
+        facts.nitro[0].1.body[64..72].copy_from_slice(&u64::to_le_bytes(nitro_epoch));
+        let m = facts.module(&r, &boot).unwrap();
+        let w = world_of(boot.clone(), &d.ordering, Some(located(&m)));
+        let (mut client, chain, _, _) = client_of(w, Submission::Accepted, envd_answers());
+        let (snp, snp_hash) = policy_wasm(synthetic::vcek_trust(), 0, false);
+        let (nitro, nitro_hash) = fx::policy_wasm("nitro:*:*", effective_at, critical);
+        client.nitro_verifier_wasms = vec![if opens { nitro } else { snp.clone() }];
+        let trust = session::Trust {
+            critical_at: 0,
+            verifier_wasm: snp,
+        };
+        client.trust = BTreeMap::from([("snp".to_owned(), trust)]);
+        let manifest = manifest_with(None);
+        client.manifests = vec![manifest.clone()];
+        {
+            let mut s = chain.state.lock().unwrap();
+            let mut k3_rows = k3_facts();
+            k3_rows[0] = fx::daughter_admitted(&k3(), &RELEASE_ID, &sha256(&manifest), "snp", None);
+            k3_rows.extend(facts.k3.clone());
+            s.module_k3 = Some(k3_rows);
+            s.verifier_more = vec![fx::code_selected(&snp_verifier(), &[0x6d; 32], &snp_hash)];
+            let mut nitro_rows = vec![fx::account_init(&d.nitro, &[0x5d; 32], &nitro_hash)];
+            nitro_rows.extend(facts.nitro.clone());
+            s.module_more = vec![(d.order_contract, facts.r7.clone()), (d.nitro, nitro_rows)];
+        }
+        assert_eq!(
+            client.create(&request(), &key(ACCESS)).await.err(),
+            refused.map(Error::Unverified),
+            "{nitro_epoch} {effective_at} {critical} {opens}"
+        );
+    }
+}
+
 /// §2: an address that already holds less than the principal, or an initialized account that
 /// shows no proven order yet, is neither funded nor deployed again.
 #[tokio::test]
@@ -2223,6 +2282,89 @@ async fn kill_closes_once_and_reports_the_proven_outcome() {
         client.connect(&order, &key(ACCESS)).await,
         Err(Error::State(_))
     ));
+}
+
+#[allow(dead_code)]
+#[path = "../examples/rent_on_network.rs"]
+mod rent_on_network;
+
+/// §2: the customer example orders once, whatever step of the order an earlier run reached, runs
+/// its command on the verified connection and closes the lease with its proved refund.
+#[tokio::test(start_paused = true)]
+async fn the_customer_example_continues_one_order_and_closes_it() {
+    let (client, chain, seen, _) = client(Submission::Accepted, envd_answers());
+    let access = key(ACCESS);
+    // The delivery comes some reads after the deploy, and a read fails meanwhile.
+    chain.state.lock().unwrap().delivery_at_read = Some(4);
+    chain.state.lock().unwrap().failing_reads = 1;
+    let mut sandbox = rent_on_network::open(&client, &request(), &access)
+        .await
+        .unwrap();
+    let mut stdout = Vec::new();
+    let outcome = sandbox
+        .run(
+            None,
+            "echo hello",
+            &BTreeMap::new(),
+            None,
+            &mut Output {
+                stdout: &mut |bytes| stdout.extend_from_slice(bytes),
+                stderr: &mut |_| {},
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Finished { exited: true, .. }));
+    assert_eq!(stdout, b"hello\n");
+    let sessions = || {
+        let seen = seen.lock().unwrap();
+        let attested = |r: &&Sent| r.1 == "/v1/sandbox/attest";
+        seen.requests.iter().filter(attested).count()
+    };
+    assert_eq!(sessions(), 1);
+    // A second run of the program attests a new connection to the same order.
+    rent_on_network::open(&client, &request(), &access)
+        .await
+        .unwrap();
+    assert_eq!(sessions(), 2);
+    let closed = rent_on_network::close(&client, &prepared()).await.unwrap();
+    assert!(closed.delivered);
+    assert_eq!(
+        rent_on_network::close(&client, &prepared()).await,
+        Ok(closed)
+    );
+    let state = chain.state.lock().unwrap();
+    assert_eq!((state.funds.len(), state.deploys, state.closes), (1, 1, 1));
+}
+
+/// §2: the nonce and the access key of an order are on disk before its funding, and a run with
+/// other terms never makes a second order beside the saved one.
+#[test]
+fn the_customer_example_keeps_its_order_before_funding() {
+    let name = format!("rent-on-network-{}.json", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    let prepare_with = |minutes: u64| {
+        move |saved: &rent_on_network::Saved| {
+            let access_key = SigningKey::from_bytes(&saved.access_key);
+            let request = Request {
+                nonce: saved.nonce,
+                access_key: access_key.verifying_key().to_bytes(),
+                minutes,
+                ..request()
+            };
+            prepare(&release(), &request).map_err(|error| error.to_string())
+        }
+    };
+    let first = rent_on_network::saved(&file, prepare_with(60)).unwrap();
+    let again = rent_on_network::saved(&file, prepare_with(60)).unwrap();
+    let other = rent_on_network::saved(&file, prepare_with(61));
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!((again.order, again.nonce), (first.order, first.nonce));
+    assert_eq!(*again.access_key, *first.access_key);
+    assert!(other.err().unwrap().contains("other terms"));
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 /// §2: the principal goes only to the address of the key that signs the deploy: a request whose

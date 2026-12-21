@@ -25,10 +25,6 @@ use sandbox_records::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-/// The tool id of the measured parent sandbox service. The canon does not name it
-/// (open question recorded with the implementation); it is this one constant.
-pub(crate) const SANDBOX_TOOL: &str = "sandbox";
-
 impl Miner {
     /// Installs the approved NetworkRelease release input once (Interfaces §3).
     pub fn set_network_release(&self, release: NetworkRelease) {
@@ -240,7 +236,8 @@ pub(crate) async fn sign(
     State(state): State<ToolState>,
     request: Request<Body>,
 ) -> Result<Json<Value>, ApiError> {
-    if state.tool != SANDBOX_TOOL {
+    // Security Protocol S4: only the existing measured seller tool signs.
+    if state.tool != "seller" {
         return Err(ApiError::not_found());
     }
     no_query(&request)?;

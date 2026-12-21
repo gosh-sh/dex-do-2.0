@@ -504,8 +504,7 @@ pub(super) fn profile_of(model: &str) -> &'static str {
 /// Runs before the probe request is sent to the provider.
 type ProbeSendObserver = Arc<dyn Fn() + Send + Sync>;
 
-/// The real miner over the existing HTTPS dummy, with its operator API, its seller's socket and
-/// the socket of its measured parent sandbox tool (GOSH Sandbox Interfaces §4.1).
+/// The real miner over the existing HTTPS dummy, with its operator API and its seller's socket.
 pub(super) struct MinerSide {
     provider: Option<ProviderProcess>,
     /// The provider dummy's command line and port, to start it again.
@@ -517,7 +516,6 @@ pub(super) struct MinerSide {
     pub(super) profiles: Vec<u8>,
     pub(super) socket: PathBuf,
     /// The `sandbox` tool socket that serves `POST /v1/sandbox/sign`.
-    pub(super) sandbox_socket: PathBuf,
     /// The approved NetworkRelease release input (Interfaces §3), installed into every miner
     /// the key mark builds once it is set.
     pub(super) network_release: Arc<std::sync::OnceLock<sandbox_records::NetworkRelease>>,
@@ -661,7 +659,7 @@ impl MinerSide {
         let (key_mark, _failed) = KeyMark::new(Found::default(), move |_, mut stop| {
             let miner = Miner::new_for_test(
                 &file,
-                vec!["seller".into(), "sandbox".into()],
+                vec!["seller".into()],
                 vec![Box::new(super::bench::BenchPlugin {
                     before_probe_send: Some({
                         let observer = observer.clone();
@@ -698,12 +696,6 @@ impl MinerSide {
         tasks.push(tokio::spawn(async move {
             axum::serve(unix, router).await.unwrap();
         }));
-        let sandbox_socket = sockets.path().join("sandbox.sock");
-        let unix = UnixListener::bind(&sandbox_socket).unwrap();
-        let router = key_mark.clone().tool_router("sandbox");
-        tasks.push(tokio::spawn(async move {
-            axum::serve(unix, router).await.unwrap();
-        }));
         let tool = reqwest::Client::builder()
             .no_proxy()
             .unix_socket(socket.as_path())
@@ -723,7 +715,6 @@ impl MinerSide {
             miner: key_mark.current().unwrap().miner.clone(),
             profiles,
             socket,
-            sandbox_socket,
             network_release,
             tool,
             operator: format!("http://{operator_address}"),

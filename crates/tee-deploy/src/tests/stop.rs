@@ -70,6 +70,9 @@ impl ConsolePlugin for StopPlugin {
     fn name(&self) -> &'static str {
         "vpsbg"
     }
+    fn adapter(&self) -> &'static [u8] {
+        b"console double"
+    }
     fn check_profile(&self, profile: &Profile) -> Result<(), String> {
         tee_deploy_vpsbg::Vpsbg.check_profile(profile)
     }
@@ -170,6 +173,9 @@ impl MinerTransport for StopTransport {
             self.release.acquire().await.unwrap().forget();
         }
         self.inner.attest(address, nonce).await
+    }
+    async fn daughter_boot(&self, _: &str, _: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        unreachable!("the module called a daughter")
     }
 }
 

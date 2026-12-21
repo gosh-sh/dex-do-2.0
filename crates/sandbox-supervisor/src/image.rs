@@ -130,25 +130,41 @@ impl Host {
     }
 }
 
-/// The daughter's actual resources: its vCPUs and `MemTotal` of `/proc/meminfo` in
-/// MiB. The workspace is guest-private memory (GOSH Sandbox §1), so its disk ceiling
-/// is bounded by the same memory.
-pub fn observed(meminfo: &str, vcpu: u64) -> Result<Profile, String> {
+/// The daughter's actual vCPUs and the memory it has for a lease.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Machine {
+    pub vcpu: u64,
+    pub memory_mib: u64,
+}
+
+impl Machine {
+    /// The observed resources with a workspace of `disk_mib`. The workspace is guest-private
+    /// memory (GOSH Sandbox §1) dedicated to its quota, so only the rest of the memory is RAM
+    /// (Security Protocol S7); none is left when the quota does not fit.
+    pub fn with_workspace(&self, disk_mib: u64) -> Profile {
+        Profile {
+            vcpu: self.vcpu,
+            ram_mib: self.memory_mib.saturating_sub(disk_mib),
+            disk_mib,
+        }
+    }
+}
+
+/// The daughter's vCPUs and `MemAvailable` of `/proc/meminfo` in MiB: the memory that the
+/// kernel, the unpacked image and the supervisor leave. Nothing evicts them for a lease, so
+/// `MemTotal` would promise memory that the guest does not have.
+pub fn observed(meminfo: &str, vcpu: u64) -> Result<Machine, String> {
     let kib: u64 = meminfo
         .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
         .and_then(|rest| rest.trim().strip_suffix("kB"))
         .and_then(|value| value.trim().parse().ok())
-        .ok_or("no MemTotal")?;
-    let ram_mib = kib / 1024;
-    if vcpu == 0 || ram_mib == 0 {
+        .ok_or("no MemAvailable")?;
+    let memory_mib = kib / 1024;
+    if vcpu == 0 || memory_mib == 0 {
         return Err("no resources".to_owned());
     }
-    Ok(Profile {
-        vcpu,
-        ram_mib,
-        disk_mib: ram_mib,
-    })
+    Ok(Machine { vcpu, memory_mib })
 }
 
 /// Unpacks exactly the verified `rootfs` bytes into the empty directory `into`.

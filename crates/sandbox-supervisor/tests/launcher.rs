@@ -253,8 +253,11 @@ fn mounts_are_private_workspace_and_envd_socket_only() {
 fn resources_follow_the_requested_profile() {
     let config = launcher::oci_config(&limits(), &launch(), false).unwrap();
     let resources = &config["linux"]["resources"];
-    assert_eq!(resources["memory"]["limit"], 4096u64 * 1024 * 1024);
-    assert_eq!(resources["memory"]["swap"], 4096u64 * 1024 * 1024);
+    // Security Protocol S7: the workspace quota is dedicated, beside the whole RAM.
+    let memory = (4096u64 + 8192) * 1024 * 1024;
+    assert_eq!(resources["memory"]["limit"], memory);
+    assert_eq!(resources["memory"]["swap"], memory);
+    assert_eq!(config["process"]["oomScoreAdj"], 1000);
     assert_eq!(resources["cpu"]["quota"], 200_000);
     assert_eq!(resources["cpu"]["period"], 100_000);
 }
@@ -276,6 +279,10 @@ fn zero_or_overflowing_profile_is_refused() {
         },
         Limits {
             ram_mib: u64::MAX,
+            ..limits()
+        },
+        Limits {
+            disk_mib: u64::MAX,
             ..limits()
         },
         Limits {

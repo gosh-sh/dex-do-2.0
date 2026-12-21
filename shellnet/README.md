@@ -11,14 +11,14 @@ Everything on Shellnet is a test and its SHELL is free.
 | Run the miner, the seller and the buyer | Works on your computer | [Run the miner locally](#run-the-miner-locally) |
 | Order a miner on the shared TEE machine | Works, one deployment every 30 minutes | [Order a miner](#order-a-miner-on-the-shared-machine) |
 | Sell and buy inference through that miner | Proved on 2026-12-19; the programs are not published yet | [What is missing](#what-is-missing) |
-| Rent a sandbox from that miner | Proved on 2026-12-20; the programs are not published yet | [Sandboxes](#sandboxes) |
+| Rent a sandbox from that miner | One shared sandbox server | [Sandboxes](#sandboxes) |
 
 ## Current status
 
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-21 05:16 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-20 10:10 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -310,24 +310,93 @@ hosting account and the release build inputs from [deploy](../deploy/README.md).
 
 ## Sandboxes
 
-A miner also sells sandboxes: isolated Linux environments on a second AMD SEV-SNP server. The miner orders that server
-itself, through the same deployment module. On 2026-12-20 the whole chain ran on Shellnet without a manual step:
+A miner sells isolated Linux environments on a second AMD SEV-SNP server. Shellnet has one sandbox server and runs one
+sandbox at a time, with **1 vCPU, 256 MiB RAM and 128 MiB disk**. The server moves on to the next order after 30 minutes
+even if the current sandbox is still in use. Save work before that turnover. Order the sandbox through the rental
+client. The miner orders the host from the deployment module, checks its evidence and delivers it to the buyer.
 
-1. A buyer paid for a sandbox of one virtual CPU, 256 MiB of memory and a 128 MiB disk.
-2. The miner on the shared machine sent the order for the sandbox host from its own wallet.
-3. The module installed the sandbox host on the second server. The SNP verifier accepted the hardware evidence of that
-   server, and the order contract emitted `deploy.success`.
-4. The miner checked the host and gave it to the buyer. The buyer's program connected to the sandbox and ran commands
-   in it.
-5. The rental closed, the miner released the host and the module deleted it. The order contract emitted
-   `deploy.delete.completed`.
+### Build the clients and contract artifacts
 
-From the order of the host to its delivery took about ten minutes.
+From the repository root, after [installing the tools](#install-the-tools):
 
-- There is one server for sandboxes, so **only one sandbox runs at a time**.
-- The module starts at most one deployment every 30 minutes on that server too. An earlier order stays open.
-- The test market's SNP verifier accepts AMD EPYC Milan processors with SNP firmware 28 or later, because the sandbox
-  server has 29. The source in this repository requires 30, so its build has another WASM hash than that verifier.
+```sh
+cargo build --locked --release -p tee-seller-client --example sell_on_network
+cargo build --locked --release -p sandbox-client --example rent_on_network
+cargo build --locked --release -p tee-buyer --example buy_on_network
+(cd contracts/sandbox-service && avm-contract-build build --manifest-path Cargo.toml)
+(cd contracts/sandbox-order && avm-contract-build build --manifest-path Cargo.toml)
+```
+
+The seller and rental programs need the inputs of the **admitted Shellnet sandbox release**. Obtain the release's
+network directory, miner verification policy, canonical `network-release.json`, admitted
+`daughter-manifest.json` files and the DER test CA for the daughter TLS certificate from the market operator.
+The network directory contains the miner image's `network.json`, which pins the Block Manager trust inputs and
+market settings, plus the SDK executable, Wasmtime profile and matching contract artifacts. The builds above
+produce `contract.wasm`, `contract.acab` and `contract.descriptor` in each contract's `target/avm`. Use the release
+artifacts if your build differs from the code selected on Shellnet. Shellnet's SNP verifier accepts Milan firmware
+28 and later for the shared host, so the verifier built from this source, which requires 30, has a different hash.
+
+### Sell a sandbox
+
+Create and fund a seller wallet as described in [Create a wallet](#create-a-wallet). Order the sandbox-enabled miner
+release through [Order a miner on the shared machine](#order-a-miner-on-the-shared-machine) and keep the order number
+printed by the script. Use the same seller wallet for the order and for the service.
+
+Create `seller.json` with the following fields. Relative filenames are resolved from the directory in which you run
+the client. Keep the key and credential files private.
+
+| Field | Value |
+|---|---|
+| `network_dir`, `policy` | Admitted release's network directory and miner verification policy |
+| `wallet`, `wallet_key` | Seller wallet address as `<dapp>:<account>` and path to its signing key |
+| `owner_key` | Path to the seller-controlled Ed25519 key used to bind and control the miner |
+| `order`, `verifier_snp` | Miner order number as a JSON integer, and the test market SNP verifier's full address from this page |
+| `endpoint`, `api_key` | Provider API base URL and path to its credential file, both required by the seller example |
+| `state`, `key_dir` | Private seller state directory and a private directory on a memory-only filesystem such as `/dev/shm` |
+| `sandbox.network_release`, `sandbox.service_code` | Path to the canonical network release file and the matching service artifact directory |
+
+`sandbox` is a nested JSON object. Set `SERVICE_FUNDING` to the SHELL base units to fund the service and
+`SANDBOX_PRICE` to the minimum SHELL base units per minute. Deploy the service once, then leave the seller client
+running so it can keep the miner registered. The Shellnet run used `models` to activate the provider credential
+and discover models before enabling rentals. Share the seller wallet address and price with the renter.
+
+```sh
+./target/release/examples/sell_on_network seller.json sandbox-service "${SERVICE_FUNDING:?set service funding}"
+./target/release/examples/sell_on_network seller.json models
+./target/release/examples/sell_on_network seller.json sandbox 1,256,128 "${SANDBOX_PRICE:?set price per minute}" 1
+```
+
+### Rent a sandbox
+
+Create and fund a separate buyer wallet. Write `renter.json` with these fields:
+
+| Field | Value |
+|---|---|
+| `network_dir`, `network_release`, `order_code` | Release network directory, canonical release file and matching order artifact directory |
+| `daughter_manifests`, `daughter_tls_roots` | JSON arrays of paths to the admitted daughter manifests and their DER TLS roots |
+| `wallet_key`, `seller_wallet` | Path to the funded buyer wallet's key and the seller's full wallet address |
+| `vcpu`, `ram_mib`, `disk_mib` | JSON integers `1`, `256` and `128` |
+| `minutes`, `price_per_minute`, `native_fees` | Requested rental duration, price at or above the seller's minimum and the order's separate native fee funding, all JSON integers. The Shellnet run used `10`, `1000000` and `1000000000`, respectively. |
+| `state`, `key_dir` | Private order state directory and a private directory on a memory-only filesystem such as `/dev/shm` |
+
+```sh
+./target/release/examples/rent_on_network renter.json run 'uname -a'
+```
+
+The client funds the order, waits for delivery, checks attested TLS, runs the command and closes the lease. After an
+interruption, use the same configuration and state to resume the order or close it explicitly:
+
+```sh
+./target/release/examples/rent_on_network renter.json close
+```
+
+[`tee-buyer`](../crates/tee-buyer/README.md) is the inference buyer. Use its own `buyer.json` with `network_dir`,
+`wallet_key`, `state` and `key_dir`. If an inference seller has published an offer, list offers or send a paid request:
+
+```sh
+./target/release/examples/buy_on_network buyer.json offers "$MODEL"
+./target/release/examples/buy_on_network buyer.json chat "$MODEL" 'Hello' 32
+```
 
 ## What is missing
 
@@ -335,9 +404,9 @@ From the order of the host to its delivery took about ten minutes.
   registered by the SNP verifier with their genuine hardware evidence and offered a model in the book. The first one
   also answered a paid request of a buyer. The two programs that did it, with the fixes of the seller SDK that they
   needed, are not in this repository yet, so the book usually has no offer to buy.
-- **Programs that sell and rent sandboxes on Shellnet.** They ran the rental described in [Sandboxes](#sandboxes) and
-  are not in this repository yet, so you cannot rent one with the tools of this page. Do not send an order for a sandbox
-  host yourself: only a miner can use that host.
+- **Shellnet sandbox release inputs.** The client sources are in this tree. The admitted network directory, miner
+  policy, canonical release and daughter manifests, and daughter TLS test CA used by the shared installation must
+  be obtained from the market operator before using the [sandbox commands](#sandboxes).
 - **Mining rewards.** Only the owner of the network's NACKL minter can connect a mining root to it.
 - **Test NACKL and USDC.** The ECC minter works, but its ABI file is not published yet.
 - **The bridge from the TVM.** It is closed at the moment.

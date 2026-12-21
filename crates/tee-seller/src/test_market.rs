@@ -1139,6 +1139,7 @@ pub async fn run(arguments: Vec<String>) -> Result<(), String> {
     let mut lag = 0;
     let mut top_up = 0;
     let mut any = false;
+    let mut keep = false;
     let mut args = arguments.into_iter();
     if args.next().as_deref() != Some("--test-market") {
         return Err("invalid local test arguments".into());
@@ -1147,6 +1148,11 @@ pub async fn run(arguments: Vec<String>) -> Result<(), String> {
         // The load stand on a real CVM: buyers on another host reach the seller port.
         if flag == "--listen-any" {
             any = true;
+            continue;
+        }
+        // The buyers' run of `bench/market_binaries.py` reads the kept receipts (market P11).
+        if flag == "--keep-receipts" {
+            keep = true;
             continue;
         }
         let value = args.next().ok_or("missing local test argument")?;
@@ -1296,6 +1302,9 @@ pub async fn run(arguments: Vec<String>) -> Result<(), String> {
     };
     chain.set_lag(lag);
     chain.set_top_up(top_up);
+    if keep {
+        chain.state.lock().unwrap_or_else(|e| e.into_inner()).record = true;
+    }
     let runtime = Runtime::start(
         socket.clone(),
         chain.clone(),

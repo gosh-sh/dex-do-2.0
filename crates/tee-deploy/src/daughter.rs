@@ -90,8 +90,10 @@ pub enum BuyerOrder {
     /// "If any proof is absent, stale, inconsistent, invalid or unknown, ignore until a
     /// verified current state is available": the order stays pending.
     Unknown,
-    /// Missing, cancelled, already delivered or an unbacked covered order (GOSH Sandbox §3).
-    Ineligible,
+    /// The committed Delivery started the paid term, which ends at chain time `ends_at`.
+    Active { ends_at: u64 },
+    /// CLOSED, delivered or not: final.
+    Closed,
     /// Funded PENDING, with the identity of its committed operational init and the
     /// `Terms.seller_wallet` it selects.
     Pending {
@@ -100,7 +102,20 @@ pub enum BuyerOrder {
         nonce: [u8; 32],
         init_hash: [u8; 32],
         seller_wallet: [u8; 64],
+        /// `Terms.minutes`, the paid term.
+        minutes: u64,
     },
+}
+
+impl BuyerOrder {
+    /// Market D5: the funded order is proved CLOSED, or chain time `now` has reached its paid end.
+    pub fn ended(&self, now: u64) -> bool {
+        match self {
+            BuyerOrder::Closed => true,
+            BuyerOrder::Active { ends_at } => *ends_at <= now,
+            BuyerOrder::Unknown | BuyerOrder::Pending { .. } => false,
+        }
+    }
 }
 
 /// What the chain read proved about one daughter order of the module operator's order
@@ -199,6 +214,16 @@ pub fn delivery(facts: &Facts, module_release_id: &[u8; 32]) -> Gate {
     }
 }
 
+/// Match every part of the proved R2 order's deployment identity before console work.
+pub(crate) fn matches_order(facts: &Facts, event: &DeployOrder) -> bool {
+    let o = &facts.order;
+    o.order_contract == event.order_contract
+        && o.order == event.order
+        && o.ordering_wallet == event.wallet
+        && o.provider_name == event.provider
+        && o.release_id == event.release_id
+}
+
 /// Market D5 and technical section 22, "Deployment order": whether a new provisioning
 /// attempt for this daughter order may start.
 pub fn gate(
@@ -208,14 +233,7 @@ pub fn gate(
     session_tenant: Option<[u8; 32]>,
 ) -> Gate {
     let o = &facts.order;
-    if o.order_contract != event.order_contract
-        || o.order != event.order
-        || o.ordering_wallet != event.wallet
-        || o.provider_name != event.provider
-        || o.release_id != event.release_id
-        || facts.recorded.is_some()
-        || facts.delete.is_some()
-    {
+    if !matches_order(facts, event) || facts.recorded.is_some() || facts.delete.is_some() {
         return Gate::Refused;
     }
     match delivery(facts, module_release_id) {
@@ -227,13 +245,15 @@ pub fn gate(
     }
     match &facts.buyer {
         BuyerOrder::Unknown => Gate::Pending,
-        BuyerOrder::Ineligible => Gate::Refused,
+        // GOSH Sandbox §3: no new provider create for a delivered or closed order.
+        BuyerOrder::Active { .. } | BuyerOrder::Closed => Gate::Refused,
         BuyerOrder::Pending {
             order,
             customer_pubkey,
             nonce,
             init_hash,
             seller_wallet,
+            minutes: _,
         } => {
             // GOSH Sandbox Canon Changes: "The module independently verifies the funded
             // buyer order and equality of the seller before provider mutation."

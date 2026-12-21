@@ -1716,3 +1716,6 @@ Source anchors: `crates/tee-miner/src/{crypto,tls,acme,seal}.rs`, `crates/tee-se
 
 [32] [AMD, SEV Secure Nested Paging Firmware ABI Specification 56860, rev. 1.58](https://www.amd.com/content/dam/amd/en/documents/developer/56860.pdf) — §2.3: a VCEK only for a `TCB_VERSION` not above the firmware's `CurrentTcb`; §3.3: committed and provisional firmware, keys of provisional firmware not above `CommittedTcb`, and the rollback to the committed firmware; §7.2, Tables 18-20: `MSG_KEY_REQ` of message version 1, `KEY_SEL` (1 is the VCEK, 0 the VLEK when one is installed), `GUEST_FIELD_SELECT` and a `TCB_VERSION` not above `LaunchTcb`; Table 102: `MSG_KEY_RSP` has a message version of its own.
 
+### Daughter-specific deployment authority (owner decision 2026-12-20)
+
+T §22 ordinary TDA1, native R2 callback and W6 remain unchanged. For a daughter use the original finalized successful Nitro deploy.result, exact signed TDA2 and authenticated original paid R2/K3/R7, followed only by strictly later exact mode-1 deploy.daughter.rechecked under the current Nitro epoch/registration and applicable policy; see G §3, S8 and V12. Existing wallet notifications are not daughter placement authority. Providers §VPSBG fixes the sole inert NoCloud v2 transport and independent authenticated resource comparison.

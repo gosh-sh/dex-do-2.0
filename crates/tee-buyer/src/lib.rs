@@ -24,7 +24,7 @@ use sandbox_records::protected::{release_profile, AppraisalTime};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     net::Ipv6Addr,
@@ -1490,7 +1490,7 @@ pub enum Reply {
     Stream(Vec<u8>, reqwest::Response),
     /// A status and one JSON body: the collected answer (C0) or an error.
     Json(u16, Value),
-    /// No seller answered (C4).
+    /// No seller answered (C4), or the collected answer broke off.
     Nothing,
 }
 
@@ -1691,6 +1691,8 @@ pub struct Buyer {
     pub deals: Mutex<Vec<Arc<Open>>>,
     /// C1: the failures that the buyer client saw itself, by book, offer and time.
     pub failures: Mutex<Vec<OfferFailure>>,
+    /// C1: the requests of these failures, by stream and `n`, with the time.
+    failed_requests: Mutex<BTreeMap<([u8; 64], u64), u64>>,
     /// The wall-clock time of each step of its calls: an order, its deal and its handover read, a
     /// request and its answer up to the first token. The market run prints them.
     pub marks: Mutex<Vec<(Instant, String)>>,
@@ -1776,6 +1778,7 @@ impl Buyer {
             stopped: Notify::new(),
             deals: Mutex::default(),
             failures: Mutex::default(),
+            failed_requests: Mutex::default(),
             marks: Mutex::default(),
             sort: Mutex::default(),
             allow: Mutex::default(),
@@ -2887,6 +2890,10 @@ impl Buyer {
         offer: &Offer,
         accepted: &evidence::Accepted,
     ) -> bool {
+        #[cfg(test)]
+        if let Some(current) = evidence::CURRENT.with(|c| c.borrow_mut().pop_front()) {
+            return current;
+        }
         let view = self.view.lock().unwrap().clone();
         self.protected_profile(book, offer, &view)
             .is_some_and(|context| {
@@ -4262,6 +4269,12 @@ impl Buyer {
         };
         let at = deal.at.lock().unwrap().clone();
         self.mark(format!("request {n}"));
+        // §2: a request that the buyer's own view ends is no failure of the seller.
+        let ended = Arc::new(AtomicBool::new(false));
+        let holds = |ended: &AtomicBool, current: bool| {
+            ended.fetch_or(!current, Ordering::SeqCst);
+            current
+        };
         let answer = match route.filter(|_| required) {
             // X6: the protected request goes on the qualified connection with its qualification,
             // and its package is read in the background.
@@ -4282,21 +4295,23 @@ impl Buyer {
                     ("Tee-Qualification", hex::encode(accepted.sha256)),
                 ];
                 let body = body.to_string().into_bytes();
+                let ended = ended.clone();
                 let send = async move {
                     let offer = offer?;
                     let response = channel
                         .post_when("/v1/chat/completions", &headers, body, || {
-                            !deal.withheld.load(Ordering::SeqCst)
-                                && self.qualification_current(deal.book, &offer, &accepted)
+                            let current = !deal.withheld.load(Ordering::SeqCst)
+                                && self.qualification_current(deal.book, &offer, &accepted);
+                            holds(&ended, current)
                         })
                         .await?;
                     let buyer = self.clone();
                     let deal = deal.clone();
                     let mut view = buyer.view.lock().unwrap().clone();
-                    self.qualification_current(deal.book, &offer, &accepted)
-                        .then_some(())?;
+                    let current = self.qualification_current(deal.book, &offer, &accepted);
+                    holds(&ended, current).then_some(())?;
                     let response = response.map(|body| {
-                        let guard = move || {
+                        let mut guard = move || {
                             if deal.withheld.load(Ordering::SeqCst)
                                 || buyer.protected_now() >= accepted.valid_until
                             {
@@ -4309,6 +4324,7 @@ impl Buyer {
                             view = next;
                             buyer.qualification_current(deal.book, &offer, &accepted)
                         };
+                        let guard = move || holds(&ended, guard());
                         let body = evidence::GuardedBody::new(body, guard);
                         reqwest::Body::wrap_stream(http_body_util::BodyDataStream::new(body))
                     });
@@ -4351,17 +4367,52 @@ impl Buyer {
                     (500..600).contains(status)
                 }
             },
-            Answer::Nothing => true,
+            Answer::Nothing => !ended.load(Ordering::SeqCst),
             Answer::Tokens(..) => false,
         };
         if failure {
-            let now = self.view.lock().unwrap().now;
-            self.failures
-                .lock()
-                .unwrap()
-                .push((deal.book, deal.offer(), now));
+            self.saw_failure(deal, n);
         }
+        let answer = match answer {
+            Answer::Tokens(read, rest) => {
+                Answer::Tokens(read, self.watched(deal.clone(), n, ended, rest))
+            }
+            answer => answer,
+        };
         (n, answer, next)
+    }
+
+    /// C1: a failure of request `n` that the buyer client saw itself, once for each request.
+    fn saw_failure(&self, deal: &Open, n: u64) {
+        let now = self.view.lock().unwrap().now;
+        let mut failures = self.failures.lock().unwrap();
+        let mut requests = self.failed_requests.lock().unwrap();
+        if let Entry::Vacant(first) = requests.entry((deal.deal.stream, n)) {
+            first.insert(now);
+            failures.push((deal.book, deal.offer(), now));
+        }
+    }
+
+    /// §2, C1: the rest of an answer; its break after the first token is a failure, unless the
+    /// buyer's own view `ended` it.
+    fn watched(
+        self: &Arc<Self>,
+        deal: Arc<Open>,
+        n: u64,
+        ended: Arc<AtomicBool>,
+        rest: reqwest::Response,
+    ) -> reqwest::Response {
+        let buyer = self.clone();
+        let rest = http::Response::from(rest).map(|body| {
+            let body = http_body_util::BodyExt::map_err(body, move |error| {
+                if !ended.load(Ordering::SeqCst) {
+                    buyer.saw_failure(&deal, n);
+                }
+                error
+            });
+            reqwest::Body::wrap_stream(http_body_util::BodyDataStream::new(body))
+        });
+        rest.into()
     }
 
     fn settle_exposure(&self, deal: &Arc<Open>, terminal: Option<u64>) {
@@ -4411,11 +4462,18 @@ impl Buyer {
         };
         match answer {
             Answer::Tokens(read, rest) if streaming => Reply::Stream(read, rest),
-            Answer::Tokens(mut read, rest) => {
-                read.extend_from_slice(&rest.bytes().await.unwrap_or_default());
+            Answer::Tokens(mut read, mut rest) => {
+                let whole = loop {
+                    match rest.chunk().await {
+                        Ok(Some(chunk)) => read.extend_from_slice(&chunk),
+                        end => break end.is_ok(),
+                    }
+                };
                 match terminal_error(&read) {
                     Some(error) => Reply::Json(status(200, &error), error),
-                    None => Reply::Json(200, collect(&read)),
+                    None if whole => Reply::Json(200, collect(&read)),
+                    // G7: a broken answer is no answer, and after the first token nothing moves.
+                    None => Reply::Nothing,
                 }
             }
             Answer::Error(code, error) => Reply::Json(status(code, &error), error),
@@ -4543,6 +4601,8 @@ impl Buyer {
         streams: &OfferByStream,
     ) -> BTreeMap<OfferId, Vec<bool>> {
         let since = self.since(view);
+        let failures = self.failures.lock().unwrap();
+        let failed_requests = self.failed_requests.lock().unwrap();
         let mut history: BTreeMap<_, Vec<bool>> = BTreeMap::new();
         for event in view
             .events
@@ -4550,7 +4610,13 @@ impl Buyer {
             .filter(|e| e.source == book && e.block_time >= since)
         {
             let data = &event.data;
+            // §2 "rank": a request counts once, as a failure if the buyer client saw one itself.
+            let seen = || {
+                let stream = field(data, "stream").try_into().ok()?;
+                failed_requests.get(&(stream, data["n"].as_u64()?))
+            };
             let failure = match event.name.as_str() {
+                "tee.request.closed" if seen().is_some_and(|at| *at >= since) => None,
                 "tee.request.closed" => data["status"]
                     .as_u64()
                     .zip(data["code"].as_u64())
@@ -4570,7 +4636,7 @@ impl Buyer {
                 history.entry(*offer).or_default().push(failure);
             }
         }
-        for (source, offer, at) in self.failures.lock().unwrap().iter() {
+        for (source, offer, at) in failures.iter() {
             if *source == book && *at >= since {
                 history.entry(*offer).or_default().push(true);
             }

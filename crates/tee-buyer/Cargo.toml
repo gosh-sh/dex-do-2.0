@@ -44,4 +44,6 @@ tee-confidential-verify = { path = "../tee-confidential-verify" }
 tee-miner-verifier = { path = "../tee-miner-verifier" }
 hyper = { version = "1", features = ["server"] }
 rcgen = "0.13"
+serde.workspace = true
 tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }

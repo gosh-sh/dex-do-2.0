@@ -1328,7 +1328,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
     let qualified = &capacity["profiles"][profile_of(MODEL)];
     println!("{case} P8 before calls: guest_slots={} provider_slots={} probe={} applied_capacity={} hosted_daughters={}",
         capacity["slots"], qualified["slots"], qualified["probe"][MODEL], capacity["sale_capacity"],
-        world.hosting.count());
+        world.vpsbg().count());
     assert!(
         qualified["slots"]["max"]
             .as_u64()
@@ -1345,7 +1345,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
         release: Semaphore::new(0),
         output: Notify::new(),
     });
-    let hosting = world.hosting.clone();
+    let hosting = world.vpsbg();
     let renting = tokio::spawn(sandbox_rentals(
         stand.clone(),
         world,

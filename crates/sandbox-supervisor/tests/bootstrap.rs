@@ -10,7 +10,7 @@ use sandbox_records::{
 use sandbox_supervisor::{
     bootstrap::{initialize, Inputs},
     chain::Events,
-    image::{self, Host},
+    image::{self, Host, Machine},
     release::Loaded,
 };
 use serde_json::{json, Value};
@@ -33,6 +33,11 @@ const PROFILE: Profile = Profile {
     vcpu: 2,
     ram_mib: 1024,
     disk_mib: 64,
+};
+/// The smallest machine of that profile.
+const MACHINE: Machine = Machine {
+    vcpu: 2,
+    memory_mib: 1024 + 64,
 };
 const LOADED: Loaded<'static> = Loaded {
     rootfs: b"rootfs",
@@ -318,7 +323,7 @@ fn runtime(directory: &Path, locator: Option<[u8; 40]>) {
 async fn start(
     f: &Fixture,
     locator: Option<[u8; 40]>,
-    observed: &Profile,
+    observed: &Machine,
     loaded: &Loaded<'_>,
 ) -> Result<Inputs, String> {
     let directory = tempfile::tempdir().unwrap();
@@ -353,7 +358,7 @@ async fn start(
 #[tokio::test]
 async fn bootstrap_selects_the_real_order_and_opens_k3_before_delivery() {
     let f = Fixture::new();
-    let opened = start(&f, Some(selector(1)), &PROFILE, &LOADED)
+    let opened = start(&f, Some(selector(1)), &MACHINE, &LOADED)
         .await
         .unwrap();
     assert_eq!(opened.release, f.release);
@@ -365,10 +370,10 @@ async fn bootstrap_selects_the_real_order_and_opens_k3_before_delivery() {
 #[tokio::test]
 async fn two_native_orders_use_the_same_measured_artifact_without_a_host_order() {
     let f = Fixture::new();
-    let first = start(&f, Some(selector(1)), &PROFILE, &LOADED)
+    let first = start(&f, Some(selector(1)), &MACHINE, &LOADED)
         .await
         .unwrap();
-    let second = start(&f, Some(selector(2)), &PROFILE, &LOADED)
+    let second = start(&f, Some(selector(2)), &MACHINE, &LOADED)
         .await
         .unwrap();
     assert_eq!(first.manifest, second.manifest);
@@ -404,7 +409,7 @@ async fn two_native_orders_use_the_same_measured_artifact_without_a_host_order()
 #[tokio::test]
 async fn bootstrap_refuses_two_indistinguishable_orders_without_a_selector() {
     let f = Fixture::new();
-    let error = start(&f, None, &PROFILE, &LOADED).await.err().unwrap();
+    let error = start(&f, None, &MACHINE, &LOADED).await.err().unwrap();
     assert_eq!(error, "missing original R2 locator or direct VLEK inputs");
 }
 
@@ -416,7 +421,7 @@ async fn bootstrap_refuses_a_mismatched_k3_opening() {
     let mut body: Value = serde_json::from_slice(&inbound.body[4..]).unwrap();
     body["network_release"]["order_code_hash"] = json!(hex::encode([0; 32]));
     inbound.body = fx::abi(&body);
-    let error = start(&f, Some(selector(1)), &PROFILE, &LOADED)
+    let error = start(&f, Some(selector(1)), &MACHINE, &LOADED)
         .await
         .err()
         .unwrap();
@@ -426,7 +431,7 @@ async fn bootstrap_refuses_a_mismatched_k3_opening() {
 #[tokio::test]
 async fn bootstrap_refuses_a_selector_that_names_no_event() {
     let f = Fixture::new();
-    let error = start(&f, Some(selector(3)), &PROFILE, &LOADED)
+    let error = start(&f, Some(selector(3)), &MACHINE, &LOADED)
         .await
         .err()
         .unwrap();
@@ -439,7 +444,7 @@ async fn bootstrap_refuses_two_matching_r2_events() {
     let oc = sbc3::operator_order(&GOSH, &VECTOR, &OPERATOR).unwrap();
     let orders = f.history.0.get_mut(&oc).unwrap();
     orders.push(orders[1].clone());
-    let error = start(&f, Some(selector(1)), &PROFILE, &LOADED)
+    let error = start(&f, Some(selector(1)), &MACHINE, &LOADED)
         .await
         .err()
         .unwrap();
@@ -458,7 +463,7 @@ async fn bootstrap_refuses_a_different_authenticated_order_init() {
     };
     let swapped = f.history.0[&address(3)].clone();
     f.history.0.insert(address(1), swapped);
-    let error = start(&f, Some(selector(1)), &PROFILE, &LOADED)
+    let error = start(&f, Some(selector(1)), &MACHINE, &LOADED)
         .await
         .err()
         .unwrap();
@@ -472,7 +477,7 @@ async fn bootstrap_checks_loaded_files_against_the_r2_profile_from_k3() {
         runsc: b"different runsc",
         ..LOADED
     };
-    let error = start(&f, Some(selector(1)), &PROFILE, &swapped)
+    let error = start(&f, Some(selector(1)), &MACHINE, &swapped)
         .await
         .err()
         .unwrap();
@@ -485,7 +490,7 @@ async fn refuses_a_foreign_operator_and_a_malformed_locator() {
     let mut wrong = selector(1);
     wrong[0] ^= 1;
     assert_eq!(
-        start(&f, Some(wrong), &PROFILE, &LOADED)
+        start(&f, Some(wrong), &MACHINE, &LOADED)
             .await
             .err()
             .unwrap(),
@@ -498,7 +503,7 @@ async fn refuses_a_foreign_operator_and_a_malformed_locator() {
         (&GOSH, &VECTOR),
         directory.path(),
         directory.path(),
-        &PROFILE,
+        &MACHINE,
         &LOADED,
         async || panic!("invalid selector never requests collateral"),
     )
@@ -511,14 +516,20 @@ async fn refuses_a_foreign_operator_and_a_malformed_locator() {
 #[tokio::test]
 async fn the_actual_guest_resources_must_cover_the_native_terms() {
     let f = Fixture::new();
-    let observed = image::observed("MemTotal: 1048576 kB", 1).unwrap();
-    assert_eq!(
-        start(&f, Some(selector(1)), &observed, &LOADED)
-            .await
-            .err()
-            .unwrap(),
-        "the measured SNP guest cannot run the selected profile"
-    );
+    // One vCPU too few, then the RAM and the workspace quota each fit but not together.
+    for (meminfo, vcpu) in [
+        ("MemAvailable: 2097152 kB", 1),
+        ("MemAvailable: 1113088 kB", 2),
+    ] {
+        let observed = image::observed(meminfo, vcpu).unwrap();
+        assert_eq!(
+            start(&f, Some(selector(1)), &observed, &LOADED)
+                .await
+                .err()
+                .unwrap(),
+            "the measured SNP guest cannot run the selected profile"
+        );
+    }
 }
 
 #[tokio::test]
@@ -534,14 +545,14 @@ async fn bootstrap_needs_the_actual_allocation_openings_and_typed_collateral() {
             (&GOSH, &VECTOR),
             directory,
             directory,
-            &PROFILE,
+            &MACHINE,
             &LOADED,
             async || Ok(Collateral::Nitro(tee_miner_verifier::NitroCollateral {})),
         )
     };
     assert_eq!(
         input(path).await.err().unwrap(),
-        "invalid VPSBG console instance-id opening"
+        "invalid VPSBG console server number opening"
     );
     fs::write(path.join(image::MACHINE_ID), "10001").unwrap();
     fs::write(path.join(image::PUBLIC_IP), "invalid").unwrap();

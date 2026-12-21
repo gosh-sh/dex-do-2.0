@@ -1,4 +1,4 @@
-use super::{daughter_inputs, machine_id, read_daughter_locator};
+use super::{daughter_inputs, read_daughter_locator};
 use std::{
     env, fs,
     path::Path,
@@ -8,6 +8,8 @@ use std::{
 use tee_miner_provider_api::daughter_locator;
 
 const CLOUD_CONFIG: &[u8] = b"#cloud-config\n{}\n";
+/// The console number of the server that holds the seed.
+const MACHINE: u64 = 0x1234;
 
 fn locator() -> [u8; 40] {
     let mut locator = [0xa3; 40];
@@ -30,25 +32,33 @@ fn seed(test: impl FnOnce(&Path)) {
 #[test]
 fn the_production_locator_is_accepted() {
     let wire = format!(
-        "#cloud-config\n# gosh-sandbox-r2-locator-v1\n# {}0000000000000102\n{{}}",
+        "#cloud-config\n# gosh-sandbox-r2-locator-v2\n# {}00000000000001020000000000001234\n{{}}",
         "a3".repeat(32)
     );
-    assert_eq!(daughter_locator::envelope(&locator()), wire);
-    assert_eq!(daughter_locator::parse(wire.as_bytes()), Ok(locator()));
+    assert_eq!(daughter_locator::envelope(&locator(), MACHINE), wire);
+    assert_eq!(
+        daughter_locator::parse(wire.as_bytes()),
+        Ok((locator(), MACHINE))
+    );
 }
 
 #[test]
 fn module_startup_stages_locator_and_observations_without_the_three_json_files() {
     seed(|cidata| {
-        fs::write(cidata.join("user-data"), CLOUD_CONFIG).unwrap();
+        // VPSBG's own files: its cloud-config, and an instance-id that names no console server.
+        fs::write(
+            cidata.join("user-data"),
+            "#cloud-config\nhostname: daughter\npassword: synthetic\nchpasswd: {expire: false}\n",
+        )
+        .unwrap();
         fs::write(
             cidata.join("vendor-data"),
-            daughter_locator::envelope(&locator()),
+            daughter_locator::envelope(&locator(), MACHINE),
         )
         .unwrap();
         fs::write(
             cidata.join("meta-data"),
-            "instance-id: '10001'\nlocal-hostname: daughter\n",
+            "instance-id: 8371651bd6dffc5896b515373b9e510bb0868561\n",
         )
         .unwrap();
         let runtime = cidata.join("runtime");
@@ -56,7 +66,7 @@ fn module_startup_stages_locator_and_observations_without_the_three_json_files()
         let ip = "8.8.8.8".parse().unwrap();
         daughter_inputs(cidata, &runtime, &etc, ip).unwrap();
         assert_eq!(fs::read(runtime.join("r2-locator")).unwrap(), locator());
-        assert_eq!(fs::read(runtime.join("machine-id")).unwrap(), b"10001");
+        assert_eq!(fs::read(runtime.join("machine-id")).unwrap(), b"4660");
         assert_eq!(fs::read(runtime.join("public-ip")).unwrap(), b"8.8.8.8");
         assert!(!etc.exists());
         assert!(!runtime.join("boot-input.json").exists());
@@ -81,13 +91,24 @@ fn module_startup_stages_locator_and_observations_without_the_three_json_files()
 fn no_cloud_accepts_one_locator_in_either_file_and_refuses_two() {
     for name in ["user-data", "vendor-data"] {
         seed(|cidata| {
-            fs::write(cidata.join(name), daughter_locator::envelope(&locator())).unwrap();
-            assert_eq!(read_daughter_locator(cidata).unwrap(), Some(locator()));
+            fs::write(
+                cidata.join(name),
+                daughter_locator::envelope(&locator(), MACHINE),
+            )
+            .unwrap();
+            assert_eq!(
+                read_daughter_locator(cidata).unwrap(),
+                Some((locator(), MACHINE))
+            );
         });
     }
     seed(|cidata| {
         for name in ["user-data", "vendor-data"] {
-            fs::write(cidata.join(name), daughter_locator::envelope(&locator())).unwrap();
+            fs::write(
+                cidata.join(name),
+                daughter_locator::envelope(&locator(), MACHINE),
+            )
+            .unwrap();
         }
         assert!(read_daughter_locator(cidata)
             .unwrap_err()
@@ -98,9 +119,18 @@ fn no_cloud_accepts_one_locator_in_either_file_and_refuses_two() {
 
 #[test]
 fn no_cloud_refuses_malformed_and_legacy_envelopes() {
-    let wire = daughter_locator::envelope(&locator());
+    let wire = daughter_locator::envelope(&locator(), MACHINE);
     for candidate in [
-        wire.replace("locator-v1", "locator-v2"),
+        wire.replace("locator-v2", "locator-v1"),
+        format!(
+            "#cloud-config\n# gosh-sandbox-r2-locator-v1\n# {}0000000000000102\n{{}}",
+            "a3".repeat(32)
+        ),
+        wire.replace("0000000000001234", "0000000000000000"),
+        wire.replace("0000000000000102", "0000000000000000"),
+        wire.replace("0000000000001234", ""),
+        wire.replace("1234", "123"),
+        wire.replace("1234", "12345"),
         wire.replace("a3a3", "A3A3"),
         wire.replace("a3a3", "a3"),
         wire.replace("# a3", "#  a3"),
@@ -124,22 +154,4 @@ fn no_cloud_refuses_malformed_and_legacy_envelopes() {
         .unwrap_err();
         assert!(error.to_string().contains("missing original R2 locator"));
     });
-}
-
-#[test]
-fn the_console_identity_requires_one_canonical_instance_id() {
-    for blank_or_foreign in [
-        "",
-        "local-hostname: 10001",
-        "instance-id: 10001\ninstance-id: 8",
-        "instance-id: iid-10001",
-        "instance-id: 010001",
-        "instance-id: 0",
-        "instance-id: -10001",
-        "instance-id: '10001",
-    ] {
-        assert_eq!(machine_id(blank_or_foreign), None);
-    }
-    assert_eq!(machine_id("instance-id: 10001\n"), Some(10001));
-    assert_eq!(machine_id("instance-id: \"10001\"\n"), Some(10001));
 }

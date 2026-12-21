@@ -15,6 +15,10 @@ sandbox-records = { path = "../sandbox-records", features = ["std"] }
 # proofs: test builds only.
 tee-seller = { path = "../tee-seller", features = ["test-certificates"] }
 tee-miner = { path = "../tee-miner" }
+# The module route: the deployment module and its VPSBG console plugin.
+tee-deploy = { path = "../tee-deploy", features = ["test-stand"] }
+tee-deploy-vpsbg = { path = "../tee-deploy-vpsbg", features = ["test-fast-inspection"] }
+tee-miner-provider-api = { path = "../tee-miner-provider-api" }
 # `TEE_Market.md` 3.1: the proven event and the inbound message of its transaction.
 tee-event-proof = { path = "../tee-event-proof" }
 # The synthetic daughter reports (`tests/sandbox/synthetic_daughter.rs`).
@@ -25,15 +29,18 @@ base64 = "0.22"
 bytes.workspace = true
 ed25519-dalek = { version = "2", features = ["zeroize"] }
 hex = "0.4"
+hpke = { version = "0.12", features = ["x25519"] }
 p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 rcgen = "0.13"
+reqwest.workspace = true
 rmp-serde = "1.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tempfile = "3"
-tokio = { version = "1", features = ["net", "rt", "sync", "process"] }
+tokio = { version = "1", features = ["net", "rt", "sync", "process", "io-util"] }
 
 [dev-dependencies]
 # The customer client of the acceptance test.
@@ -41,5 +48,4 @@ sandbox-client = { path = "../sandbox-client" }
 # The K3 `code_store.add` body of the proved-event doubles (`tests/sandbox/daughter_chain_events.rs`).
 tee-market-api = { path = "../tee-market-api" }
 http.workspace = true
-rand_core = { version = "0.6", features = ["getrandom"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

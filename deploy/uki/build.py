@@ -36,11 +36,23 @@ ACME_ORIGIN = b"acme-v02.api.letsencrypt.org"
 # program reads with it (`tee_seller::network::Start::read`), in its image directory `/etc/tee-miner/seller`.
 SELLER_NETWORK = {"network.json": 0o644, "avm-local-stand": 0o755, "wasmtime-profile": 0o644, "wallet.acab": 0o644,
                   "book.wasm": 0o644, "book.acab": 0o644, "book.descriptor": 0o644, "verifier.wasm": 0o644}
+# GOSH Sandbox section 3: the further inputs of the seller program of a sandbox parent, all or none. The
+# miner reads the NetworkRelease too, so it stands beside the seller's directory, in `/etc/tee-miner`.
+SELLER_SANDBOX = {"sandbox.json": 0o644, "network-release.json": 0o644, "wallet.wasm": 0o644,
+                  "wallet.descriptor": 0o644}
 # GOSH Sandbox Security Protocol: a daughter image holds the measured supervisor, runsc, the
 # workload rootfs and the enforcement artifact at the fixed paths of `sandbox_supervisor::image`
 # and `launcher::RUNSC`; its chain reading's network inputs (`image::NETWORK`) are the seller
 # program's plus the wallet code and descriptor (`tee_seller::network::Start::read`).
 DAUGHTER_NETWORK = {**SELLER_NETWORK, "wallet.wasm": 0o644, "wallet.descriptor": 0o644}
+
+
+def nitro_network_files(names):
+    # K4: release openings for the fixed Nitro verifier, authenticated by selected CodeHash.
+    return {name: 0o644 for name in names if name == "nitro-verifier.wasm" or
+            (name.startswith("nitro-verifier-") and name.endswith(".wasm") and
+             name[15:-5].isascii() and name[15:-5].isdigit())}
+
 # The joined market stand's SDK 0.7.2 artifact (tee-deploy/tests/stand/run.py).
 # This exact executable needs the glibc loader and libc already included for ip/nft,
 # plus libgcc_s. Other daughter executables still go through the static ELF check.
@@ -242,7 +254,7 @@ def tool_files(records, pairs, test_certificates=False):
             continue
         tool_id = record["id"]
         data = paths[tool_id].read_bytes()
-        checked_static_elf(data)
+        checked_static_elf(data, test_certificates)
         require(test_certificates or STAND_MARKER not in data, "stand wiring found in a tool of a release build")
         files[f"tools/{tool_id}"] = (0o755, data)
     return files
@@ -251,14 +263,17 @@ def tool_files(records, pairs, test_certificates=False):
 def seller_network_files(records, directory):
     require(any(record["id"] == "seller" and "argv" in record for record in records),
             "network inputs need a started seller in the measured tool record")
-    require(sorted(path.name for path in directory.iterdir()) == sorted(SELLER_NETWORK),
-            "network inputs must be exactly " + ", ".join(SELLER_NETWORK))
+    present = {path.name for path in directory.iterdir()}
+    inputs = {**SELLER_NETWORK, **SELLER_SANDBOX} if present & set(SELLER_SANDBOX) else SELLER_NETWORK
+    inputs = {**inputs, **nitro_network_files(present)}
+    require(present == set(inputs), "network inputs must be exactly " + ", ".join(inputs))
     files = {}
-    for name, mode in SELLER_NETWORK.items():
+    for name, mode in inputs.items():
         data = (directory / name).read_bytes()
         if mode == 0o755:
             checked_static_elf(data)
-        files[f"etc/tee-miner/seller/{name}"] = (mode, data)
+        place = "etc/tee-miner" if name == "network-release.json" else "etc/tee-miner/seller"
+        files[f"{place}/{name}"] = (mode, data)
     return files
 
 
@@ -331,8 +346,10 @@ def daughter_files(directory, packages, pins, extracted, supervisor, init):
     require(sorted(path.name for path in directory.iterdir()) == ["network", "rootfs.tar"],
             "daughter inputs must be exactly network/ and rootfs.tar")
     network = directory / "network"
-    require(sorted(path.name for path in network.iterdir()) == sorted(DAUGHTER_NETWORK),
-            "daughter network inputs must be exactly " + ", ".join(DAUGHTER_NETWORK))
+    present = {path.name for path in network.iterdir()}
+    network_inputs = {**DAUGHTER_NETWORK, **nitro_network_files(present)}
+    require(present == set(network_inputs),
+            "daughter network inputs must be exactly " + ", ".join(network_inputs))
     rootfs = (directory / "rootfs.tar").read_bytes()
     runsc, sidecars = runsc_binary(packages, pins)
     # busybox dispatches on its name: `/usr/bin/tar` unpacks the verified rootfs bytes.
@@ -363,7 +380,7 @@ def daughter_files(directory, packages, pins, extracted, supervisor, init):
     enforcement = json.dumps({"files": [{"path": "/" + name, "sha256": sha256(data)} for name, data in sorted(enforcing.items())],
                               "loader": "/" + SUPERVISOR}, sort_keys=True, separators=(",", ":")).encode()
     files["usr/share/gosh-sandbox/enforcement"] = (0o644, enforcement)
-    for name, mode in DAUGHTER_NETWORK.items():
+    for name, mode in network_inputs.items():
         data = stand if name == "avm-local-stand" else (network / name).read_bytes()
         files[f"etc/gosh-sandbox/network/{name}"] = (mode, data)
     artifacts = {"rootfs_sha256": sha256(rootfs), "runsc_sha256": sha256(runsc), "enforcement_sha256": sha256(enforcement)}
@@ -476,8 +493,9 @@ def built_module(name, source, extracted, output):
 
 def build(packages, firmware_dir, measure, output, tools=(), test_certificates=False, test_tools_record=None,
           seller_network=None, daughter=None, qualification_policy=False, qualification_ssh=None):
-    # Technical section 15: a test build may carry its own measured tool record, whose `seller` argv
-    # names the stand; this build then makes that seller program with its stand wiring.
+    # Technical section 3.5: with the seller program's network inputs the record is the release's, which starts
+    # the seller. Section 15: a test build may carry its own record; its seller has its stand wiring, and the
+    # argv names the stand, or the seller reads its network inputs. This build makes the seller of both.
     require(test_tools_record is None or test_certificates, "a test tool record needs --test-certificates")
     require(not qualification_policy or (test_certificates and daughter is None),
             "the qualification policy needs a miner's test build")
@@ -485,23 +503,26 @@ def build(packages, firmware_dir, measure, output, tools=(), test_certificates=F
             "the qualification SSH route needs a miner's test build")
     require(daughter is None or not (tools or test_tools_record or seller_network),
             "a daughter image runs the supervisor, not the miner's tools or seller")
-    tool_record = (test_tools_record or HERE / "tools.json").read_bytes()
+    record_path = test_tools_record or HERE / ("seller-tools.json" if seller_network else "tools.json")
+    tool_record = record_path.read_bytes()
     measured_tools = _parse_tools(tool_record)
-    test_seller = test_tools_record is not None and any(
-        record["id"] == "seller" and "argv" in record for record in measured_tools)
-    require(not (test_seller and any(pair.startswith("seller=") for pair in tools)),
-            "a test build makes the seller of its tool record itself")
-    # The test seller and the qualification's ssh tool are built here, so their pairing waits for the build.
-    deferred = test_seller or qualification_ssh is not None
+    seller_argv = next((record["argv"] for record in measured_tools if record["id"] == "seller" and "argv" in record), [])
+    built_seller = bool(seller_argv) and (test_tools_record is not None or seller_network is not None)
+    test_seller = built_seller and test_certificates
+    require(not (built_seller and any(pair.startswith("seller=") for pair in tools)),
+            "the build makes the seller of this tool record itself")
+    # That seller and the qualification's ssh tool are built here, so their pairing waits for the build.
+    deferred = built_seller or qualification_ssh is not None
     tool_binaries = {} if deferred else tool_files(measured_tools, tools, test_certificates)
-    require(not (test_seller and seller_network), "a test build's seller reads its stand, not network inputs")
+    require(not test_seller or (seller_argv[1:2] == ["--stand"]) != (seller_network is not None),
+            "a test build's seller needs exactly one of its stand and network inputs")
     network_files = {} if seller_network is None else seller_network_files(measured_tools, seller_network)
     require(output.is_absolute(), "output must be absolute")
     output.mkdir(parents=True, exist_ok=False)
     epoch = int(os.environ["SOURCE_DATE_EPOCH"])
     require(0 <= epoch <= 0xffffffff, "invalid SOURCE_DATE_EPOCH")
     before = context_identity()
-    require((test_tools_record or HERE / "tools.json").read_bytes() == tool_record,
+    require(record_path.read_bytes() == tool_record,
             "measured tool record changed during preflight")
     staged_tools = output / "tools.json"
     staged_tools.write_bytes(tool_record)
@@ -553,8 +574,10 @@ def build(packages, firmware_dir, measure, output, tools=(), test_certificates=F
     if daughter is not None:
         features = ["-p", "sandbox-supervisor",
                     *(["--features", "sandbox-supervisor/test-certificates"] if test_certificates else [])]
-    if test_seller:
-        features = ["-p", "tee-seller", "--features", "tee-miner/test-certificates,tee-seller/test-certificates"]
+    if built_seller:
+        features = ["-p", "tee-seller"]
+        if test_seller:
+            features += ["--features", "tee-miner/test-certificates,tee-seller/test-certificates"]
     if qualification_policy:
         # Technical section 6.2: the SNP live qualification's miner holds its release policy.
         features[-1] += ",tee-miner/qualification-policy"
@@ -563,11 +586,11 @@ def build(packages, firmware_dir, measure, output, tools=(), test_certificates=F
     ssh = {} if qualification_ssh is None else ssh_files(measured_tools, qualification_ssh, packages, pins, extracted,
                                                          compiler, output, env)
     if deferred:
-        built = [f"seller={output}/cargo-target/{TARGET}/release/tee-seller"] if test_seller else []
+        built = [f"seller={output}/cargo-target/{TARGET}/release/tee-seller"] if built_seller else []
         if ssh:
             (output / "ssh-tool").write_bytes(ssh.pop("tools/ssh")[1])
             built.append(f"ssh={output}/ssh-tool")
-        tool_binaries = tool_files(measured_tools, [*tools, *built], True)
+        tool_binaries = tool_files(measured_tools, [*tools, *built], test_certificates)
     if test_seller:
         require(STAND_MARKER in tool_binaries["tools/seller"][1], "the test build's seller must hold its stand wiring")
     binaries = {}
@@ -665,6 +688,13 @@ def build(packages, firmware_dir, measure, output, tools=(), test_certificates=F
     print(f"release_id={release_id} bytes={len(uki)}")
 
 
+def check_network_files(directory, *, daughter=False):
+    """Refuses network inputs whose verifier executables are not the code of the network's accounts."""
+    sys.path.insert(0, str(REPO / "deploy"))
+    import network_files
+    network_files.check_directory(directory, daughter=daughter)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fetch", type=Path, help="download pinned Ubuntu inputs into a new directory, then exit")
@@ -683,7 +713,9 @@ def main():
                         "remote load route, a directory of exactly " + ", ".join(sorted(SSH_INPUTS)) + "; the tool "
                         "record needs the entry ssh with the argv SSH_ARGV")
     parser.add_argument("--seller-network", type=Path, help="the seller program's network inputs (technical section "
-                        "3.5): a directory of exactly " + ", ".join(SELLER_NETWORK))
+                        "3.5), which make this build include the seller and start it (seller-tools.json): a "
+                        "directory of exactly " + ", ".join(SELLER_NETWORK) +
+                        "; a sandbox parent adds " + ", ".join(SELLER_SANDBOX))
     parser.add_argument("--daughter", type=Path, help="build a GOSH Sandbox daughter image instead of the miner's: a "
                         "directory of exactly rootfs.tar (deploy/sandbox/build.sh) and network/ (" + ", ".join(DAUGHTER_NETWORK) + ")")
     args = parser.parse_args()
@@ -691,6 +723,10 @@ def main():
         download_inputs(args.fetch)
     else:
         require(all([args.packages, args.firmware_dir, args.measure, args.output]), "--packages, --firmware-dir, --measure and --output are required")
+        if args.seller_network:
+            check_network_files(args.seller_network.resolve())
+        elif args.daughter:
+            check_network_files((args.daughter / "network").resolve(), daughter=True)
         build(args.packages.resolve(), args.firmware_dir.resolve(), args.measure.absolute(), args.output, args.tool,
               test_certificates=args.test_certificates,
               test_tools_record=args.test_tools_record and args.test_tools_record.resolve(),

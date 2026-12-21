@@ -492,6 +492,10 @@ pub fn custody_file(disk: &Path, deal: &[u8; 64], n: u64) -> PathBuf {
 thread_local! {
     /// The number of next attempts to store a package that fail.
     pub(crate) static FAILING_STORES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The next answers of the buyer's own view whether a qualification is current; without one
+    /// the view answers. No release profile is admitted yet, so the view itself never says yes.
+    pub(crate) static CURRENT: std::cell::RefCell<std::collections::VecDeque<bool>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// X6.2: stores the complete package durably, trying once more if that fails; an error is a

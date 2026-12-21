@@ -606,7 +606,7 @@ fn supervise(tools: &[ToolRecord], tls_ip: Ipv4Addr, dry: bool) -> Result<()> {
 /// Read only the exact locator frame from the provider's NoCloud seed. The
 /// provider can put the submitted data in vendor-data and its own cloud-config
 /// in user-data. Neither file is executed by the measured init.
-fn read_daughter_locator(cidata: &Path) -> Result<Option<[u8; 40]>> {
+fn read_daughter_locator(cidata: &Path) -> Result<Option<([u8; 40], u64)>> {
     use tee_miner_provider_api::daughter_locator::{self, FRAME_BYTES, HEADER_BYTES, MARKER};
 
     let mut locator = None;
@@ -638,29 +638,6 @@ fn read_daughter_locator(cidata: &Path) -> Result<Option<[u8; 40]>> {
     Ok(locator)
 }
 
-/// An instance-id can open the VPSBG console identity only in its exact
-/// positive decimal spelling. It is checked against the console before TDA2.
-fn machine_id(metadata: &str) -> Option<u64> {
-    let mut values = metadata
-        .lines()
-        .filter_map(|line| line.strip_prefix("instance-id:"));
-    let value = values.next()?.trim();
-    if values.next().is_some() {
-        return None;
-    }
-    let value = value
-        .strip_prefix('"')
-        .and_then(|text| text.strip_suffix('"'))
-        .or_else(|| {
-            value
-                .strip_prefix('\'')
-                .and_then(|text| text.strip_suffix('\''))
-        })
-        .unwrap_or(value);
-    let id: u64 = value.parse().ok()?;
-    (id != 0 && id.to_string() == value).then_some(id)
-}
-
 fn private_directory(path: &Path) -> Result<()> {
     at("create private daughter inputs", fs::create_dir_all(path))?;
     at(
@@ -688,13 +665,10 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 fn daughter_inputs(cidata: &Path, runtime: &Path, etc: &Path, tls_ip: Ipv4Addr) -> Result<()> {
     let locator = read_daughter_locator(cidata)?;
     private_directory(runtime)?;
-    if let Some(locator) = locator {
+    if let Some((locator, machine)) = locator {
         private_file(&runtime.join("r2-locator"), &locator)?;
         private_file(&runtime.join("public-ip"), tls_ip.to_string().as_bytes())?;
-        let path = cidata.join("meta-data");
-        if let Some(id) = bounded_file(&path).ok().as_deref().and_then(machine_id) {
-            private_file(&runtime.join("machine-id"), id.to_string().as_bytes())?;
-        }
+        private_file(&runtime.join("machine-id"), machine.to_string().as_bytes())?;
         return Ok(());
     }
 

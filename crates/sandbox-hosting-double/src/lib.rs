@@ -3,17 +3,24 @@
 //! (`sandbox_supervisor::lease::Lease`, its envd gateway and its TLS listener) started in this
 //! process on a local port, under a certificate of a test CA for the rental's Origin IP.
 //!
-//! Its doubles are test evidence only, never TEE or hardware evidence: the attestor answers with
-//! the synthetic VLEK-signed reports of `tests/sandbox/synthetic_daughter.rs`, and the workload is
-//! a local envd double instead of gVisor. This crate is never published and never a dependency of
-//! a release build.
+//! `SupervisorHosting` starts them as a direct VLEK route. `module::ModuleRoute` is the module
+//! route: the seller's `ModuleHosting`, the deployment module and its VPSBG plugin are the real
+//! code, and `vpsbg::Vpsbg` is the hosting provider's HTTP API whose machines start here.
+//!
+//! The doubles are test evidence only, never TEE or hardware evidence: the attestor answers with
+//! the synthetic reports of `tests/sandbox/synthetic_daughter.rs`, and the workload is a local
+//! envd double instead of gVisor. This crate is never published and never a dependency of a
+//! release build.
 #![forbid(unsafe_code)]
 
 use async_trait::async_trait;
 use axum::{body::Bytes, http::StatusCode, response::Response, routing::post, Router};
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
-use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose,
+};
 use rustls::{
     pki_types::PrivateKeyDer,
     server::{ClientHello, ResolvesServerCert},
@@ -48,8 +55,13 @@ use tokio::task::JoinHandle;
 
 use tee_miner_verifier as verifier;
 
+pub mod module;
+#[allow(dead_code, reason = "the module's own tests use every function")]
+#[path = "../../tee-deploy/src/tests/operator.rs"]
+mod operator;
 #[path = "../../../tests/sandbox/synthetic_daughter.rs"]
 pub mod synthetic;
+pub mod vpsbg;
 
 /// The daughter's attestor: the synthetic VLEK-signed measured-UKI report that binds the
 /// requested REPORT_DATA.
@@ -170,36 +182,53 @@ async fn start(workload: Arc<LocalWorkload>, body: Bytes) -> Response {
         .unwrap_or_default()
 }
 
-/// The envd double on a unix socket in its own temporary directory. The socket is named through
-/// `/proc/self/fd`, so its path fits `SUN_LEN` whatever the directory's real location.
-struct Envd {
+/// A unix socket in its own temporary directory, and the task that serves it. The socket is
+/// named through `/proc/self/fd`, so its path fits `SUN_LEN` whatever the directory's real
+/// location.
+struct Served {
     _dir: tempfile::TempDir,
     _handle: std::fs::File,
     socket: PathBuf,
     server: JoinHandle<()>,
 }
 
-fn envd(workload: Arc<LocalWorkload>) -> Result<Envd, String> {
-    let dir = tempfile::tempdir().map_err(|_| "cannot create the envd directory")?;
-    let handle = std::fs::File::open(dir.path()).map_err(|_| "cannot open the envd directory")?;
-    let socket = PathBuf::from(format!(
-        "/proc/self/fd/{}/envd.sock",
-        std::os::fd::AsRawFd::as_raw_fd(&handle)
-    ));
-    let listener =
-        tokio::net::UnixListener::bind(&socket).map_err(|_| "cannot bind the envd socket")?;
+impl Served {
+    fn new<F: std::future::Future<Output = ()> + Send + 'static>(
+        serve: impl FnOnce(tokio::net::UnixListener) -> F,
+    ) -> Result<Self, String> {
+        let dir = tempfile::tempdir().map_err(|_| "cannot create the socket directory")?;
+        let handle =
+            std::fs::File::open(dir.path()).map_err(|_| "cannot open the socket directory")?;
+        let socket = PathBuf::from(format!(
+            "/proc/self/fd/{}/socket",
+            std::os::fd::AsRawFd::as_raw_fd(&handle)
+        ));
+        let listener =
+            tokio::net::UnixListener::bind(&socket).map_err(|_| "cannot bind the socket")?;
+        let server = tokio::spawn(serve(listener));
+        Ok(Self {
+            _dir: dir,
+            _handle: handle,
+            socket,
+            server,
+        })
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+/// The envd double on its socket.
+fn envd(workload: Arc<LocalWorkload>) -> Result<Served, String> {
     let app = Router::new().route(
         "/process.Process/Start",
         post(move |body: Bytes| start(workload.clone(), body)),
     );
-    let server = tokio::spawn(async move {
+    Served::new(|listener| async move {
         let _ = axum::serve(listener, app).await;
-    });
-    Ok(Envd {
-        _dir: dir,
-        _handle: handle,
-        socket,
-        server,
     })
 }
 
@@ -210,6 +239,41 @@ struct Fixed(Arc<CertifiedKey>);
 impl ResolvesServerCert for Fixed {
     fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         Some(self.0.clone())
+    }
+}
+
+/// The test CA and the TLS connector that trusts only it.
+struct Ca {
+    root: Certificate,
+    key: KeyPair,
+    tls: Tls,
+}
+
+impl Ca {
+    fn new() -> Result<Self, String> {
+        let key = KeyPair::generate().map_err(|_| "cannot generate the CA key")?;
+        let mut params =
+            CertificateParams::new(Vec::<String>::new()).map_err(|_| "invalid CA parameters")?;
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = params.self_signed(&key).map_err(|_| "cannot sign the CA")?;
+        let tls = Tls::new(&[root.der().to_vec()])?;
+        Ok(Self { root, key, tls })
+    }
+
+    /// The server certificate of `key` for the IP literal or DNS name `name`.
+    fn issue(&self, name: String, key: &KeyPair) -> Result<Arc<Fixed>, String> {
+        let mut params =
+            CertificateParams::new(vec![name]).map_err(|_| "invalid certificate parameters")?;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf = params
+            .signed_by(key, &self.root, &self.key)
+            .map_err(|_| "cannot sign the certificate")?;
+        let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let signing =
+            rustls::crypto::ring::sign::any_supported_type(&key).map_err(|_| "invalid TLS key")?;
+        let certified = CertifiedKey::new(vec![leaf.der().clone()], signing);
+        Ok(Arc::new(Fixed(Arc::new(certified))))
     }
 }
 
@@ -227,20 +291,64 @@ pub struct Daughters {
 }
 
 /// One started supervisor.
-struct Running {
-    placed: Placed,
+struct Supervisor {
     address: SocketAddr,
     lease: Arc<Lease>,
     workload: Arc<LocalWorkload>,
     server: JoinHandle<()>,
-    envd: Envd,
+    _envd: Served,
 }
 
-impl Drop for Running {
+impl Supervisor {
+    /// Serves the lease at the endpoint of its Boot, on a local port, with the TLS key `key`
+    /// that the Boot binds.
+    async fn start(
+        ca: &Ca,
+        key: &KeyPair,
+        endpoint: Origin,
+        lease: Arc<Lease>,
+        workload: Arc<LocalWorkload>,
+    ) -> Result<Self, String> {
+        let envd = envd(workload.clone())?;
+        // The one double serves the root envd's and every user's own envd's operations.
+        let gateway = Gateway::new(
+            envd.socket.clone(),
+            std::array::from_fn(|_| envd.socket.clone()),
+            lease.clone(),
+        );
+        let router = lease.clone().router().fallback_service(gateway.router());
+        let transport = Transport::new(ca.issue(endpoint.0.to_string(), key)?)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_| "cannot bind the supervisor")?;
+        let address = listener.local_addr().map_err(|_| "no local address")?;
+        let closed = lease.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve(listener, transport, router, move |c| {
+                closed.connection_closed(c)
+            })
+            .await;
+        });
+        Ok(Self {
+            address,
+            lease,
+            workload,
+            server,
+            _envd: envd,
+        })
+    }
+}
+
+impl Drop for Supervisor {
     fn drop(&mut self) {
         self.server.abort();
-        self.envd.server.abort();
     }
+}
+
+/// The supervisor of one rental.
+struct Running {
+    placed: Placed,
+    supervisor: Supervisor,
 }
 
 /// The direct VLEK hosting route of the test: `provision` starts one local supervisor per
@@ -249,32 +357,24 @@ impl Drop for Running {
 pub struct SupervisorHosting {
     daughters: Daughters,
     chain: Arc<dyn Chain>,
-    ca: (Certificate, KeyPair),
-    tls: Tls,
+    ca: Ca,
     running: Mutex<BTreeMap<[u8; 32], Running>>,
 }
 
 impl SupervisorHosting {
     /// `chain` is the supervisors' verified chain reading.
     pub fn new(daughters: Daughters, chain: Arc<dyn Chain>) -> Result<Self, String> {
-        let key = KeyPair::generate().map_err(|_| "cannot generate the CA key")?;
-        let mut params =
-            CertificateParams::new(Vec::<String>::new()).map_err(|_| "invalid CA parameters")?;
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = params.self_signed(&key).map_err(|_| "cannot sign the CA")?;
-        let tls = Tls::new(&[ca.der().to_vec()])?;
         Ok(Self {
             daughters,
             chain,
-            ca: (ca, key),
-            tls,
+            ca: Ca::new()?,
             running: Mutex::default(),
         })
     }
 
     /// The trust roots that validate every daughter's certificate.
     pub fn roots(&self) -> Vec<Vec<u8>> {
-        vec![self.ca.0.der().to_vec()]
+        vec![self.ca.root.der().to_vec()]
     }
 
     fn running(&self) -> MutexGuard<'_, BTreeMap<[u8; 32], Running>> {
@@ -285,13 +385,14 @@ impl SupervisorHosting {
         self.running()
             .values()
             .find(|r| r.placed.endpoint == *endpoint)
-            .map(|r| (r.address, r.lease.clone(), r.workload.clone()))
+            .map(|r| &r.supervisor)
+            .map(|s| (s.address, s.lease.clone(), s.workload.clone()))
     }
 
     /// A new TLS connection to the daughter at `endpoint`, validated for its IP.
     pub async fn open(&self, endpoint: &Origin) -> Option<TlsExchange> {
         let (address, ..) = self.at(endpoint)?;
-        self.tls.open_at(address, endpoint.0).await.ok()
+        self.ca.tls.open_at(address, endpoint.0).await.ok()
     }
 
     /// The supervisor of the daughter at `endpoint`.
@@ -339,46 +440,14 @@ impl SupervisorHosting {
             self.chain.clone(),
             workload.clone(),
         )?;
-        let envd = envd(workload.clone())?;
-        // The one double serves the root envd's and every user's own envd's operations.
-        let gateway = Gateway::new(
-            envd.socket.clone(),
-            std::array::from_fn(|_| envd.socket.clone()),
-            lease.clone(),
-        );
-        let router = lease.clone().router().fallback_service(gateway.router());
-        let leaf = CertificateParams::new(vec![endpoint.0.to_string()])
-            .map_err(|_| "invalid certificate parameters")?
-            .signed_by(&key, &self.ca.0, &self.ca.1)
-            .map_err(|_| "cannot sign the certificate")?;
-        let signing = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
-            key.serialize_der().into(),
-        ))
-        .map_err(|_| "invalid TLS key")?;
-        let certified = Arc::new(CertifiedKey::new(vec![leaf.der().clone()], signing));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|_| "cannot bind the supervisor")?;
-        let address = listener.local_addr().map_err(|_| "no local address")?;
-        let closed = lease.clone();
-        let transport = Transport::new(Arc::new(Fixed(certified)))?;
-        let server = tokio::spawn(async move {
-            let _ = serve(listener, transport, router, move |c| {
-                closed.connection_closed(c)
-            })
-            .await;
-        });
+        let supervisor = Supervisor::start(&self.ca, &key, endpoint, lease, workload).await?;
         Ok(Running {
             placed: Placed {
                 placement,
                 endpoint,
                 lineage: None,
             },
-            address,
-            lease,
-            workload,
-            server,
-            envd,
+            supervisor,
         })
     }
 }
@@ -419,10 +488,10 @@ impl Hosting for SupervisorHosting {
         })
     }
 
-    async fn clean(&self, rental: &Rental, _placed: &Placed) -> Result<bool, String> {
+    async fn clean(&self, rental: &Rental, _placed: Option<&Placed>) -> Result<bool, String> {
         let running = self.running().remove(&rental.identity);
         if let Some(r) = running {
-            r.lease.closed().await;
+            r.supervisor.lease.closed().await;
         }
         Ok(true)
     }

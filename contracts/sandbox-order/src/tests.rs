@@ -1329,15 +1329,14 @@ fn covered_order(order: AccountAddress, d: &Delivery) -> CoveredOrder {
     }
 }
 
-fn authorize_call(
+fn authorization(
     order: AccountAddress,
-    s: &[u8],
     from: [u8; 64],
     d: &Delivery,
     o: &CoveredOrder,
     signer: &SigningKey,
     value: u128,
-) -> MessageOutput {
+) -> Call {
     let body = AuthorizeOrder {
         delivery: d.clone(),
         order: o.clone(),
@@ -1353,7 +1352,66 @@ fn authorize_call(
     );
     c.value = vec![(SHELL_CURRENCY_ID, value)];
     c.balance = vec![(SHELL_CURRENCY_ID, value)];
-    t::call::<SandboxOrder>(s, c)
+    c
+}
+
+fn authorize_call(
+    order: AccountAddress,
+    s: &[u8],
+    from: [u8; 64],
+    d: &Delivery,
+    o: &CoveredOrder,
+    signer: &SigningKey,
+    value: u128,
+) -> MessageOutput {
+    t::call::<SandboxOrder>(s, authorization(order, from, d, o, signer, value))
+}
+
+/// Opt-in SDK vectors of `tests/storage_footprint.py` on an order that already holds each given
+/// number of authorizations: its next authorization, and the daughter release once it is CLOSED.
+#[test]
+fn storage_vectors() {
+    let Ok(path) = std::env::var("SANDBOX_ORDER_VECTORS") else {
+        return;
+    };
+    let held: usize = std::env::var("SANDBOX_ORDER_AUTHORIZATIONS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (order, s, d) = covered_delivery();
+    let mut s = State::from_bytes(&s).unwrap();
+    s.authorizations = (0..held as u64)
+        .map(|n| (sha256(&n.to_le_bytes()), false))
+        .collect();
+    let mode = |s: &[u8]| match 39 + 20 + s.len() {
+        0..=65_536 => StateOutputMode::FullReplace,
+        _ => StateOutputMode::DataPatchList,
+    };
+    let state = s.to_bytes();
+    let o = covered_order(order, &d);
+    let mut c = authorization(order, wallet(BUYER), &d, &o, &sk(30), FEES);
+    c.mode = mode(&state);
+    let out = t::call::<SandboxOrder>(&state, c.clone());
+    assert_eq!(out.status_code, 0);
+    let mut vectors = t::vector::<SandboxOrder>("authorize", &state, &c);
+    s = State::from_bytes(&t::applied(&state, &out)).unwrap();
+    assert_eq!(s.authorizations.len(), held + 1);
+    s.phase = CLOSED_PHASE;
+    let state = s.to_bytes();
+    let body = SandboxReleaseDaughter {
+        operator: [0x0a; 32],
+        order: u64::MAX,
+    }
+    .to_canonical();
+    let release = common::abi_bytes(&body);
+    let from = Caller::Internal(avm(Address(wallet(SELLER))));
+    let mut c = Call::new(order, from, id(SANDBOX_RELEASE_DAUGHTER), release, T0 + 20);
+    c.value = vec![(SHELL_CURRENCY_ID, FEES)];
+    c.balance = c.value.clone();
+    c.mode = mode(&state);
+    assert_eq!(t::call::<SandboxOrder>(&state, c.clone()).status_code, 0);
+    vectors += &t::vector::<SandboxOrder>("release", &state, &c);
+    std::fs::write(path, vectors).unwrap();
 }
 
 /// Extensions X7.1: the committed inference wallet of a covered ACTIVE order authorizes one

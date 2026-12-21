@@ -10,11 +10,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
-use std::time::Duration;
 use tee_miner_verifier::{
     prepare_collateral, CollateralPreparationCall, SnpCollateral, SnpKeyType, SnpProduct,
 };
-use tee_seller::ChainUpdate;
+use tokio::sync::Notify;
 
 /// A dstack SNP report of a Milan chip with its KDS collateral, valid at `SNP_NOW`.
 const SNP_CALL: &str =
@@ -132,10 +131,39 @@ fn seller() -> Seller {
     }
 }
 
-/// A chain that brings its reads in turn and, after each `send` but the `untaken` first ones, which
+/// A scripted chain: its read after the last one never ends, because the client repeats a failed
+/// read, and reports the end of the script.
+trait Scripted: Chain {
+    fn ended(&self) -> &Notify;
+}
+
+/// The client's `run` until it fails or the script ends.
+async fn run(
+    chain: &impl Scripted,
+    miner: &dyn Miner,
+    vendor: &dyn Vendor,
+    seller: &Seller,
+) -> Result<Infallible, String> {
+    run_with(chain, miner, vendor, seller, CollateralInput::Cache).await
+}
+async fn run_with(
+    chain: &impl Scripted,
+    miner: &dyn Miner,
+    vendor: &dyn Vendor,
+    seller: &Seller,
+    input: CollateralInput,
+) -> Result<Infallible, String> {
+    tokio::select! {
+        biased;
+        failed = super::run_with(chain, miner, vendor, seller, input) => failed,
+        () = chain.ended().notified() => Err("the script has no more events".into()),
+    }
+}
+
+/// A chain that fails its `failing` first reads, then brings its reads in turn and, after each `send` but the `untaken` first ones, which
 /// the node does not take, and the `lost` next ones, the wallet's `tee.wallet.sent` with the next
 /// answer, which the next `unanswered` ones also get but without the node's answer to the send; a
-/// read with nothing left fails. Its block time is 5 s at the first read and `step_ms`
+/// read with nothing left ends the script. Its block time is 5 s at the first read and `step_ms`
 /// later at each next one. The `queued` first sends the node queues and never executes; its
 /// status of them is `left` when they left the queue unconsumed.
 #[derive(Default)]
@@ -152,6 +180,14 @@ struct Script {
     left: bool,
     statuses: Mutex<Vec<(String, String)>>,
     verifier_funding: Option<(u64, u128, u128)>,
+    wallet_funding: Option<(u64, u128, u128)>,
+    failing: AtomicU64,
+    ended: Notify,
+}
+impl Scripted for Script {
+    fn ended(&self) -> &Notify {
+        &self.ended
+    }
 }
 
 #[async_trait]
@@ -160,8 +196,11 @@ impl Chain for Script {
         Err("unused".into())
     }
     async fn wallet_balance(&self, account: [u8; 64]) -> Option<u128> {
-        let (funded_at, before, after) = self.verifier_funding?;
-        assert_eq!(account, VERIFIER);
+        let (funded_at, before, after) = match account {
+            WALLET => self.wallet_funding?,
+            _ => self.verifier_funding?,
+        };
+        assert!([WALLET, VERIFIER].contains(&account));
         Some(if self.served.load(Ordering::SeqCst) < funded_at {
             before
         } else {
@@ -169,8 +208,16 @@ impl Chain for Script {
         })
     }
     async fn next_events(&self) -> Result<ChainUpdate, String> {
+        let failing = self.failing.load(Ordering::SeqCst);
+        if failing > 0 {
+            self.failing.store(failing - 1, Ordering::SeqCst);
+            return Err("the block has no quorum".into());
+        }
         let events = self.reads.lock().unwrap().pop_front();
-        let events = events.ok_or("the script has no more events")?;
+        let Some(events) = events else {
+            self.ended.notify_one();
+            return std::future::pending().await;
+        };
         let served = self.served.fetch_add(1, Ordering::SeqCst);
         Ok(ChainUpdate {
             events,
@@ -261,14 +308,19 @@ impl Script {
 #[derive(Default)]
 struct Machine {
     not_ready: AtomicU64,
+    /// The failures of the next requests.
+    failures: Mutex<VecDeque<Failure>>,
     attested: Mutex<Vec<IpAddr>>,
     configs: Mutex<Vec<(IpAddr, Value)>>,
 }
 
 #[async_trait]
 impl Miner for Machine {
-    async fn attest(&self, ip: IpAddr, _: [u8; 32]) -> Result<Option<Value>, String> {
+    async fn attest(&self, ip: IpAddr, _: [u8; 32]) -> Result<Option<Value>, Failure> {
         self.attested.lock().unwrap().push(ip);
+        if let Some(failure) = self.failures.lock().unwrap().pop_front() {
+            return Err(failure);
+        }
         let not_ready = self.not_ready.load(Ordering::SeqCst);
         if not_ready > 0 {
             self.not_ready.store(not_ready - 1, Ordering::SeqCst);
@@ -276,7 +328,10 @@ impl Miner for Machine {
         }
         Ok(Some(evidence()))
     }
-    async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), String> {
+    async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), Failure> {
+        if let Some(failure) = self.failures.lock().unwrap().pop_front() {
+            return Err(failure);
+        }
         let config = serde_json::from_slice(config).unwrap();
         self.configs.lock().unwrap().push((ip, config));
         Ok(())
@@ -291,7 +346,7 @@ fn evidence() -> Value {
 struct Fixed;
 #[async_trait]
 impl Vendor for Fixed {
-    async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, String> {
+    async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, Failure> {
         Ok(fixture(SNP_CALL).submission.collateral)
     }
 }
@@ -951,7 +1006,7 @@ struct Late {
 }
 #[async_trait]
 impl Vendor for Late {
-    async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, String> {
+    async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, Failure> {
         tokio::time::advance(self.fetch).await;
         Ok(fixture(SNP_CALL).submission.collateral)
     }
@@ -1064,6 +1119,98 @@ async fn p19_a_send_without_the_nodes_answer_is_not_sent_again() {
     assert_eq!(script.nonces(), [6_000]);
 }
 
+/// P2, P19: an outage of the miner's API or of the vendor is tried again after a growing pause, while
+/// the chain is read on; a definitive refusal ends the client with its reason.
+#[tokio::test(start_paused = true)]
+async fn p19_an_outage_passes_and_a_definitive_refusal_ends_the_client() {
+    /// A vendor whose first answer is a 429.
+    struct Busy(AtomicU64);
+    #[async_trait]
+    impl Vendor for Busy {
+        async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, Failure> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(Failure::of(
+                    reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    "429".into(),
+                )),
+                _ => Ok(fixture(SNP_CALL).submission.collateral),
+            }
+        }
+    }
+    let outage = || Failure::Transient("no connection".into());
+    let reads = || vec![vec![ours("203.0.113.7")], vec![], vec![], vec![]];
+    // Two outages of `/v1/attest`, one of the vendor: pauses of 1, 2 and 1 s.
+    let (script, machine) = (script(reads(), vec![]), Machine::default());
+    machine
+        .failures
+        .lock()
+        .unwrap()
+        .extend([outage(), outage()]);
+    let (started, vendor) = (Instant::now(), Busy(0.into()));
+    let Err(error) = run_with(&script, &machine, &vendor, &seller(), CollateralInput::Raw).await;
+    assert_eq!(error, "the script has no more events");
+    assert_eq!(started.elapsed().as_secs(), 4);
+    assert_eq!(machine.configs.lock().unwrap().len(), 1);
+    // `config` meets an outage, then a refusal.
+    struct Refusing(Machine);
+    #[async_trait]
+    impl Miner for Refusing {
+        async fn attest(&self, ip: IpAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure> {
+            let failures = std::mem::take(&mut *self.0.failures.lock().unwrap());
+            let evidence = self.0.attest(ip, nonce).await;
+            *self.0.failures.lock().unwrap() = failures;
+            evidence
+        }
+        async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), Failure> {
+            self.0.config(ip, config).await
+        }
+    }
+    let machine = Refusing(Machine::default());
+    let failures = [outage(), Failure::Final("400 malformed".into())];
+    machine.0.failures.lock().unwrap().extend(failures);
+    let script = self::script(reads(), vec![]);
+    let Err(error) = run_with(&script, &machine, &Fixed, &seller(), CollateralInput::Raw).await;
+    assert_eq!(error, "400 malformed");
+}
+
+/// V4: a seller wallet below the fixed 100 SHELL of the call would send nothing and emit nothing, so
+/// the client sends the call only once the wallet holds them.
+#[tokio::test(start_paused = true)]
+async fn v4_the_call_waits_for_the_wallets_funds() {
+    let script = Script {
+        step_ms: 1_000,
+        wallet_funding: Some((4, 99_999_999_999, 100_000_000_000)),
+        ..script(
+            vec![vec![ours("203.0.113.7")], vec![], vec![], vec![], vec![]],
+            vec![vec![collateral(WALLET, 0x02, 200)]],
+        )
+    };
+    let (script, machine, _) = run_on(script, Machine::default()).await;
+    // The funds arrive with the fourth read, whose block time is 8 s.
+    assert_eq!(script.nonces(), [8_000]);
+    let configs = machine.configs.lock().unwrap();
+    assert_eq!(*configs, [config("203.0.113.7", ADDRESS, 0x02)]);
+}
+
+/// M 3.1, 5.8: an event is visible before its block has a quorum, so its read fails and is repeated
+/// after 1 s, then 2 s, then 3 s; the client's duty goes on.
+#[tokio::test(start_paused = true)]
+async fn m5_8_a_failed_read_is_repeated_and_the_duty_goes_on() {
+    let script = Script {
+        failing: 3.into(),
+        ..script(
+            vec![vec![ours("203.0.113.7")], vec![]],
+            vec![vec![collateral(WALLET, 0x02, 200)]],
+        )
+    };
+    let started = Instant::now();
+    let (_, machine, error) = run_on(script, Machine::default()).await;
+    assert_eq!(error, "the script has no more events");
+    assert_eq!(started.elapsed().as_secs(), 6);
+    let configs = machine.configs.lock().unwrap();
+    assert_eq!(*configs, [config("203.0.113.7", ADDRESS, 0x02)]);
+}
+
 /// A wallet that executes only a nonce above the last one it executed (W1), a seller program that
 /// sends one call a block, signed 100 ms before that block (P13), and a vendor fetch during which
 /// six blocks pass.
@@ -1084,17 +1231,23 @@ impl World {
         }
     }
 }
-struct Busy(Arc<Mutex<World>>);
+struct Busy(Arc<Mutex<World>>, Notify);
+impl Scripted for Busy {
+    fn ended(&self) -> &Notify {
+        &self.1
+    }
+}
 #[async_trait]
 impl Chain for Busy {
     fn wallet_public_key(&self, _: &[u8]) -> Result<[u8; 32], String> {
         Err("unused".into())
     }
     async fn next_events(&self) -> Result<ChainUpdate, String> {
-        let mut world = self.0.lock().unwrap();
-        if world.now > 400_000 {
-            return Err("the world ends".into());
+        if self.0.lock().unwrap().now > 400_000 {
+            self.1.notify_one();
+            return std::future::pending().await;
         }
+        let mut world = self.0.lock().unwrap();
         world.block();
         Ok(ChainUpdate {
             events: std::mem::take(&mut world.queue),
@@ -1124,7 +1277,7 @@ impl Chain for Busy {
 struct Slow(Arc<Mutex<World>>);
 #[async_trait]
 impl Vendor for Slow {
-    async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, String> {
+    async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, Failure> {
         let mut world = self.0.lock().unwrap();
         for _ in 0..6 {
             world.block();
@@ -1141,13 +1294,13 @@ async fn w1_p13_the_nonce_is_of_a_read_after_the_vendor_fetch_while_the_seller_p
         ..World::default()
     }));
     let Err(error) = run(
-        &Busy(world.clone()),
+        &Busy(world.clone(), Notify::new()),
         &Machine::default(),
         &Slow(world.clone()),
         &seller(),
     )
     .await;
-    assert_eq!(error, "the world ends");
+    assert_eq!(error, "the script has no more events");
     // The read right before the nonce brings the block of 7.64 s and the seller program's sends up to
     // 7.54 s: the first send is executed.
     assert_eq!(world.lock().unwrap().sends, [(7_640, true)]);
@@ -1229,7 +1382,11 @@ fn t9_3_the_evidence_is_a_200_and_the_miner_is_not_ready_with_503_not_ready() {
     );
     let unavailable = br#"{"error":{"code":"attestation_unavailable","message":"busy"}}"#;
     let error = operator::attested(StatusCode::SERVICE_UNAVAILABLE, unavailable).unwrap_err();
-    assert_eq!(error, "POST /v1/attest answered 503 Service Unavailable");
+    let text = "POST /v1/attest answered 503 Service Unavailable";
+    assert_eq!(error, Failure::Transient(text.into()));
+    let refused = operator::attested(StatusCode::BAD_REQUEST, b"{}").unwrap_err();
+    let text = "POST /v1/attest answered 400 Bad Request";
+    assert_eq!(refused, Failure::Final(text.into()));
     assert!(operator::attested(StatusCode::OK, b"not json").is_err());
 }
 
@@ -1239,9 +1396,11 @@ async fn t9_the_operator_api_is_https_on_port_8700_of_the_machines_address() {
     let operator = Operator::new(key, [2; 32], [9; 32], 1).unwrap();
     let ip: IpAddr = "::1".parse().unwrap();
     let error = operator.attest(ip, [0; 32]).await.unwrap_err();
-    assert_eq!(error, "https://[::1]:8700/v1/attest is unavailable");
+    let text = "https://[::1]:8700/v1/attest is unavailable";
+    assert_eq!(error, Failure::Transient(text.into()));
     let error = operator.config(ip, b"{}").await.unwrap_err();
-    assert_eq!(error, "https://[::1]:8700/v1/secrets is unavailable");
+    let text = "https://[::1]:8700/v1/secrets is unavailable";
+    assert_eq!(error, Failure::Transient(text.into()));
 }
 
 #[tokio::test]
@@ -1260,7 +1419,10 @@ async fn v10_the_vendors_are_their_fixed_origins_over_https_only() {
         .collateral(&fixture(SNP_CALL).submission.evidence)
         .await
         .unwrap_err();
-    assert!(error.ends_with(" is unavailable"), "{error}");
+    assert!(
+        matches!(&error, Failure::Transient(text) if text.ends_with(" is unavailable")),
+        "{error:?}"
+    );
     assert!(asked.lock().unwrap().is_empty());
 }
 
@@ -1337,6 +1499,15 @@ async fn v10_amd_kds_gives_the_snp_collateral_that_the_core_prepares() {
     );
     let expected = serde_json::to_value(&call.submission.collateral).unwrap();
     assert_eq!(serde_json::to_value(&collateral).unwrap(), expected);
+    // KDS refuses a chip's VCEK that is asked again within seconds (429), so a connection and its
+    // collateral duty ask for it once. The CRL is read anew.
+    asked.lock().unwrap().clear();
+    let again = vendor.collateral(&call.submission.evidence).await.unwrap();
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["/vcek/v1/Milan/cert_chain", "/vcek/v1/Milan/crl"]
+    );
+    assert_eq!(serde_json::to_value(&again).unwrap(), expected);
     prepare_collateral(
         &call.submission.evidence,
         &collateral,
@@ -1410,7 +1581,10 @@ async fn t7_1_the_vlek_is_the_one_entry_of_cert_chain_and_no_other_report_gets_a
             .collateral(&genoa_evidence(1, cert_chain))
             .await
             .unwrap_err();
-        assert_eq!(error, "the evidence has no VLEK certificate of its host");
+        assert_eq!(
+            error,
+            "the evidence has no VLEK certificate of its host".into()
+        );
     }
     // A report that neither a VCEK nor a VLEK signs.
     let error = vendor
@@ -1419,7 +1593,7 @@ async fn t7_1_the_vlek_is_the_one_entry_of_cert_chain_and_no_other_report_gets_a
         .unwrap_err();
     assert_eq!(
         error,
-        "the SNP report is signed with key 7, neither a VCEK nor a VLEK"
+        "the SNP report is signed with key 7, neither a VCEK nor a VLEK".into()
     );
     assert!(asked.lock().unwrap().is_empty());
 }

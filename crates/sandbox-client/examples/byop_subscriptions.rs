@@ -106,6 +106,7 @@ async fn connect(config: &Config) -> Result<Sandbox, &'static str> {
         },
     )]);
     let client = Client {
+        nitro_verifier_wasms: start.nitro_verifier_wasms,
         chain: Network {
             chain: Arc::new(
                 NetworkChain::new(start.settings, &[], &[], start.proof)

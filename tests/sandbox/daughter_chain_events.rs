@@ -11,7 +11,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tee_event_proof::{Event, EventField, Inbound};
-use tee_market_api::{AddArgs, Encode, MinerRelease, Release};
+use tee_market_api::{AddArgs, DeployCertFields, Encode, MinerRelease, Release};
 
 pub type Proved = (Event, Inbound);
 
@@ -27,16 +27,15 @@ fn split(a: &[u8; 64]) -> ([u8; 32], [u8; 32]) {
     (a[..32].try_into().unwrap(), a[32..].try_into().unwrap())
 }
 
-/// The events that the K3 code store and the W6 wallet emit through `common::Out`, with its
+/// The events that the K3 code store emits through `common::Out`, with its
 /// constant class `common::EVENT_CLASS`; R7 and the verifiers use BLAKE3 of the name.
-const COMMON_OUT: [&str; 7] = [
+const COMMON_OUT: [&str; 6] = [
     "tee.daughter_release.admitted",
     "tee.daughter_release.retiring",
     "deploy.daughter.delivered",
     "tee.release.added",
     "tee.release.admitted",
     "tee.release.retiring",
-    "tee.machine",
 ];
 
 /// An event `name` of `source` in block/transaction `at`, with its source address topic.
@@ -279,6 +278,9 @@ pub const HOSTING_PROFILE: [u8; 32] = [0x9d; 32];
 
 /// One module daughter delivery as the contracts record it (C15.7, C11.6, C10.2, W6).
 pub struct ModuleDelivery {
+    pub operator: [u8; 32],
+    /// The K1 wallet of the module key.
+    pub module_wallet: [u8; 64],
     pub code_store: [u8; 64],
     pub nitro: [u8; 64],
     pub order_contract: [u8; 64],
@@ -294,11 +296,24 @@ pub struct ModuleDelivery {
     pub seller_pubkey: [u8; 32],
     pub machine_id_sha256: [u8; 32],
     pub hw_identity: [u8; 32],
+    /// The time of the delivery; a recheck is `mode` later.
+    pub deployed_at: u64,
 }
 
 impl ModuleDelivery {
     /// The signed TDA2 answer (T C6.1) of `mode` for `boot_sha256`.
     pub fn tda2(&self, mode: u8, original: [u8; 32], boot_sha256: [u8; 32]) -> Vec<u8> {
+        self.tda2_at(mode, original, boot_sha256, "203.0.113.9")
+    }
+
+    /// `tda2` of the machine at `address`.
+    pub fn tda2_at(
+        &self,
+        mode: u8,
+        original: [u8; 32],
+        boot_sha256: [u8; 32],
+        address: &str,
+    ) -> Vec<u8> {
         let mut a = b"TDA2".to_vec();
         a.extend_from_slice(&self.module.verifying_key().to_bytes());
         a.extend_from_slice(&self.module_release_id);
@@ -312,9 +327,64 @@ impl ModuleDelivery {
         a.push(mode);
         a.extend_from_slice(&original);
         a.extend_from_slice(&boot_sha256);
-        // The TDA1 tail, which the Nitro verifier contract checked (V12).
-        a.extend_from_slice(&[0x5a; 40]);
+        // One deletion failure of an earlier attempt, success, the certificate, the identifiers.
+        a.extend_from_slice(&[1, 0, 2, b'4', b'2', 0]);
+        let mut provider = [0; 16];
+        provider[..5].copy_from_slice(b"vpsbg");
+        let certificate = DeployCertFields {
+            module_pubkey: self.module.verifying_key().to_bytes(),
+            module_release_id: self.module_release_id,
+            provider,
+            machine_id_sha256: self.machine_id_sha256,
+            hw_identity: self.hw_identity,
+            deployed_at: self.deployed_at + u64::from(mode),
+        }
+        .preimage();
+        a.extend_from_slice(&certificate);
+        let digest = sandbox_records::crypto::sha256(&certificate);
+        a.extend_from_slice(&self.module.sign(&digest).to_bytes());
+        for text in ["machine-1", address, "image-1"] {
+            a.push(text.len() as u8);
+            a.extend_from_slice(text.as_bytes());
+        }
         a
+    }
+
+    /// W4, V12: the module wallet's `tee.deploy_answer` with its registration over the first 72
+    /// bytes and the signed `answer`.
+    fn submitted(&self, answer: &[u8]) -> Inbound {
+        let digest = sandbox_records::crypto::sha256(answer);
+        let mut body = [self.operator, self.module_release_id].concat();
+        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend(abi(&json!({
+            "answer": hex::encode(answer),
+            "answer_sig": hex::encode(self.module.sign(&digest).to_bytes()),
+        })));
+        internal(&self.module_wallet, &self.nitro, "tee.deploy_answer", body)
+    }
+
+    /// V12: `deploy.result` of the successful mode 0 `answer` at the Nitro verifier contract.
+    pub fn answered(&self, answer: &[u8], at: u8) -> Proved {
+        let mut e = event(
+            &self.nitro,
+            "deploy.result",
+            &[
+                data("answer_sha256", &sandbox_records::crypto::sha256(answer)),
+                num("attempt", 1),
+                data("code", &[0; 32]),
+                data("failed_ids", &[0; 4]),
+                data("image_id_sha256", &[0x55; 32]),
+                num("kind", 0),
+                data("machine_id_sha256", &self.machine_id_sha256),
+                data("operator", &self.operator),
+                num("order", self.order),
+                num("step", 4),
+                data("wallet", &self.ordering_wallet),
+            ],
+            at,
+        );
+        e.lt = u64::from(at).to_string();
+        (e, self.submitted(answer))
     }
 
     /// R2: `deploy.daughter.ordered` with its input from the ordering wallet.
@@ -360,11 +430,14 @@ impl ModuleDelivery {
             ],
             11,
         );
+        let mut notice: Value =
+            serde_json::from_slice(&self.certified(answer_sha256).1.body[4..]).unwrap();
+        notice.as_object_mut().unwrap().remove("order_contract");
         let i = internal(
             &self.code_store,
             &self.order_contract,
             "miner.order.daughter_delivered",
-            vec![0; 4],
+            abi(&notice),
         );
         (e, i)
     }
@@ -399,52 +472,24 @@ impl ModuleDelivery {
         (e, i)
     }
 
-    /// W6: `tee.machine` at the ordering wallet with the Nitro `deploy.order.success` of `answer`.
-    pub fn machine(&self, answer: &[u8], hw: &[u8; 32], at: u8) -> Proved {
-        let e = event(
-            &self.ordering_wallet,
-            "tee.machine",
-            &[data("hw_identity", hw), num("nitro_epoch", 0)],
-            at,
-        );
+    /// V12: `deploy.daughter.rechecked` of the successful mode 1 `answer` at the Nitro verifier
+    /// contract.
+    pub fn rechecked(&self, answer: &[u8], at: u8) -> Proved {
         let digest = sandbox_records::crypto::sha256(answer);
-        let body = abi(&json!({
-            "order": self.order,
-            "module_pubkey": hex::encode(self.module.verifying_key().to_bytes()),
-            "answer": hex::encode(answer),
-            "answer_sig": hex::encode(self.module.sign(&digest).to_bytes()),
-            "hw_identity": hex::encode(hw),
-            "nitro_epoch": 0,
-        }));
-        let i = internal(
-            &self.nitro,
-            &self.ordering_wallet,
-            "deploy.order.success",
-            body,
-        );
-        (e, i)
+        let fields = [data("answer_sha256", &digest)];
+        let mut e = event(&self.nitro, "deploy.daughter.rechecked", &fields, at);
+        e.lt = u64::from(at).to_string();
+        (e, self.submitted(answer))
     }
 
-    /// V12: `deploy.daughter.rechecked` of `answer_sha256` at the Nitro verifier contract.
-    pub fn rechecked(&self, answer_sha256: &[u8; 32], at: u8) -> Proved {
-        let e = event(
-            &self.nitro,
-            "deploy.daughter.rechecked",
-            &[data("answer_sha256", answer_sha256)],
-            at,
-        );
-        let i = internal(&[0x66; 64], &self.nitro, "tee.deploy_answer", Vec::new());
-        (e, i)
-    }
-
-    /// The whole original delivery of `boot_sha256`: R7 events, K3 events and W6 events.
+    /// The whole original delivery of `boot_sha256`: R7 events, K3 events and V12 events.
     pub fn delivered(&self, boot_sha256: [u8; 32]) -> (Vec<Proved>, Vec<Proved>, Vec<Proved>) {
         let answer = self.tda2(0, [0; 32], boot_sha256);
         let digest = sandbox_records::crypto::sha256(&answer);
         (
             vec![self.ordered(), self.recorded(&digest)],
             vec![self.certified(&digest)],
-            vec![self.machine(&answer, &self.hw_identity, 13)],
+            vec![self.answered(&answer, 13)],
         )
     }
 }

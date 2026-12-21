@@ -82,6 +82,17 @@ impl ConsolePlugin for Vpsbg {
         "vpsbg"
     }
 
+    /// The code that forms the plugin's console requests and reads their answers: this crate, the
+    /// daughter seed and the HTTPS transport. `API.md` names the files.
+    fn adapter(&self) -> &'static [u8] {
+        concat!(
+            include_str!("lib.rs"),
+            include_str!("../../tee-miner-provider-api/src/daughter_locator.rs"),
+            include_str!("../../tee-miner-provider-api/src/lib.rs"),
+        )
+        .as_bytes()
+    }
+
     fn check_profile(&self, profile: &Profile) -> Result<(), String> {
         if profile.origins.len() != 1
             || profile.origins.get("api").map(String::as_str) != Some(API_ORIGIN)
@@ -112,7 +123,7 @@ impl ConsolePlugin for Vpsbg {
 
     async fn activate(
         &self,
-        _net: &Origins,
+        net: &Origins,
         profile: &Profile,
         credential: Zeroizing<Vec<u8>>,
     ) -> Result<(Session, Option<[u8; 32]>), PluginError> {
@@ -126,21 +137,18 @@ impl ConsolePlugin for Vpsbg {
                 "API token is empty or contains invalid HTTP header characters".to_owned(),
             ));
         }
-        // The token proves no stable tenant identity or daughter resource scope, so this
-        // session carries no daughter tenant commitment (canon change C5.11).
-        Ok((
-            Session {
-                key_origin: KeyOrigin::Operator,
-                key_id: None,
-                state: Box::new(Credential {
-                    token: credential,
-                    default_plan: profile.params.get("plan").cloned(),
-                    #[cfg(feature = "test-purchase-guard")]
-                    guard: None,
-                }),
-            },
-            None,
-        ))
+        let session = Session {
+            key_origin: KeyOrigin::Operator,
+            key_id: None,
+            state: Box::new(Credential {
+                token: credential,
+                default_plan: profile.params.get("plan").cloned(),
+                #[cfg(feature = "test-purchase-guard")]
+                guard: None,
+            }),
+        };
+        let tenant = Console::new(net, &session)?.tenant().await?;
+        Ok((session, Some(tenant)))
     }
 
     async fn deploy(
@@ -483,7 +491,9 @@ impl Vpsbg {
                 },
             )) = &label
             {
-                if server["hostname"].as_str() != Some(*hostname) {
+                if console.pinned_server() != Some(server_id)
+                    && server["hostname"].as_str() != Some(*hostname)
+                {
                     return Err(invalid_response(
                         "API daughter server has another order label",
                     ));
@@ -514,7 +524,8 @@ impl Vpsbg {
                     .attach_daughter_locator(
                         server_id,
                         parse_ip(&address)?,
-                        hostname,
+                        // The order label of an ordered server; a pinned one keeps its own name.
+                        server["hostname"].as_str().unwrap_or(hostname),
                         &locator,
                         wait,
                     )
@@ -614,6 +625,16 @@ impl<'a> Console<'a> {
                 image_id: None,
             }),
         })
+    }
+
+    /// Test builds: the existing server that the default plan pins.
+    fn pinned_server(&self) -> Option<u64> {
+        if !cfg!(feature = "test-existing-machine") {
+            return None;
+        }
+        existing_server(self.credential.default_plan.as_ref()?)
+            .ok()
+            .flatten()
     }
 
     fn progress(&self) -> MutexGuard<'_, Progress> {
@@ -758,6 +779,18 @@ impl<'a> Console<'a> {
         Ok(value)
     }
 
+    /// Canon change C5.11, GOSH Sandbox Security Protocol S8.3: the SHA-256 of the decimal
+    /// account `id` that the API answers for this token. A token reads every server and image of
+    /// its one account; the API has no token with a narrower read scope.
+    async fn tenant(&self) -> Result<[u8; 32], PluginError> {
+        let account = self
+            .request(Method::GET, "/v1/user".to_owned(), Vec::new(), None, &[200])
+            .await?;
+        let id = positive_id(&account["id"])
+            .ok_or_else(|| invalid_response("API account response has no positive ID"))?;
+        Ok(Sha256::digest(id.to_string()).into())
+    }
+
     // These private operations preserve the required operator-helper contract.
     async fn servers(&self) -> Result<Vec<Value>, PluginError> {
         self.collection("servers").await
@@ -862,7 +895,7 @@ impl<'a> Console<'a> {
         let machine_id = identifier(machine_id)?;
         let current = self.inspect(&machine_id.to_string()).await?;
         if !running_state(&current)? {
-            return Ok(());
+            return self.detach_pinned(machine_id, wait).await;
         }
         let acknowledgement = self
             .request(
@@ -882,7 +915,45 @@ impl<'a> Console<'a> {
                 Err(error) if unanswered(&error) => {}
                 current => {
                     if !running_state(&current?)? {
-                        return Ok(());
+                        return self.detach_pinned(machine_id, wait).await;
+                    }
+                }
+            }
+            tokio::time::sleep(wait.every).await;
+        }
+    }
+
+    /// Test builds: detaches the boot image of the pinned server, which no deletion ends. An
+    /// ordered server keeps its image until it is deleted.
+    async fn detach_pinned(&self, server_id: u64, wait: Inspections) -> Result<(), PluginError> {
+        if self.pinned_server() != Some(server_id) {
+            return Ok(());
+        }
+        let mut sent = false;
+        loop {
+            match self.inspect(&server_id.to_string()).await {
+                Err(error) if unanswered(&error) => {}
+                current => {
+                    let current = current?;
+                    if !lock_state(&current)? {
+                        if current["state"]["measured_boot"]["kernel_image"].is_null() {
+                            return Ok(());
+                        }
+                        if !sent {
+                            let result = self
+                                .request(
+                                    Method::POST,
+                                    format!("/v1/servers/{server_id}/measured-boot"),
+                                    br#"{"kernel_image_id":null}"#.to_vec(),
+                                    Some("application/json"),
+                                    &[200],
+                                )
+                                .await?;
+                            exact_server(&result, server_id)?;
+                            sent = true;
+                            tokio::time::sleep(wait.first).await;
+                            continue;
+                        }
                     }
                 }
             }
@@ -965,7 +1036,7 @@ impl<'a> Console<'a> {
         let os_image = positive_id(&current["server_image"]["id"]).ok_or_else(|| {
             invalid_response("API daughter server has no current bootstrap OS image")
         })?;
-        let envelope = daughter_locator::envelope(locator);
+        let envelope = daughter_locator::envelope(locator, server_id);
         let digest = hex::encode(Sha256::digest(envelope.as_bytes()));
         let attached = |server: &Value| {
             let script = &server["startup_script"];
@@ -977,6 +1048,8 @@ impl<'a> Console<'a> {
         if attached(&current) {
             return Ok(());
         }
+        // The sandbox of the order before ends before its seed is replaced.
+        self.detach_pinned(server_id, wait).await?;
         let password = bootstrap_password()?;
         let mut request = json!({"image_id":os_image,"password":&*password,"user_data":&envelope});
         let body = serde_json::to_vec(&request)

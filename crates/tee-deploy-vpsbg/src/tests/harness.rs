@@ -26,9 +26,16 @@ use zeroize::Zeroizing;
 pub(super) const TOKEN: &str = "synthetic-vpsbg-token-never-print-7d19";
 pub(super) const SERVER_ID: &str = "123";
 pub(super) const IMAGE_ID: &str = "456";
+/// The account that `GET /v1/user` answers for `TOKEN`.
+pub(super) const ACCOUNT_ID: u64 = 4711;
 pub(super) const IP: &str = "192.0.2.31";
 pub(super) const UKI: &[u8] = b"MZ\x00synthetic UKI\xff\r\n--embedded-delimiter\x00\x10";
 pub(super) const BASENAME: &str = "release-test.efi";
+
+/// Canon change C5.11, Security Protocol S8.3: the SHA-256 of the account id's exact bytes.
+pub(super) fn tenant_sha256() -> [u8; 32] {
+    Sha256::digest(b"4711").into()
+}
 
 pub(super) fn digest() -> String {
     hex::encode(Sha256::digest(UKI))
@@ -164,6 +171,10 @@ pub(super) struct Dummy {
     request_seen: Arc<Notify>,
     connections: Arc<AtomicUsize>,
     remaining: Arc<Mutex<VecDeque<Reply>>>,
+    /// The answer to every `GET /v1/user`, which activation reads; such a request and its
+    /// connection are kept apart from the scripted ones.
+    pub account: Arc<Mutex<(u16, Value)>>,
+    pub account_requests: Arc<Mutex<Vec<Captured>>>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     accept_task: JoinHandle<()>,
 }
@@ -199,8 +210,15 @@ impl Dummy {
         let request_seen = Arc::new(Notify::new());
         let connections = Arc::new(AtomicUsize::new(0));
         let remaining = Arc::new(Mutex::new(VecDeque::from(replies)));
+        let account = Arc::new(Mutex::new((
+            200,
+            json!({"id":ACCOUNT_ID,"name":"synthetic"}),
+        )));
+        let account_requests = Arc::new(Mutex::new(Vec::new()));
         let tasks = Arc::new(Mutex::new(Vec::new()));
         let accept_task = {
+            let account = Arc::clone(&account);
+            let account_requests = Arc::clone(&account_requests);
             let captured = Arc::clone(&captured);
             let request_seen = Arc::clone(&request_seen);
             let connections = Arc::clone(&connections);
@@ -213,10 +231,15 @@ impl Dummy {
                     let captured = Arc::clone(&captured);
                     let request_seen = Arc::clone(&request_seen);
                     let remaining = Arc::clone(&remaining);
+                    let account = Arc::clone(&account);
+                    let account_requests = Arc::clone(&account_requests);
+                    let connections = Arc::clone(&connections);
                     let task = tokio::spawn(async move {
                         let Ok(mut tls) = acceptor.accept(socket).await else {
                             return;
                         };
+                        // Activation and the calls after it can share one kept connection.
+                        let mut uncounted = false;
                         loop {
                             let Some(request) = read_request(&mut tls).await else {
                                 return;
@@ -224,12 +247,22 @@ impl Dummy {
                             let request_password = serde_json::from_slice::<Value>(&request.body)
                                 .ok()
                                 .and_then(|value| value["password"].as_str().map(str::to_owned));
-                            captured.lock().unwrap().push(request);
-                            request_seen.notify_one();
-                            let reply =
+                            let reply = if request.target == "/v1/user" {
+                                account_requests.lock().unwrap().push(request);
+                                connections.fetch_sub(1, Ordering::SeqCst);
+                                uncounted = true;
+                                let (status, body) = account.lock().unwrap().clone();
+                                Reply::status(status, body)
+                            } else {
+                                if std::mem::take(&mut uncounted) {
+                                    connections.fetch_add(1, Ordering::SeqCst);
+                                }
+                                captured.lock().unwrap().push(request);
+                                request_seen.notify_one();
                                 remaining.lock().unwrap().pop_front().unwrap_or_else(|| {
                                     Reply::status(599, json!({"error":"unexpected request"}))
-                                });
+                                })
+                            };
                             let reply = match reply {
                                 Reply::EchoBootstrap { status, malformed } => {
                                     let password = request_password.as_deref().unwrap_or("missing");
@@ -292,6 +325,8 @@ impl Dummy {
             request_seen,
             connections,
             remaining,
+            account,
+            account_requests,
             tasks,
             accept_task,
         }
@@ -329,7 +364,7 @@ impl Dummy {
             .activate(&net, &profile(), Zeroizing::new(TOKEN.as_bytes().to_vec()))
             .await
             .unwrap();
-        assert_eq!(tenant, None);
+        assert_eq!(tenant, Some(tenant_sha256()));
         assert_eq!(
             self.request_count(),
             0,

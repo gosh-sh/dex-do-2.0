@@ -41,7 +41,11 @@ pub struct Trust {
 
 /// Verifies the original evidence and collateral of a daughter and returns its authenticated
 /// facts only when its REPORT_DATA is exactly `report_data`.
+#[async_trait::async_trait]
 pub trait Appraiser: Send + Sync {
+    /// Reads the proved facts of the authorization again, before each pass of the run.
+    async fn refresh(&self) {}
+
     fn appraise(
         &self,
         evidence: &[u8],
@@ -233,7 +237,7 @@ impl Appraiser for DaughterAppraiser {
 /// The opening of `record` at `stage` is the authenticated daughter `release` under `placement`:
 /// its REPORT_DATA is the daughter value of its own challenge and record; on a direct VLEK
 /// placement the authenticated `CSP_ID` is exactly the placement's, and on the module route
-/// (SNP/VCEK or TDX, GOSH Sandbox §3) the report names no VLEK. The module route's K3, R7 and W6
+/// (SNP/VCEK or TDX, GOSH Sandbox §3) the report names no VLEK. The module route's K3, R7 and V12
 /// facts and the hardware match are checked by the caller with [`Lineage`].
 pub fn appraised<T: Record>(
     appraiser: &dyn Appraiser,
@@ -254,7 +258,7 @@ pub fn appraised<T: Record>(
 
 /// GOSH Sandbox §3 table, Interfaces §§2, 4.3: a module Boot is the one the signed TDA2 of the
 /// authenticated delivery commits, with its machine digest, on hardware that matches `hw` of the
-/// W6 machine.
+/// signed answer.
 pub fn module_boot(boot: &Boot, lineage: &Lineage, daughter: &Daughter, hw: &[u8; 32]) -> bool {
     boot.sha256() == lineage.boot_sha256
         && boot.key == BootKey::MachineIdSha256(lineage.machine_id_sha256)
@@ -313,7 +317,7 @@ pub struct BootScope {
 /// Interfaces §4.2, before assignment: the response to the seller's own fresh `challenge` on the
 /// actual connection is an unassigned Boot of exactly the expected scope, appraised at stage 0:
 /// a direct Boot with its assignment key, or on the module route, with `lineage` of the
-/// authenticated module delivery, the Boot that its signed TDA2 commits on the W6 machine's
+/// authenticated module delivery, the Boot that its signed TDA2 commits on that answer's
 /// hardware (GOSH Sandbox §3). The caller consumes the challenge on success; the opening is the
 /// original `DeliveryEvidence.boot`.
 pub fn check_boot(

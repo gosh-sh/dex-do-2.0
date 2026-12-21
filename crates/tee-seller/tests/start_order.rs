@@ -48,6 +48,7 @@ struct Node {
     attempts: Mutex<Vec<(tokio::time::Instant, bool)>>,
     /// How far the blocks are ahead of the host clock.
     ahead_ms: AtomicU64,
+    challenge_sent: AtomicBool,
 }
 impl Node {
     fn block(&self) -> u64 {
@@ -93,8 +94,11 @@ impl Chain for Node {
         &self,
         _: &[u8],
         _: u64,
-        _: WalletCall,
+        call: WalletCall,
     ) -> Result<(), tee_seller::SendError> {
+        if call.method == "challenge" {
+            self.challenge_sent.store(true, Ordering::SeqCst);
+        }
         Err(tee_seller::SendError::Refused("not used".into()))
     }
 }
@@ -213,7 +217,12 @@ async fn miner(
             json!({"signed_at":now_ms() / 1000,"offer_sig":hex::encode([0x61; 64])}).to_string(),
         ),
         ("GET /v1/status", true) if !m.withhold_status.load(Ordering::SeqCst) => {
-            let mut status = status(256, 4, !m.probe_failed.load(Ordering::SeqCst));
+            let probe_failed = m.probe_failed.load(Ordering::SeqCst);
+            let mut status = status(256, 4, !probe_failed);
+            if probe_failed {
+                // Enable the test's challenge marker with the passing status.
+                status["owner_binding"] = Value::Null;
+            }
             let profile = &mut status["profiles"][PROVIDER];
             profile["probe"][SECOND] = profile["probe"][MODEL].clone();
             // T §4: the endpoint discovered SECOND too.
@@ -2341,9 +2350,28 @@ async fn p8_the_status_is_read_at_each_event_view_read_while_the_probe_has_not_p
         status_reads() == statuses + 1
     })
     .await;
+    let statuses = statuses + 1;
     // T section 10.9: the passed pair's higher trial is claimed once; the
     // core defers it, and its terminal outcome takes one more status read.
-    let statuses = status_reads();
+    // The passing status also enables the wallet challenge. Dispatch handles
+    // the claim reply before sending that challenge, so wait for the send
+    // before releasing the block that should observe the outcome.
+    observed("the challenge after the probe claim dispatch", || {
+        node.challenge_sent.load(Ordering::SeqCst)
+    })
+    .await;
+    assert_eq!(
+        h.miner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body, _)| body.get("probe_claim").is_some())
+            .count(),
+        1,
+        "one higher trial after the passing status"
+    );
+    assert_eq!(status_reads(), statuses, "no status read without a block");
     gate.add_permits(1);
     observed("the status read after the claim's outcome", || {
         status_reads() == statuses + 1

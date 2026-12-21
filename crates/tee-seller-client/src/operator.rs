@@ -1,7 +1,7 @@
 //! T §9: the miner's operator API at the machine's address, HTTPS on TCP 8700 with the miner's IP
 //! certificate (T §8.1).
 
-use crate::Miner;
+use crate::{Failure, Miner};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signer, SigningKey};
@@ -194,21 +194,21 @@ impl Operator {
         ip: IpAddr,
         path: &str,
         body: &Value,
-    ) -> Result<(StatusCode, Vec<u8>), String> {
+    ) -> Result<(StatusCode, Vec<u8>), Failure> {
         let url = format!("https://{}{path}", SocketAddr::new(ip, OPERATOR_PORT));
         let response = self.client.post(&url).json(body).send().await;
-        let response = response.map_err(|_| format!("{url} is unavailable"))?;
+        let response = response.map_err(|_| Failure::Transient(format!("{url} is unavailable")))?;
         let status = response.status();
         let body = response
             .bytes()
             .await
-            .map_err(|_| format!("{url} broke off"))?;
+            .map_err(|_| Failure::Transient(format!("{url} broke off")))?;
         Ok((status, body.to_vec()))
     }
 }
 
 /// T §9.3: the evidence of a `200`, or `None` while the miner answers `503 not_ready`.
-pub(crate) fn attested(status: StatusCode, body: &[u8]) -> Result<Option<Value>, String> {
+pub(crate) fn attested(status: StatusCode, body: &[u8]) -> Result<Option<Value>, Failure> {
     if status == StatusCode::OK {
         let evidence = serde_json::from_slice(body).map_err(|_| "the evidence is not JSON")?;
         return Ok(Some(evidence));
@@ -217,23 +217,27 @@ pub(crate) fn attested(status: StatusCode, body: &[u8]) -> Result<Option<Value>,
     if status == StatusCode::SERVICE_UNAVAILABLE && error["error"]["code"] == NOT_READY {
         return Ok(None);
     }
-    Err(format!("POST /v1/attest answered {status}"))
+    let text = format!("POST /v1/attest answered {status}");
+    Err(Failure::of(status, text))
 }
 
 #[async_trait]
 impl Miner for Operator {
-    async fn attest(&self, ip: IpAddr, nonce: [u8; 32]) -> Result<Option<Value>, String> {
+    async fn attest(&self, ip: IpAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure> {
         let body = json!({"nonce":hex::encode(nonce)});
         let (status, body) = self.post(ip, "/v1/attest", &body).await?;
         attested(status, &body)
     }
 
-    async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), String> {
+    async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), Failure> {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let request = config_request(&self.key, self.sign, self.kem, seq, config)?;
         match self.post(ip, "/v1/secrets", &request).await? {
             (StatusCode::OK, _) => Ok(()),
-            (status, _) => Err(format!("POST /v1/secrets answered {status}")),
+            (status, _) => {
+                let text = format!("POST /v1/secrets answered {status}");
+                Err(Failure::of(status, text))
+            }
         }
     }
 }

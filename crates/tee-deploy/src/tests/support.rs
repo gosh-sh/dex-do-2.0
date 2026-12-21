@@ -1,13 +1,9 @@
 //! Local test peers and an independent owner client. No real provider access.
 
+pub(super) use super::operator::*;
 use crate::orders::{ChainInputs, PackageIds};
 use async_trait::async_trait;
-use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signer, SigningKey};
-use hpke::{
-    aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem, OpModeS,
-    Serializable,
-};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -39,10 +35,6 @@ pub(super) const IMAGE: &[u8] = b"MZ\0test-only synthetic UKI\xff\r\n--boundary-
 pub(super) const MACHINE_ID: &str = "123";
 // A synthetic public label; every test transport still connects to loopback.
 pub(super) const MACHINE_ADDRESS: &str = "8.8.8.8";
-
-pub(super) fn decode<const N: usize>(value: &str) -> [u8; N] {
-    hex::decode(value).unwrap().try_into().unwrap()
-}
 
 pub(super) fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(
@@ -83,65 +75,6 @@ pub(super) const NETWORK: [u8; 32] = [0x11; 32];
 
 pub(super) fn binding_request(owner: &SigningKey, status: &Value) -> Value {
     binding_request_to(owner, status, NETWORK, [[0x22; 32], OPERATOR])
-}
-
-/// The binding request of `owner` to its contract at `[dapp_id, account_id]`.
-pub(super) fn binding_request_to(
-    owner: &SigningKey,
-    status: &Value,
-    network: [u8; 32],
-    [dapp, account]: [[u8; 32]; 2],
-) -> Value {
-    let public = owner.verifying_key().to_bytes();
-    let sign = decode::<32>(status["key_manifest"]["sign"].as_str().unwrap());
-    let nonce = decode::<32>(status["bootstrap_nonce"].as_str().unwrap());
-    let mut preimage = b"tee-miner/v1/owner-binding\0".to_vec();
-    preimage.push(1);
-    for part in [&network, &dapp, &account, &public, &sign, &nonce] {
-        preimage.extend_from_slice(part);
-    }
-    assert_eq!(preimage.len(), 220);
-    json!({
-        "v":1,"network":hex::encode(network),
-        "owner_contract":{"dapp_id":hex::encode(dapp),"account_id":hex::encode(account)},
-        "owner_pubkey":hex::encode(public),"miner_pubkey":hex::encode(sign),"nonce":hex::encode(nonce),
-        "owner_sig":hex::encode(owner.sign(&Sha256::digest(preimage)).to_bytes())
-    })
-}
-
-pub(super) fn secret_request(
-    owner: &SigningKey,
-    status: &Value,
-    kind: &str,
-    target: &str,
-    seq: u64,
-    plaintext: &[u8],
-) -> Value {
-    let public = decode::<32>(status["key_manifest"]["kem"].as_str().unwrap());
-    let recipient = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(&public).unwrap();
-    let (enc, mut sender) =
-        hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256, _>(
-            &OpModeS::Base,
-            &recipient,
-            b"tee-miner/v1/secret",
-            &mut rand_core::OsRng,
-        )
-        .unwrap();
-    let ciphertext = sender.seal(plaintext, b"").unwrap();
-    let enc = enc.to_bytes();
-    let mut preimage = b"tee-miner/v1/secret\0".to_vec();
-    preimage.extend_from_slice(&decode::<32>(
-        status["key_manifest"]["sign"].as_str().unwrap(),
-    ));
-    preimage.push(kind.len().try_into().unwrap());
-    preimage.extend_from_slice(kind.as_bytes());
-    preimage.push(target.len().try_into().unwrap());
-    preimage.extend_from_slice(target.as_bytes());
-    preimage.extend_from_slice(&seq.to_be_bytes());
-    preimage.extend_from_slice(&enc);
-    preimage.extend_from_slice(&ciphertext);
-    json!({"kind":kind,"target":target,"seq":seq,"enc":hex::encode(enc),
-        "ct":STANDARD.encode(ciphertext),"sig":hex::encode(owner.sign(&Sha256::digest(preimage)).to_bytes())})
 }
 
 /// Independent operator signature over one deployment-module request.
@@ -463,8 +396,14 @@ where
         headers,
         body: raw[end..end + length].to_vec(),
     };
-    requests.lock().unwrap().push(request.clone());
-    let reply = handler(&request);
+    // The console plugin's activation reads its account (canon change C5.11); a test's handler
+    // and records see only the requests that the test is about.
+    let reply = if request.target == "/v1/user" {
+        Reply::json(200, json!({"id":4711}))
+    } else {
+        requests.lock().unwrap().push(request.clone());
+        handler(&request)
+    };
     let mut head = format!(
         "HTTP/1.1 {} Test\r\nconnection: close\r\ncontent-length: {}\r\n",
         reply.status,

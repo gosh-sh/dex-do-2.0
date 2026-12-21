@@ -16,6 +16,11 @@ use sandbox_records::{
 use std::sync::{Arc, Mutex};
 use tee_event_proof::EventField;
 
+/// S8.4: a configured storage funding other than the image's usual one.
+const STORAGE: sandbox::StorageFunding = sandbox::StorageFunding {
+    attachment: 700_000_007,
+    interval_s: 500_000,
+};
 const SELLER_WALLET: A64 = [0x51; 64];
 const OTHER_WALLET: A64 = [0x52; 64];
 const RELEASE_ID: [u8; 32] = [0x71; 32];
@@ -96,6 +101,7 @@ fn inputs() -> Inputs {
         seller_pubkey: key(0x61),
         parent_addresses: Vec::new(),
         wallet_init_funding: 1_010 + tee_market_api::WALLET_BOOSTS_FUNDING,
+        storage: STORAGE,
     }
 }
 
@@ -273,6 +279,10 @@ struct MarketState {
     wallet_inits: BTreeMap<[u8; 32], Checkpoint>,
     /// The proved module recheck: its checkpoint and hardware, and the Boot it rechecked.
     recheck: Option<(Checkpoint, [u8; 32], [u8; 32])>,
+    /// K4: the current Nitro epoch, `None` inside when a selection does not open; 0 unless set.
+    nitro_epoch: Option<Option<u64>>,
+    /// S8.4: the node's storage state of the order, paid through `now` unless set.
+    rent: Option<Result<Option<Rent>, String>>,
 }
 
 #[derive(Clone, Default)]
@@ -461,7 +471,7 @@ impl Market for FakeMarket {
             && outcome == Outcome::Accepted
             && self.state().orders_answer_releases
         {
-            if call.value < sandbox::RELEASE_RESERVE {
+            if call.value <= sandbox::RELEASE_RESERVE {
                 let status = tee_market_api::status::NOT_COVERED;
                 self.failed(&call.to, &call.method, status);
             } else {
@@ -486,6 +496,9 @@ impl Market for FakeMarket {
     async fn buyer_wallet_init(&self, key: &[u8; 32]) -> Option<Checkpoint> {
         self.state().wallet_inits.get(key).copied()
     }
+    async fn current_nitro_epoch(&self) -> Option<u64> {
+        self.state().nitro_epoch.unwrap_or(Some(0))
+    }
     async fn module_recheck(
         &self,
         _placement: &Placement,
@@ -495,6 +508,14 @@ impl Market for FakeMarket {
         assert_eq!(Some(lineage), module().lineage.as_ref());
         let (at, hw, boot) = self.state().recheck?;
         (boot == *boot_sha256).then_some((at, hw))
+    }
+    async fn rent(&self, _account: &A64) -> Result<Option<Rent>, String> {
+        let state = self.state();
+        let paid = Rent {
+            last_paid: state.now.max(1) as u32,
+            due: 0,
+        };
+        state.rent.clone().unwrap_or(Ok(Some(paid)))
     }
     async fn registration(&self, wallet: &A64) -> Option<[u8; sbc3::REGISTRATION_LEN]> {
         assert_eq!(*wallet, SELLER_WALLET);
@@ -586,11 +607,15 @@ struct HostingState {
     resources: BTreeMap<[u8; 32], Placed>,
     /// The accepted or unknown provisioning attempts without a resource.
     attempts: Vec<[u8; 32]>,
+    /// Whether the daughter release of the attempts retired.
+    retired: bool,
     /// The resource a provisioning attempt creates, if any.
     creates: Option<Placed>,
     outcomes: Vec<Outcome>,
     provisions: usize,
     cleaned: Vec<A64>,
+    /// Whether the route confirms the disposal of an attempt without a placement.
+    disposes: bool,
     /// The daughter's state by endpoint allocation: its assigned scope once submitted.
     assigned: BTreeMap<Vec<u8>, Assignment>,
     /// Whether the Session the daughter attests names another Boot.
@@ -645,7 +670,10 @@ impl Hosting for FakeHosting {
         let state = self.state();
         Ok(match state.resources.get(&rental.identity) {
             Some(placed) => Found::Placed(Box::new(placed.clone())),
-            None if state.attempts.contains(&rental.identity) => Found::Attempt,
+            None if state.attempts.contains(&rental.identity) => match state.retired {
+                true => Found::Retired,
+                false => Found::Attempt,
+            },
             None => Found::None,
         })
     }
@@ -678,13 +706,18 @@ impl Hosting for FakeHosting {
                 .to_bytes(),
         )
     }
-    async fn clean(&self, rental: &Rental, _placed: &Placed) -> Result<bool, String> {
+    async fn clean(&self, rental: &Rental, placed: Option<&Placed>) -> Result<bool, String> {
         let mut state = self.state();
         match state.fault {
             Some("clean_fails") => return Err("unavailable".into()),
             Some("clean_unconfirmed") => return Ok(false),
+            // An attempt whose disposal the route has not confirmed.
+            _ if placed.is_none() && !state.disposes => return Ok(false),
             _ => {}
         }
+        state
+            .attempts
+            .retain(|identity| *identity != rental.identity);
         state.resources.remove(&rental.identity);
         state.cleaned.push(rental.order.order);
         Ok(true)
@@ -728,7 +761,10 @@ fn boot(placed: &Placed) -> Boot {
         profile: profile(),
         tls_spki_sha256: SPKI,
         endpoint: placed.endpoint,
-        key: BootKey::AssignmentPubkey(key(0x41)),
+        key: match placed.placement {
+            Placement::Module { .. } => BootKey::MachineIdSha256([0; 32]),
+            Placement::Vlek { .. } => BootKey::AssignmentPubkey(key(0x41)),
+        },
     }
 }
 
@@ -1525,10 +1561,11 @@ async fn a_recorded_module_rental_is_released_before_deletion() {
             operator: [0x0a; 32],
             order: 7,
         },
+        STORAGE.attachment,
     );
     let parts = |c: &WalletCall| (c.to, c.method.clone(), c.body.clone(), c.value);
     assert_eq!(parts(&call), parts(&expected));
-    assert_eq!(call.value, sandbox::RELEASE_RESERVE);
+    assert_eq!(call.value, sandbox::RELEASE_RESERVE + STORAGE.attachment);
     // Deletion waits for the exact order's committed release.
     run.steps(2).await;
     assert!(hosting.state().cleaned.is_empty());
@@ -1540,6 +1577,62 @@ async fn a_recorded_module_rental_is_released_before_deletion() {
     run.steps(1).await;
     assert_eq!(hosting.state().cleaned, [a.order]);
     assert_eq!(market.sends("sandbox.release_daughter"), 2);
+}
+
+/// S8.4: the release brings one attachment for each started interval since the order's last storage
+/// phase, whatever its last event's time, and its storage debt; with an unknown storage state
+/// nothing is sent.
+#[tokio::test]
+async fn a_release_funds_the_order_from_its_current_storage_state() {
+    let a = order(0x44);
+    for (rent, periods) in [
+        (Err("unreachable".into()), None),
+        (Ok(None), None),
+        (Ok(Some((0, 0))), None),
+        (Ok(Some((100, 0))), Some(1)),
+        (Ok(Some((499_999, 0))), Some(1)),
+        (Ok(Some((500_000, 5))), Some(2)),
+        (Ok(Some((500_001, 0))), Some(2)),
+    ] {
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.holds(&a, module());
+        market.event(closed(&a.order));
+        let now = 2_000_000_000;
+        market.state().now = now;
+        let due = rent
+            .as_ref()
+            .ok()
+            .and_then(|r| *r)
+            .map_or(0, |(_, due)| due);
+        market.state().rent = Some(rent.map(|rent: Option<(u64, u128)>| {
+            rent.map(|(unpaid, due)| Rent {
+                last_paid: if unpaid == 0 {
+                    0
+                } else {
+                    (now - unpaid) as u32
+                },
+                due,
+            })
+        }));
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(2).await;
+        let sent = market.state().sent.clone();
+        let mut values = sent
+            .iter()
+            .filter(|c| c.method == "sandbox.release_daughter")
+            .map(|c| c.value);
+        assert_eq!(
+            values.next(),
+            periods.map(|n: u128| sandbox::RELEASE_RESERVE + n * STORAGE.attachment + due)
+        );
+        assert!(hosting.state().cleaned.is_empty());
+        if periods.is_none() {
+            // The state is known again: the release goes out.
+            market.state().rent = None;
+            run.steps(1).await;
+            assert_eq!(market.sends("sandbox.release_daughter"), 1);
+        }
+    }
 }
 
 /// G11, P19: a new release is permitted once the node resolves the original send as unconsumed.
@@ -1588,8 +1681,17 @@ fn module() -> Placed {
             answer_sha256: [0; 32],
             machine_id_sha256: [0; 32],
             boot_sha256: [0; 32],
+            endpoint: origin(9),
             hw_identity: [0; 32],
             current_hw_identity: [0; 32],
+            current_nitro_epoch: 0,
+            current_answer: checkpoint,
+            original_nitro_epoch: 0,
+            original_nitro_lt: 0,
+            daughter_release: [0; 32],
+            module_generation: 0,
+            deployed_at: 0,
+            ordered_at: 0,
         }),
     }
 }
@@ -1712,6 +1814,58 @@ async fn the_slot_is_kept_until_the_cleanup_is_confirmed() {
         hosting.state().fault = None;
         run.steps(1).await;
         assert_eq!(run.life.used(), 0, "{fault}");
+    }
+}
+
+/// Security Protocol S8.3: a closed order whose attempt has no placement is still disposed of by
+/// the hosting route, and its slot is freed once the route confirms the disposal.
+#[tokio::test]
+async fn a_closed_order_disposes_of_an_attempt_without_a_placement() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().creates = None;
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(3).await;
+    assert_eq!(run.phase(&a.order), Phase::Ordered);
+    market.event(closed(&a.order));
+    run.steps(3).await;
+    assert_eq!(run.life.used(), 1);
+    assert!(hosting.state().cleaned.is_empty());
+    hosting.state().disposes = true;
+    run.steps(1).await;
+    assert_eq!(hosting.state().cleaned, [a.order]);
+    assert_eq!(run.life.used(), 0);
+    assert_eq!(run.phase(&a.order), Phase::Done);
+}
+
+/// M D5: an attempt of a retired daughter release is disposed of while its order is still
+/// pending, also after a restart; its slot is held until the disposal is confirmed and the order
+/// is not provisioned again.
+#[tokio::test]
+async fn a_pending_attempt_of_a_retired_daughter_is_disposed_of() {
+    for restart in [false, true] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.state().creates = None;
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(3).await;
+        assert_eq!(run.phase(&a.order), Phase::Ordered);
+        hosting.state().disposes = true;
+        run.steps(2).await;
+        assert!(hosting.state().cleaned.is_empty());
+        hosting.state().disposes = false;
+        hosting.state().retired = true;
+        if restart {
+            run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        }
+        run.steps(2).await;
+        assert_eq!((run.life.used(), run.phase(&a.order)), (1, Phase::Ordered));
+        hosting.state().disposes = true;
+        run.steps(3).await;
+        assert_eq!(hosting.state().cleaned, [a.order]);
+        assert_eq!((run.life.used(), run.phase(&a.order)), (0, Phase::Done));
+        assert_eq!(hosting.state().provisions, 1);
+        assert!(market.state().sent.is_empty());
     }
 }
 
@@ -2460,4 +2614,87 @@ async fn a_module_rekey_names_the_proved_recheck_of_the_candidate_boot() {
     assert_eq!(rekeys[0].recheck, Some(at));
     assert_eq!(rekeys[0].boot_sha256, candidate);
     assert_eq!(market.sends("sandbox.rekey"), 1);
+}
+
+/// The machine of a module daughter: its report names no CSP account.
+struct ModuleMachine;
+
+impl Appraiser for ModuleMachine {
+    fn appraise(
+        &self,
+        evidence: &[u8],
+        collateral: &[Vec<u8>],
+        report_data: &[u8; 64],
+    ) -> Option<Daughter> {
+        let daughter = FakeAppraiser.appraise(evidence, collateral, report_data)?;
+        Some(Daughter {
+            csp_id: None,
+            ..daughter
+        })
+    }
+    fn view(&self, decision_block: &[u8; 32]) -> Option<AppraisalView> {
+        FakeAppraiser.view(decision_block)
+    }
+}
+
+/// The module daughter whose latest accepted answer is of the Nitro `epoch`.
+fn of_epoch(epoch: u64) -> Placed {
+    let mut placed = module();
+    let boot_sha256 = boot(&placed).sha256();
+    let lineage = placed.lineage.as_mut().unwrap();
+    lineage.boot_sha256 = boot_sha256;
+    lineage.current_nitro_epoch = epoch;
+    placed
+}
+
+/// K4, GOSH Sandbox S3: a module answer of an older epoch, or an unopenable Nitro selection, gives
+/// no assignment; a later recheck of the current epoch, read again, does.
+#[tokio::test]
+async fn a_module_answer_of_an_older_epoch_gives_no_assignment() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().creates = Some(of_epoch(0));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    for _ in 0..3 {
+        run.life.step(&market, &hosting, &ModuleMachine).await;
+    }
+    assert_eq!(run.phase(&a.order), Phase::Placed(of_epoch(0)));
+    for epoch in [Some(2_000), None] {
+        market.state().nitro_epoch = Some(epoch);
+        run.life.step(&market, &hosting, &ModuleMachine).await;
+        assert!(market.state().signed.is_empty(), "{epoch:?}");
+        assert_eq!(run.phase(&a.order), Phase::Placed(of_epoch(0)));
+    }
+    market.state().nitro_epoch = Some(Some(2_000));
+    hosting.holds(&a, of_epoch(2_000));
+    run.life.step(&market, &hosting, &ModuleMachine).await;
+    assert_eq!(market.state().signed, ["ASSIGNMENT"]);
+}
+
+/// GOSH Sandbox Security Protocol S4: the parent repeats S2/S3 immediately before LEASE_DELIVERED.
+/// A Nitro epoch that rose after the assignment, or an unopenable selection, gives no certificate
+/// and no invoice and keeps the assigned daughter; a recheck of the new epoch delivers it.
+#[tokio::test]
+async fn an_epoch_that_rose_after_the_assignment_withholds_the_delivery() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().creates = Some(of_epoch(0));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    for _ in 0..4 {
+        run.life.step(&market, &hosting, &ModuleMachine).await;
+    }
+    let assigned = run.phase(&a.order);
+    assert!(matches!(assigned, Phase::Delivering { sent: None, .. }));
+    for epoch in [Some(2_000), None] {
+        market.state().nitro_epoch = Some(epoch);
+        run.life.step(&market, &hosting, &ModuleMachine).await;
+        assert_eq!(market.state().signed, ["ASSIGNMENT"], "{epoch:?}");
+        assert_eq!(market.sends("sandbox.invoice"), 0);
+        assert_eq!(run.phase(&a.order), assigned);
+    }
+    market.state().nitro_epoch = Some(Some(2_000));
+    hosting.holds(&a, of_epoch(2_000));
+    run.life.step(&market, &hosting, &ModuleMachine).await;
+    assert_eq!(market.state().signed, ["ASSIGNMENT", "LEASE_DELIVERED"]);
+    assert_eq!(market.sends("sandbox.invoice"), 1);
 }

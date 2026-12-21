@@ -2,13 +2,14 @@
 //! in the core's forms (`tee_miner_verifier::Collateral`). The report's fields only select what to
 //! fetch; the verifier contract authenticates the collateral (V4).
 
-use crate::Vendor;
+use crate::{Failure, Vendor};
 use async_trait::async_trait;
 use dcap_qvl::{intel, quote::Quote, QuoteCollateralV3};
 use http::HeaderMap;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sev::{firmware::guest::AttestationReport, parser::ByteParser};
+use std::{collections::HashMap, sync::Mutex};
 use tee_miner_verifier::{
     snp_report_product, Collateral, EvidenceEnvelope, SnpCollateral, SnpProduct,
 };
@@ -26,6 +27,9 @@ pub struct ChipVendor {
     kds: String,
     pcs: String,
     root_crl: String,
+    /// The VCEK of each KDS request, which names the chip and its TCB, so it never changes. KDS
+    /// answers 429 to a request repeated within seconds.
+    vceks: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl ChipVendor {
@@ -41,44 +45,56 @@ impl ChipVendor {
             kds: kds.into(),
             pcs: pcs.into(),
             root_crl: root_crl.into(),
+            vceks: Mutex::default(),
         }
     }
 
     /// The headers and the body of a GET that the vendor answers with 200.
-    async fn get(&self, url: &str) -> Result<(HeaderMap, Vec<u8>), String> {
+    async fn get(&self, url: &str) -> Result<(HeaderMap, Vec<u8>), Failure> {
         let response = self.client.get(url).send().await;
-        let response = response.map_err(|_| format!("{url} is unavailable"))?;
+        let response = response.map_err(|_| Failure::Transient(format!("{url} is unavailable")))?;
         if response.status() != reqwest::StatusCode::OK {
-            return Err(format!("{url} answered {}", response.status()));
+            let text = format!("{url} answered {}", response.status());
+            return Err(Failure::of(response.status(), text));
         }
         let headers = response.headers().clone();
         let body = response
             .bytes()
             .await
-            .map_err(|_| format!("{url} broke off"))?;
+            .map_err(|_| Failure::Transient(format!("{url} broke off")))?;
         Ok((headers, body.to_vec()))
+    }
+
+    /// The VCEK at the KDS `path`, asked for once.
+    async fn vcek(&self, path: String) -> Result<Vec<u8>, Failure> {
+        let held = || self.vceks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(vcek) = held().get(&path).cloned() {
+            return Ok(vcek);
+        }
+        let (_, vcek) = self.get(&format!("{}{path}", self.kds)).await?;
+        held().insert(path, vcek.clone());
+        Ok(vcek)
     }
 
     /// AMD KDS (P2): of a report signed with a VCEK, the VCEK of its chip and TCB with the request of
     /// T §22.4, and of one signed with a VLEK, the host's VLEK, the one entry of `cert_chain` in the
     /// evidence (T §7.1); then the ASK or the ASVK, the ARK and the CRL of its product under
     /// `/vcek/v1/` or `/vlek/v1/`.
-    async fn snp(&self, report: &[u8], cert_chain: &[Vec<u8>]) -> Result<Collateral, String> {
+    async fn snp(&self, report: &[u8], cert_chain: &[Vec<u8>]) -> Result<Collateral, Failure> {
         let report = AttestationReport::from_bytes(report).map_err(|_| "a malformed SNP report")?;
         let (key, product, vek_der) = match report.key_info.signing_key() {
             0 => {
                 let (product, vcek) = vcek_path(&report)?;
-                let (_, vcek) = self.get(&format!("{}{vcek}", self.kds)).await?;
-                ("vcek", product, vcek)
+                ("vcek", product, self.vcek(vcek).await?)
             }
             1 => match cert_chain {
                 [vlek] => ("vlek", product(&report)?.0, vlek.clone()),
                 _ => return Err("the evidence has no VLEK certificate of its host".into()),
             },
             key => {
-                return Err(format!(
+                return Err(Failure::Final(format!(
                     "the SNP report is signed with key {key}, neither a VCEK nor a VLEK"
-                ))
+                )))
             }
         };
         let base = format!("{}/{key}/v1/{product}", self.kds);
@@ -99,7 +115,7 @@ impl ChipVendor {
 
     /// Intel PCS: the CRL of the quote's PCK CA, the TCB info of its FMSPC, the QE identity and the
     /// root CA's CRL, with the quote's own PCK chain, which V4 requires.
-    async fn tdx(&self, raw: &[u8]) -> Result<Collateral, String> {
+    async fn tdx(&self, raw: &[u8]) -> Result<Collateral, Failure> {
         let quote = Quote::parse(raw).map_err(|_| "a malformed TDX quote")?;
         if quote.inner_cert_type() != PCK_CERT_CHAIN {
             return Err("the TDX quote carries no PCK certificate chain".into());
@@ -145,7 +161,7 @@ impl ChipVendor {
 
 #[async_trait]
 impl Vendor for ChipVendor {
-    async fn collateral(&self, evidence: &EvidenceEnvelope) -> Result<Collateral, String> {
+    async fn collateral(&self, evidence: &EvidenceEnvelope) -> Result<Collateral, Failure> {
         let attestation: Attestation = rmp_serde::from_slice(&evidence.attestation)
             .map_err(|_| "the evidence has no SNP report or TDX quote")?;
         match attestation.platform {

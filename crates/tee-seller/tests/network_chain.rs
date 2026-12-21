@@ -21,12 +21,14 @@ use hyper::{body::Incoming, service::service_fn, Request, Response};
 use serde_json::{json, Value};
 use tee_event_proof::{Event, Inbound};
 use tee_seller::{
-    k1,
-    network::{BookArtifacts, EventProof, NetworkChain, Settings, Start},
-    Chain, SendError, WalletCall,
+    daughter_chain, k1, method_id,
+    network::{BookArtifacts, EventEvidence, EventProof, NetworkChain, Settings, Start},
+    sandbox, Chain, SendError, WalletCall,
 };
 use tokio::{net::TcpListener, time::Instant};
 
+#[path = "../../../tests/sandbox/daughter_chain_events.rs"]
+mod fx;
 mod support;
 
 const GOSH: [u8; 32] = [0x77; 32];
@@ -143,6 +145,8 @@ struct Fake {
     fail_account: Option<String>,
     /// The event name whose `avm_events` requests over every emitter fail.
     fail_name: Option<&'static str>,
+    /// The answer to the `avm_events` requests of one account that resume after a given row.
+    page_after: Option<(String, &'static str, Value)>,
     /// Rows archived just before the next named read of one account is answered.
     archived_before_named: Vec<Value>,
     /// A delay of the answer to `blocks(last: 1)`.
@@ -163,6 +167,7 @@ impl Default for Fake {
             fail: false,
             fail_account: None,
             fail_name: None,
+            page_after: None,
             archived_before_named: Vec::new(),
             slow: Duration::ZERO,
             requests: Vec::new(),
@@ -220,6 +225,11 @@ fn answer(fake: &mut Fake, request: &Value) -> Value {
         {
             return json!({"errors": [{"message": "Request timeout"}]});
         }
+        if let Some((account, after, page)) = &fake.page_after {
+            if vars["account"] == json!(account) && vars["after"] == json!(after) {
+                return page.clone();
+            }
+        }
         if vars["account"].is_null()
             && fake
                 .fail_name
@@ -234,6 +244,10 @@ fn answer(fake: &mut Fake, request: &Value) -> Value {
                 .sort_by(|a, b| a["chain_order"].as_str().cmp(&b["chain_order"].as_str()));
         }
         let after = vars["after"].as_str().unwrap_or_default();
+        let from: Option<u64> = query.split_once("time_from: ").map(|(_, rest)| {
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
+            digits.unwrap().parse().unwrap()
+        });
         let matching: Vec<&Value> = fake
             .rows
             .iter()
@@ -241,6 +255,7 @@ fn answer(fake: &mut Fake, request: &Value) -> Value {
                 (vars["dapp"].is_null() || row["src_dapp_id"] == vars["dapp"])
                     && (vars["account"].is_null() || row["src_account"] == vars["account"])
                     && (vars["name"].is_null() || row["event_name"] == vars["name"])
+                    && from.is_none_or(|from| row["time"].as_u64().unwrap() >= from)
                     && row["chain_order"].as_str().unwrap() > after
             })
             .collect();
@@ -262,14 +277,32 @@ fn answer(fake: &mut Fake, request: &Value) -> Value {
         return json!({"data": {"blockchain": {"block": block}}});
     }
     if query.contains("bkSetUpdates") {
-        let edges: Vec<Value> = fake
+        // Without `first` the Block Manager serves one page of 50 rows and no `hasNextPage`.
+        let first = query.contains("first: 50");
+        let bound = |name: &str| -> u64 {
+            let value = query.split(name).nth(1).unwrap();
+            let digits = value.trim_start().split(|c: char| !c.is_ascii_digit());
+            digits.into_iter().next().unwrap().parse().unwrap()
+        };
+        let heights = bound("height_start:")..=bound("height_end:");
+        let after = vars["after"].as_str().unwrap_or_default();
+        let matching: Vec<&Value> = fake
             .updates
             .iter()
+            .filter(|node| heights.contains(&node["height"].as_u64().unwrap()))
+            .filter(|node| node["chain_order"].as_str().unwrap() > after)
+            .collect();
+        let edges: Vec<Value> = matching
+            .iter()
+            .take(50)
             .map(|node| json!({"node": node}))
             .collect();
+        let end = edges
+            .last()
+            .map_or(Value::Null, |edge| edge["node"]["chain_order"].clone());
         return json!({"data": {"blockchain": {"bkSetUpdates": {
             "edges": edges,
-            "pageInfo": {"endCursor": null, "hasNextPage": false},
+            "pageInfo": {"endCursor": end, "hasNextPage": first && matching.len() > 50},
         }}}});
     }
     json!({"errors": [{"message": "unknown query"}]})
@@ -377,6 +410,8 @@ type Checked = (Value, Value, Vec<(Value, Value)>);
 #[derive(Default)]
 struct Proof {
     refuses: AtomicBool,
+    /// The proof keeps the set of each event that it proves.
+    keeps: AtomicBool,
     checked: Mutex<Vec<Checked>>,
     /// GOSH Sandbox §2: the proven event and inbound message of a row, by its `tx_hash`.
     messages: Mutex<BTreeMap<String, (Event, Inbound)>>,
@@ -391,30 +426,39 @@ impl EventProof for Proof {
     fn held_height(&self) -> u64 {
         HELD
     }
-    fn proves(&self, row: &Value, block: &Value, changes: &[(Value, Value)]) -> bool {
-        let checked = (row.clone(), block.clone(), changes.to_vec());
+    fn checkpoint(&self, thread: &str, height: u64) -> Option<tee_event_proof::Checkpoint> {
+        let checked = self.checked.lock().unwrap();
+        let proven = checked.iter().filter_map(|(_, b, _)| b["height"].as_u64());
+        let kept = proven.filter(|proven| *proven <= height).max();
+        let start = kept
+            .filter(|_| self.keeps.load(Ordering::SeqCst))
+            .unwrap_or(HELD);
+        let held = tee_event_proof::HeldSets::new(tee_event_proof::BkSet::new([]).unwrap(), start);
+        Some(held.checkpoint(thread, height))
+    }
+    fn proves(&self, row: &Value, evidence: EventEvidence) -> bool {
+        let checked = (row.clone(), evidence.block, evidence.changes);
         self.checked.lock().unwrap().push(checked);
         !self.refuses.load(Ordering::SeqCst)
     }
-    fn prove_message(
-        &self,
-        row: &Value,
-        block: &Value,
-        changes: &[(Value, Value)],
-    ) -> Option<(Event, Inbound)> {
-        if !self.proves(row, block, changes) {
+    fn prove_message(&self, row: &Value, evidence: EventEvidence) -> Option<(Event, Inbound)> {
+        if !self.proves(row, evidence) {
             return None;
         }
         let messages = self.messages.lock().unwrap();
-        messages.get(row["tx_hash"].as_str()?).cloned()
+        let (event, input) = messages.get(row["tx_hash"].as_str()?)?.clone();
+        // Another event of the same transaction, whose input is the same.
+        if row["event_name"] != event.event_name {
+            return Some((serde_json::from_value(row.clone()).unwrap(), input));
+        }
+        Some((event, input))
     }
     fn prove_message_with_handler(
         &self,
         row: &Value,
-        block: &Value,
-        changes: &[(Value, Value)],
+        evidence: EventEvidence,
     ) -> Option<(Event, Inbound, Option<u64>)> {
-        let (event, input) = self.prove_message(row, block, changes)?;
+        let (event, input) = self.prove_message(row, evidence)?;
         let handler = self
             .handlers
             .lock()
@@ -423,13 +467,8 @@ impl EventProof for Proof {
             .copied();
         Some((event, input, handler))
     }
-    fn linked_input(
-        &self,
-        row: &Value,
-        block: &Value,
-        changes: &[(Value, Value)],
-    ) -> Option<(u64, Vec<u8>)> {
-        if !self.proves(row, block, changes) {
+    fn linked_input(&self, row: &Value, evidence: EventEvidence) -> Option<(u64, Vec<u8>)> {
+        if !self.proves(row, evidence) {
             return None;
         }
         self.input.lock().unwrap().clone()
@@ -781,6 +820,70 @@ async fn a_failed_read_moves_no_cursor() {
     assert_eq!(book_reads[2]["after"], json!("01"));
 }
 
+/// 3.1: pages are read until one has no next page. A later page that fails, or that says neither
+/// whether a page follows nor where to resume, fails the whole read: no row of the earlier pages is
+/// applied, no cursor moves, and the next read gives every row once.
+#[tokio::test]
+async fn a_failed_or_incomplete_later_page_fails_the_whole_read() {
+    let page = |edges: Value, info: Value| json!({"data": {"blockchain": {"avm_events": {"edges": edges, "pageInfo": info}}}});
+    let last = row("02", BOOK, "tee.offer.deleted", "b2", 11, json!([]));
+    let edges = json!([{"cursor": "02", "node": last}]);
+    for broken in [
+        json!({"errors": [{"message": "Request timeout"}]}),
+        page(json!([]), json!({"endCursor": "02", "hasNextPage": true})),
+        page(edges.clone(), json!({"endCursor": "02"})),
+        page(
+            edges.clone(),
+            json!({"endCursor": null, "hasNextPage": false}),
+        ),
+        page(
+            Value::Null,
+            json!({"endCursor": null, "hasNextPage": false}),
+        ),
+    ] {
+        let fake = Fake {
+            page: 1,
+            rows: vec![
+                row("01", BOOK, "tee.book.created", "b1", 10, json!([])),
+                last.clone(),
+            ],
+            page_after: Some((account(&BOOK), "01", broken.clone())),
+            ..Fake::default()
+        };
+        let link = link(fake, |_| {}).await;
+        assert!(link.chain.next_events().await.is_err(), "{broken}");
+        link.fake.lock().unwrap().page_after = None;
+        let update = link.chain.next_events().await.unwrap();
+        let expected = ["tee.book.created", "tee.offer.deleted"];
+        assert_eq!(names(&update.events), expected, "{broken}");
+    }
+}
+
+/// 3.1: a row of another emitter, which the query did not ask for, is skipped; the rows read with
+/// it are applied.
+#[tokio::test]
+async fn a_row_of_another_emitter_is_skipped() {
+    let foreign = row("02", OTHER_DEAL, "tee.offer.deleted", "b2", 11, json!([]));
+    let own = row("03", BOOK, "tee.offer.deleted", "b3", 12, json!([]));
+    let page = json!({"data": {"blockchain": {"avm_events": {
+        "edges": [{"node": foreign}, {"node": own}],
+        "pageInfo": {"endCursor": "03", "hasNextPage": false}}}}});
+    let fake = Fake {
+        page: 1,
+        rows: vec![
+            row("01", BOOK, "tee.book.created", "b1", 10, json!([])),
+            own.clone(),
+        ],
+        page_after: Some((account(&BOOK), "01", page)),
+        ..Fake::default()
+    };
+    let link = link(fake, |_| {}).await;
+    let update = link.chain.next_events().await.unwrap();
+    let expected = ["tee.book.created", "tee.offer.deleted"];
+    assert_eq!(names(&update.events), expected);
+    assert!(update.events.iter().all(|event| event.source == BOOK));
+}
+
 #[tokio::test]
 async fn the_sellers_deals_and_their_funding_are_proved_and_followed() {
     let mut fake = Fake {
@@ -856,6 +959,81 @@ async fn the_sellers_deals_and_their_funding_are_proved_and_followed() {
     assert!(updates[1].contains(&format!("height_start: {HELD}, height_end: 8")));
 }
 
+/// Market 3.1: the proof gets every BK set change since the held set, also past one page.
+#[tokio::test]
+async fn a_proof_reads_every_page_of_bk_set_changes() {
+    let mut fake = Fake {
+        rows: vec![deployed("01", DEAL, wallet(), OTHER_WALLET)],
+        ..Fake::default()
+    };
+    let event_block = format!("{:0>64}", "01");
+    fake.blocks
+        .insert(event_block.clone(), block(&event_block, 200));
+    for change in 0..120u64 {
+        let id = format!("c{change}");
+        let height = HELD + 1 + change;
+        fake.blocks.insert(id.clone(), block(&id, height));
+        fake.updates.push(
+            json!({"block_id": id, "chain_order": format!("{height:08}"), "height": height,
+                                 "thread_id": "0".repeat(68), "bk_set_update": "00"}),
+        );
+    }
+    let link = link(fake, |_| {}).await;
+    link.chain.next_events().await.unwrap();
+    let served: Vec<Value> = link.fake.lock().unwrap().updates.clone();
+    let checked = link.proof.checked.lock().unwrap();
+    let proved: Vec<Value> = checked[0]
+        .2
+        .iter()
+        .map(|(update, _)| update.clone())
+        .collect();
+    assert_eq!(proved, served);
+}
+
+/// Market 3.1: a later event is proved from the set already proven, so no block of a change
+/// before it is read again.
+#[tokio::test]
+async fn a_later_proof_reads_only_the_bk_set_changes_after_the_proven_set() {
+    let mut fake = Fake {
+        rows: vec![
+            deployed("01", DEAL, wallet(), OTHER_WALLET),
+            row(
+                "03",
+                DEAL,
+                "tee.stream.funded",
+                "b3",
+                101,
+                json!([field("amount", "u128", json!("10"))]),
+            ),
+        ],
+        ..Fake::default()
+    };
+    for (id, height) in [(format!("{:0>64}", "01"), 9), ("b3".to_owned(), 12)] {
+        fake.blocks.insert(id.clone(), block(&id, height));
+    }
+    for height in [6u64, 7, 8, 11] {
+        let id = format!("c{height}");
+        fake.blocks.insert(id.clone(), block(&id, height));
+        fake.updates.push(
+            json!({"block_id": id, "chain_order": format!("{height:08}"),
+            "height": height, "thread_id": "0".repeat(68), "bk_set_update": "00"}),
+        );
+    }
+    let link = link(fake, |_| {}).await;
+    link.proof.keeps.store(true, Ordering::SeqCst);
+    link.chain.next_events().await.unwrap();
+    assert_eq!(link.proof.checked.lock().unwrap().len(), 2);
+    let fake = link.fake.lock().unwrap();
+    let read: Vec<&str> = fake
+        .requests
+        .iter()
+        .filter(|(_, request)| query(request).contains("block(hash"))
+        .map(|(_, request)| request["variables"]["hash"].as_str().unwrap())
+        .filter(|id| id.starts_with('c'))
+        .collect();
+    assert_eq!(read, ["c6", "c7", "c8", "c11"]);
+}
+
 #[tokio::test]
 async fn a_buyers_deal_is_proved_and_its_funding_is_not() {
     let mut fake = Fake {
@@ -917,6 +1095,81 @@ async fn an_event_that_fails_its_proof_or_has_none_fails_the_read() {
     assert_eq!(reads.last().unwrap()["account"], json!(account(&DEAL)));
 }
 
+/// V12, X12: the answers to one ordering wallet are read by name from the time of its order on, page
+/// by page; those to other wallets and the earlier ones take no proof.
+#[tokio::test]
+async fn the_module_answers_of_one_wallet_are_read_from_its_order_on() {
+    const NITRO: [u8; 64] = [0x99; 64];
+    let result = |order: &str, time: u64, to: [u8; 64]| {
+        let fields = json!([field("wallet", "data", data(&to))]);
+        row(order, NITRO, "deploy.result", "b1", time, fields)
+    };
+    let recheck = |order: &str, time: u64| {
+        let fields = json!([field("answer_sha256", "data", data(&[1; 32]))]);
+        row(
+            order,
+            NITRO,
+            "deploy.daughter.rechecked",
+            "b1",
+            time,
+            fields,
+        )
+    };
+    let rows = vec![
+        result("01", 9, OTHER_WALLET),
+        recheck("02", 9),
+        result("03", 10, OTHER_WALLET),
+        result("04", 11, OTHER_DEAL),
+        result("05", 12, OTHER_WALLET),
+        recheck("06", 12),
+    ];
+    let mut fake = Fake {
+        rows: rows.clone(),
+        page: 1,
+        ..Fake::default()
+    };
+    fake.blocks.insert("b1".into(), block("b1", 7));
+    let link = link(fake, |_| {}).await;
+    for row in &rows {
+        let event: Event = serde_json::from_value(row.clone()).unwrap();
+        let inbound = Inbound {
+            hash: [0; 32],
+            source: None,
+            destination: ([0x99; 32], [0x99; 32]),
+            signer: None,
+            method_id: 0,
+            deploy: false,
+            body: Vec::new(),
+            event_index: 0,
+        };
+        let mut messages = link.proof.messages.lock().unwrap();
+        messages.insert(event.tx_hash.clone(), (event, inbound));
+    }
+    let answers = link.chain.module_answers(&NITRO, &OTHER_WALLET, 10);
+    let times: Vec<(String, u64)> = answers
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(event, _)| (event.event_name, event.time))
+        .collect();
+    let expected = [
+        ("deploy.result", 10),
+        ("deploy.result", 12),
+        ("deploy.daughter.rechecked", 12),
+    ];
+    assert_eq!(times, expected.map(|(name, at)| (name.to_owned(), at)));
+    let proved = link.proof.rows();
+    let proved: Vec<&str> = proved
+        .iter()
+        .filter_map(|r| r["chain_order"].as_str())
+        .collect();
+    assert_eq!(proved, ["03", "05", "06"]);
+    // A failed proof of one of them fails the whole read.
+    link.proof.refuses.store(true, Ordering::SeqCst);
+    let answers = link.chain.module_answers(&NITRO, &OTHER_WALLET, 10);
+    assert!(answers.await.is_err());
+}
+
 #[tokio::test]
 async fn k4_a_code_selection_is_acted_on_only_once_its_block_proves_it() {
     let selected = row(
@@ -974,7 +1227,7 @@ fn check_point_posts(
 ) {
     let changes = format!(
         "query($thread: String, $after: String) {{ blockchain {{ bkSetUpdates(thread_id:
-         $thread, height_start: {HELD}, height_end: 7, after: $after) {{ edges {{ node {{
+         $thread, height_start: {HELD}, height_end: 7, first: 50, after: $after) {{ edges {{ node {{
          block_id chain_order height thread_id bk_set_update }} }} pageInfo {{ endCursor
          hasNextPage }} }} }} }}"
     );
@@ -1354,6 +1607,21 @@ async fn the_wallet_key_is_the_key_file_of_the_avm_sdk() {
         .is_err());
 }
 
+#[test]
+fn a_key_file_may_end_its_line_or_be_json() {
+    let memory = Memory::new();
+    let path = memory.0.join("wallet.key");
+    let seed = || tee_seller::network::read_key(&path).map(|seed| hex::encode(*seed));
+    let json = json!({"public": hex::encode(wallet_key()), "secret": seed_hex()}).to_string();
+    for text in [seed_hex(), format!("{}\n", seed_hex()), json] {
+        fs::write(&path, text).unwrap();
+        assert_eq!(seed(), Ok(seed_hex()));
+    }
+    fs::write(&path, "not a key").unwrap();
+    let error = format!("{}: invalid wallet key", path.display());
+    assert_eq!(seed(), Err(error));
+}
+
 fn close_call() -> WalletCall {
     WalletCall {
         to: DEAL,
@@ -1446,6 +1714,26 @@ async fn a_refused_send_carries_the_nodes_text() {
         .await;
     assert!(refused.is_err());
     assert!(!dir.join("args").exists());
+}
+
+/// P19: without the SDK process no message went out, so the send is refused with the reason: a key
+/// directory on a disk (technical specification §16, item 1) or no SDK.
+#[tokio::test]
+async fn p19_a_send_whose_sdk_did_not_start_is_refused_with_the_reason() {
+    let disk = fake_sdk().parent().unwrap().to_owned();
+    let on_disk = link(Fake::default(), |settings| settings.key_dir = disk.clone()).await;
+    let no_sdk = link(Fake::default(), |settings| settings.sdk = disk.join("none")).await;
+    for (link, reason) in [
+        (on_disk, "the key file is not on a memory-only filesystem"),
+        (no_sdk, "No such file or directory (os error 2)"),
+    ] {
+        let refused = link
+            .chain
+            .wallet_send(seed_hex().as_bytes(), 1_000_123, close_call())
+            .await;
+        let text = format!("the AVM SDK did not start: {reason}");
+        assert_eq!(refused, Err(SendError::Refused(text)));
+    }
 }
 
 #[tokio::test]
@@ -1672,6 +1960,99 @@ async fn an_order_deploy_is_refused_only_on_a_refused_or_failed_outcome() {
     assert_eq!(deploy().await, Err(SendError::unknown()));
     fs::write(dir.join("reply"), "").unwrap();
     assert_eq!(deploy().await, Err(SendError::unknown()));
+}
+
+/// GOSH Sandbox Extensions X2: the seller wallet prefunds the address of the seller's service once
+/// and the wallet key deploys it there; a service that is already there needs no message.
+#[tokio::test]
+async fn the_sellers_service_is_funded_and_deployed_once() {
+    use sandbox_records::{sbc3, NetworkRelease};
+    const FUNDING: u128 = 1_000_000_000;
+    let link = link(Fake::default(), |_| {}).await;
+    let dir = &link._memory.0;
+    let wasm = dir.join("service.wasm");
+    fs::write(&wasm, b"service").unwrap();
+    let artifacts = BookArtifacts {
+        wasm,
+        acab: "/release/service.acab".into(),
+        descriptor: "/release/service.descriptor".into(),
+    };
+    let hash = tee_market_api::blake3::hash(b"service");
+    let release = NetworkRelease {
+        network: GOSH,
+        market_package_vector: [0x88; sbc3::VECTOR_LEN],
+        service_package: tee_market_api::k1::child_code(&hash, &[0; 32]).package_id,
+        order_package: [4; 32],
+        sponsor: [0; 64],
+        order_selected_code_id: [5; 32],
+        order_code_hash: [6; 32],
+        order_descriptor_hash: [7; 32],
+    };
+    let address = sandbox::service_address(&release, &wallet_key()).unwrap();
+    let key = seed_hex();
+    let deploy = |release| {
+        let (chain, artifacts) = (&link.chain, &artifacts);
+        let key = key.as_bytes();
+        async move {
+            chain
+                .deploy_service(key, artifacts, &release, FUNDING)
+                .await
+        }
+    };
+    // The account at the address after each submission, as the Block Manager then shows it.
+    let sent = |command: &'static str| {
+        let args = dir.join("args");
+        async move {
+            loop {
+                let text = fs::read_to_string(&args).unwrap_or_default();
+                let key = text.split_once("\n--key\n").map(|(_, key)| key);
+                if text.starts_with(command) && key.is_some_and(|key| key.ends_with('\n')) {
+                    return text;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let shows = |boc: String| {
+        let mut fake = link.fake.lock().unwrap();
+        fake.accounts.insert(account(&address), boc);
+    };
+    let chain = async {
+        let transfer = sent("network-call").await;
+        assert!(transfer.contains("\nwallet.send\n"), "{transfer}");
+        assert_eq!(link.chain.initialized(address).await, Ok(false));
+        shows(uninitialized_payload(address, FUNDING));
+        assert_eq!(link.chain.initialized(address).await, Ok(false));
+        let deployed = sent("network-deploy").await;
+        let init = sbc3::ServiceInit {
+            network: GOSH,
+            vector: release.market_package_vector,
+            seller_key: wallet_key(),
+            order_package: release.order_package,
+            sponsor: release.sponsor,
+        };
+        for part in [
+            "\n--committed\n".to_owned(),
+            format!("\n{}\n", hex::encode(sbc3::SERVICE_SALT)),
+            hex::encode(init.to_bytes()),
+        ] {
+            assert!(deployed.contains(&part), "{deployed}");
+        }
+        // The seller key owns the account.
+        assert!(!deployed.contains("--owner-id"), "{deployed}");
+        shows(account_payload(address, b"service"));
+    };
+    let (deployed, ()) = tokio::join!(deploy(release), chain);
+    assert_eq!(deployed, Ok(address));
+    assert_eq!(link.chain.initialized(address).await, Ok(true));
+    fs::remove_file(dir.join("args")).unwrap();
+    assert_eq!(deploy(release).await, Ok(address));
+    assert!(!dir.join("args").exists(), "a second deploy sent a message");
+    let other = NetworkRelease {
+        service_package: [3; 32],
+        ..release
+    };
+    assert!(matches!(deploy(other).await, Err(SendError::Refused(_))));
 }
 
 /// K1, B5: before the program has the wallet's key the view reads neither the books nor the
@@ -1956,19 +2337,18 @@ async fn a_book_is_deployed_over_its_published_code_with_the_sellers_key() {
     } if hash == "ab" && node == "http://node.invalid:8600"));
 }
 
-/// The event proof's fixture (`crates/tee-event-proof/tests/fixtures/PROVENANCE.md`).
-fn proof_fixture() -> Value {
+fn proof_fixture(name: &str) -> Value {
     let path = format!(
-        "{}/../tee-event-proof/tests/fixtures/event-proof.json",
+        "{}/../tee-event-proof/tests/fixtures/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-/// T §3.5: a `network.json` of the image, with the BK set of the event proof's fixture and the
-/// shellnet system minters that AVM SDK 0.7.4 publishes (`docs/network.md`).
+/// T §3.5: a `network.json` of the image, with the shellnet BK set and system minters of the
+/// event proof's fixtures (`crates/tee-event-proof/tests/fixtures/SOURCES.md`).
 fn network_json() -> Value {
-    let signers: Vec<Value> = proof_fixture()["bk_set"]
+    let signers: Vec<Value> = proof_fixture("shellnet-bk-set.json")["bk_set"]
         .as_array()
         .unwrap()
         .iter()
@@ -1999,6 +2379,36 @@ fn network_json() -> Value {
                 "b622006f9a5c603b49fb08335cc543d3a4dea1eb4edd4e84cc704a6a804c8bb8",
                 2,
             ),
+            minter(
+                "863252081c38419430f4b7d2121517f31371f448ff884b2d12d0338513b6a01a",
+                "dc34771d0753d1e61bde9ec805bf92e26444e0d5841933632a041770df6cff69",
+                1,
+            ),
+            minter(
+                "863252081c38419430f4b7d2121517f31371f448ff884b2d12d0338513b6a01a",
+                "dc34771d0753d1e61bde9ec805bf92e26444e0d5841933632a041770df6cff69",
+                2,
+            ),
+            minter(
+                "863252081c38419430f4b7d2121517f31371f448ff884b2d12d0338513b6a01a",
+                "dc34771d0753d1e61bde9ec805bf92e26444e0d5841933632a041770df6cff69",
+                3,
+            ),
+            minter(
+                "f722f0ad15ae9cca1e32dd9bb34cd0b89617d3554d0813d6651c8321169ffdd7",
+                "a0d6e3d23ae6ac584873a54789a901226bbd9d67f2cdebbe555acdebf239b2e1",
+                1,
+            ),
+            minter(
+                "f722f0ad15ae9cca1e32dd9bb34cd0b89617d3554d0813d6651c8321169ffdd7",
+                "a0d6e3d23ae6ac584873a54789a901226bbd9d67f2cdebbe555acdebf239b2e1",
+                2,
+            ),
+            minter(
+                "f722f0ad15ae9cca1e32dd9bb34cd0b89617d3554d0813d6651c8321169ffdd7",
+                "a0d6e3d23ae6ac584873a54789a901226bbd9d67f2cdebbe555acdebf239b2e1",
+                3,
+            ),
         ],
         "time_to_produce_block_millis": 330,
         "max_message_execution_fuel": 2_000,
@@ -2007,6 +2417,8 @@ fn network_json() -> Value {
         "packages": "88".repeat(320),
         "platform": "snp",
         "fees": {"rent_per_day": "1", "payout": "2", "work": "3", "deploy": "4"},
+        "storage_attachment": "700000007",
+        "storage_interval_s": 500_000,
     })
 }
 
@@ -2042,6 +2454,11 @@ fn the_network_inputs_of_the_image() {
     assert_eq!(
         [fees.rent_per_day, fees.payout, fees.work, fees.deploy],
         [1, 2, 3, 4]
+    );
+    let storage = start.storage;
+    assert_eq!(
+        (storage.attachment, storage.interval_s),
+        (700_000_007, 500_000)
     );
     let (books, contracts) = start.contracts(&["canonical".into()]);
     assert_eq!(books.len(), 1);
@@ -2112,6 +2529,30 @@ fn the_network_inputs_of_the_image() {
         let json = json.to_string();
         assert!(Start::read(json.as_bytes(), image, keys).is_err(), "{name}");
     }
+    // S8.4: the storage funding is configured and has no default.
+    for (name, value) in [
+        ("storage_attachment", json!("0")),
+        ("storage_attachment", json!("-1")),
+        ("storage_attachment", json!("1.5")),
+        ("storage_attachment", json!(1)),
+        ("storage_interval_s", json!(0)),
+        ("storage_interval_s", json!(-1)),
+        ("storage_interval_s", json!("864000")),
+    ] {
+        let mut json = network_json();
+        json[name] = value.clone();
+        let json = json.to_string();
+        assert!(
+            Start::read(json.as_bytes(), image, keys).is_err(),
+            "{name} {value}"
+        );
+    }
+    for name in ["storage_attachment", "storage_interval_s"] {
+        let mut json = network_json();
+        json.as_object_mut().unwrap().remove(name).unwrap();
+        let json = json.to_string();
+        assert!(Start::read(json.as_bytes(), image, keys).is_err(), "{name}");
+    }
     // P7, G8: no `START_BOOK` and no final-close reserve is a fee of the seller program.
     for name in ["start_book", "final_close"] {
         let mut json = network_json();
@@ -2135,17 +2576,33 @@ fn an_unreadable_verifier_wasm_fails_the_start() {
 }
 
 /// 3.1: the image's proof check, the AVM's own code under the BK set and network that the image
-/// pins, proves the fixture's event from its block, and no row that differs from it.
-#[test]
-fn the_image_proof_checks_an_event_of_its_block() {
+/// pins, proves the recorded shellnet event from its block, and no row that differs from it.
+#[tokio::test]
+async fn the_image_proof_checks_an_event_of_its_block() {
     let json = network_json().to_string();
-    let start = Start::read(json.as_bytes(), Path::new("/image"), Path::new("/keys")).unwrap();
-    let fixture = proof_fixture();
-    let (block, row) = (fixture["block"].clone(), fixture["row"].clone());
-    assert!(start.proof.proves(&row, &block, &[]));
-    let mut other = row.clone();
-    other["seq"] = json!(1);
-    assert!(!start.proof.proves(&other, &block, &[]));
+    let mut start = Start::read(json.as_bytes(), Path::new("/image"), Path::new("/keys")).unwrap();
+    let mut block =
+        proof_fixture("shellnet-event-block.json")["data"]["blockchain"]["block"].clone();
+    block["height"] = json!(137117);
+    let row = proof_fixture("shellnet-event-row.json")["data"]["blockchain"]["avm_events"]["edges"]
+        [0]["node"]
+        .clone();
+    let fake = Arc::new(Mutex::new(Fake {
+        rows: vec![row],
+        blocks: BTreeMap::from([(block["block_id"].as_str().unwrap().to_owned(), block)]),
+        ..Fake::default()
+    }));
+    let (url, root) = block_manager(fake.clone()).await;
+    start.settings.block_manager = url;
+    start.settings.roots = vec![root];
+    let chain = NetworkChain::new(start.settings, &[], &[], start.proof).unwrap();
+    let (records, _) = chain.proved_records(None, None, None).await.unwrap();
+    assert_eq!(records.len(), 1);
+    fake.lock().unwrap().rows[0]["seq"] = json!(1);
+    assert_eq!(
+        chain.proved_records(None, None, None).await,
+        Err("the event's proof does not hold".into())
+    );
 }
 
 /// The test against a network, whose settings are the JSON file that `TEE_NETWORK_CHAIN` names:
@@ -2252,11 +2709,21 @@ mod sandbox_order {
     /// The order address, its created row with `chain_order` `order` and the proven event and
     /// inbound deploy; `deploy: false` makes the inbound message an ordinary call.
     pub fn created(order: &str, nonce: u8, deploy: bool) -> ([u8; 64], Value, (Event, Inbound)) {
-        let release = release();
+        created_of(&release(), terms(), order, nonce, deploy)
+    }
+
+    /// `created` for the market of `release` and the Terms `terms`.
+    pub fn created_of(
+        release: &NetworkRelease,
+        terms: Terms,
+        order: &str,
+        nonce: u8,
+        deploy: bool,
+    ) -> ([u8; 64], Value, (Event, Inbound)) {
         let init = OrderInit {
             network: release.network,
             market_package_vector: release.market_package_vector,
-            terms: terms(),
+            terms: terms.clone(),
         }
         .to_canonical();
         let init_hash = *blake3::hash(&init).as_bytes();
@@ -2289,8 +2756,8 @@ mod sandbox_order {
             &format!("{order:0>64}"),
             100,
             json!([
-                field("rent", "u128", json!(terms().rent().unwrap().to_string())),
-                field("terms_sha256", "data", data(&terms().sha256())),
+                field("rent", "u128", json!(terms.rent().unwrap().to_string())),
+                field("terms_sha256", "data", data(&terms.sha256())),
             ]),
         );
         row["event_class"] =
@@ -2699,8 +3166,11 @@ async fn the_sandbox_market_reads_sends_and_signs_through_the_network() {
         messages.insert(proof.0.tx_hash.clone(), proof);
     }
     let chain = Arc::new(chain);
+    let nitro = daughter_chain::verifier(&sandbox_order::release(), "nitro").unwrap();
+    let (initial, initial_hash) = fx::policy_wasm("nitro:*:*", 0, false);
+    let (critical, critical_hash) = fx::policy_wasm("nitro:*:*", 100, true);
     let signer = Arc::new(Signer::default());
-    let tools = tempfile::tempdir().unwrap();
+    let tools = support::socket_directory();
     let socket = tool_socket(tools.path(), signer.clone()).await;
     let tls = tee_seller::TlsIdentity::generate().unwrap();
     let seller = tee_seller::Seller::new(
@@ -2737,6 +3207,8 @@ async fn the_sandbox_market_reads_sends_and_signs_through_the_network() {
         release: sandbox_order::release(),
         runtime: runtime.clone(),
         signer: tee_seller::network::SandboxMarket::signer(socket).unwrap(),
+        nitro_verifier_wasms: vec![initial, critical],
+        nitro_selections: Default::default(),
     };
 
     // §2: the verified created orders, from the first row on, and the cursor after the last.
@@ -2828,6 +3300,28 @@ async fn the_sandbox_market_reads_sends_and_signs_through_the_network() {
     let read = reads.last().unwrap();
     assert_eq!(read["name"], json!(tee_seller::sandbox::CALL_FAILED));
     assert_eq!(read["account"], json!(account(&wallet())));
+
+    // K4, S3: the current Nitro epoch comes from the whole proved history of each read. A read
+    // that omits a selection already proved, or that fails, gives no epoch, never the older one.
+    let history = [
+        fx::account_init(&nitro, &[0x51; 32], &initial_hash),
+        fx::code_selected(&nitro, &[0x52; 32], &critical_hash),
+    ];
+    for (order, proof) in ["51", "52"].into_iter().zip(history) {
+        let id = format!("{order:0>64}");
+        let selected = row(order, nitro, &proof.0.event_name, &id, 10, json!([]));
+        proofs.messages.lock().unwrap().insert(id.clone(), proof);
+        let mut fake = fake.lock().unwrap();
+        fake.blocks.insert(id.clone(), block(&id, 7));
+        fake.rows.push(selected);
+    }
+    assert_eq!(market.current_nitro_epoch().await, Some(100));
+    let omitted = fake.lock().unwrap().rows.pop().unwrap();
+    assert_eq!(market.current_nitro_epoch().await, None);
+    fake.lock().unwrap().rows.push(omitted);
+    assert_eq!(market.current_nitro_epoch().await, Some(100));
+    fake.lock().unwrap().fail_account = Some(account(&nitro));
+    assert_eq!(market.current_nitro_epoch().await, None);
 }
 
 /// B2, C1: a stored offer of a followed book carries the body of its proven linked `market.sell`
@@ -2882,6 +3376,25 @@ fn account_payload(address: [u8; 64], state: &[u8]) -> String {
     boc.push(1);
     boc.extend((state.len() as u64).to_le_bytes());
     boc.extend(state);
+    base64::engine::general_purpose::STANDARD.encode(boc)
+}
+
+/// A funded address without code.
+fn uninitialized_payload(address: [u8; 64], shell: u128) -> String {
+    use base64::Engine as _;
+    let mut boc = vec![2, 0, 0, 0];
+    boc.extend(address);
+    boc.extend([0; 17]); // last transaction, no init balance, owner nonce.
+    boc.extend(1u64.to_le_bytes());
+    boc.extend(tee_market_api::SHELL_CURRENCY_ID.to_le_bytes());
+    boc.extend(shell.to_le_bytes());
+    boc.push(0);
+    boc.extend(0u32.to_le_bytes());
+    boc.push(0);
+    boc.push(1);
+    boc.extend(tee_market_api::blake3::hash(b""));
+    boc.push(1);
+    boc.extend(0u64.to_le_bytes());
     base64::engine::general_purpose::STANDARD.encode(boc)
 }
 
@@ -3828,4 +4341,553 @@ async fn a_failed_read_after_a_recovered_configure_send_delivers_it_once() {
         .filter(|event| event.data["nonce"] == nonce)
         .count();
     assert_eq!((effects, sends), (1, 1));
+}
+
+/// GOSH Sandbox §3: the image's inputs of the release seller program's Sandbox run and the K3
+/// admission of their daughter release.
+mod sandbox_image {
+    use super::*;
+    use sandbox_records::{
+        Artifacts, DaughterManifest, HostingProfile, Launch, NetworkRelease, Profile, ProfileEntry,
+        Record, Route, Source,
+    };
+
+    pub const IDS: [u8; 352] = [0x99; 352];
+    pub const DAUGHTER: [u8; 32] = [0x71; 32];
+    /// The `module_operator` of the image.
+    pub const OPERATOR: [u8; 32] = [0x5a; 32];
+
+    pub fn release() -> NetworkRelease {
+        NetworkRelease {
+            network: GOSH,
+            market_package_vector: IDS,
+            ..sandbox_order::release()
+        }
+    }
+
+    /// The files of `/etc/tee-miner`; the image directory is their `seller`.
+    pub fn write(etc: &Path) -> PathBuf {
+        let image = etc.join("seller");
+        fs::create_dir(&image).unwrap();
+        fs::write(etc.join("network-release.json"), release().to_canonical()).unwrap();
+        let sandbox = json!({"daughter_release": hex::encode(DAUGHTER),
+            "module_address": "198.51.100.9:8700", "module_operator": hex::encode(OPERATOR)});
+        fs::write(image.join("sandbox.json"), sandbox.to_string()).unwrap();
+        image
+    }
+
+    /// The K3 row that admits the daughter release, with its proven event and input.
+    pub fn admitted() -> (Value, (Event, Inbound)) {
+        let release = release();
+        let manifest = DaughterManifest {
+            network_release_sha256: release.sha256(),
+            release_id: DAUGHTER,
+            launch: Launch::Uki {
+                image_sha256: DAUGHTER,
+                measurements: b"{}".to_vec(),
+                vlek_miner_release: None,
+            },
+            service_binding: release.service_binding(),
+            source: Source {
+                snapshot_hash: [5; 32],
+                build_inputs_sha256: [6; 32],
+            },
+            build_evidence_sha256: [7; 32],
+            hosting_profiles: vec![HostingProfile {
+                provider_id: "vpsbg".into(),
+                route: Route::Module,
+                platform: "snp".into(),
+                launch: "uki".into(),
+                adapter_release_id: [0x41; 32],
+                artifact_release_ids: vec![DAUGHTER],
+                api_manifest_sha256: [0x42; 32],
+            }],
+            profiles: vec![ProfileEntry {
+                profile: Profile {
+                    vcpu: 2,
+                    ram_mib: 4096,
+                    disk_mib: 20480,
+                },
+                artifacts: Artifacts {
+                    rootfs_sha256: [9; 32],
+                    runsc_sha256: [10; 32],
+                    enforcement_sha256: [11; 32],
+                },
+            }],
+        };
+        let k3 = k1::code_store(&k1::PackageIds::WithCatalog(IDS), &GOSH);
+        let mut row = row(
+            "01",
+            k3,
+            "tee.daughter_release.admitted",
+            &format!("{:0>64}", "01"),
+            100,
+            json!([
+                field("manifest_sha256", "data", data(&manifest.sha256())),
+                field("platform", "data", data(b"snp")),
+                field("release_id", "data", data(&DAUGHTER)),
+            ]),
+        );
+        row["event_class"] = json!("1300");
+        row["topics"] = json!([hex::encode(k3)]);
+        let text = |record: Vec<u8>| String::from_utf8(record).unwrap();
+        let body = format!(
+            "{{\"release_id\":\"{}\",\"platform\":\"snp\",\"manifest_sha256\":\"{}\",\
+             \"manifest\":{},\"network_release\":{}}}",
+            hex::encode(DAUGHTER),
+            hex::encode(manifest.sha256()),
+            text(manifest.to_canonical()),
+            text(release.to_canonical()),
+        );
+        let inbound = Inbound {
+            hash: [0; 32],
+            source: Some((GOSH, GOSH)),
+            destination: (k3[..32].try_into().unwrap(), k3[32..].try_into().unwrap()),
+            signer: None,
+            method_id: tee_seller::method_id("code_store.add_daughter"),
+            deploy: false,
+            body: [&(body.len() as u32).to_le_bytes()[..], body.as_bytes()].concat(),
+            event_index: 0,
+        };
+        (row.clone(), (serde_json::from_value(row).unwrap(), inbound))
+    }
+}
+
+/// The miner's whole tool socket as `network::serve` uses it: it accepts every body and serves
+/// the wallet key and a status with its `sign` key.
+async fn start_socket(dir: &Path) -> PathBuf {
+    use axum::{extract::Request, response::IntoResponse};
+    let router = axum::Router::new().fallback(|request: Request| async move {
+        let path = request.uri().path();
+        match (request.method().as_str(), path) {
+            ("GET", "/v1/tool/data/wallet") => {
+                // T §10.4: a read that has seen this sequence waits for a greater one.
+                if request
+                    .headers()
+                    .get("miner-seq")
+                    .is_some_and(|seen| seen == "1")
+                {
+                    std::future::pending::<()>().await;
+                }
+                ([("miner-seq", "1")], seed_hex()).into_response()
+            }
+            ("GET", "/v1/status") => support::status(4, 4, true).to_string().into_response(),
+            ("PUT", _) => "{}".into_response(),
+            _ => (
+                http::StatusCode::NOT_FOUND,
+                r#"{"error":{"code":"not_found","message":"x"}}"#,
+            )
+                .into_response(),
+        }
+    });
+    let socket = dir.join("miner.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    socket
+}
+
+/// The release seller program's `network::serve` over `image` until `seen` holds of the Block
+/// Manager's event reads.
+async fn serve_until(image: &Path, seen: impl Fn(&[Value]) -> bool) {
+    serve_chain(
+        image,
+        Fake::default(),
+        &[],
+        "the seller program's reads",
+        |fake| seen(&fake.event_reads()),
+    )
+    .await;
+}
+
+/// `serve_until` with the further state `fake` and the later proven events `proofs`, until `seen`
+/// holds of the Block Manager, `expected` by then.
+async fn serve_chain(
+    image: &Path,
+    mut fake: Fake,
+    proofs: &[fx::Proved],
+    expected: &str,
+    mut seen: impl FnMut(&mut Fake) -> bool,
+) {
+    let (row, proven) = sandbox_image::admitted();
+    fake.rows.insert(0, row);
+    let id = format!("{:0>64}", "01");
+    fake.blocks.insert(id.clone(), block(&id, 7));
+    let fake = Arc::new(Mutex::new(fake));
+    let (url, root) = block_manager(fake.clone()).await;
+    let memory = Memory::new();
+    let mut json = network_json();
+    json["block_manager"] = json!(url);
+    json["roots"] = json!([hex::encode(root)]);
+    json["packages"] = json!(hex::encode(sandbox_image::IDS));
+    json["time_to_produce_block_millis"] = json!(10);
+    let start = Start::read(json.to_string().as_bytes(), image, &memory.0).unwrap();
+    let proof = Arc::new(Proof::default());
+    let tx = proven.0.tx_hash.clone();
+    {
+        let mut messages = proof.messages.lock().unwrap();
+        messages.insert(tx, proven);
+        for proven in proofs {
+            messages.insert(proven.0.tx_hash.clone(), proven.clone());
+        }
+    }
+    let tools = support::socket_directory();
+    let socket = start_socket(tools.path()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let clock = Arc::new(support::FakeClock::default());
+    let serving = tee_seller::network::serve(start, proof, socket, clock, listener);
+    let observed = async {
+        while !seen(&mut fake.lock().unwrap()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        ended = serving => panic!("the seller program ended: {ended:?}"),
+        reached = tokio::time::timeout(Duration::from_secs(30), observed) => {
+            reached.expect(expected);
+        }
+    }
+}
+
+/// GOSH Sandbox §§2-3, X14: the release entry point runs the Sandbox run when the image names
+/// the module and the daughter release: it opens the daughter that K3 admitted and reads the
+/// customers' orders.
+#[tokio::test]
+async fn the_release_seller_program_runs_its_sandbox_run_with_the_images_inputs() {
+    let etc = tempfile::tempdir().unwrap();
+    let image = sandbox_image::write(etc.path());
+    serve_until(&image, |reads| {
+        reads
+            .iter()
+            .any(|read| read["name"] == json!(tee_seller::sandbox::ORDER_CREATED))
+    })
+    .await;
+}
+
+/// The state that an account read gives of an initialized account with `shell` and no data.
+fn funded_payload(address: [u8; 64], shell: u128) -> String {
+    use base64::Engine as _;
+    let code = [&[1][..], &[7; 32]].concat();
+    let mut boc = vec![2, 0, 0, 0];
+    boc.extend(address);
+    boc.extend([0; 4]); // storage used.
+    boc.extend(1u32.to_le_bytes()); // the last storage payment.
+    boc.extend([0; 9]); // no debt, owner nonce.
+    boc.extend(1u64.to_le_bytes());
+    boc.extend(tee_market_api::SHELL_CURRENCY_ID.to_le_bytes());
+    boc.extend(shell.to_le_bytes());
+    boc.extend(&code);
+    boc.extend(1u32.to_le_bytes());
+    boc.extend(&code);
+    boc.push(1);
+    boc.extend(tee_market_api::blake3::hash(b""));
+    boc.push(1);
+    boc.extend(0u64.to_le_bytes());
+    base64::engine::general_purpose::STANDARD.encode(boc)
+}
+
+/// Market D5 (the original wallet requests the disposition "including after retirement"), R7
+/// ("Retirement applies to new daughter orders from the recorded `retire_at` and preserves
+/// existing disposal"), GOSH Sandbox §5: the release seller program that starts after K3 retired
+/// its image's daughter release still disposes of its earlier rentals. The CLOSED one that R7
+/// recorded is released and then deleted; the ordered one that was not delivered is deleted at
+/// once. A new order buys nothing.
+#[tokio::test]
+async fn a_restart_after_the_daughter_retired_disposes_of_earlier_rentals() {
+    use sandbox_image::{DAUGHTER, OPERATOR};
+    use sandbox_records::{crypto::sha256, sbc3, Record};
+    let etc = tempfile::tempdir().unwrap();
+    let image = sandbox_image::write(etc.path());
+    // Each send of the seller program is one line of `sent`.
+    let sdk = image.join("avm-local-stand");
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"${0%/*}/sent\"\n";
+    fs::write(&sdk, script).unwrap();
+    fs::set_permissions(&sdk, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let release = sandbox_image::release();
+    let (network, vector) = (release.network, release.market_package_vector);
+    let seller = SigningKey::from_bytes(&hex::decode(seed_hex()).unwrap().try_into().unwrap());
+    let seller_pubkey = seller.verifying_key().to_bytes();
+    let seller_wallet = sbc3::wallet(&network, &vector, &seller_pubkey).unwrap();
+    let k3 = daughter_chain::code_store(&release).unwrap();
+    let nitro = daughter_chain::verifier(&release, "nitro").unwrap();
+    let operator_order = sbc3::operator_order(&network, &vector, &OPERATOR).unwrap();
+    let terms = sandbox_records::Terms {
+        seller_wallet,
+        ..sandbox_order::terms()
+    };
+    let mut fake = Fake::default();
+    let mut proofs = Vec::new();
+    let add = |fake: &mut Fake, at: &str, event: &Event| {
+        let fields: Vec<Value> = event
+            .fields
+            .iter()
+            .map(|f| field(&f.name, &f.kind, json!(f.value)))
+            .collect();
+        let source: Vec<u8> =
+            hex::decode(format!("{}{}", event.src_dapp_id, event.src_account)).unwrap();
+        let mut row = row(
+            at,
+            source.try_into().unwrap(),
+            &event.event_name,
+            &event.block_id,
+            event.time,
+            json!(fields),
+        );
+        row["tx_hash"] = json!(event.tx_hash);
+        row["event_class"] = json!(event.event_class);
+        row["topics"] = json!(event.topics);
+        fake.blocks
+            .insert(event.block_id.clone(), block(&event.block_id, 7));
+        fake.rows.push(row);
+    };
+
+    let retiring = fx::daughter_retiring(&k3, &DAUGHTER, 500);
+    add(&mut fake, "02", &retiring.0);
+    proofs.push(retiring);
+    // The seller's service takes orders.
+    let service = sandbox::service_address(&release, &seller_pubkey).unwrap();
+    let mut configured = fx::event(
+        &service,
+        sandbox::CONFIGURED,
+        &[
+            fx::num("enabled", 1),
+            ("min_price_per_minute".into(), "u128", "5".into()),
+            fx::data("profile", &terms.profile.to_canonical()),
+            fx::num("slots", 5),
+        ],
+        3,
+    );
+    configured.event_class = "1300".into();
+    add(&mut fake, "03", &configured);
+    let input = fx::internal(&seller_wallet, &service, "sandbox.configure", Vec::new());
+    proofs.push((configured, input));
+
+    // The customers' orders: 1 CLOSED, 2 ordered from the module, 3 new.
+    let mut orders = Vec::new();
+    let mut wallets = Vec::new();
+    for number in [1u8, 2, 3] {
+        let at = format!("1{number}");
+        let (order, created, proven) =
+            sandbox_order::created_of(&release, terms.clone(), &at, number, true);
+        fake.blocks
+            .insert(proven.0.block_id.clone(), block(&proven.0.block_id, 7));
+        fake.rows.push(created);
+        let verified = sandbox::verify(&proven.0, &proven.1, &release).unwrap();
+        proofs.push(proven);
+        orders.push(order);
+        // S8.2: the rental's own ordering wallet, of the seller's key and the rental.
+        let identity = sbc3::rental_correlation(&network, &order, &seller_wallet);
+        let mut preimage = b"gosh-sandbox/ordering-wallet\0".to_vec();
+        preimage.extend(seller.as_bytes());
+        preimage.extend(identity);
+        let ordering = SigningKey::from_bytes(&sha256(&preimage));
+        let ordering_pubkey = ordering.verifying_key().to_bytes();
+        let wallet = sbc3::wallet(&network, &vector, &ordering_pubkey).unwrap();
+        wallets.push(wallet);
+        fake.accounts
+            .insert(account(&wallet), funded_payload(wallet, 1 << 100));
+        if number == 3 {
+            continue;
+        }
+        let purchase = sandbox::Purchase {
+            operator: OPERATOR,
+            order: number.into(),
+            provider: 2,
+            provider_name: "vpsbg".into(),
+            hosting_profile_sha256: [0x9d; 32],
+            tenant_sha256: [0x19; 32],
+            release_id: DAUGHTER,
+            module_release_id: [0x20; 32],
+            module_generation: 3,
+            price: 42,
+        };
+        let (paid, call) =
+            sandbox::daughter_order(&release, &verified, &purchase, &seller, &ordering_pubkey)
+                .unwrap();
+        let at = 0x20 + number;
+        let input = fx::internal(
+            &wallet,
+            &operator_order,
+            "miner.order.order",
+            fx::abi(&call.body),
+        );
+        let order_event = fx::event(
+            &operator_order,
+            "deploy.order",
+            &[
+                fx::data("name", b"vpsbg"),
+                fx::num("order", number.into()),
+                ("price".into(), "u128", "42".into()),
+                fx::num("provider", 2),
+                fx::data("release_id", &DAUGHTER),
+                fx::data("wallet", &wallet),
+            ],
+            at,
+        );
+        let ordered = fx::event(
+            &operator_order,
+            "deploy.daughter.ordered",
+            &[
+                fx::num("module_generation", 3),
+                fx::data("module_release_id", &[0x20; 32]),
+                fx::num("order", number.into()),
+                fx::num("provider", 2),
+                fx::data("release_id", &DAUGHTER),
+                fx::data("service", &paid.service),
+                fx::data("wallet", &wallet),
+            ],
+            at,
+        );
+        add(&mut fake, &format!("2{number}"), &order_event);
+        add(&mut fake, &format!("2{number}1"), &ordered);
+        proofs.push((order_event, input));
+        if number != 1 {
+            continue;
+        }
+        let module = SigningKey::from_bytes(&[0x21; 32]);
+        let delivery = fx::ModuleDelivery {
+            operator: OPERATOR,
+            module_wallet: sbc3::wallet(&network, &vector, &module.verifying_key().to_bytes())
+                .unwrap(),
+            code_store: k3,
+            nitro,
+            order_contract: operator_order,
+            ordering,
+            ordering_wallet: wallet,
+            module,
+            order: 1,
+            provider: 2,
+            release_id: DAUGHTER,
+            module_release_id: [0x20; 32],
+            generation: 3,
+            lease: order,
+            seller_pubkey,
+            machine_id_sha256: [0x94; 32],
+            hw_identity: [0x95; 32],
+            deployed_at: 100,
+        };
+        let answer = delivery.tda2(0, [0; 32], [0x96; 32]);
+        let digest = sha256(&answer);
+        for (at, proven) in [
+            ("31", delivery.recorded(&digest)),
+            ("32", delivery.certified(&digest)),
+            ("33", delivery.answered(&answer, 13)),
+        ] {
+            add(&mut fake, at, &proven.0);
+            proofs.push(proven);
+        }
+        let mut closed = fx::event(
+            &order,
+            sandbox::LEASE_CLOSED,
+            &[
+                fx::num("closed_at", 400),
+                fx::num("delivered", 0),
+                ("refund".into(), "u128", "1".into()),
+            ],
+            0x34,
+        );
+        closed.event_class = "1300".into();
+        add(&mut fake, "34", &closed);
+        let input = fx::internal(&order, &order, "sandbox.close", Vec::new());
+        proofs.push((closed, input));
+        fake.accounts
+            .insert(account(&order), funded_payload(order, 1));
+    }
+    let mut released = fx::event(
+        &orders[0],
+        sandbox::RELEASE_REQUESTED,
+        &[fx::data("operator", &OPERATOR), fx::num("order", 1)],
+        0x35,
+    );
+    released.event_class = "1300".into();
+    let input = fx::internal(
+        &seller_wallet,
+        &orders[0],
+        "sandbox.release_daughter",
+        Vec::new(),
+    );
+    proofs.push((released.clone(), input));
+
+    let sent = |from: &[u8; 64], to: &[u8; 64], method: &str| {
+        let from = format!("--address {}:{} ", dapp(from), account(from));
+        let call = [&to[..], &method_id(method).to_le_bytes()].concat();
+        let call = format!("0x{}", hex::encode(call));
+        fs::read_to_string(image.join("sent"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(&from) && line.contains(&call))
+            .count()
+    };
+    let mut committed = false;
+    serve_chain(&image, fake, &proofs, "the disposals", |fake| {
+        let release = sent(&seller_wallet, &orders[0], "sandbox.release_daughter");
+        let deleted = |i: usize| sent(&wallets[i], &operator_order, "miner.order.delete_machine");
+        if !committed {
+            // R7 accepts the deletion of a recorded delivery only after the release.
+            assert_eq!(deleted(0), 0);
+            if release > 0 {
+                add(fake, "35", &released);
+                committed = true;
+            }
+        }
+        (release, deleted(0), deleted(1)) == (1, 1, 1)
+    })
+    .await;
+    // Nothing is bought, funded or delivered, and no other call is made.
+    for wallet in &wallets {
+        assert_eq!(sent(wallet, &operator_order, "miner.order.order"), 0);
+        assert_eq!(sent(&seller_wallet, wallet, "receive"), 0);
+    }
+    for order in &orders {
+        assert_eq!(sent(&seller_wallet, order, "sandbox.invoice"), 0);
+    }
+}
+
+/// Without `sandbox.json` the program serves as before and reads no Sandbox order.
+#[tokio::test]
+async fn the_release_seller_program_without_sandbox_inputs_reads_no_order() {
+    let etc = tempfile::tempdir().unwrap();
+    let image = sandbox_image::write(etc.path());
+    fs::remove_file(image.join("sandbox.json")).unwrap();
+    serve_until(&image, |reads| {
+        let order = json!(tee_seller::sandbox::ORDER_CREATED);
+        assert!(reads.iter().all(|read| read["name"] != order));
+        reads.len() > 200
+    })
+    .await;
+}
+
+/// GOSH Sandbox §3, Interfaces §3: Sandbox inputs that are malformed, lack the NetworkRelease or
+/// name another market's fail the start.
+#[test]
+fn malformed_sandbox_inputs_fail_the_start() {
+    use sandbox_records::Record;
+    let mut json = network_json();
+    json["packages"] = json!(hex::encode(sandbox_image::IDS));
+    let json = json.to_string();
+    let read = |image: &Path| Start::read(json.as_bytes(), image, Path::new("/keys"));
+    let etc = tempfile::tempdir().unwrap();
+    let image = sandbox_image::write(etc.path());
+    assert!(read(&image).unwrap().sandbox.is_some());
+    let file = image.join("sandbox.json");
+    let good: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for (name, value) in [
+        ("extra", json!(1)),
+        ("daughter_release", json!("71")),
+        ("module_address", json!("module.invalid:8700")),
+        ("module_operator", Value::Null),
+    ] {
+        let mut bad = good.clone();
+        bad[name] = value;
+        fs::write(&file, bad.to_string()).unwrap();
+        assert!(read(&image).is_err(), "{name}");
+    }
+    fs::write(&file, good.to_string()).unwrap();
+    let release = etc.path().join("network-release.json");
+    let mut other = sandbox_image::release();
+    other.market_package_vector[0] ^= 1;
+    fs::write(&release, other.to_canonical()).unwrap();
+    assert!(read(&image).is_err());
+    fs::remove_file(&release).unwrap();
+    assert!(read(&image).is_err());
 }

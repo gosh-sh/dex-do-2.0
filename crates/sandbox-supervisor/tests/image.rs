@@ -4,7 +4,7 @@ use sandbox_records::{
     canon::{self, Origin},
     BootKey, Placement, Profile, Record,
 };
-use sandbox_supervisor::image::{observed, unpack, Host};
+use sandbox_supervisor::image::{observed, unpack, Host, Machine};
 use std::process::Command;
 
 fn vlek() -> Placement {
@@ -83,17 +83,47 @@ fn host_inputs_bind_the_key_of_their_placement() {
 
 #[test]
 fn observed_resources_are_the_actual_vcpus_and_memory() {
-    let meminfo = "MemTotal:        4194304 kB\nMemFree:          100 kB\n";
+    let meminfo = "MemTotal: 8388608 kB\nMemFree: 100 kB\nMemAvailable:    4194304 kB\n";
     assert_eq!(
         observed(meminfo, 2).unwrap(),
-        Profile {
+        Machine {
             vcpu: 2,
-            ram_mib: 4096,
-            disk_mib: 4096
+            memory_mib: 4096
         }
     );
     assert!(observed(meminfo, 0).is_err());
     assert!(observed("MemFree: 1 kB\n", 2).is_err());
+}
+
+/// Security Protocol S7: the workspace quota is dedicated memory, so RAM and disk must fit the
+/// machine together.
+#[test]
+fn the_memory_holds_the_ram_and_the_workspace_together() {
+    let machine = Machine {
+        vcpu: 1,
+        memory_mib: 1508,
+    };
+    let fits = |ram_mib, disk_mib| {
+        let requested = Profile {
+            vcpu: 1,
+            ram_mib,
+            disk_mib,
+        };
+        machine.with_workspace(disk_mib).covers(&requested)
+    };
+    assert_eq!(
+        machine.with_workspace(512),
+        Profile {
+            vcpu: 1,
+            ram_mib: 996,
+            disk_mib: 512
+        }
+    );
+    assert!(fits(768, 512));
+    assert!(fits(996, 512));
+    assert!(!fits(1024, 512));
+    assert!(!fits(768, 1508));
+    assert!(!fits(1, u64::MAX));
 }
 
 #[test]

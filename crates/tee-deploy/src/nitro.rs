@@ -31,7 +31,7 @@ pub const API_PORT: u16 = 8700;
 pub const EGRESS_PORT: u32 = 8701;
 /// The parent instance's vsock CID in AWS Nitro Enclaves.
 const PARENT_CID: u32 = 3;
-/// The only port of a section 22.1 miner check.
+/// The only port of a section 22.1 miner or daughter check.
 const MINER_PORT: u16 = 8700;
 /// A destination line holds `host:port` with a DNS name of at most 253 bytes.
 const MAX_DESTINATION: usize = 253 + 1 + 5;
@@ -149,7 +149,6 @@ impl Relays {
     /// A client of the Block Manager at the `https://` `origin` (`TEE_Market.md` D1): its
     /// connections leave through a relay to the origin's `host:port`, and TLS under `roots`
     /// ends in the module, so the parent cannot invent orders. Built as the seller program's.
-    #[cfg(any(test, not(feature = "test-certificates")))]
     pub(crate) fn block_manager_client(
         &self,
         origin: &str,
@@ -258,7 +257,7 @@ pub(crate) fn stand_client(
     Relays::enclave().stand_client(config)
 }
 
-/// The section 22.1 miner check from inside the enclave. Each call has its own
+/// The section 22.1 miner and daughter checks from inside the enclave. Each call has its own
 /// relay to exactly `<IP>:8700`, under the unchanged HTTPS checks.
 pub struct NitroMinerTransport {
     relays: Relays,
@@ -385,9 +384,9 @@ impl Drop for Relay {
     }
 }
 
-#[async_trait]
-impl MinerTransport for NitroMinerTransport {
-    async fn attest(&self, address: &str, nonce: [u8; 32]) -> Result<MinerAttestation, String> {
+impl NitroMinerTransport {
+    /// The HTTPS transport to the public `<address>:8700` and the relay that carries it.
+    fn connect(&self, address: &str) -> Result<(HttpsMinerTransport, Relay), String> {
         let ip: IpAddr = address
             .parse()
             .map_err(|_| "invalid miner address".to_owned())?;
@@ -402,8 +401,25 @@ impl MinerTransport for NitroMinerTransport {
             diagnostics: self.diagnostics.clone(),
             ..transport
         };
-        let _relay = Relay(self.relays.relay(&socket, destination)?, socket);
+        let relay = Relay(self.relays.relay(&socket, destination)?, socket);
+        Ok((transport, relay))
+    }
+}
+
+#[async_trait]
+impl MinerTransport for NitroMinerTransport {
+    async fn attest(&self, address: &str, nonce: [u8; 32]) -> Result<MinerAttestation, String> {
+        let (transport, _relay) = self.connect(address)?;
         transport.attest(address, nonce).await
+    }
+
+    async fn daughter_boot(
+        &self,
+        address: &str,
+        challenge: [u8; 32],
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let (transport, _relay) = self.connect(address)?;
+        transport.daughter_boot(address, challenge).await
     }
 }
 
@@ -422,7 +438,6 @@ fn host_port(host: &str, port: &str) -> Option<String> {
 }
 
 /// The canonical `host:port` of an origin's authority without a path; port 443 if none.
-#[cfg(any(test, not(feature = "test-certificates")))]
 fn authority_destination(authority: &str) -> Option<String> {
     match authority.split_once(':') {
         Some((host, port)) => host_port(host, port),

@@ -12,7 +12,9 @@ use futures_util::FutureExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc, time::Duration};
-use tee_miner_provider_api::{ConsoleResources, DeployProgress, DeployStep, OrderLabel, Session};
+use tee_miner_provider_api::{
+    ConsoleResources, DeployProgress, DeployStep, OrderLabel, ProviderOperationResult, Session,
+};
 use tokio::time::Instant;
 
 pub const DEPLOY_RETRY: Duration = Duration::from_secs(600);
@@ -24,12 +26,10 @@ pub const NOT_ACTIVE: u64 = 1003;
 /// host the policy does not admit before the attempt fails (technical section
 /// 22.2, wrong host). The value is the owner's.
 pub const WRONG_HOST_LIMIT: u32 = 3;
-/// Test builds only: a console profile whose default plan pins an existing
-/// machine takes at most one deployment attempt onto it per this interval; an
-/// earlier order waits, open (D4), without console work or an answer. The value
-/// is the owner's (2026-12-16).
+/// Test builds: minimum time between attempts on a pinned machine or, on a network,
+/// per provider. The buyer's committed paid end controls the rental independently.
 #[cfg(feature = "test-certificates")]
-pub const PINNED_MACHINE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+pub const MACHINE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default, serde::Serialize)]
 pub(crate) struct WorkerStatus {
@@ -37,12 +37,12 @@ pub(crate) struct WorkerStatus {
     wait_error: Option<&'static str>,
 }
 
-#[cfg(any(test, feature = "test-certificates"))]
+#[cfg(any(test, feature = "test-stand"))]
 use crate::local_stand::safe_chain_error;
 
 /// Release builds have no local stand (technical section 8.1): every chain
 /// error keeps its fallback name.
-#[cfg(not(any(test, feature = "test-certificates")))]
+#[cfg(not(any(test, feature = "test-stand")))]
 fn safe_chain_error(_error: &str, fallback: &'static str) -> &'static str {
     fallback
 }
@@ -259,9 +259,19 @@ pub struct ChainSnapshot {
     pub critical_nitro: Vec<u64>,
     /// The proved facts of each daughter order of the operator's order contract (D5).
     pub daughters: Vec<Facts>,
+    /// K3 admitted a packaged daughter release with another manifest: its orders have no facts
+    /// and stay pending.
+    pub daughter_manifest_mismatch: bool,
+    /// Test builds: every daughter order of any release whose deletion R7 has not completed, and
+    /// whether its recorded delivery is released after CLOSED (`daughter_chain::undisposed`).
+    #[cfg(feature = "test-certificates")]
+    pub undisposed: BTreeMap<u64, bool>,
     /// The `code_hash` of the Nitro verifier contract's latest successful
     /// native code selection, `tee.code.selected` (K4).
     pub nitro_selection: Option<[u8; 32]>,
+    /// Every R2 order number from the proved order contract, including those whose signed
+    /// opening cannot yet be verified. Such orders cannot fall through to miner console work.
+    pub daughter_orders: std::collections::BTreeSet<u64>,
 }
 
 /// A successful recheck answer the order worker sends once (D2): a TDA1 with order 0, or a
@@ -315,8 +325,8 @@ pub fn prior_send(
             .as_deref()
     };
     let nonce: u64 = field("nonce")?.parse().ok()?;
-    // W1 `send` arguments: to, method, value, fuel, body.
-    let args = inbound.body.as_slice();
+    // W1 `send` arguments, one ABI `bytes` value: to, method, value, fuel, body.
+    let args = tee_market_api::codec::body_bytes(&inbound.body).ok()?;
     let (to, rest) = args.split_at_checked(64)?;
     let (method, rest) = rest.split_at_checked(8)?;
     // `value`: a u32 count of 20-byte amounts (currency u32, amount u128).
@@ -338,7 +348,13 @@ pub fn prior_send(
     }
     let fields: Value = serde_json::from_slice(fields).ok()?;
     let answer = hex::decode(fields["answer"].as_str()?).ok()?;
-    let decoded = answer::decode(&answer).ok()?;
+    // A TDA1 or a daughter's delivery; a mode 1 TDA2 only rechecks a recorded one (T §22.6).
+    let decoded = if answer.starts_with(b"TDA2") {
+        let (decoded, daughter) = answer::decode_daughter(&answer).ok()?;
+        (daughter.mode == 0).then_some(decoded)?
+    } else {
+        answer::decode(&answer).ok()?
+    };
     Some(PriorSend {
         operator,
         order: decoded.order,
@@ -493,6 +509,9 @@ pub(crate) struct OrderState {
     snapshot_seen: bool,
     orders: BTreeMap<([u8; 64], u64), Order>,
     registration_active: bool,
+    /// Test builds: when this process began to serve the orders.
+    #[cfg(feature = "test-certificates")]
+    serving: Option<Instant>,
 }
 
 /// The session for console work on an order's resources: a daughter uses the verified
@@ -520,12 +539,92 @@ fn defer_due(order: &mut Order) {
     }
 }
 
+/// Test builds: the existing machine that the default plan of `provider` pins.
+#[cfg(feature = "test-certificates")]
+fn pinned_machine(provider: &crate::Provider) -> Option<String> {
+    let id = provider.profile.params.get("plan")?.get("server_id")?;
+    id.as_u64().map(|id| id.to_string())
+}
+
+/// D5 and R7 use the same provider proof before mutating the order or confirming absence.
+async fn delete_labelled(
+    provider: &crate::Provider,
+    session: &Session,
+    facts: &Facts,
+    order: &Order,
+    results: &[&DeployResult],
+) -> bool {
+    let label = order_label(&facts.order.order_contract, facts.order.order);
+    if !recorded_terminal(order, results) && !cleanup_proved(provider, session, &label).await {
+        return false;
+    }
+    let Ok(found) = provider.plugin.find(&provider.net, session, &label).await else {
+        return false;
+    };
+    // Test builds: the pinned existing machine is never deleted, also when its own name is the
+    // label of the order that once bought it. Its stop detaches the image, and only the order
+    // whose image it runs may stop it; the console deletes no image that a machine still uses.
+    #[cfg(feature = "test-certificates")]
+    let pinned = pinned_machine(provider);
+    #[cfg(not(feature = "test-certificates"))]
+    let pinned: Option<String> = None;
+    let others = |id: &&String| pinned.as_ref() != Some(*id);
+    if found.image_ids.is_empty() && !found.machine_ids.iter().any(|id| others(&id)) {
+        return true;
+    }
+    #[cfg(feature = "test-certificates")]
+    if let Some(id) = pinned.as_ref().filter(|_| !found.image_ids.is_empty()) {
+        if let Ok(machine) = provider.plugin.inspect(&provider.net, session, id).await {
+            if machine
+                .image_id
+                .is_some_and(|image| found.image_ids.contains(&image))
+                && provider
+                    .plugin
+                    .stop(&provider.net, session, id)
+                    .await
+                    .is_err()
+            {
+                return false;
+            }
+        }
+    }
+    for id in found.machine_ids.iter().filter(others) {
+        if provider
+            .plugin
+            .delete_machine(&provider.net, session, id)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    for id in &found.image_ids {
+        if provider
+            .plugin
+            .delete_image(&provider.net, session, id)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    provider
+        .plugin
+        .find(&provider.net, session, &label)
+        .await
+        .is_ok_and(|left| {
+            !left.machine_ids.iter().any(|id| others(&id)) && left.image_ids.is_empty()
+        })
+}
+
 #[derive(Default)]
 struct Order {
     startup: bool,
     initialized: bool,
     completed: bool,
     last: Option<DeployResult>,
+    /// An attempt ran without leaving its local result, for example when delivery retired.
+    unrecorded_attempt: bool,
     pending: Option<Pending>,
     next_attempt: Option<Instant>,
     resources: Vec<OwnedResource>,
@@ -538,6 +637,24 @@ struct Order {
     disposal: Option<Pending>,
     /// The V12 historical relay while the chain read proves it required.
     relay: Option<Pending>,
+    /// Test builds: when this process began the last attempt of the order.
+    #[cfg(feature = "test-certificates")]
+    started: Option<Instant>,
+    /// Test builds: until when another daughter may still use the machine (`Deployment::occupied`).
+    waits: Option<MachineWait>,
+    /// The paid end of the daughter's ACTIVE buyer order, which has no chain event (D5).
+    ends: Option<Instant>,
+    /// Proved terminal attempts and a complete empty listing for this ended daughter.
+    absent: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MachineWait {
+    #[cfg(feature = "test-certificates")]
+    Until(Instant),
+    // A finalized buyer or disposal event can change the wait.
+    #[cfg(feature = "test-certificates")]
+    Chain,
 }
 
 struct Pending {
@@ -619,7 +736,7 @@ impl Deployment {
     /// fewer events than the accepted view leaves that view in use. The inner
     /// error ends the module with its reason: its image is not the latest
     /// admitted one, or a critical `nitro` change passed after its start (D1).
-    async fn read_view(
+    pub(crate) async fn read_view(
         &self,
         chain: &dyn DeploymentChain,
         inputs: &ChainInputs,
@@ -628,10 +745,13 @@ impl Deployment {
         self.order_worker
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .snapshot_error = read
-            .as_ref()
-            .err()
-            .map(|error| safe_chain_error(error, "chain_snapshot_failed"));
+            .snapshot_error = match &read {
+            Err(error) => Some(safe_chain_error(error, "chain_snapshot_failed")),
+            // The read is whole and serves every other order.
+            Ok(read) => read
+                .daughter_manifest_mismatch
+                .then_some("daughter_manifest_mismatch"),
+        };
         let mut read = read?;
         // A bound module keeps only its operator's orders (D1).
         if let Some(operator) = self.core.owner_account() {
@@ -760,6 +880,10 @@ impl Deployment {
                     .startup = true;
             }
             state.snapshot_seen = true;
+            #[cfg(feature = "test-certificates")]
+            {
+                state.serving = Some(Instant::now());
+            }
         }
         state.registration_active = snapshot.registration_active;
         // No order is taken before the module is bound (D1).
@@ -778,6 +902,7 @@ impl Deployment {
             }
             let key = (event.order_contract, event.order);
             let mut order = state.orders.remove(&key).unwrap_or_default();
+            order.waits = self.occupied(inputs, &operator, snapshot, state, event);
             let result = self
                 .process_order(chain, inputs, &operator, snapshot, event, &mut order)
                 .await;
@@ -822,12 +947,25 @@ impl Deployment {
                 Some(Instant::now() + DEPLOY_RETRY)
             } else {
                 let state = self.orders.lock().await;
-                // D4: only provider pacing has a deadline; a refused answer goes again on
-                // the chain read that follows its refusal (D3).
+                // D4: only provider pacing has a deadline, the paid end of a daughter (D5), and in
+                // test builds the wait for the machine; a refused answer goes again on the chain
+                // read that follows its refusal (D3).
                 state
                     .orders
                     .values()
-                    .flat_map(|order| [order.next_attempt, order.next_cleanup])
+                    .flat_map(|order| {
+                        [
+                            order.next_attempt,
+                            order.next_cleanup,
+                            order.waits.and_then(|wait| match wait {
+                                #[cfg(feature = "test-certificates")]
+                                MachineWait::Until(at) => Some(at),
+                                #[cfg(feature = "test-certificates")]
+                                MachineWait::Chain => None,
+                            }),
+                            order.ends,
+                        ]
+                    })
                     .flatten()
                     .min()
             };
@@ -915,8 +1053,10 @@ impl Deployment {
         self.orders_changed.notify_one();
     }
 
-    /// The recorded delivery of this operator whose original TDA2 names this console
-    /// machine of this provider (technical section 22, `POST /v1/recheck`).
+    /// The recorded delivery of this operator that holds this console machine of this provider
+    /// (technical section 22, `POST /v1/recheck`): the latest one whose original TDA2 names the
+    /// machine, unless it is deleted. A pinned machine (`pinned_machine`) has served the earlier
+    /// ones too; a later delivery replaced them.
     pub(crate) fn delivered_daughter(&self, provider: &str, machine_id: &str) -> Option<Facts> {
         let operator = self.core.owner_account()?;
         let view = self
@@ -928,13 +1068,21 @@ impl Deployment {
         snapshot
             .daughters
             .iter()
-            .find(|facts| {
+            .filter(|facts| {
                 facts.order.order_contract == order_contract
                     && facts.order.provider_name == provider
-                    && original_delivery(facts).is_some_and(|answer| {
-                        matches!(&answer.body, AnswerBody::Success { machine_id: id, .. } if id == machine_id)
-                    })
             })
+            .filter_map(|facts| match original_delivery(facts)?.body {
+                AnswerBody::Success {
+                    certificate,
+                    machine_id: id,
+                    ..
+                } if id == machine_id => Some((deployed_at(&certificate)?, facts)),
+                _ => None,
+            })
+            .max_by_key(|(deployed_at, _)| *deployed_at)
+            .map(|(_, facts)| facts)
+            .filter(|facts| !facts.deleted)
             .cloned()
     }
 
@@ -1010,18 +1158,25 @@ impl Deployment {
         order.daughter = snapshot
             .daughters
             .iter()
-            .find(|facts| {
-                facts.order.order_contract == event.order_contract
-                    && facts.order.order == event.order
-            })
+            .find(|facts| daughter::matches_order(facts, event))
             .cloned();
-        // An order of a packaged daughter release whose facts this read does not prove is
-        // unknown (C5.4): pending, never the miner path.
-        if order.daughter.is_none() && self.daughters.contains_key(&event.release_id) {
+        order.ends = None;
+        if order.daughter.is_none()
+            && (snapshot.daughter_orders.contains(&event.order)
+                || self.daughters.contains_key(&event.release_id))
+        {
             defer_due(order);
             return Ok(());
         }
+        let results = checked_results(snapshot, event, inputs, operator);
         if let Some(facts) = order.daughter.clone() {
+            if facts.deleted {
+                order.disposal = None;
+                order.pending = None;
+                order.next_attempt = None;
+                order.next_cleanup = None;
+                return Ok(());
+            }
             self.relay(chain, inputs, &facts, order, snapshot.registration_active)
                 .await;
             // Technical section 22.6, daughter console scope: no console work on the order,
@@ -1040,15 +1195,25 @@ impl Deployment {
                     .dispose(
                         chain,
                         inputs,
-                        event,
                         &facts,
                         order,
                         snapshot.registration_active,
+                        &results,
                     )
                     .await;
             }
+            // Market D5: the module deletes the host of an ended buyer order by itself. A sent
+            // answer stays as it is.
+            if facts.buyer.ended(snapshot.block_time) {
+                order.pending = None;
+                self.delete_host(&facts, order, &results).await;
+                return Ok(());
+            }
+            if let daughter::BuyerOrder::Active { ends_at } = facts.buyer {
+                let left = Duration::from_secs(ends_at - snapshot.block_time);
+                order.ends = Instant::now().checked_add(left);
+            }
         }
-        let results = checked_results(snapshot, event, inputs, operator);
         if results.iter().any(|answer| answer.kind == 0) {
             order.completed = true;
             order.pending = None;
@@ -1116,11 +1281,13 @@ impl Deployment {
             // D3: an unknown earlier answer keeps the order pending.
             return Ok(());
         }
-        // Test builds: a new order waits for the pinned machine before its first
-        // console discovery.
+        // Test builds: a new order waits for its machine before its first console discovery.
         #[cfg(feature = "test-certificates")]
         if !order.initialized {
-            if let Some(due) = self.pinned_machine_due(&event.provider, false) {
+            if order.waits.is_some() && !order.startup {
+                return Ok(());
+            }
+            if let Some(due) = self.machine_due(&event.provider, order, false) {
                 order.next_attempt = Some(due);
                 return Ok(());
             }
@@ -1164,6 +1331,11 @@ impl Deployment {
         {
             return Ok(());
         }
+        // The next chain read or the end of the wait wakes it; no other deadline is due.
+        if order.waits.is_some() {
+            order.next_attempt = None;
+            return Ok(());
+        }
         // Market D5: a new provisioning attempt, creation or reuse, needs the proved
         // eligible R2 order and funded pending buyer order.
         let tenant = self
@@ -1179,23 +1351,144 @@ impl Deployment {
         self.deploy_attempt(chain, inputs, event, order).await
     }
 
-    /// Test builds: when a provider whose default plan pins an existing machine
-    /// (`{"server_id":..}`) may next deploy onto it (`PINNED_MACHINE_INTERVAL`);
+    #[cfg(feature = "test-certificates")]
+    fn on_network(&self) -> bool {
+        self.on_network.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A rental on this machine follows its buyer's finalized state. Only an attempt
+    /// without a successful answer can time out of the wait for a pinned machine.
+    #[cfg(feature = "test-certificates")]
+    fn occupied(
+        &self,
+        inputs: &ChainInputs,
+        operator: &[u8; 32],
+        snapshot: &ChainSnapshot,
+        state: &OrderState,
+        event: &DeployOrder,
+    ) -> Option<MachineWait> {
+        if !self.on_network() {
+            return None;
+        }
+        let pinned = self.providers.get(&event.provider).and_then(pinned_machine);
+        let now = Instant::now();
+        snapshot
+            .orders
+            .iter()
+            .filter_map(|other| {
+                if other.order_contract != event.order_contract
+                    || other.provider != event.provider
+                    || other.order == event.order
+                    || !snapshot.undisposed.contains_key(&other.order)
+                {
+                    return None;
+                }
+                let facts = snapshot
+                    .daughters
+                    .iter()
+                    .find(|f| daughter::matches_order(f, other));
+                let known = state.orders.get(&(other.order_contract, other.order));
+                if facts.is_some_and(|f| {
+                    f.deleted
+                        || f.buyer.ended(snapshot.block_time) && known.is_some_and(|o| o.absent)
+                }) {
+                    return None;
+                }
+                let results = checked_results(snapshot, other, inputs, operator);
+                let uses_machine = |answer: &DeployResult| match &pinned {
+                    Some(id) => answer.matches_resource(Resource::Machine, id),
+                    None => answer.machine_id_sha256 != Sha256::digest([]).as_slice(),
+                };
+                let mut successful = results
+                    .iter()
+                    .copied()
+                    .chain(known.and_then(|o| o.last.as_ref()))
+                    .filter(|answer| answer.kind == 0);
+                let any_success = successful.clone().next().is_some();
+                let success_here = successful.any(uses_machine)
+                    || (!any_success
+                        && facts.is_some_and(|f| {
+                            f.recorded.is_some()
+                                && original_delivery(f).is_none_or(|answer| match answer.body {
+                                    AnswerBody::Success { machine_id, .. } => {
+                                        pinned.as_ref().is_none_or(|id| *id == machine_id)
+                                    }
+                                    _ => false,
+                                })
+                        }));
+                if success_here {
+                    return Some(match facts.map(|f| &f.buyer) {
+                        Some(daughter::BuyerOrder::Active { ends_at })
+                            if *ends_at > snapshot.block_time =>
+                        {
+                            now.checked_add(Duration::from_secs(*ends_at - snapshot.block_time))
+                                .map_or(MachineWait::Chain, MachineWait::Until)
+                        }
+                        _ => MachineWait::Chain,
+                    });
+                }
+                let uses = results.iter().any(|answer| uses_machine(answer))
+                    || known.is_some_and(|order| {
+                        order.started.is_some()
+                            || !order.resources.is_empty()
+                            || order.startup && !order.initialized && !any_success
+                    });
+                if !uses {
+                    return None;
+                }
+                if pinned.is_none() {
+                    return Some(MachineWait::Chain);
+                }
+                let until =
+                    known.and_then(|order| order.started).or(state.serving)? + MACHINE_INTERVAL;
+                (now < until).then_some(MachineWait::Until(until))
+            })
+            .max()
+    }
+
+    #[cfg(not(feature = "test-certificates"))]
+    fn occupied(
+        &self,
+        _: &ChainInputs,
+        _: &[u8; 32],
+        _: &ChainSnapshot,
+        _: &OrderState,
+        _: &DeployOrder,
+    ) -> Option<MachineWait> {
+        None
+    }
+
+    /// Test builds: whether the module runs on a network and packages no release of `event`.
+    #[cfg(feature = "test-certificates")]
+    fn unpackaged(&self, event: &DeployOrder) -> bool {
+        self.on_network()
+            && !self.releases.contains_key(&event.release_id)
+            && !self.daughters.contains_key(&event.release_id)
+    }
+    #[cfg(not(feature = "test-certificates"))]
+    fn unpackaged(&self, _: &DeployOrder) -> bool {
+        false
+    }
+
+    /// Test builds: when `order` may next deploy under the `MACHINE_INTERVAL` of its provider;
     /// `None` when it may now, and then an `attempt` that begins now is recorded.
     #[cfg(feature = "test-certificates")]
-    fn pinned_machine_due(&self, provider: &str, attempt: bool) -> Option<Instant> {
+    fn machine_due(&self, provider: &str, order: &mut Order, attempt: bool) -> Option<Instant> {
         let provider = self.providers.get(provider)?;
-        provider.profile.params.get("plan")?.get("server_id")?;
+        if !self.on_network() {
+            pinned_machine(provider)?;
+        }
         let mut last = provider
-            .pinned_attempt
+            .last_machine
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
         let due = last
-            .map(|last| last + PINNED_MACHINE_INTERVAL)
+            .map(|last| last + MACHINE_INTERVAL)
             .filter(|due| now < *due);
         if due.is_none() && attempt {
             *last = Some(now);
+            order.started = Some(now);
         }
         due
     }
@@ -1369,10 +1662,13 @@ impl Deployment {
         event: &DeployOrder,
         order: &mut Order,
     ) -> Result<(), String> {
+        // An attempt that cannot reach the machine takes no interval of it.
         #[cfg(feature = "test-certificates")]
-        if let Some(due) = self.pinned_machine_due(&event.provider, true) {
-            order.next_attempt = Some(due);
-            return Ok(());
+        if !self.unpackaged(event) {
+            if let Some(due) = self.machine_due(&event.provider, order, true) {
+                order.next_attempt = Some(due);
+                return Ok(());
+            }
         }
         let mut session_override = None;
         let mut plan = None;
@@ -1400,6 +1696,7 @@ impl Deployment {
                         && last.code != "measurement_mismatch"
                         && last.code != "policy_rejected"
                         && last.step != Step::Stop
+                        && !self.unpackaged(event)
                     {
                         if let Some(machine_id) = resources
                             .machine_ids
@@ -1439,9 +1736,17 @@ impl Deployment {
             }
             order.next_cleanup = Some(Instant::now());
             self.retry_deletions(event, order).await;
+            // The order has its failure answer; each further one costs the module wallet its fees.
+            #[cfg(feature = "test-certificates")]
+            if self.unpackaged(event) {
+                order.next_attempt = Some(Instant::now() + MACHINE_INTERVAL);
+                return Ok(());
+            }
         }
+        #[cfg(feature = "test-certificates")]
+        self.delete_replaced_images(inputs, event).await;
         let progress = std::sync::Mutex::new(Progress::default());
-        let outcome = AssertUnwindSafe(self.attempt(
+        let attempt = AssertUnwindSafe(self.attempt(
             chain,
             inputs,
             event,
@@ -1450,8 +1755,8 @@ impl Deployment {
             session_override,
             &progress,
         ))
-        .catch_unwind()
-        .await;
+        .catch_unwind();
+        let outcome = attempt.await;
         let boot = progress
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1488,27 +1793,92 @@ impl Deployment {
                 ..
             } = &body
             {
-                for (resource, id) in [(Resource::Machine, machine_id), (Resource::Image, image_id)]
-                {
-                    if !id.is_empty() {
-                        add_resource(
-                            &mut order.resources,
-                            DeleteFailure {
-                                resource,
-                                resource_id: id.clone(),
-                            },
-                            session.clone(),
-                        );
-                    }
-                }
+                keep_failed(order, machine_id, image_id, &session);
             } else {
                 // A reused machine is now delivered; outstanding deletions are
                 // separate and never gain the delivered machine or image.
                 order.resources.clear();
             }
         }
-        self.queue_answer(chain, inputs, event, order, body, boot)
-            .await
+        let previous = order.last.as_ref().map(|last| last.attempt);
+        let queued = self
+            .queue_answer(chain, inputs, event, order, body, boot)
+            .await;
+        order.unrecorded_attempt |= order.last.as_ref().map(|last| last.attempt) == previous;
+        queued
+    }
+
+    /// Before an attempt on a pinned test machine, reclaim unused images from earlier
+    /// attempts. Each network daughter's label requires its own proved R2 console scope.
+    #[cfg(feature = "test-certificates")]
+    async fn delete_replaced_images(&self, inputs: &ChainInputs, event: &DeployOrder) {
+        let (Ok((provider, session)), Some(operator)) =
+            (self.provider(&event.provider), self.core.owner_account())
+        else {
+            return;
+        };
+        let plan = provider.profile.params.get("plan");
+        if plan.and_then(|plan| plan.get("server_id")).is_none() {
+            return;
+        }
+        let view = self
+            .event_view
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .snapshot
+            .clone();
+        let Some(view) = view else {
+            return;
+        };
+        let mut others: Vec<_> = view
+            .orders
+            .iter()
+            .filter(|other| {
+                other.order_contract == event.order_contract
+                    && other.provider == event.provider
+                    && other.order != event.order
+            })
+            .filter(|other| !self.on_network() || other.order < event.order)
+            .filter(|other| {
+                if !view.daughter_orders.contains(&other.order)
+                    && !self.daughters.contains_key(&other.release_id)
+                {
+                    return true;
+                }
+                view.daughters.iter().any(|facts| {
+                    daughter::matches_order(facts, other)
+                        && daughter::in_scope(facts, provider.tenant_of(&session))
+                })
+            })
+            .collect();
+        others.sort_by_key(|other| std::cmp::Reverse(other.order));
+        let mut replaced = Vec::new();
+        for other in others {
+            let label = order_label(&other.order_contract, other.order);
+            let Ok(found) = provider.plugin.find(&provider.net, &session, &label).await else {
+                return;
+            };
+            let delivered = checked_results(&view, other, inputs, &operator)
+                .iter()
+                .any(|answer| answer.kind == 0);
+            if delivered && found.image_ids.is_empty() {
+                break;
+            }
+            replaced.push((delivered, found.image_ids));
+        }
+        let mut failed = false;
+        for (delivered, image_ids) in replaced.iter().rev() {
+            if *delivered && failed {
+                continue;
+            }
+            for id in image_ids {
+                failed |= provider
+                    .plugin
+                    .delete_image(&provider.net, &session, id)
+                    .await
+                    .is_err();
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1785,21 +2155,6 @@ impl Deployment {
         body: AnswerBody,
         boot: [u8; 32],
     ) -> Result<(), String> {
-        // TDA2 for a daughter (technical section 22.6): "The Boot hash is zero only in a
-        // failed delivery".
-        let daughter = order.daughter.as_ref().map(|facts| answer::Daughter {
-            order_contract: event.order_contract,
-            provider: facts.order.provider,
-            release_id: facts.order.release_id,
-            generation: facts.order.module_generation,
-            mode: 0,
-            original_answer_sha256: [0; 32],
-            boot_sha256: if matches!(body, AnswerBody::Success { .. }) {
-                boot
-            } else {
-                [0; 32]
-            },
-        });
         // Market D5: "Check effective retirement from the code contract before ... sending
         // fresh delivery under V12", on a fresh read after the attempt; an unknown read holds
         // the signed delivery for the next send.
@@ -1827,6 +2182,21 @@ impl Deployment {
                 Gate::Refused => return Ok(()),
             }
         }
+        // TDA2 for a daughter (technical section 22.6): "The Boot hash is zero only in a
+        // failed delivery".
+        let daughter = order.daughter.as_ref().map(|facts| answer::Daughter {
+            order_contract: event.order_contract,
+            provider: facts.order.provider,
+            release_id: facts.order.release_id,
+            generation: facts.order.module_generation,
+            mode: 0,
+            original_answer_sha256: [0; 32],
+            boot_sha256: if matches!(body, AnswerBody::Success { .. }) {
+                boot
+            } else {
+                [0; 32]
+            },
+        });
         let attempt = next_attempt(order)?;
         let answer = Answer {
             module_pubkey: self.core.signing_pubkey(),
@@ -1904,31 +2274,33 @@ impl Deployment {
             order.next_cleanup = None;
             return;
         }
-        let Some(provider) = self.providers.get(&event.provider) else {
-            order.next_cleanup = None;
-            return;
+        let (provider, active) = if let Some(facts) = &order.daughter {
+            let Ok((provider, session)) = self.console(&event.provider, Some(facts)) else {
+                defer_due(order);
+                return;
+            };
+            (provider, Some(session))
+        } else {
+            let Some(provider) = self.providers.get(&event.provider) else {
+                order.next_cleanup = None;
+                return;
+            };
+            (provider, None)
         };
         let mut remaining = Vec::new();
         for resource in std::mem::take(&mut order.deletions) {
+            let session = active.as_ref().unwrap_or(&resource.session);
             let deleted = match resource.entry.resource {
                 Resource::Machine => {
                     provider
                         .plugin
-                        .delete_machine(
-                            &provider.net,
-                            &resource.session,
-                            &resource.entry.resource_id,
-                        )
+                        .delete_machine(&provider.net, session, &resource.entry.resource_id)
                         .await
                 }
                 Resource::Image => {
                     provider
                         .plugin
-                        .delete_image(
-                            &provider.net,
-                            &resource.session,
-                            &resource.entry.resource_id,
-                        )
+                        .delete_image(&provider.net, session, &resource.entry.resource_id)
                         .await
                 }
             };
@@ -1942,6 +2314,20 @@ impl Deployment {
 }
 
 impl Deployment {
+    /// D5: retry discovery at the provider interval until all attempts are proved
+    /// terminal and the console confirms the absence of the ended order's resources.
+    async fn delete_host(&self, facts: &Facts, order: &mut Order, results: &[&DeployResult]) {
+        order.next_attempt = None;
+        let now = Instant::now();
+        if order.absent || order.next_cleanup.is_some_and(|at| now < at) {
+            return;
+        }
+        if let Ok((provider, session)) = self.console(&facts.order.provider_name, Some(facts)) {
+            order.absent = delete_labelled(provider, &session, facts, order, results).await;
+        }
+        order.next_cleanup = (!order.absent).then(|| now + DEPLOY_RETRY);
+    }
+
     /// Signed daughter disposal (technical section 22.6, market D5): follows the proved R7
     /// deletion request with cleanup of every order-labelled resource, confirms their
     /// absence and sends TDD1 until R7 completes the deletion.
@@ -1949,15 +2335,11 @@ impl Deployment {
         &self,
         chain: &dyn DeploymentChain,
         inputs: &ChainInputs,
-        event: &DeployOrder,
         facts: &Facts,
         order: &mut Order,
         registration_active: bool,
+        results: &[&DeployResult],
     ) -> Result<(), String> {
-        if facts.deleted {
-            order.disposal = None;
-            return Ok(());
-        }
         if let Some(pending) = &mut order.disposal {
             if pending.refused && registration_active {
                 let sent = chain
@@ -2005,42 +2387,22 @@ impl Deployment {
                 }
             }
         };
-        let Ok((provider, session)) = self.console(&event.provider, Some(facts)) else {
+        let Ok((provider, session)) = self.console(&facts.order.provider_name, Some(facts)) else {
             defer_due(order);
             return Ok(());
         };
-        let label = order_label(&event.order_contract, event.order);
-        let mut absent = false;
-        if let Ok(found) = provider.plugin.find(&provider.net, &session, &label).await {
-            for id in &found.machine_ids {
-                let _ = provider
-                    .plugin
-                    .delete_machine(&provider.net, &session, id)
-                    .await;
-            }
-            for id in &found.image_ids {
-                let _ = provider
-                    .plugin
-                    .delete_image(&provider.net, &session, id)
-                    .await;
-            }
-            absent = provider
-                .plugin
-                .find(&provider.net, &session, &label)
-                .await
-                .is_ok_and(|left| left.machine_ids.is_empty() && left.image_ids.is_empty());
-        }
-        if !absent {
+        if !delete_labelled(provider, &session, facts, order, results).await {
             order.next_cleanup = Some(Instant::now() + DEPLOY_RETRY);
             return Ok(());
         }
+        order.absent = true;
         let statement = answer::Disposal {
             module_pubkey: self.core.signing_pubkey(),
             module_release_id: self.module_release_id,
             module_generation: generation,
-            order_contract: event.order_contract,
+            order_contract: facts.order.order_contract,
             ordering_wallet: facts.order.ordering_wallet,
-            order: event.order,
+            order: facts.order.order,
             provider: facts.order.provider,
             daughter_release_id: facts.order.release_id,
             delivery_answer_sha256: frozen,
@@ -2168,6 +2530,12 @@ fn original_delivery(facts: &Facts) -> Option<Answer> {
     .then_some(answer)
 }
 
+/// The `deployed_at` of a DeployCert: the last 8 bytes of its preimage (technical section 22).
+fn deployed_at(certificate: &crate::certificate::DeployCert) -> Option<u64> {
+    let start = certificate.preimage.len().checked_sub(16)?;
+    u64::from_str_radix(certificate.preimage.get(start..)?, 16).ok()
+}
+
 fn next_attempt(order: &Order) -> Result<u32, String> {
     order
         .last
@@ -2229,9 +2597,63 @@ fn checked_results<'a>(
         .collect()
 }
 
+/// Account for every attempt, including the locally produced answer before its chain result.
+fn recorded_terminal(order: &Order, results: &[&DeployResult]) -> bool {
+    if order.unrecorded_attempt {
+        return false;
+    }
+    let mut records: Vec<_> = results.iter().copied().chain(order.last.as_ref()).collect();
+    records.sort_unstable_by_key(|result| result.attempt);
+    records.dedup();
+    // After a restart a failed or missing last result leaves room for a later interrupted
+    // attempt. A recorded success closes provisioning for the order.
+    if order.startup && records.last().is_none_or(|last| last.kind != 0) {
+        return false;
+    }
+    records.iter().zip(1..).all(|(result, attempt)| {
+        result.attempt == attempt
+            && match result.kind {
+                0 => true,
+                1 => {
+                    matches!(result.step, Step::Request | Step::Certify)
+                        && !matches!(result.code.as_str(), "internal" | "restarted")
+                }
+                _ => false,
+            }
+    })
+}
+
+/// Resolve gaps and ambiguous attempt results only through complete provider reconciliation.
+async fn cleanup_proved(provider: &crate::Provider, session: &Session, label: &str) -> bool {
+    provider
+        .plugin
+        .order_operation_results(&provider.net, session, label)
+        .await
+        .is_some_and(|results| {
+            results.iter().all(|result| match result {
+                ProviderOperationResult::Succeeded
+                | ProviderOperationResult::FinalRefusal
+                | ProviderOperationResult::NoEffect => true,
+                ProviderOperationResult::Unknown => false,
+            })
+        })
+}
+
 fn add_resource(resources: &mut Vec<OwnedResource>, entry: DeleteFailure, session: Arc<Session>) {
     if !entry.resource_id.is_empty() && !resources.iter().any(|resource| resource.entry == entry) {
         resources.push(OwnedResource { entry, session });
+    }
+}
+
+/// Keeps the machine and the image of a failed attempt for the next one.
+fn keep_failed(order: &mut Order, machine_id: &str, image_id: &str, session: &Arc<Session>) {
+    for (resource, id) in [(Resource::Machine, machine_id), (Resource::Image, image_id)] {
+        let resource_id = id.to_owned();
+        let entry = DeleteFailure {
+            resource,
+            resource_id,
+        };
+        add_resource(&mut order.resources, entry, session.clone());
     }
 }
 

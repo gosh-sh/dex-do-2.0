@@ -257,6 +257,9 @@ impl ConsolePlugin for GuardedVpsbg {
     fn name(&self) -> &'static str {
         Vpsbg.name()
     }
+    fn adapter(&self) -> &'static [u8] {
+        Vpsbg.adapter()
+    }
     fn check_profile(&self, profile: &Profile) -> Result<(), String> {
         Vpsbg.check_profile(profile)
     }

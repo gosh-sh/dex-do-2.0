@@ -9,6 +9,7 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose}
 use sha2::Sha384;
 use std::net::SocketAddr;
 use tee_miner_verifier::{EvidenceEnvelope, NitroPolicy, VerificationContext, VerificationPolicy};
+use tee_seller::module_hosting::AttestedModule;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct TlsModule {
@@ -326,6 +327,21 @@ async fn operator_client_reaches_the_module_only_through_its_attested_key() {
         hex::encode(verified.key_manifest_hash),
         observed["key_manifest_hash"]
     );
+    // GOSH Sandbox §3: the parent's read of the module is its attestation and that key's status.
+    let root = nitro.policy().nitro.unwrap().root_sha256;
+    let parent = AttestedModule::under(module.address, root);
+    let read = parent.read(&context(nonce)).await.unwrap();
+    assert_eq!(read.release_id, verified.release_id);
+    assert_eq!(read.module_pubkey, verified.miner_pubkey);
+    assert_eq!(
+        read.status["key_manifest_hash"],
+        observed["key_manifest_hash"]
+    );
+    assert!(read.status["providers"].is_object());
+    assert!(parent.read(&context([0x3d; 32])).await.is_err());
+    // The release's module is under the AWS root only.
+    let released = AttestedModule::new(module.address);
+    assert!(released.read(&context(nonce)).await.is_err());
     let status: Value = pinned
         .get(format!("{base}/v1/status"))
         .send()

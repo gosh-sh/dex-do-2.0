@@ -26,8 +26,10 @@ use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tee_miner_verifier::{Collateral, EvidenceEnvelope};
-use tee_seller::{policy_opening::policy_opening, Chain, Event, WalletCall};
-use tokio::time::Instant;
+use tee_seller::{
+    method_id, policy_opening::policy_opening, tariff, Chain, ChainUpdate, Event, WalletCall,
+};
+use tokio::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// The port of the `address` of `config`, which buyers reach (P2, T §14 step 1).
@@ -48,19 +50,56 @@ pub enum CollateralInput {
     Cache,
 }
 
+/// P2, P19: a failure of the miner's API or of a chip vendor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// It may pass, so the client asks again: no connection, no answer, or an answer that the
+    /// service is busy or failed (HTTP 429 or 5xx).
+    Transient(String),
+    /// A definitive refusal or a defect, which ends the client with this reason.
+    Final(String),
+}
+
+impl Failure {
+    /// The failure `text` of an HTTP answer with `status`.
+    fn of(status: reqwest::StatusCode, text: String) -> Self {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return Self::Transient(text);
+        }
+        Self::Final(text)
+    }
+}
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self::Final(text)
+    }
+}
+impl From<&str> for Failure {
+    fn from(text: &str) -> Self {
+        Self::Final(text.into())
+    }
+}
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Transient(text) | Failure::Final(text) => text,
+        }
+    }
+}
+
 /// The miner's operator API at the machine's address (T §9).
 #[async_trait]
 pub trait Miner: Send + Sync {
     /// T §9.3: the evidence for `nonce`, or `None` while the miner answers `503 not_ready`.
-    async fn attest(&self, ip: IpAddr, nonce: [u8; 32]) -> Result<Option<Value>, String>;
+    async fn attest(&self, ip: IpAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure>;
     /// T §9.4: `config` as the seller's tool data `seller/config`.
-    async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), String>;
+    async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), Failure>;
 }
 
 /// P2: the collateral of the report in `evidence` from its chip vendor, in the form of V10.
 #[async_trait]
 pub trait Vendor: Send + Sync {
-    async fn collateral(&self, evidence: &EvidenceEnvelope) -> Result<Collateral, String>;
+    async fn collateral(&self, evidence: &EvidenceEnvelope) -> Result<Collateral, Failure>;
 }
 
 /// The inputs of the client.
@@ -158,8 +197,8 @@ pub async fn run(
     run_with(chain, miner, vendor, seller, CollateralInput::Cache).await
 }
 
-/// Runs the client until a chain read, the miner's API, a vendor fetch or the wallet nonce fails,
-/// and gives that error; `input` is the collateral input that `config` carries (P2).
+/// Runs the client until a definitive failure (`Failure::Final`) or the last wallet nonce, and gives
+/// that error; `input` is the collateral input that `config` carries (P2).
 pub async fn run_with(
     chain: &dyn Chain,
     miner: &dyn Miner,
@@ -226,7 +265,7 @@ pub(crate) async fn run_observed(
     let ip = match seller.address {
         Some(ip) => ip,
         None => loop {
-            if let Some(ip) = seller.machine(&client.next().await?) {
+            if let Some(ip) = seller.machine(&client.next().await) {
                 break ip;
             }
         },
@@ -236,7 +275,7 @@ pub(crate) async fn run_observed(
         let mut supplied = client.collateral(ip).await?;
         client.config(ip, json!({"collateral":supplied})).await?;
         loop {
-            let event = client.next().await?;
+            let event = client.next().await;
             let registration = event.source == seller.wallet && event.name == "tee.registration";
             let policy = event.source == seller.verifier && event.name == CODE_SELECTED;
             if registration || policy {
@@ -257,7 +296,7 @@ pub(crate) async fn run_observed(
     // K4, V4: the opened `effective_at` of the latest selection, while it is still to come.
     let mut due = None;
     loop {
-        let event = client.next().await?;
+        let event = client.next().await;
         let data = &event.data;
         // K4, V4: the first event at or after it prepares the entry again under the selected
         // policy, now in force.
@@ -324,6 +363,29 @@ fn shortens(issued_at: u64, expires_at: u64, entry: u64, retire_at: u64) -> bool
     entry < (issued_at + term / 2).saturating_add(term)
 }
 
+/// M 3.1, 5.8: one chain read. A failed one, such as one of an event whose block has no quorum yet,
+/// is repeated after a pause of 1 s, each further one in a row after a pause 1 s longer.
+async fn read_chain(chain: &dyn Chain) -> ChainUpdate {
+    let mut pause = Pause::default();
+    loop {
+        match chain.next_events().await {
+            Ok(update) => return update,
+            Err(error) => println!("a read of the event view failed: {error}"),
+        }
+        pause.next().await;
+    }
+}
+
+/// The pauses between failures in a row: 1 s, then each 1 s longer.
+#[derive(Default)]
+struct Pause(Duration);
+impl Pause {
+    async fn next(&mut self) {
+        self.0 += Duration::from_secs(1);
+        tokio::time::sleep(self.0).await;
+    }
+}
+
 struct Client<'a> {
     chain: &'a dyn Chain,
     miner: &'a dyn Miner,
@@ -346,8 +408,8 @@ struct Client<'a> {
 impl Client<'_> {
     /// One chain read: its new events, its newest block time, the client's clock and the wallet's
     /// newest nonce; it writes each attempt summary of the owner's order to the log (W6).
-    async fn read(&mut self) -> Result<(), String> {
-        let update = self.chain.next_events().await?;
+    async fn read(&mut self) {
+        let update = read_chain(self.chain).await;
         self.block_ms = self.block_ms.max(update.block_time_ms);
         // P13: set to the newest block's time if that is later, never set back.
         if self.clock.is_none() || update.block_time_ms > self.clock_ms() {
@@ -371,7 +433,6 @@ impl Client<'_> {
             }
             self.pending.push_back(event);
         }
-        Ok(())
     }
 
     /// P13: the client's clock in milliseconds, which runs on between reads.
@@ -383,12 +444,12 @@ impl Client<'_> {
     }
 
     /// The next event that no earlier read brought.
-    async fn next(&mut self) -> Result<Event, String> {
+    async fn next(&mut self) -> Event {
         loop {
             if let Some(event) = self.pending.pop_front() {
-                return Ok(event);
+                return event;
             }
-            self.read().await?;
+            self.read().await;
         }
     }
 
@@ -402,7 +463,7 @@ impl Client<'_> {
             let evidence = self.evidence(ip).await?;
             let envelope = serde_json::from_value(evidence.clone())
                 .map_err(|_| "the miner's evidence is malformed")?;
-            let collateral = self.vendor.collateral(&envelope).await?;
+            let collateral = self.fetch(&envelope).await?;
             let call = WalletCall {
                 to: self.seller.verifier,
                 method: PREPARE.into(),
@@ -430,7 +491,7 @@ impl Client<'_> {
                     .first()
                     .is_none_or(|at| *at > self.block_ms / 1000)
                 {
-                    self.read().await?;
+                    self.read().await;
                     self.cache_expiries.retain(|at| *at > refusal.block_time);
                 }
             } else if refusal.data["status"] == FROZEN {
@@ -439,7 +500,7 @@ impl Client<'_> {
                 let verifier = self.seller.verifier;
                 let mut balance = funded;
                 loop {
-                    self.read().await?;
+                    self.read().await;
                     if let Some(current) = self.chain.wallet_balance(verifier).await {
                         if balance.is_some_and(|previous| current > previous) {
                             break;
@@ -451,7 +512,7 @@ impl Client<'_> {
                 // P2: a lasting refusal goes out again only after the verifier's next policy
                 // selection (K4); a new input of the operator is a new run.
                 loop {
-                    let event = self.next().await?;
+                    let event = self.next().await;
                     let selected =
                         event.source == self.seller.verifier && event.name == CODE_SELECTED;
                     kept.push(event);
@@ -468,7 +529,7 @@ impl Client<'_> {
         let evidence = self.evidence(ip).await?;
         let envelope =
             serde_json::from_value(evidence).map_err(|_| "the miner's evidence is malformed")?;
-        let collateral = self.vendor.collateral(&envelope).await?;
+        let collateral = self.fetch(&envelope).await?;
         serde_json::to_value(collateral).map_err(|_| "the vendor's collateral is not JSON".into())
     }
 
@@ -477,12 +538,37 @@ impl Client<'_> {
     async fn evidence(&mut self, ip: IpAddr) -> Result<Value, String> {
         let mut nonce = [0; 32];
         OsRng.fill_bytes(&mut nonce);
+        let mut pause = Pause::default();
         loop {
-            if let Some(evidence) = self.miner.attest(ip, nonce).await? {
-                return Ok(evidence);
+            match self.miner.attest(ip, nonce).await {
+                Ok(Some(evidence)) => return Ok(evidence),
+                Ok(None) => self.read().await,
+                Err(failure) => self.pass(failure, &mut pause).await?,
             }
-            self.read().await?;
         }
+    }
+
+    /// P2, V10: the collateral of `envelope` from its chip vendor.
+    async fn fetch(&mut self, envelope: &EvidenceEnvelope) -> Result<Collateral, String> {
+        let mut pause = Pause::default();
+        loop {
+            match self.vendor.collateral(envelope).await {
+                Ok(collateral) => return Ok(collateral),
+                Err(failure) => self.pass(failure, &mut pause).await?,
+            }
+        }
+    }
+
+    /// P2, P19: a transient failure passes before the next try: the pause, then one read of the
+    /// chain, so that the event view goes on. A definitive one is the error.
+    async fn pass(&mut self, failure: Failure, pause: &mut Pause) -> Result<(), String> {
+        let Failure::Transient(error) = failure else {
+            return Err(failure.into());
+        };
+        println!("tried again after a pause: {error}");
+        pause.next().await;
+        self.read().await;
+        Ok(())
     }
 
     /// W1, P2: sends `call` through the seller wallet until it has an outcome, and gives the key
@@ -500,9 +586,27 @@ impl Client<'_> {
         'send: loop {
             // W1, P13: the ingress nonce strictly increases above the client's clock, which a chain
             // read right before each nonce sets.
-            self.read().await?;
+            self.read().await;
             while self.block_ms <= untaken {
-                self.read().await?;
+                self.read().await;
+            }
+            // V4: a wallet that cannot attach the call's fixed value consumes the message and sends
+            // nothing, so no event would answer it. An unknown balance does not hold the call.
+            let needed = tariff(method_id(PREPARE)) + call.value;
+            let mut short = None;
+            while let Some(held) = self
+                .chain
+                .wallet_balance(self.seller.wallet)
+                .await
+                .filter(|held| *held < needed)
+            {
+                if short.replace(held) != Some(held) {
+                    println!(
+                        "{PREPARE} waits for funds: the seller wallet holds {held} of the {needed} \
+                         SHELL base units that it attaches"
+                    );
+                }
+                self.read().await;
             }
             let sending = self.wallet.sending.lock().await;
             let nonce = self
@@ -542,7 +646,7 @@ impl Client<'_> {
                             continue 'send;
                         }
                     }
-                    self.read().await?;
+                    self.read().await;
                     continue;
                 };
                 let (data, of_wallet) = (&event.data, event.source == self.seller.wallet);
@@ -591,13 +695,17 @@ impl Client<'_> {
 
     /// P2: `config` with the machine's address and its collateral input, the raw collateral or
     /// the entry's key.
-    async fn config(&self, ip: IpAddr, input: Value) -> Result<(), String> {
+    async fn config(&mut self, ip: IpAddr, input: Value) -> Result<(), String> {
         let mut config = json!({"address":SocketAddr::new(ip, BUYER_PORT).to_string(),
             "models":self.seller.models});
         if let (Some(config), Some(input)) = (config.as_object_mut(), input.as_object()) {
             config.extend(input.clone());
         }
         let config = serde_json::to_vec(&config).map_err(|_| "config is not JSON")?;
-        self.miner.config(ip, &config).await
+        let mut pause = Pause::default();
+        while let Err(failure) = self.miner.config(ip, &config).await {
+            self.pass(failure, &mut pause).await?;
+        }
+        Ok(())
     }
 }

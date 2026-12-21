@@ -411,8 +411,11 @@ pub fn oci_config(limits: &Limits, launch: &Launch, byop: bool) -> Result<Value,
     if limits.vcpu == 0 || limits.ram_mib == 0 || limits.disk_mib == 0 {
         return Err("profile values must be positive".to_owned());
     }
+    // The workspace is memory too, so the limit holds the RAM and the workspace quota.
     let memory = limits
         .ram_mib
+        .checked_add(limits.disk_mib)
+        .ok_or("memory limit overflows")?
         .checked_mul(1024 * 1024)
         .filter(|m| i64::try_from(*m).is_ok())
         .ok_or("memory limit overflows")?;
@@ -440,6 +443,8 @@ pub fn oci_config(limits: &Limits, launch: &Launch, byop: bool) -> Result<Value,
                 "ambient": no_caps,
             },
             "noNewPrivileges": true,
+            // Out of guest memory, the kernel ends the sandbox and never the supervisor.
+            "oomScoreAdj": 1000,
         },
         "root": {"path": "rootfs", "readonly": true},
         "hostname": "sandbox",

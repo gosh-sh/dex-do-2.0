@@ -3,7 +3,7 @@
 
 use crate::{
     chain::Events,
-    image::{self, Host},
+    image::{self, Host, Machine},
     release::{self, Loaded},
 };
 use sandbox_client::lifecycle::{observe_lease, Lifecycle};
@@ -38,7 +38,7 @@ pub async fn initialize(
     authority: (&[u8; 32], &sbc3::Vector),
     runtime: &Path,
     config: &Path,
-    observed: &Profile,
+    observed: &Machine,
     loaded: &Loaded<'_>,
     collateral: impl AsyncFnOnce() -> Result<Collateral, String>,
 ) -> Result<Inputs, String> {
@@ -91,7 +91,7 @@ async fn resolve_module(
     events: &impl Events,
     authority: (&[u8; 32], &sbc3::Vector),
     runtime: &Path,
-    observed: &Profile,
+    observed: &Machine,
     loaded: &Loaded<'_>,
     collateral: impl AsyncFnOnce() -> Result<Collateral, String>,
 ) -> Result<Inputs, String> {
@@ -170,13 +170,13 @@ async fn resolve_module(
         .parse()
         .map_err(|_| "invalid NoCloud public endpoint observation")?;
     let identity = fs::read_to_string(runtime.join(image::MACHINE_ID))
-        .map_err(|_| "NoCloud meta-data lacks a VPSBG console instance-id opening")?;
+        .map_err(|_| "missing VPSBG console server number opening")?;
     if identity
         .parse::<u64>()
         .ok()
         .is_none_or(|id| id == 0 || id.to_string() != identity)
     {
-        return Err("invalid VPSBG console instance-id opening".into());
+        return Err("invalid VPSBG console server number opening".into());
     }
     let collateral = collateral().await?;
     if !matches!(collateral, Collateral::Snp(_)) {
@@ -204,7 +204,7 @@ async fn resolve_vlek(
     authority: (&[u8; 32], &sbc3::Vector),
     release_id: &[u8; 32],
     host: Host,
-    observed: &Profile,
+    observed: &Machine,
     loaded: &Loaded<'_>,
 ) -> Result<Inputs, String> {
     let (
@@ -245,7 +245,7 @@ fn selected(
     manifest: DaughterManifest,
     release: NetworkRelease,
     host: Host,
-    observed: &Profile,
+    observed: &Machine,
     loaded: &Loaded<'_>,
 ) -> Result<Inputs, String> {
     if host.collateral.len() != 1 || host.collateral[0].is_empty() {
@@ -264,10 +264,12 @@ fn checked_artifacts(
     manifest: &DaughterManifest,
     release: &NetworkRelease,
     profile: &Profile,
-    observed: &Profile,
+    observed: &Machine,
     loaded: &Loaded<'_>,
 ) -> Result<Artifacts, String> {
-    if manifest.platform() != PLATFORM_SNP || !observed.covers(profile) {
+    if manifest.platform() != PLATFORM_SNP
+        || !observed.with_workspace(profile.disk_mib).covers(profile)
+    {
         return Err("the measured SNP guest cannot run the selected profile".into());
     }
     Ok(release::select(manifest, release, profile, loaded)?)

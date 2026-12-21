@@ -3,22 +3,34 @@
 use super::buyer::{self, deleted, Buyer, Deal, Keys, Money, Offer, Open, Reply, View};
 use super::seller_e2e::{fixture, listen, profile_of, MinerSide, SECOND};
 use super::*;
-use sandbox_hosting_double::{Daughters, SupervisorHosting};
+use sandbox_hosting_double::{
+    module::{self, ModuleRoute},
+    vpsbg::{self, Vpsbg},
+};
 use sandbox_records::{
-    sbc3, Artifacts, DaughterManifest, NetworkRelease, Profile, ProfileEntry, Record as _,
-    SandboxConfigure,
+    sbc3, DaughterManifest, NetworkRelease, Profile, ProfileEntry, Record as _, SandboxConfigure,
 };
 use std::{collections::BTreeMap, path::PathBuf, sync::atomic::AtomicU64, time::Instant};
 use tee_buyer::sdk::{Answer, Client, Setup};
 use tee_seller::{
     daughter::{DaughterAppraiser, Trust},
+    daughter_tls::Tls,
     k1, method_id,
-    sandbox_run::{Inputs, Lifecycle},
+    module_hosting::{AttestedModule, ModuleHosting, OrderingChain, Target},
+    network::Account,
+    sandbox::{Rent, StorageFunding},
+    sandbox_run::{Inputs, Lifecycle, Submission},
     stand::{BookCode, StandChain, StandProofs, StandSandboxMarket},
     Chain, ChainUpdate, Event, Fees, GuestClock, Identities, Runtime, SandboxRun, Seller,
     WalletCall,
 };
 use tee_seller_client::sdk::{self as seller_sdk, SellOptions, SellerClient};
+
+/// S8.4: the storage funding that the seller program's network inputs configure.
+const STORAGE: StorageFunding = StorageFunding {
+    attachment: 1_000_000_000,
+    interval_s: 864_000,
+};
 
 mod priority;
 mod sdk;
@@ -35,8 +47,12 @@ const MARKET_OBSERVATION: Duration = Duration::from_secs(240);
 /// stand signs each external deploy with its developer identity and `sandbox::verify` takes that
 /// signer as the customer, so it is `developer`, the seller's own identity.
 const CUSTOMER_B: &str = "developer";
-/// The daughter release of the trade step (K3 `add_daughter`).
-const DAUGHTER_RELEASE: [u8; 32] = [0x5d; 32];
+/// The seed of the identity `developer` (`market_run.py`, `SEEDS`), the seller's key.
+const SELLER_SEED: [u8; 32] = [0x31; 32];
+/// The daughter release of the trade step (K3 `add_daughter`): the SHA-256 of its UKI.
+fn daughter_release() -> [u8; 32] {
+    sandbox_records::crypto::sha256(vpsbg::DAUGHTER_UKI)
+}
 /// The price per minute of buyer B's lease and the seller's minimum (GOSH Sandbox §2).
 const SANDBOX_PRICE: u128 = 5;
 
@@ -1061,6 +1077,9 @@ impl Chain for Link {
         }
         result
     }
+    async fn initialized(&self, account: [u8; 64]) -> Result<bool, String> {
+        self.stand.initialized(account).await
+    }
     async fn book_init_funding(&self) -> Result<u128, String> {
         self.book_observation(json!({"action":"book_init_funding entered"}));
         self.stand.book_init_funding().await
@@ -1347,18 +1366,252 @@ impl sandbox_client::sandbox::Chain for CustomerLink {
 }
 
 /// GOSH Sandbox in the trade step: the stand's NetworkRelease, the K3-admitted daughter release
-/// and the seller's hosting route, whose daughters run the real supervisor with synthetic VLEK
-/// reports (`sandbox-hosting-double`, test code only).
+/// and the module route of the seller's daughters.
 struct SandboxWorld {
     release: NetworkRelease,
     manifest: Vec<u8>,
     profile: Profile,
-    hosting: Arc<SupervisorHosting>,
+    hosting: Option<SandboxHosting>,
+}
+
+/// The running deployment module of the stand's operator and its hosting provider, whose machines
+/// run the real supervisor with synthetic SNP reports (`sandbox-hosting-double`, test code only).
+struct SandboxHosting {
+    stand: Arc<Stand>,
+    vpsbg: Arc<Vpsbg>,
+    module: Arc<AttestedModule>,
+    /// The FUEL fee of one stand message, in SHELL.
+    fuel_fee: u64,
+}
+
+impl SandboxHosting {
+    /// The module of the stand's identity `user`, which step 5 registered, started again with the
+    /// daughter release of `world`.
+    async fn start(stand: &Arc<Stand>, world: &SandboxWorld) -> Self {
+        let vpsbg = Vpsbg::start(vpsbg::Daughters {
+            release: world.release,
+            endpoint: stand.endpoint.clone(),
+            profile: world.profile,
+            verifier_wasm: verifier_wasm(stand),
+            nitro_verifier_wasm: nitro_verifier_wasm(stand),
+        });
+        let vpsbg = vpsbg.await.unwrap();
+        let seed = [0x33; 32];
+        let (wallet, key) = stand.wallet("user");
+        let signer = ed25519_dalek::SigningKey::from_bytes(&seed);
+        assert_eq!(signer.verifying_key().to_bytes(), key);
+        let on = module::Stand {
+            endpoint: stand.endpoint.clone(),
+            gosh: account(stand.gosh()),
+            package_ids: bytes(&stand.record, "ids"),
+            nitro_verifier: stand.shared("tee_verifier_nitro"),
+            code_store: stand.shared("code_store"),
+            module_release: bytes(&stand.record, "module_release"),
+            seed,
+            wallet,
+            calls: stand.calls.clone(),
+        };
+        let module = module::start(&on, &world.manifest, &vpsbg).await.unwrap();
+        let state = stand.command("inspect", &[]).await;
+        let config = |name: &str| state["local_config"][name].as_u64().unwrap();
+        Self {
+            stand: stand.clone(),
+            vpsbg,
+            module: Arc::new(module),
+            fuel_fee: config("max_message_execution_fuel").div_ceil(config("fuel_per_shell")),
+        }
+    }
+
+    /// GOSH Sandbox §3: the seller program's own module route.
+    fn route(&self, world: &SandboxWorld, market: Arc<StandSandboxMarket>) -> ModuleRoute {
+        let seller = ed25519_dalek::SigningKey::from_bytes(&SELLER_SEED);
+        assert_eq!(
+            seller.verifying_key().to_bytes(),
+            self.stand.wallet("developer").1
+        );
+        let hosting = ModuleHosting::new(
+            world.release,
+            Target {
+                operator: account(self.stand.gosh())[32..].try_into().unwrap(),
+                manifest: DaughterManifest::from_canonical(&world.manifest).unwrap(),
+            },
+            seller,
+            self.module.clone(),
+            Arc::new(OrderingWallets {
+                stand: self.stand.clone(),
+                market,
+                fuel_fee: self.fuel_fee,
+            }),
+            Tls::webpki().unwrap(),
+            STORAGE,
+        );
+        ModuleRoute {
+            hosting: hosting.unwrap(),
+            vpsbg: self.vpsbg.clone(),
+        }
+    }
+}
+
+/// The ordering wallets of the seller on the stand, which signs for each with the seed that
+/// `ModuleHosting` derives (`stand_bridge.py`, `signing`).
+struct OrderingWallets {
+    stand: Arc<Stand>,
+    market: Arc<StandSandboxMarket>,
+    fuel_fee: u64,
+}
+
+impl OrderingWallets {
+    /// The external message `args` of the key of `seed`, at the stand's time.
+    async fn signed(
+        &self,
+        command: &str,
+        seed: &[u8; 32],
+        args: Vec<String>,
+    ) -> Result<Value, String> {
+        let _call = self.stand.calls.lock().await;
+        let time = self.stand.now();
+        let mut args: Vec<Value> = args.into_iter().map(Value::from).collect();
+        for (name, value) in [
+            ("--block-time", time),
+            ("--created-at", time),
+            ("--expire-at", time + 300),
+            ("--fuel-fee-shells", self.fuel_fee),
+        ] {
+            args.extend([name.into(), value.to_string().into()]);
+        }
+        args.extend(["--identity".into(), "user".into()]);
+        let body = json!({"command":command,"args":args,"seed":hex::encode(seed)});
+        let stand = &self.stand;
+        let sent = stand
+            .client
+            .post(format!("{}/command", stand.endpoint))
+            .json(&body);
+        let reply: Value = sent.send().await.unwrap().json().await.unwrap();
+        if reply["status"] == "ok" {
+            return Ok(reply);
+        }
+        println!(
+            "the ordering wallet's {command} is refused: {}",
+            reply["error"]
+        );
+        Err(reply["error"].to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl OrderingChain for OrderingWallets {
+    async fn events(
+        &self,
+        account: &[u8; 64],
+        name: Option<&str>,
+    ) -> Result<Vec<(tee_event_proof::Event, tee_event_proof::Inbound)>, String> {
+        Ok(self
+            .market
+            .proofs
+            .proved(Some(account), name, None)
+            .await?
+            .0)
+    }
+    async fn account(&self, address: &[u8; 64]) -> Result<(Account, Option<Rent>), String> {
+        let events = &self.stand.events;
+        let Some(initialized) = events.account_code(address).await? else {
+            return Ok((Account::Absent, None));
+        };
+        let shell = events.account_balance(address).await;
+        let shell = shell.ok_or("no SHELL balance of the ordering wallet")?;
+        let account = if initialized {
+            Account::Initialized { shell }
+        } else {
+            Account::Uninitialized { shell }
+        };
+        Ok((account, self.market.proofs.rent(address).await?))
+    }
+    async fn fund(&self, call: WalletCall) -> Submission {
+        tee_seller::sandbox_run::Market::send(&*self.market, call).await
+    }
+    async fn init(&self, seed: &[u8; 32]) {
+        let signer = ed25519_dalek::SigningKey::from_bytes(seed);
+        let record = &self.stand.record;
+        let args = [
+            "--selected-code-id",
+            record["wallet_code"].as_str().unwrap(),
+            "--check-memory",
+            "--salt-hex",
+            &hex::encode(signer.verifying_key().to_bytes()),
+            "--init-json",
+            &json!(format!("0x{}", record["ids"].as_str().unwrap())).to_string(),
+            "--owner-id",
+            self.stand.gosh().split(':').next().unwrap(),
+        ];
+        // The account read of the next pass decides.
+        let _ = self
+            .signed("deploy", seed, args.map(str::to_owned).to_vec())
+            .await;
+    }
+    async fn call(&self, seed: &[u8; 32], _nonce: u64, call: WalletCall) -> Submission {
+        let signer = ed25519_dalek::SigningKey::from_bytes(seed);
+        let release = &self.market.release;
+        let (network, vector) = (&release.network, &release.market_package_vector);
+        let key = signer.verifying_key().to_bytes();
+        let wallet = sbc3::wallet(network, vector, &key).unwrap();
+        let body = call.send_body(self.fuel_fee.into()).unwrap();
+        let args = [
+            "--address",
+            &format!(
+                "{}:{}",
+                hex::encode(&wallet[..32]),
+                hex::encode(&wallet[32..])
+            ),
+            "--method",
+            "wallet.send",
+            "--args-json",
+            // The stand adds the length of the body (G12).
+            &json!(format!("0x{}", hex::encode(&body[4..]))).to_string(),
+        ];
+        let sent = self
+            .signed("call", seed, args.map(str::to_owned).to_vec())
+            .await;
+        // The stand gives the message its own nonce (W1) and answers it at once.
+        let nonce = sent.as_ref().ok().and_then(|reply| {
+            let chain = StandChain::new(self.stand.endpoint.clone(), wallet).unwrap();
+            chain.committed_send_nonce(reply, &call.to)
+        });
+        Submission {
+            outcome: match sent {
+                Ok(_) => tee_seller::sandbox::Outcome::Accepted,
+                Err(_) => tee_seller::sandbox::Outcome::Refused,
+            },
+            nonce,
+            status: None,
+        }
+    }
+    async fn not_consumed(&self, _node: &str, _message_hash: &str) -> bool {
+        false
+    }
+    async fn finalized_time(&self) -> Result<u64, String> {
+        Ok(self.stand.now())
+    }
+    fn now_ms(&self) -> u64 {
+        self.stand.now() * 1000
+    }
+    fn fuel_fee_shells(&self) -> u64 {
+        self.fuel_fee
+    }
+    fn wallet_init_funding(&self) -> u128 {
+        u128::from(self.fuel_fee)
+            + tee_seller::network::ACCOUNT_INIT_FEE_SHELLS
+            + tee_market_api::WALLET_BOOSTS_FUNDING
+    }
 }
 
 /// The stand's SNP verifier executable, which opens its initial K4 selection (T §15).
 fn verifier_wasm(stand: &Stand) -> Vec<u8> {
     std::fs::read(stand.record["verifier_snp"]["wasm"].as_str().unwrap()).unwrap()
+}
+
+/// The stand's Nitro verifier executable, which opens the one selection of that contract (K4).
+fn nitro_verifier_wasm(stand: &Stand) -> Vec<u8> {
+    std::fs::read(stand.record["verifier_nitro"]["wasm"].as_str().unwrap()).unwrap()
 }
 
 /// The stand's SNP verifier executable, whose policy in force admits the synthetic daughters.
@@ -1372,9 +1625,9 @@ fn daughter_trust(stand: &Stand) -> Trust {
 impl SandboxWorld {
     /// The release of the stand's contracts; the seller's service, deployed externally by the
     /// seller key;
-    /// the daughter release that GOSH admits with the V2 CSP entry of the SNP miner release.
-    async fn new(stand: &Stand) -> Self {
-        let world = Self::of(stand);
+    /// the daughter release that GOSH admits and allows to its own deployment module, which runs.
+    async fn new(stand: &Arc<Stand>) -> Self {
+        let mut world = Self::of(stand);
         let release = world.release;
         let (seller_wallet, seller_key) = stand.wallet("developer");
         let service_code: [u8; 32] = bytes::<128>(&stand.record["sandbox"], "service_code")[..32]
@@ -1403,30 +1656,52 @@ impl SandboxWorld {
             )
             .await;
         assert_eq!(stand.events.account_code(&address).await, Ok(Some(true)));
-        // K3 (C11.6): GOSH admits the daughter release with its designated VLEK miner release.
+        // K3 (C11.6): GOSH admits the daughter release.
         let store = stand.shared("code_store");
         assert_eq!(
             tee_seller::daughter_chain::code_store(&release),
             Some(store)
         );
-        let miner: [u8; 32] = bytes(&stand.record["sandbox"], "snp_release");
         let manifest = &world.manifest;
-        let admit = json!({"release_id":hex::encode(DAUGHTER_RELEASE),"platform":"snp",
+        let admit = json!({"release_id":hex::encode(daughter_release()),"platform":"snp",
             "manifest_sha256":hex::encode(sandbox_records::crypto::sha256(manifest)),
             "manifest":serde_json::from_slice::<serde_json::Value>(manifest).unwrap(),
-            "network_release":serde_json::from_slice::<serde_json::Value>(&release.to_canonical()).unwrap(),
-            "vlek_miner_release":hex::encode(miner)});
+            "network_release":serde_json::from_slice::<serde_json::Value>(&release.to_canonical()).unwrap()});
         stand
             .relay("code_store", "code_store.add_daughter", &admit)
             .await;
         stand
             .event(store, "tee.daughter_release.admitted", |_| true)
             .await;
+        // R1, R7, Extensions X3: the operator's hosting entry of this daughter and the admission
+        // of its orders to the serving module release.
+        let opened = DaughterManifest::from_canonical(manifest).unwrap();
+        let profile = hex::encode(opened.hosting_profiles[0].sha256());
+        let price = &stand.record["price"];
+        let hosting = json!({"hosting":[{"number":1,"name":"dummy","price":price},
+            {"number":2,"name":module::PROVIDER,"price":price,"profile_sha256":profile}]});
+        let operator = &stand.gosh()[65..];
+        let allow = json!({"release_id":hex::encode(daughter_release()),"operator":operator,
+            "service_binding_sha256":hex::encode(release.service_binding().sha256()),
+            "hosting_profile_sha256":profile,"module_release_id":stand.record["module_release"],
+            // The stand's one module release so far.
+            "module_generation":1});
+        let order = stand.shared("miner_order");
+        stand
+            .relay("miner_order", "miner.order.set_hosting", &hosting)
+            .await;
+        stand
+            .relay("code_store", "code_store.allow_daughter_order", &allow)
+            .await;
+        stand
+            .event(order, tee_seller::daughter_chain::ORDER_ADMITTED, |_| true)
+            .await;
+        world.hosting = Some(SandboxHosting::start(stand, &world).await);
         world
     }
 
-    /// The same release, daughter release and hosting route as `new`, without a chain action:
-    /// a later step reads what the trade step deployed and admitted.
+    /// The same release and daughter release as `new`, without a chain action and a module: a
+    /// later step reads what the trade step deployed and admitted.
     fn of(stand: &Stand) -> Self {
         let sandbox = &stand.record["sandbox"];
         let order = bytes::<128>(sandbox, "order_code");
@@ -1450,19 +1725,14 @@ impl SandboxWorld {
             ram_mib: 4096,
             disk_mib: 20480,
         };
-        let artifacts = Artifacts {
-            rootfs_sha256: [9; 32],
-            runsc_sha256: [10; 32],
-            enforcement_sha256: [11; 32],
-        };
-        let miner: [u8; 32] = bytes(sandbox, "snp_release");
+        let artifacts = vpsbg::artifacts();
         let manifest = DaughterManifest {
             network_release_sha256: release.sha256(),
-            release_id: DAUGHTER_RELEASE,
+            release_id: daughter_release(),
             launch: sandbox_records::Launch::Uki {
-                image_sha256: DAUGHTER_RELEASE,
-                measurements: sandbox_hosting_double::synthetic::measurements(DAUGHTER_RELEASE),
-                vlek_miner_release: Some(miner),
+                image_sha256: daughter_release(),
+                measurements: sandbox_hosting_double::synthetic::measurements(daughter_release()),
+                vlek_miner_release: None,
             },
             service_binding: release.service_binding(),
             source: sandbox_records::Source {
@@ -1471,46 +1741,29 @@ impl SandboxWorld {
             },
             build_evidence_sha256: [7; 32],
             hosting_profiles: vec![sandbox_records::HostingProfile {
-                provider_id: "vpsbg".into(),
+                provider_id: module::PROVIDER.into(),
                 route: sandbox_records::Route::Module,
                 platform: "snp".into(),
                 launch: "uki".into(),
-                adapter_release_id: [0x41; 32],
-                artifact_release_ids: vec![DAUGHTER_RELEASE],
+                adapter_release_id: module::adapter(),
+                artifact_release_ids: vec![daughter_release()],
                 api_manifest_sha256: [0x42; 32],
             }],
             profiles: vec![ProfileEntry { profile, artifacts }],
         }
         .to_canonical();
-        let hosting = SupervisorHosting::new(
-            Daughters {
-                release,
-                release_id: DAUGHTER_RELEASE,
-                profile,
-                artifacts,
-                csp_id: sandbox_hosting_double::synthetic::CSP_ID
-                    .as_bytes()
-                    .to_vec(),
-                hosting_profile_sha256: [0x9d; 32],
-                assignment_key: ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng),
-            },
-            Arc::new(
-                sandbox_hosting_double::stand_chain(
-                    release,
-                    DAUGHTER_RELEASE,
-                    stand.endpoint.clone(),
-                )
-                .unwrap()
-                .with_verifier("snp", Some(verifier_wasm(stand))),
-            ),
-        )
-        .unwrap();
         Self {
             release,
             manifest,
             profile,
-            hosting: Arc::new(hosting),
+            hosting: None,
         }
+    }
+
+    /// The hosting provider whose machines run the daughters.
+    fn vpsbg(&self) -> Arc<Vpsbg> {
+        let hosting = self.hosting.as_ref().expect("the module runs");
+        hosting.vpsbg.clone()
     }
 
     /// GOSH Sandbox §1: the seller's configuration of this world's profile, the stand's one
@@ -1568,18 +1821,19 @@ impl SandboxWorld {
 
 /// The customer client's TLS to a daughter of the hosting route (Interfaces §4.2), validated for
 /// the daughter's Origin under the route's test CA.
-struct Daughter(Arc<SupervisorHosting>);
+struct Daughter(Option<Arc<Vpsbg>>);
 #[async_trait::async_trait]
 impl sandbox_client::connection::Connector for Daughter {
     async fn open(
         &self,
         origin: &sandbox_records::canon::Origin,
     ) -> sandbox_client::Result<Box<dyn sandbox_client::connection::Exchange>> {
-        let exchange =
-            self.0.open(origin).await.ok_or_else(|| {
-                sandbox_client::Error::Transport("no daughter at the origin".into())
-            })?;
-        Ok(Box::new(exchange))
+        let exchange = match &self.0 {
+            Some(vpsbg) => vpsbg.open(origin).await,
+            None => None,
+        };
+        let none = || sandbox_client::Error::Transport("no daughter at the origin".into());
+        Ok(Box::new(exchange.ok_or_else(none)?))
     }
 }
 
@@ -1628,13 +1882,15 @@ async fn sandbox_rentals(
     seller: Option<Arc<SellerClient>>,
 ) {
     let proofs = Arc::new(StandProofs::new(stand.endpoint.clone()).unwrap());
+    let vpsbg = world.vpsbg();
     let link = CustomerLink::new(&stand, proofs.clone(), overlap.clone());
     let customer = link.pubkey;
     let client = sandbox_client::sandbox::Client {
         chain: link,
         release: world.release,
-        connector: Arc::new(Daughter(world.hosting.clone())),
+        connector: Arc::new(Daughter(Some(vpsbg.clone()))),
         trust: BTreeMap::from([("snp".to_owned(), daughter_trust(&stand))]),
+        nitro_verifier_wasms: vec![nitro_verifier_wasm(&stand)],
         manifests: vec![world.manifest.clone()],
         proved: Default::default(),
     };
@@ -1763,13 +2019,13 @@ async fn sandbox_rentals(
         // The seller's one slot is released only after the hosting route removes this daughter.
         // This is the stand test's diagnostic deadline, independent of the order's native outcome.
         tokio::time::timeout(Duration::from_secs(240), async {
-            while world.hosting.count() != 0 {
+            while vpsbg.count() != 0 {
                 stand.read().await;
             }
         })
         .await
         .expect("closed order's daughter was released");
-        assert!(world.hosting.open(&endpoint).await.is_none());
+        assert!(vpsbg.open(&endpoint).await.is_none());
         if let Some(gate) = &overlap {
             gate.observed(6, "daughter teardown and slot release", &order.address);
         }
@@ -2119,24 +2375,32 @@ impl Program {
                     wallet_init_funding: 1_000
                         + tee_seller::network::ACCOUNT_INIT_FEE_SHELLS
                         + tee_market_api::WALLET_BOOSTS_FUNDING,
+                    storage: STORAGE,
                 });
                 let market = StandSandboxMarket {
                     proofs,
                     release: world.release,
                     runtime: runtime.clone(),
-                    signer: StandSandboxMarket::signer(side.sandbox_socket.clone()).unwrap(),
+                    signer: StandSandboxMarket::signer(side.socket.clone()).unwrap(),
+                    nitro_verifier_wasms: vec![nitro_verifier_wasm(stand)],
                     clock: clock.clone(),
                     block: BLOCK,
                 };
+                let market = Arc::new(market);
+                let route = world.hosting.as_ref().expect("the module runs");
+                let hosting = Arc::new(route.route(&world, market.clone()));
                 let run = SandboxRun {
                     lifecycle,
-                    market: Arc::new(market),
-                    hosting: world.hosting.clone(),
+                    market,
+                    hosting,
                     appraiser: Arc::new(appraiser),
                 };
-                tokio::spawn(
-                    async move { runtime.serve_with_sandbox(listener, run).await.unwrap() },
-                )
+                tokio::spawn(async move {
+                    runtime
+                        .serve_with_sandbox(listener, std::future::ready(run))
+                        .await
+                        .unwrap()
+                })
             }
             None => tokio::spawn(async move { runtime.serve(listener).await.unwrap() }),
         };
@@ -3793,7 +4057,7 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     let proofs = Arc::new(StandProofs::new(stand.endpoint.clone()).unwrap());
     let daughter = sandbox_hosting_double::stand_chain(
         world.release,
-        DAUGHTER_RELEASE,
+        daughter_release(),
         stand.endpoint.clone(),
     )
     .unwrap()
@@ -3825,8 +4089,9 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     let client = sandbox_client::sandbox::Client {
         chain: CustomerLink::new(&stand, proofs.clone(), None),
         release: world.release,
-        connector: Arc::new(Daughter(world.hosting.clone())),
+        connector: Arc::new(Daughter(None)),
         trust: BTreeMap::from([("snp".to_owned(), daughter_trust(&stand))]),
+        nitro_verifier_wasms: vec![nitro_verifier_wasm(&stand)],
         manifests: vec![world.manifest.clone()],
         proved: Default::default(),
     };
@@ -4116,7 +4381,7 @@ impl tee_seller_client::Vendor for Synthetic {
     async fn collateral(
         &self,
         _: &tee_miner_verifier::EvidenceEnvelope,
-    ) -> Result<tee_miner_verifier::Collateral, String> {
+    ) -> Result<tee_miner_verifier::Collateral, tee_seller_client::Failure> {
         Ok(synthetic_snp::current_collateral())
     }
 }
@@ -4200,6 +4465,7 @@ async fn connect_as(
         policy: synthetic_snp::policy(bytes(&stand.record["sandbox"], "snp_release")),
         sandbox: release,
         restore,
+        on_bound: None,
     };
     let api = Arc::new(StandOperator::of(side));
     let client = SellerClient::connect(
@@ -4311,7 +4577,6 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     // update that meets it.
     synthetic_snp::FIRMWARE_UPDATED.store(true, Ordering::SeqCst);
     let nitro = stand.shared("tee_verifier_nitro");
-    let verifier = stand.shared("tee_verifier_snp");
     let (seller_wallet, _) = stand.wallet("developer");
     let of_seller = |data: &Value| data["wallet"] == hex::encode(seller_wallet);
     let delivered = stand.event(nitro, "deploy.success", of_seller).await;
@@ -4372,7 +4637,7 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
         slots,
         context_length: Some(4096),
     };
-    // P2: collateral preparation can finish before, between or after these sales.
+    // P2: the first collateral input can be accepted before, between or after these sales.
     let sales = [
         sdk.sell(sale(MODEL, prices, 2)).await.unwrap().accepted,
         sdk.sell(sale(SECOND, second_prices, 1))
@@ -4380,21 +4645,15 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
             .unwrap()
             .accepted,
     ];
-    let registered = async {
-        // P4: the seller program registers the miner with the `cache_key` of `config`.
-        let of_miner = |data: &Value| data["miner_pubkey"] == hex::encode(sign);
-        stand
-            .event(seller_wallet, "tee.registration", of_miner)
-            .await;
-        // V4: the entry of the seller wallet's `prepare_collateral` before that registration;
-        // the earlier steps of this wallet left older entries.
-        let by_seller = |data: &Value| data["caller"] == hex::encode(seller_wallet);
-        stand.event(verifier, "tee.collateral", by_seller).await
-    };
-    let entry = registered.await;
+    // P2, P4: the seller program registers the miner with the original collateral of `config`.
+    let of_miner = |data: &Value| data["miner_pubkey"] == hex::encode(sign);
+    stand
+        .event(seller_wallet, "tee.registration", of_miner)
+        .await;
+    let collateral = json!(synthetic_snp::current_collateral());
     let config = |models: Value| {
         let address = std::net::SocketAddr::new(address, 8701).to_string();
-        json!({"address":address,"cache_key":entry.data["cache_key"],"models":models})
+        json!({"address":address,"collateral":collateral,"models":models})
     };
     let pair =
         |prices: [u64; 3], deals: u32| json!({"prices":prices,"deals":deals,"context_length":4096});
@@ -4479,13 +4738,12 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     println!("SDK seller withdraw");
 
     // T §14, P2: the application reconnects with its current `config` and the original binding
-    // proof it kept; the new client prepares the collateral again through the seller wallet and
+    // proof it kept; the new client supplies the original collateral again and
     // its `config` keeps the current pairs: the withdrawn pair is not offered again.
     let before_reconnect = sdk.status().await.unwrap();
     let (binding, previous) = (before_reconnect.binding, before_reconnect.config_seq);
     drop(sdk);
     stand.read().await;
-    let before = stand.seen.lock().unwrap().len();
     let (sdk, _) = connect_as(
         &stand,
         &side,
@@ -4497,22 +4755,13 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     )
     .await
     .unwrap();
-    let by_seller = |data: &Value| data["caller"] == hex::encode(seller_wallet);
-    let entry = stand
-        .wait("the reconnected client's collateral", |events| {
-            events[before..]
-                .iter()
-                .find(|e| e.source == verifier && e.name == "tee.collateral" && by_seller(&e.data))
-                .cloned()
-        })
-        .await;
     // The refreshed `config`, a new accepted sequence after the previous client's, carries the
-    // new entry's key (which may equal the previous one) and the current pairs.
+    // original collateral and the current pairs.
     let refreshed = async {
         loop {
             let config = accepted().await;
             let seq = sdk.status().await.unwrap().config_seq;
-            if config["cache_key"] == entry.data["cache_key"] && seq > previous {
+            if config["collateral"] == collateral && seq > previous {
                 break (config, seq.unwrap());
             }
             stand.read().await;

@@ -23,6 +23,9 @@ impl MinerTransport for NotReached {
     async fn attest(&self, _: &str, _: [u8; 32]) -> Result<MinerAttestation, String> {
         unreachable!("the module called a miner")
     }
+    async fn daughter_boot(&self, _: &str, _: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        unreachable!("the module called a daughter")
+    }
 }
 
 /// The module's API on a loopback port, and a client for it.

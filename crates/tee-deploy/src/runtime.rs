@@ -146,22 +146,30 @@ struct Bundle {
     #[cfg(not(any(test, feature = "test-certificates")))]
     #[serde(rename = "local_stand")]
     _local_stand: Option<serde::de::IgnoredAny>,
-    /// Market introduction, D1: the network inputs of the release, the seller program's
+    /// Market introduction, D1: the network inputs of the module, the seller program's
     /// `network.json` record (technical section 3.5), which name the Block Manager by its HTTPS
     /// origin with its trust roots.
     #[serde(default)]
-    #[cfg_attr(all(feature = "test-certificates", not(test)), allow(dead_code))]
     network: Option<Value>,
+    /// K1, D2: the committed code of the standard wallet, with which the module makes the signed
+    /// deploy of its own wallet; needed with `network`.
+    #[serde(default)]
+    wallet_code: Option<PackagedCode>,
+}
+
+/// The BLAKE3 hashes of a contract's published WASM module and descriptor.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackagedCode {
+    code_hash: String,
+    descriptor_hash: String,
 }
 
 /// The image directory of the SDK files that the network inputs name (technical section 3.5),
 /// and the memory-only directory of the key files of each call (section 16, item 1).
-#[cfg(any(test, not(feature = "test-certificates")))]
 const IMAGE: &str = "/etc/tee-deploy";
-#[cfg(any(test, not(feature = "test-certificates")))]
 const KEYS: &str = "/run/tee-deploy/keys";
 
-#[cfg(any(test, not(feature = "test-certificates")))]
 /// D1: the module's chain from the packaged network inputs: the Block Manager reads go through
 /// `relays` with TLS ending in the module and every followed event is proved (market 3.1).
 pub(crate) fn network_chain(
@@ -172,7 +180,6 @@ pub(crate) fn network_chain(
     network_chain_proved_by(bytes, module, relays, None)
 }
 
-#[cfg(any(test, not(feature = "test-certificates")))]
 /// `network_chain`, with `proof` in place of the release's AVM SDK proof check when given.
 pub(crate) fn network_chain_proved_by(
     bytes: &[u8],
@@ -202,6 +209,19 @@ pub(crate) fn network_chain_proved_by(
     };
     let reader = NetworkChain::new(settings.clone(), &[], &[], proof)?.with_client(client);
     let daughters = packaged_daughters(&bundle.daughters)?;
+    let code = bundle.wallet_code.ok_or("missing packaged wallet code")?;
+    let hash = |text: &str| {
+        crate::certificate::decode_hex::<32>(text).map_err(|_| "invalid packaged wallet code")
+    };
+    let wallet_deploy = crate::network::WalletDeploy::new(
+        &module.core.signing_pubkey(),
+        &inputs,
+        &settings,
+        reader.fuel_fee_shells(),
+        &hash(&code.code_hash)?,
+        &hash(&code.descriptor_hash)?,
+    )?;
+    let _ = module.wallet_deploy.set(wallet_deploy);
     let chain = crate::network::NetworkDeploymentChain::new(
         reader,
         inputs.clone(),
@@ -237,6 +257,18 @@ impl StandConfig {
     pub(crate) fn destination(&self) -> &str {
         // Validated during bundle parsing; exactly one parent loopback origin.
         &self.endpoint[7..]
+    }
+}
+
+/// Test builds: the packaged stand, or `None` for the release's network chain; the bundle has
+/// exactly one of `local_stand` and `network`.
+#[cfg(any(test, feature = "test-certificates"))]
+pub(crate) fn test_stand(bytes: &[u8]) -> Result<Option<StandConfig>, String> {
+    let bundle: Bundle = serde_json::from_slice(bytes).map_err(|_| "invalid packaged bundle")?;
+    match (bundle.local_stand, bundle.network) {
+        (Some(_), None) => stand_config(bytes).map(Some),
+        (None, Some(_)) => Ok(None),
+        _ => Err("a test bundle needs exactly one of local_stand and network".into()),
     }
 }
 
@@ -391,35 +423,40 @@ pub fn hide_panic_payloads() {
 }
 
 /// Serves the operator API through the parent relay and runs the order worker on the network
-/// (market D1); test builds run it on the local stand instead.
+/// (market D1); a test build whose bundle has `local_stand` runs it on the local stand instead.
 pub async fn run() -> Result<(), String> {
     #[cfg(feature = "test-certificates")]
-    let config = stand_config(packaged_bundle()?)?;
+    let stand = match test_stand(packaged_bundle()?)? {
+        Some(config) => Some((nitro::stand_client(&config)?, config)),
+        None => None,
+    };
     #[cfg(feature = "test-certificates")]
-    let client = nitro::stand_client(&config)?;
-    #[cfg(feature = "test-certificates")]
-    let console_plugins: Vec<Box<dyn ConsolePlugin>> = if config.purchase_new_server {
-        vec![Box::new(tee_deploy_vpsbg::GuardedVpsbg::new(
-            client.clone(),
-            config.endpoint.clone(),
-        ))]
-    } else {
-        plugins()
+    let console_plugins: Vec<Box<dyn ConsolePlugin>> = match &stand {
+        Some((client, config)) if config.purchase_new_server => {
+            vec![Box::new(tee_deploy_vpsbg::GuardedVpsbg::new(
+                client.clone(),
+                config.endpoint.clone(),
+            ))]
+        }
+        _ => plugins(),
     };
     #[cfg(not(feature = "test-certificates"))]
     let console_plugins = plugins();
     #[cfg(feature = "test-certificates")]
-    let diagnostic = crate::diagnostics::Diagnostics::manual(
-        client.clone(),
-        config.endpoint.clone(),
-        config.purchase_new_server,
-    );
+    let diagnostic = stand.as_ref().and_then(|(client, config)| {
+        crate::diagnostics::Diagnostics::manual(
+            client.clone(),
+            config.endpoint.clone(),
+            config.purchase_new_server,
+        )
+    });
     #[cfg(feature = "test-certificates")]
-    let chain = Arc::new(LocalStandChain::remote(
-        client,
-        config.endpoint,
-        config.inputs.clone(),
-    ));
+    let stand = stand.map(|(client, config)| {
+        let chain = LocalStandChain::remote(client, config.endpoint, config.inputs.clone());
+        (Arc::new(chain) as Arc<dyn DeploymentChain>, config.inputs)
+    });
+    #[cfg(not(feature = "test-certificates"))]
+    let stand = None;
     let attestor = default_attestor();
     let inputs = inputs(packaged_bundle()?, &attestor).await?;
     let transport = nitro::NitroMinerTransport::new();
@@ -435,21 +472,24 @@ pub async fn run() -> Result<(), String> {
     #[cfg(feature = "test-certificates")]
     {
         *module.diagnostics.write().map_err(|_| "diagnostic lock")? = diagnostic;
+        module
+            .on_network
+            .store(stand.is_none(), std::sync::atomic::Ordering::Relaxed);
     }
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, nitro::API_PORT.into()))
         .map_err(|_| "cannot bind deployment API")?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "cannot register SIGTERM")?;
-    #[cfg(feature = "test-certificates")]
-    let (chain, chain_inputs): (Arc<dyn DeploymentChain>, _) = (chain, config.inputs);
-    #[cfg(not(feature = "test-certificates"))]
-    let (chain, chain_inputs) = {
-        let (chain, inputs) = network_chain(
-            packaged_bundle()?,
-            module.clone(),
-            &nitro::Relays::enclave(),
-        )?;
-        (Arc::new(chain) as Arc<dyn DeploymentChain>, inputs)
+    let (chain, chain_inputs) = match stand {
+        Some(stand) => stand,
+        None => {
+            let (chain, inputs) = network_chain(
+                packaged_bundle()?,
+                module.clone(),
+                &nitro::Relays::enclave(),
+            )?;
+            (Arc::new(chain) as Arc<dyn DeploymentChain>, inputs)
+        }
     };
     serve_orders(module, listener, chain, chain_inputs, async {
         let _ = sigterm.recv().await;
@@ -457,7 +497,8 @@ pub async fn run() -> Result<(), String> {
     .await
 }
 
-pub(crate) async fn serve_orders<L: axum::serve::Listener>(
+/// Serves the operator API on `listener` and runs the order worker on `chain` until `shutdown`.
+pub async fn serve_orders<L: axum::serve::Listener>(
     module: Arc<Deployment>,
     listener: L,
     chain: Arc<dyn DeploymentChain>,

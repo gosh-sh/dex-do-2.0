@@ -27,8 +27,9 @@ use std::{
 use tee_event_proof::{Event, Inbound};
 use tee_seller::{
     daughter_chain::{
-        admission, code_store, extends_known, module_lineage, recheck, selection, verifier,
-        Lineage, ModuleChain, ACCOUNT_INIT, CODE_SELECTED, DAUGHTER_RECHECKED, MACHINE,
+        admission, code_store, extends_known, module_lineage, nitro_epoch, rechecked_at_epoch,
+        recorded_since, selection, verifier, Lineage, ModuleChain, ACCOUNT_INIT, CODE_SELECTED,
+        DAUGHTER_RECHECKED, DEPLOY_RESULT,
     },
     policy_opening::policy_opening,
     sandbox::{Outcome, VerifiedOrder},
@@ -46,6 +47,20 @@ pub trait Events: Send + Sync {
         account: &A64,
         name: Option<&str>,
     ) -> Result<Vec<(Event, Inbound)>, String>;
+    /// V12, X12: the answers of the Nitro verifier contract `nitro` to the orders of `wallet` since
+    /// `from` (`daughter_chain::recorded_since`): its `deploy.result` and, of any order, its
+    /// `deploy.daughter.rechecked`.
+    async fn answers(
+        &self,
+        nitro: &A64,
+        _wallet: &A64,
+        from: u64,
+    ) -> Result<Vec<(Event, Inbound)>, String> {
+        let mut rows = self.events(nitro, Some(DEPLOY_RESULT)).await?;
+        rows.extend(self.events(nitro, Some(DAUGHTER_RECHECKED)).await?);
+        rows.retain(|(event, _)| event.time >= from);
+        Ok(rows)
+    }
     /// The time of the newest block, sampled before a reading's events (3.1), seconds.
     async fn newest_block_time(&self) -> Result<u64, String>;
     /// Security Protocol S8.2: the external Init of the K1 wallet of the key `seed`
@@ -63,6 +78,14 @@ impl Events for tee_seller::network::NetworkChain {
         name: Option<&str>,
     ) -> Result<Vec<(Event, Inbound)>, String> {
         Ok(self.proved_events(account, name, None).await?.0)
+    }
+    async fn answers(
+        &self,
+        nitro: &A64,
+        wallet: &A64,
+        from: u64,
+    ) -> Result<Vec<(Event, Inbound)>, String> {
+        self.module_answers(nitro, wallet, from).await
     }
     async fn newest_block_time(&self) -> Result<u64, String> {
         tee_seller::network::NetworkChain::newest_block_time(self).await
@@ -164,6 +187,7 @@ pub struct ProvedChain<E> {
     /// exact executable of that platform's verifier from the approved release, when it holds the
     /// opening of that platform.
     verifier: Option<(&'static str, [u8; 32])>,
+    nitro_verifier_wasms: Vec<Vec<u8>>,
     authority_views: AuthorityViews,
     newest_time: AtomicU64,
 }
@@ -176,6 +200,7 @@ impl<E: Events> ProvedChain<E> {
             events,
             buyer: None,
             verifier: None,
+            nitro_verifier_wasms: Vec::new(),
             authority_views: Mutex::default(),
             newest_time: AtomicU64::default(),
         }
@@ -192,6 +217,28 @@ impl<E: Events> ProvedChain<E> {
         self
     }
 
+    pub fn with_nitro_verifiers(mut self, wasms: Vec<Vec<u8>>) -> Self {
+        self.nitro_verifier_wasms = wasms;
+        self
+    }
+
+    async fn current_nitro_epoch(&self) -> Option<u64> {
+        let now = self.events.newest_block_time().await.ok()?;
+        self.newest_time.fetch_max(now, Ordering::SeqCst);
+        let verifier = verifier(&self.release, "nitro")?;
+        let mut rows = self.current_events(&verifier, Some(ACCOUNT_INIT)).await?;
+        rows.extend(self.current_events(&verifier, Some(CODE_SELECTED)).await?);
+        if now < self.newest_time.load(Ordering::SeqCst) {
+            return None;
+        }
+        nitro_epoch(
+            &self.release,
+            &rows,
+            self.nitro_verifier_wasms.iter().map(Vec::as_slice),
+            now,
+        )
+    }
+
     /// S3: each decision reads the complete relevant scope and must retain
     /// the authenticated rows already seen in that scope. A failed or regressing
     /// read must not renew authority or forget the high-water observation.
@@ -201,11 +248,27 @@ impl<E: Events> ProvedChain<E> {
         name: Option<&'static str>,
     ) -> Option<Vec<(Event, Inbound)>> {
         let rows = self.events.events(account, name).await.ok()?;
+        self.retained((*account, name), rows)
+    }
+
+    /// The module's answers to the orders of `wallet` since `from`, retained as `current_events`
+    /// does.
+    async fn current_answers(&self, wallet: &A64, from: u64) -> Option<Vec<(Event, Inbound)>> {
+        let nitro = verifier(&self.release, "nitro")?;
+        let rows = self.events.answers(&nitro, wallet, from).await.ok()?;
+        self.retained((*wallet, Some(DEPLOY_RESULT)), rows)
+    }
+
+    fn retained(
+        &self,
+        scope: (A64, Option<&'static str>),
+        rows: Vec<(Event, Inbound)>,
+    ) -> Option<Vec<(Event, Inbound)>> {
         let mut held = self
             .authority_views
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let known = held.entry((*account, name)).or_default();
+        let known = held.entry(scope).or_default();
         if !extends_known(known, &rows) {
             return None;
         }
@@ -356,8 +419,8 @@ impl<E: Events> Chain for ProvedChain<E> {
     }
 
     /// GOSH Sandbox §3, Interfaces §4.3: the module delivery from the proved R2 order and R7
-    /// recording of the module operator's order contract, the K3 certification and the W6
-    /// machine of the original ordering wallet, as the parent reads it.
+    /// recording of the module operator's order contract, the K3 certification and the
+    /// answer that the Nitro verifier accepted, as the parent reads it.
     async fn module_lineage(
         &self,
         placement: &Placement,
@@ -366,6 +429,7 @@ impl<E: Events> Chain for ProvedChain<E> {
     ) -> Option<Lineage> {
         let Placement::Module {
             module_operator,
+            order,
             ordering_wallet,
             ..
         } = placement
@@ -377,26 +441,26 @@ impl<E: Events> Chain for ProvedChain<E> {
         let k3 = code_store(&self.release)?;
         let code_store = self.current_events(&k3, None).await?;
         let order_contract = self.current_events(&oc, None).await?;
-        let wallet = self.current_events(ordering_wallet, Some(MACHINE)).await?;
+        let from = recorded_since(&oc, *order, &order_contract)?;
+        let nitro = self.current_answers(ordering_wallet, from).await?;
         let chain = ModuleChain {
             code_store: &code_store,
             order_contract: &order_contract,
-            wallet: &wallet,
-            nitro: &[],
+            nitro: &nitro,
         };
-        module_lineage(
+        let lineage = module_lineage(
             &self.release,
             placement,
             &self.daughter_release,
             lease,
             seller_wallet,
             &chain,
-        )
+        )?;
+        (lineage.current_nitro_epoch == self.current_nitro_epoch().await?).then_some(lineage)
     }
 
     /// Extensions X12, T §22 mode 1: the module recheck at `at` as the parent and the customer
-    /// read it, from the Nitro verifier's `deploy.daughter.rechecked` and the ordering wallet's
-    /// W6 machine.
+    /// read it, from the Nitro verifier's `deploy.daughter.rechecked`.
     async fn module_recheck(
         &self,
         placement: &Placement,
@@ -410,18 +474,24 @@ impl<E: Events> Chain for ProvedChain<E> {
         else {
             return None;
         };
-        let nitro = verifier(&self.release, "nitro")?;
         let nitro = self
-            .current_events(&nitro, Some(DAUGHTER_RECHECKED))
+            .current_answers(ordering_wallet, lineage.ordered_at)
             .await?;
-        let wallet = self.current_events(ordering_wallet, Some(MACHINE)).await?;
         let chain = ModuleChain {
             code_store: &[],
             order_contract: &[],
-            wallet: &wallet,
             nitro: &nitro,
         };
-        recheck(&self.release, placement, lineage, at, boot_sha256, &chain)
+        let epoch = self.current_nitro_epoch().await?;
+        let (found, hw) = rechecked_at_epoch(
+            &self.release,
+            placement,
+            lineage,
+            boot_sha256,
+            &chain,
+            epoch,
+        )?;
+        (found == *at).then_some(hw)
     }
 
     async fn init_buyer_wallet(&self, key: &SigningKey) -> Outcome {

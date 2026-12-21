@@ -8,7 +8,7 @@ pub mod daughter_chain;
 #[cfg(any(test, feature = "test-certificates"))]
 mod diagnostics;
 mod events;
-#[cfg(any(test, feature = "test-certificates"))]
+#[cfg(any(test, feature = "test-stand"))]
 pub mod local_stand;
 #[allow(dead_code, clippy::all)]
 #[rustfmt::skip]
@@ -73,6 +73,8 @@ pub struct DaughterRelease {
     /// The release's launch measurement object (GOSH Sandbox Interfaces §3).
     pub measurements: Vec<u8>,
     pub image: Vec<u8>,
+    /// The manifest's admitted hosting profiles (GOSH Sandbox Extensions X3).
+    pub hosting_profiles: Vec<sandbox_records::HostingProfile>,
 }
 
 /// A packaged daughter release of the measured bundle (GOSH Sandbox Extensions X14): its exact
@@ -99,6 +101,7 @@ impl PackagedManifest {
             platform,
             measurements,
             image: self.artifact,
+            hosting_profiles: self.manifest.hosting_profiles,
         }
     }
 }
@@ -142,11 +145,9 @@ pub trait MinerTransport: Send + Sync {
     /// leaf DER.
     async fn daughter_boot(
         &self,
-        _address: &str,
-        _challenge: [u8; 32],
-    ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        Err("no daughter transport".to_owned())
-    }
+        address: &str,
+        challenge: [u8; 32],
+    ) -> Result<(Vec<u8>, Vec<u8>), String>;
 }
 
 const INVALID_CONNECTED_RESPONSE: &str = "invalid connected miner response";
@@ -184,7 +185,7 @@ impl HttpsMinerTransport {
 
     /// The same checks with every connection made to the byte relay at
     /// `socket`, which carries it to the miner (technical section 22).
-    fn through(roots: rustls::RootCertStore, socket: &Path) -> Result<Self, String> {
+    pub fn through(roots: rustls::RootCertStore, socket: &Path) -> Result<Self, String> {
         Self::with_tls(
             tls13()?.with_root_certificates(roots).with_no_client_auth(),
             8700,
@@ -399,10 +400,9 @@ struct Provider {
     /// The daughter tenant commitment with the exact session that returned it (canon
     /// change C5.3: "the digest stored with the active session").
     tenant: RwLock<Option<(Arc<Session>, [u8; 32])>>,
-    /// Test builds: when the last deployment attempt onto the profile's pinned
-    /// existing machine began (`orders::PINNED_MACHINE_INTERVAL`).
+    /// Test builds: when the last attempt that `orders::MACHINE_INTERVAL` bounds began.
     #[cfg(feature = "test-certificates")]
-    pinned_attempt: std::sync::Mutex<Option<tokio::time::Instant>>,
+    last_machine: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Provider {
@@ -437,6 +437,9 @@ pub struct Deployment {
     releases: BTreeMap<[u8; 32], Vec<u8>>,
     /// Each daughter release's image and its reference policy (GOSH Sandbox Interfaces §3).
     daughters: BTreeMap<[u8; 32], (Vec<u8>, VerificationPolicy)>,
+    /// X3: each packaged daughter release with a hosting profile of a console of this module, as
+    /// (provider, release, SHA-256 of the profile).
+    daughter_profiles: std::collections::BTreeSet<(String, [u8; 32], [u8; 32])>,
     policy: VerificationPolicy,
     collateral: Vec<Collateral>,
     snp_vcek: Option<snp_vcek::SnpVcekResolver>,
@@ -449,6 +452,10 @@ pub struct Deployment {
     activation: tokio::sync::Mutex<()>,
     #[cfg(any(test, feature = "test-certificates"))]
     diagnostics: RwLock<Option<diagnostics::Diagnostics>>,
+    /// Test builds: the module runs on a network, where `orders::MACHINE_INTERVAL` bounds every
+    /// provider and the terms of its daughters.
+    #[cfg(feature = "test-certificates")]
+    on_network: std::sync::atomic::AtomicBool,
     orders: tokio::sync::Mutex<orders::OrderState>,
     orders_changed: tokio::sync::Notify,
     // Status must remain available while orders holds a lock across chain I/O.
@@ -457,6 +464,8 @@ pub struct Deployment {
     /// The success answers of rechecks that the order worker has not sent yet,
     /// each with the wallet that gets it.
     rechecks: std::sync::Mutex<Vec<orders::Recheck>>,
+    /// D2: with the packaged `network`, the signed deploy of the module's own wallet.
+    wallet_deploy: std::sync::OnceLock<network::WalletDeploy>,
     #[cfg(test)]
     controls: Option<TestControls>,
 }
@@ -486,6 +495,27 @@ impl Deployment {
         make_origins: OriginsFactory,
     ) -> Result<Arc<Self>, String> {
         Self::build(inputs, plugins, attestor, transport, make_origins)
+    }
+
+    /// The module of a local stand run: it reaches its consoles with `console` and signs with the
+    /// key of `seed`, which the stand registered.
+    #[cfg(feature = "test-stand")]
+    pub fn on_stand(
+        inputs: DeploymentInputs,
+        plugins: Vec<Box<dyn ConsolePlugin>>,
+        attestor: Arc<dyn Attestor>,
+        transport: Arc<dyn MinerTransport>,
+        console: reqwest::Client,
+        seed: &[u8; 32],
+    ) -> Result<Arc<Self>, String> {
+        let mut module = Self::build(inputs, plugins, attestor, transport, |profile, sign| {
+            Origins::with_client(profile, sign, console.clone())
+        })?;
+        Arc::get_mut(&mut module)
+            .expect("new module has one owner")
+            .core
+            .set_test_signing_key(seed);
+        Ok(module)
     }
 
     #[cfg(test)]
@@ -563,7 +593,25 @@ impl Deployment {
             return Err("missing packaged miner releases".to_owned());
         }
         let mut daughters = BTreeMap::new();
+        let mut daughter_profiles = std::collections::BTreeSet::new();
+        let mut adapters = Vec::new();
         for d in inputs.daughters {
+            adapters.extend(
+                d.hosting_profiles
+                    .iter()
+                    .filter(|p| p.route == sandbox_records::Route::Module)
+                    .map(|p| (p.provider_id.clone(), p.adapter_release_id)),
+            );
+            // Extensions X3, Security Protocol S7: the consoles start a UKI on SEV-SNP, so only a
+            // profile of that platform, whose launch is the UKI, is usable here.
+            for p in d
+                .hosting_profiles
+                .iter()
+                .filter(|p| p.route == sandbox_records::Route::Module && p.platform == "snp")
+            {
+                use sandbox_records::Record;
+                daughter_profiles.insert((p.provider_id.clone(), d.release_id, p.sha256()));
+            }
             let policy = tee_miner_verifier::daughter_policy(
                 &inputs.policy,
                 d.platform,
@@ -596,6 +644,11 @@ impl Deployment {
                 .get(&config.plugin)
                 .ok_or("unknown console plugin")?
                 .clone();
+            // Extensions X14: the loader checks its own adapter bytes under the approved bundle.
+            let adapter: [u8; 32] = Sha256::digest(plugin.adapter()).into();
+            if adapters.iter().any(|(p, a)| *p == id && *a != adapter) {
+                return Err("packaged daughter names another console adapter".to_owned());
+            }
             let profile = Profile {
                 id: id.clone(),
                 origins: config.origins,
@@ -618,7 +671,7 @@ impl Deployment {
                     session: RwLock::new(None),
                     tenant: RwLock::new(None),
                     #[cfg(feature = "test-certificates")]
-                    pinned_attempt: std::sync::Mutex::new(None),
+                    last_machine: std::sync::Mutex::new(None),
                 },
             );
         }
@@ -637,6 +690,7 @@ impl Deployment {
             providers,
             releases,
             daughters,
+            daughter_profiles,
             policy: inputs.policy,
             collateral: inputs.collateral,
             snp_vcek,
@@ -647,11 +701,14 @@ impl Deployment {
             activation: tokio::sync::Mutex::new(()),
             #[cfg(any(test, feature = "test-certificates"))]
             diagnostics: RwLock::new(None),
+            #[cfg(feature = "test-certificates")]
+            on_network: false.into(),
             orders: tokio::sync::Mutex::new(orders::OrderState::default()),
             orders_changed: tokio::sync::Notify::new(),
             order_worker: std::sync::Mutex::new(orders::WorkerStatus::default()),
             event_view: std::sync::Mutex::new(orders::EventView::default()),
             rechecks: std::sync::Mutex::new(Vec::new()),
+            wallet_deploy: std::sync::OnceLock::new(),
             #[cfg(test)]
             controls: None,
         }))
@@ -703,7 +760,19 @@ impl Deployment {
                     .clone();
                 let mut entry = json!({"ready":session.is_some(),"release_ids":releases});
                 if let Some(tenant) = session.and_then(|session| provider.tenant_of(&session)) {
-                    entry["tenant_sha256"] = json!(hex::encode(tenant));
+                    let tenant = hex::encode(tenant);
+                    entry["tenant_sha256"] = json!(tenant);
+                    // X3: the exact daughters this session can host.
+                    entry["daughters"] = self
+                        .daughter_profiles
+                        .iter()
+                        .filter(|(provider, ..)| provider == id)
+                        .map(|(_, release, profile)| {
+                            json!({"release_id":hex::encode(release),
+                                "hosting_profile_sha256":hex::encode(profile),
+                                "tenant_sha256":tenant})
+                        })
+                        .collect();
                 }
                 (id, entry)
             })
@@ -714,6 +783,9 @@ impl Deployment {
             .order_worker
             .lock()
             .unwrap_or_else(|error| error.into_inner()));
+        if let Some(deploy) = self.wallet_deploy.get() {
+            status["wallet_deploy"] = json!(deploy.message(&self.core).ok());
+        }
         status
     }
 

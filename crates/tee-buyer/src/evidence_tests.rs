@@ -765,6 +765,8 @@ async fn reading_from(
     terms.extend(deal.miner);
     terms.extend(spki);
     terms.resize(400, 0);
+    terms.push(32);
+    terms.extend([9; 32]);
     let kept = Kept {
         keys: deal.keys.clone(),
         session: "s".into(),
@@ -954,5 +956,52 @@ async fn x6_2_a_stored_package_is_the_receipt_when_its_acknowledgement_is_lost()
         assert_eq!(*pending, Outcome::Pending);
         let kept = sdk::receipt(&buyer, &request).unwrap();
         assert_eq!(kept, Receipt::Kept(valid()));
+    }
+}
+
+/// §2, C1, X6.2: a protected request that the buyer's own view ends, before it goes out, before its
+/// answer or within it, is no failure of the seller; a request counts as one failure at most.
+#[tokio::test]
+async fn c1_a_request_that_the_buyers_own_view_ends_is_no_failure_of_the_seller() {
+    let token = json!({"id":"x","choices":[{"index":0,"delta":{"content":"a"}}]});
+    let event = format!("data: {token}\n\n").into_bytes();
+    for (current, sent) in [
+        (vec![true, false], 0),
+        (vec![true, true, false], 1),
+        (vec![true, true, true], 1),
+    ] {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let (seen, event) = (posts.clone(), event.clone());
+        let at = seller_with(move |_, _, _, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (event.clone(), None)
+        })
+        .await;
+        let (_disk, buyer, open, spki) = reading_from(at).await;
+        let at = open.at.lock().unwrap().clone();
+        let channel = Channel::connect(&at, spki).await.unwrap();
+        let q = qualification(channel.binding(&STREAM).unwrap());
+        *open.route.lock().unwrap() = Some((channel, accepted_with(q, b"evidence")));
+        let offer = original_offer(&admitted_fixture(), spki, b"evidence".to_vec());
+        *open.protected_offer.lock().unwrap() = Some(offer);
+        let case = format!("{current:?}");
+        let answered = current.iter().all(|current| *current);
+        evidence::CURRENT.with(|c| *c.borrow_mut() = current.into());
+        let body = json!({"model": MODEL, "messages": []});
+        let (n, answer, _) = buyer.request(&open, &body).await;
+        assert_eq!((n, posts.load(Ordering::SeqCst)), (1, sent), "{case}");
+        match answer {
+            Answer::Tokens(_, rest) if answered => {
+                open.withheld.store(true, Ordering::SeqCst);
+                assert!(rest.bytes().await.is_err(), "{case}");
+            }
+            answer => assert!(!answered && matches!(answer, Answer::Nothing), "{case}"),
+        }
+        assert!(buyer.failures.lock().unwrap().is_empty(), "{case}");
+        // Two reports for one request are one failure.
+        for n in [n, n] {
+            buyer.saw_failure(&open, n);
+        }
+        assert_eq!(buyer.failures.lock().unwrap().len(), 1, "{case}");
     }
 }

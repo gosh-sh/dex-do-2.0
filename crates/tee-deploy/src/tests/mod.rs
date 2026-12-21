@@ -7,6 +7,7 @@ mod console;
 mod daughter_answer;
 mod daughter_boot;
 mod daughter_chain;
+mod operator;
 mod orders;
 mod support;
 mod tls;

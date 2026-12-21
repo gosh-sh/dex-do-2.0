@@ -137,7 +137,7 @@ use std::{
 };
 use tee_miner_provider_api::{
     ConsolePlugin, ConsoleResources, DeployFailure, DeployProgress, DeployStep, KeyOrigin, Machine,
-    Origins, PluginError, Profile, Session,
+    Origins, PluginError, Profile, ProviderOperationResult, Session,
 };
 use zeroize::Zeroizing;
 
@@ -153,22 +153,26 @@ fn order(number: u64) -> DeployOrder {
 }
 
 #[derive(Clone)]
-enum Attempt {
+pub(super) enum Attempt {
     Fail(DeployStep, Option<&'static str>, Option<&'static str>),
+    UnknownCreate,
+    TransportCreate,
     Success,
     SuccessOn(&'static str),
     Panic,
     PanicAt(DeployStep, Option<&'static str>, Option<&'static str>),
 }
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     attempts: VecDeque<Attempt>,
-    calls: Vec<String>,
-    plans: Vec<Value>,
+    pub(super) calls: Vec<String>,
+    pub(super) plans: Vec<Value>,
     labels: Vec<String>,
     machines: Vec<String>,
     images: Vec<String>,
     labelled: BTreeMap<String, ConsoleResources>,
+    operation_results: BTreeMap<String, Vec<ProviderOperationResult>>,
+    lose_delete_response: bool,
     refuse_reuse: bool,
     fail_deletes: bool,
     deployment_delay: Option<Duration>,
@@ -186,12 +190,24 @@ struct State {
     expected_find_token: Option<Vec<u8>>,
     /// When set, each deployment records its console token instead of checking it.
     deploy_tokens: Option<Vec<Vec<u8>>>,
+    /// When set, the images of the account, the machine's own last: the console holds at most
+    /// `IMAGE_LIMIT` of them and deletes none that the machine uses.
+    stored_images: Option<Vec<String>>,
+    /// With `stored_images`: the machine was stopped and uses none of them.
+    detached: bool,
+    /// The image whose deletion fails.
+    kept_image: Option<&'static str>,
 }
+/// VPSBG refuses a further upload with status 422.
+const IMAGE_LIMIT: usize = 5;
 struct DummyConsole(Arc<Mutex<State>>);
 #[async_trait]
 impl ConsolePlugin for DummyConsole {
     fn name(&self) -> &'static str {
         "dummy"
+    }
+    fn adapter(&self) -> &'static [u8] {
+        b"console double"
     }
     fn check_profile(&self, _: &Profile) -> Result<(), String> {
         Ok(())
@@ -236,9 +252,26 @@ impl ConsolePlugin for DummyConsole {
         if !recorded {
             assert_session(&self.0, session);
         }
+        let mut image_id = "456".to_owned();
         let action = {
-            let mut s = self.0.lock().unwrap();
+            let mut guard = self.0.lock().unwrap();
+            let s = &mut *guard;
             s.calls.push("deploy".into());
+            let uploads = s.plans.len();
+            if let Some(stored) = &mut s.stored_images {
+                if stored.len() == IMAGE_LIMIT {
+                    s.plans.push(plan.clone());
+                    return Err(DeployFailure {
+                        step: DeployStep::Upload,
+                        error: PluginError::Provider(422),
+                        machine_id: Some("123".into()),
+                        image_id: None,
+                    });
+                }
+                image_id = format!("image-{uploads}");
+                stored.push(image_id.clone());
+                s.detached = false;
+            }
             s.plans.push(plan.clone());
             s.labels.push(label.digest.into());
             s.active += 1;
@@ -266,12 +299,14 @@ impl ConsolePlugin for DummyConsole {
                 (*machine, *image)
             }
             Attempt::Success | Attempt::SuccessOn(_) => {
-                (Some(selected_machine.as_str()), Some("456"))
+                (Some(selected_machine.as_str()), Some(image_id.as_str()))
             }
-            Attempt::Panic => (None, None),
+            Attempt::Panic | Attempt::UnknownCreate | Attempt::TransportCreate => (None, None),
         };
         {
             let mut state = self.0.lock().unwrap();
+            // The existing machine keeps its own name, which is no order label.
+            let labelled = state.stored_images.is_none();
             let resources = state
                 .labelled
                 .entry(label.digest.into())
@@ -279,7 +314,7 @@ impl ConsolePlugin for DummyConsole {
                     machine_ids: vec![],
                     image_ids: vec![],
                 });
-            if let Some(id) = machine {
+            if let Some(id) = machine.filter(|_| labelled) {
                 if !resources.machine_ids.iter().any(|v| v == id) {
                     resources.machine_ids.push(id.into());
                 }
@@ -297,11 +332,23 @@ impl ConsolePlugin for DummyConsole {
                 machine_id: machine.map(str::to_owned),
                 image_id: image.map(str::to_owned),
             }),
+            Attempt::UnknownCreate => Err(DeployFailure {
+                step: DeployStep::Order,
+                error: PluginError::Timeout,
+                machine_id: None,
+                image_id: None,
+            }),
+            Attempt::TransportCreate => Err(DeployFailure {
+                step: DeployStep::Order,
+                error: PluginError::Transport("provider transport failed".into()),
+                machine_id: None,
+                image_id: None,
+            }),
             Attempt::Success | Attempt::SuccessOn(_) => Ok(Machine {
                 machine_id: selected_machine,
                 address: MACHINE_ADDRESS.into(),
                 running: true,
-                image_id: (!self.0.lock().unwrap().omit_image).then(|| "456".into()),
+                image_id: (!self.0.lock().unwrap().omit_image).then_some(image_id),
             }),
             Attempt::Panic => panic!("synthetic deployment panic"),
             Attempt::PanicAt(step, machine, image) => {
@@ -311,12 +358,17 @@ impl ConsolePlugin for DummyConsole {
         }
     }
     async fn inspect(&self, _: &Origins, _: &Session, id: &str) -> Result<Machine, PluginError> {
-        self.0.lock().unwrap().calls.push(format!("inspect:{id}"));
+        let mut s = self.0.lock().unwrap();
+        s.calls.push(format!("inspect:{id}"));
         Ok(Machine {
             machine_id: id.into(),
             address: MACHINE_ADDRESS.into(),
             running: true,
-            image_id: Some("456".into()),
+            image_id: match &s.stored_images {
+                Some(_) if s.detached => None,
+                Some(stored) => stored.last().cloned(),
+                None => Some("456".into()),
+            },
         })
     }
     async fn check_reuse(
@@ -339,6 +391,7 @@ impl ConsolePlugin for DummyConsole {
         s.calls.push(format!("stop:{id}"));
         let panics = s.stop_panics;
         let fails = s.stop_fails;
+        s.detached = !fails;
         drop(s);
         if panics {
             panic!("synthetic shutdown panic");
@@ -391,6 +444,14 @@ impl ConsolePlugin for DummyConsole {
         }
         Ok(resources)
     }
+    async fn order_operation_results(
+        &self,
+        _: &Origins,
+        _: &Session,
+        label: &str,
+    ) -> Option<Vec<ProviderOperationResult>> {
+        self.0.lock().unwrap().operation_results.get(label).cloned()
+    }
     async fn delete_machine(
         &self,
         _: &Origins,
@@ -417,9 +478,15 @@ fn deletion(
     assert_session(state, session);
     let mut s = state.lock().unwrap();
     s.calls.push(format!("delete-{kind}:{id}"));
-    if s.fail_deletes {
+    let attached = s.stored_images.as_ref().filter(|_| !s.detached);
+    let attached = attached.and_then(|stored| stored.last());
+    let refused = attached.is_some_and(|image| image == id) || s.kept_image == Some(id);
+    if s.fail_deletes || (kind == "image" && refused) {
         Err(PluginError::Provider(503))
     } else {
+        if let Some(stored) = &mut s.stored_images {
+            stored.retain(|image| kind != "image" || image != id);
+        }
         if kind == "machine" {
             s.machines.retain(|v| v != id);
         } else {
@@ -431,6 +498,9 @@ fn deletion(
             } else {
                 resources.image_ids.retain(|v| v != id);
             }
+        }
+        if s.lose_delete_response && kind == "image" {
+            return Err(PluginError::Transport("provider transport failed".into()));
         }
         Ok(())
     }
@@ -478,6 +548,9 @@ impl MinerTransport for Target {
             response.evidence = fixture.evidence(nonce, self.0.spki_hash, fault);
         }
         Ok(response)
+    }
+    async fn daughter_boot(&self, _: &str, _: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        unreachable!("the module called a daughter")
     }
 }
 struct Chain {
@@ -594,7 +667,7 @@ impl Chain {
             .collect()
     }
 }
-fn module(state: Arc<Mutex<State>>) -> Arc<Deployment> {
+pub(super) fn module(state: Arc<Mutex<State>>) -> Arc<Deployment> {
     let target = SyntheticSnp::new();
     let release = Sha256::digest(IMAGE).into();
     module_with(state, target.policy(release), target.collateral(), NOW)
@@ -676,7 +749,7 @@ fn unbound_with_plan(
 
 /// Test builds: `module` whose console profile pins existing machine 123.
 #[cfg(feature = "test-certificates")]
-fn pinned_module(state: Arc<Mutex<State>>) -> Arc<Deployment> {
+pub(super) fn pinned_module(state: Arc<Mutex<State>>) -> Arc<Deployment> {
     let target = SyntheticSnp::new();
     let release = Sha256::digest(IMAGE).into();
     let deployment = unbound_with_plan(
@@ -696,13 +769,13 @@ fn pinned_module(state: Arc<Mutex<State>>) -> Arc<Deployment> {
 }
 
 /// Test builds, owner value 2026-12-16: an order that comes less than
-/// `PINNED_MACHINE_INTERVAL` after the last deployment attempt onto the pinned
+/// `MACHINE_INTERVAL` after the last deployment attempt onto the pinned
 /// existing machine makes no console request and sends no answer; it stays open
 /// (D4) and deploys once the interval has passed.
 #[cfg(feature = "test-certificates")]
 #[tokio::test(start_paused = true)]
 async fn a_pinned_machine_takes_one_deployment_attempt_per_interval() {
-    use crate::orders::PINNED_MACHINE_INTERVAL;
+    use crate::orders::MACHINE_INTERVAL;
     let s = state(vec![Attempt::Success, Attempt::Success]);
     let m = pinned_module(s.clone());
     let c = Chain::new(vec![order(1)]);
@@ -711,10 +784,7 @@ async fn a_pinned_machine_takes_one_deployment_attempt_per_interval() {
     assert_eq!(c.decoded().len(), 1);
     let calls = s.lock().unwrap().calls.len();
     c.snapshot.lock().unwrap().orders.push(order(2));
-    for wait in [
-        Duration::ZERO,
-        PINNED_MACHINE_INTERVAL - Duration::from_secs(1),
-    ] {
+    for wait in [Duration::ZERO, MACHINE_INTERVAL - Duration::from_secs(1)] {
         tokio::time::advance(wait).await;
         step(&m, &c).await;
         assert_eq!(
@@ -737,6 +807,98 @@ async fn a_pinned_machine_takes_one_deployment_attempt_per_interval() {
     assert_eq!(s.lock().unwrap().plans.len(), 2);
 }
 
+/// Test builds: takes order `number` onto the pinned machine at its first attempt, records the
+/// answer and lets the interval pass; returns the console lookups of the attempt.
+#[cfg(feature = "test-certificates")]
+async fn deliver_pinned(m: &Deployment, c: &Chain, s: &Mutex<State>, number: u64) -> usize {
+    let finds = || {
+        let s = s.lock().unwrap();
+        s.calls.iter().filter(|c| c.starts_with("find:")).count()
+    };
+    let before = finds();
+    c.snapshot.lock().unwrap().orders.push(order(number));
+    step(m, c).await;
+    let answer = c.decoded().pop().unwrap();
+    assert_eq!((answer.order, answer.attempt), (number, 1));
+    assert!(
+        matches!(answer.body, AnswerBody::Success { .. }),
+        "order {number} failed: {:?}",
+        answer.body
+    );
+    c.acknowledge();
+    tokio::time::advance(crate::orders::MACHINE_INTERVAL).await;
+    finds() - before
+}
+
+/// Test builds: each deployment onto the pinned existing machine leaves the image that the
+/// machine had before unused, and the console holds at most five images. The module deletes
+/// the unused images of its other orders and no other image, and the number of its console
+/// lookups does not grow with the number of orders.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn orders_onto_a_pinned_machine_do_not_fill_the_console_with_images() {
+    let s = state(vec![Attempt::Success; 20]);
+    s.lock().unwrap().stored_images = Some(vec!["foreign".into()]);
+    let m = pinned_module(s.clone());
+    let c = Chain::new(vec![]);
+    for number in 1..=20 {
+        let finds = deliver_pinned(&m, &c, &s, number).await;
+        // The order itself, the image in use, the one before it and the first cleaned order.
+        assert!(finds <= 4, "order {number}: {finds} lookups");
+    }
+    let s = s.lock().unwrap();
+    assert_eq!(
+        s.stored_images.as_deref().unwrap(),
+        ["foreign", "image-18", "image-19"]
+    );
+    assert!(!s.calls.iter().any(|call| call == "delete-image:foreign"));
+    assert!(!s.calls.iter().any(|c| c.starts_with("delete-machine")));
+}
+
+/// Test builds: an image whose deletion failed is deleted before a later order, also when the
+/// image of a newer order could be deleted meanwhile.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn a_later_order_deletes_the_image_whose_deletion_failed() {
+    let s = state(vec![Attempt::Success; 6]);
+    s.lock().unwrap().stored_images = Some(vec![]);
+    let m = pinned_module(s.clone());
+    let c = Chain::new(vec![]);
+    for number in 1..=6 {
+        s.lock().unwrap().kept_image = (number < 6).then_some("image-1");
+        deliver_pinned(&m, &c, &s, number).await;
+        if number == 5 {
+            assert_eq!(
+                s.lock().unwrap().stored_images.as_deref().unwrap(),
+                ["image-1", "image-2", "image-3", "image-4"]
+            );
+        }
+    }
+    assert_eq!(
+        s.lock().unwrap().stored_images.as_deref().unwrap(),
+        ["image-4", "image-5"]
+    );
+}
+
+/// Test builds: an order that finds the console full of the module's unused images succeeds
+/// at its first attempt.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn an_order_that_finds_a_full_console_succeeds_at_its_first_attempt() {
+    let s = state(vec![Attempt::Success; 6]);
+    s.lock().unwrap().stored_images = Some(vec![]);
+    s.lock().unwrap().fail_deletes = true;
+    let m = pinned_module(s.clone());
+    let c = Chain::new(vec![]);
+    for number in 1..=IMAGE_LIMIT as u64 {
+        deliver_pinned(&m, &c, &s, number).await;
+    }
+    let stored = s.lock().unwrap().stored_images.clone().unwrap();
+    assert_eq!(stored.len(), IMAGE_LIMIT);
+    s.lock().unwrap().fail_deletes = false;
+    deliver_pinned(&m, &c, &s, 6).await;
+}
+
 /// The process regression starts before the operator activates its dummy session.
 async fn prime_live(module: &Deployment, chain: &Chain) {
     if chain.prime_live.swap(false, Ordering::Relaxed) {
@@ -749,7 +911,7 @@ async fn step(module: &Deployment, chain: &Chain) {
     prime_live(module, chain).await;
     module.process_chain(chain, &chain_inputs()).await.unwrap();
 }
-fn state(attempts: Vec<Attempt>) -> Arc<Mutex<State>> {
+pub(super) fn state(attempts: Vec<Attempt>) -> Arc<Mutex<State>> {
     Arc::new(Mutex::new(State {
         attempts: attempts.into(),
         ..State::default()
@@ -3621,6 +3783,7 @@ async fn an_earlier_module_wallet_of_another_operator_does_not_hold_the_order() 
 /// refusal with its nonce; another target, method or emitter is not such an answer.
 #[test]
 fn an_earlier_send_is_read_from_its_proved_w1_input() {
+    use crate::tests::daughter_answer::{daughter, success};
     let nitro = chain_inputs().nitro_verifier;
     let wallet = earlier_wallet();
     let bytes = answer::encode(&answer::Answer {
@@ -3644,7 +3807,12 @@ fn an_earlier_send_is_read_from_its_proved_w1_input() {
         answer_sig: [0x63; 64],
         relay: None,
     };
-    let input = |to: &[u8; 64], method: &str| tee_event_proof::Inbound {
+    // The native body is the ABI length and the wallet arguments, as the module signs it.
+    let native = |envelope: &DeployAnswer, to: &[u8; 64], method: &str| {
+        let arguments = crate::local_stand::send_args(to, method, 0, 7, &envelope.body());
+        [&(arguments.len() as u32).to_le_bytes()[..], &arguments].concat()
+    };
+    let input_of = |body: Vec<u8>| tee_event_proof::Inbound {
         hash: [0; 32],
         source: None,
         destination: (
@@ -3654,9 +3822,10 @@ fn an_earlier_send_is_read_from_its_proved_w1_input() {
         signer: Some([0x61; 32]),
         method_id: 0,
         deploy: false,
-        body: crate::local_stand::send_args(to, method, 0, 7, &envelope.body()),
+        body,
         event_index: 0,
     };
+    let input = |to: &[u8; 64], method: &str| input_of(native(&envelope, to, method));
     let event = |emitter: &[u8; 64]| tee_event_proof::Event {
         block_id: String::new(),
         src_dapp_id: hex::encode(&emitter[..32]),
@@ -3700,6 +3869,20 @@ fn an_earlier_send_is_read_from_its_proved_w1_input() {
         None
     );
     assert_eq!(read(event(&wallet), input(&nitro, "sell")), None);
+    // A daughter's delivery (TDA2 mode 0) is such an answer; its recheck (mode 1) is not.
+    for mode in [0, 1] {
+        let bytes = answer::encode_daughter(&success(), &daughter(mode)).unwrap();
+        let envelope = DeployAnswer {
+            answer: bytes.clone(),
+            ..envelope.clone()
+        };
+        let inbound = input_of(native(&envelope, &nitro, "tee.deploy_answer"));
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(
+            read(event(&wallet), inbound).map(|send| (send.order, send.answer_sha256)),
+            (mode == 0).then_some((7, digest))
+        );
+    }
     assert_eq!(
         read(event(&[0x71; 64]), input(&nitro, "tee.deploy_answer")),
         None
@@ -3768,4 +3951,36 @@ async fn a_due_discovery_retry_without_credentials_waits_for_the_d3_interval() {
     let after = c.snapshot_count.load(Ordering::Relaxed);
     task.abort();
     assert!(after <= before + 1, "{before} -> {after} chain reads");
+}
+
+/// Test builds: an open order of a release that this module does not package gets its one
+/// failure answer. It takes no interval of the machine, so a later order deploys at once.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn an_order_of_an_unpackaged_release_takes_no_interval_and_is_answered_once() {
+    use crate::orders::MACHINE_INTERVAL;
+    let s = state(vec![Attempt::Success]);
+    let m = pinned_module(s.clone());
+    m.on_network.store(true, Ordering::Relaxed);
+    let unpackaged = DeployOrder {
+        release_id: [0x99; 32],
+        ..order(1)
+    };
+    let c = Chain::new(vec![unpackaged]);
+    step(&m, &c).await;
+    let decoded = c.decoded();
+    assert_eq!((decoded.len(), decoded[0].order), (1, 1));
+    assert!(matches!(&decoded[0].body, AnswerBody::Failure { code, .. } if code == "not_found"));
+    c.acknowledge();
+    c.snapshot.lock().unwrap().orders.push(order(2));
+    step(&m, &c).await;
+    assert_eq!(s.lock().unwrap().plans, [json!({"server_id":123})]);
+    assert!(matches!(c.decoded()[1].body, AnswerBody::Success { .. }));
+    c.acknowledge();
+    for _ in 0..12 {
+        tokio::time::advance(MACHINE_INTERVAL / 3).await;
+        step(&m, &c).await;
+    }
+    let orders: Vec<_> = c.decoded().iter().map(|answer| answer.order).collect();
+    assert_eq!(orders, [1, 2]);
 }

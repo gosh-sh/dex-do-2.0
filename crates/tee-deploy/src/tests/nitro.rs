@@ -309,6 +309,36 @@ fn packaged_bundle() -> Value {
     })
 }
 
+/// Test builds: the bundle names exactly one order source, the stand or the network.
+#[test]
+fn a_test_bundle_has_exactly_one_of_the_stand_and_the_network() {
+    let stand = json!({
+        "endpoint": "http://127.0.0.1:8787",
+        "nitro_verifier": hex::encode([0x29; 64]),
+        "code_store": hex::encode([0x49; 64]),
+        "package_ids": hex::encode([0x69; 320]),
+    });
+    let network = network_inputs("https://localhost:1", b"root");
+    let source = |stand: Option<&Value>, network: Option<&Value>| {
+        let mut bundle = packaged_bundle();
+        for (name, inputs) in [("local_stand", stand), ("network", network)] {
+            if let Some(inputs) = inputs {
+                bundle[name] = inputs.clone();
+            }
+        }
+        crate::runtime::test_stand(&serde_json::to_vec(&bundle).unwrap())
+    };
+    let config = source(Some(&stand), None).unwrap().unwrap();
+    assert_eq!(config.endpoint, "http://127.0.0.1:8787");
+    assert!(source(None, Some(&network)).unwrap().is_none());
+    for (stand, network) in [(Some(&stand), Some(&network)), (None, None)] {
+        assert_eq!(
+            source(stand, network).err().unwrap(),
+            "a test bundle needs exactly one of local_stand and network"
+        );
+    }
+}
+
 #[test]
 fn packaged_stand_pins_its_endpoint_and_authenticated_emitters() {
     let mut bundle = packaged_bundle();
@@ -795,6 +825,38 @@ async fn miner_check_uses_a_fresh_relay_to_exactly_the_miner_ip_on_8700() {
         .await
         .is_err());
     assert_eq!(parent.lines.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn daughter_check_uses_a_relay_to_exactly_the_daughter_ip_on_8700() {
+    let fixture = SyntheticSnp::with_ips(&["8.8.8.8"]);
+    let daughter = TlsPeer::start(fixture.server_config(), |request| {
+        assert_eq!(request.target, "/v1/sandbox/attest");
+        Reply::json(200, serde_json::from_slice(&request.body).unwrap())
+    })
+    .await;
+    let parent = fake_parent(Some(daughter.address)).await;
+    let directory = socket_directory();
+    let transport = NitroMinerTransport::for_test(
+        Relays::for_test(directory.path().to_owned(), parent.address),
+        vec![fixture.root_der.clone()],
+    );
+    let (body, leaf) = transport
+        .daughter_boot(MACHINE_ADDRESS, [0x5a; 32])
+        .await
+        .expect("TLS to the exact IP through the relay");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"challenge":hex::encode([0x5a; 32]),"stage":"boot"})
+    );
+    assert_eq!(leaf, fixture.leaf_der);
+    assert_eq!(*parent.lines.lock().unwrap(), ["8.8.8.8:8700"]);
+    assert_eq!(socket_count(directory.path()), 0);
+    assert!(transport
+        .daughter_boot("10.1.2.3", [0x5a; 32])
+        .await
+        .is_err());
+    assert_eq!(parent.lines.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1630,22 +1692,84 @@ impl tee_seller::network::EventProof for RecordProof {
     fn held_height(&self) -> u64 {
         0
     }
-    fn proves(&self, _: &Value, _: &Value, _: &[(Value, Value)]) -> bool {
+    fn proves(&self, _: &Value, _: tee_seller::network::EventEvidence) -> bool {
         false
     }
-    fn linked_input(&self, _: &Value, _: &Value, _: &[(Value, Value)]) -> Option<(u64, Vec<u8>)> {
+    fn linked_input(
+        &self,
+        _: &Value,
+        _: tee_seller::network::EventEvidence,
+    ) -> Option<(u64, Vec<u8>)> {
         None
     }
-    fn record(&self, row: &Value, block: &Value, _: &[(Value, Value)]) -> Option<Vec<u8>> {
-        (block["block_id"] == row["block_id"])
+    fn record(&self, row: &Value, evidence: tee_seller::network::EventEvidence) -> Option<Vec<u8>> {
+        (evidence.block["block_id"] == row["block_id"])
             .then(|| hex::decode(row["record"].as_str()?).ok())
             .flatten()
+    }
+    /// The row's `message`: the emitter, the event name, its fields and the inbound body.
+    fn prove_message(
+        &self,
+        row: &Value,
+        evidence: tee_seller::network::EventEvidence,
+    ) -> Option<(tee_event_proof::Event, tee_event_proof::Inbound)> {
+        let block = &evidence.block;
+        let message = row["message"].as_object()?;
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        let emitter = text(&message["emitter"]);
+        let half = |at: usize| {
+            hex::decode(&emitter[at..at + 64])
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let event = tee_event_proof::Event {
+            block_id: text(&block["block_id"]),
+            src_dapp_id: emitter[..64].to_owned(),
+            src_account: emitter[64..].to_owned(),
+            tx_hash: String::new(),
+            lt: "1".into(),
+            time: 0,
+            seq: 0,
+            kind: "EXTERNAL".into(),
+            event_class: message.get("class").map_or_else(String::new, text),
+            event_name: text(&message["name"]),
+            topics: vec![emitter.clone()],
+            fields: message["fields"]
+                .as_array()?
+                .iter()
+                .map(|field| tee_event_proof::EventField {
+                    name: text(&field[0]),
+                    kind: text(&field[1]),
+                    value: Some(text(&field[2])),
+                })
+                .collect(),
+        };
+        let inbound = tee_event_proof::Inbound {
+            hash: [0; 32],
+            source: None,
+            destination: (half(0), half(64)),
+            signer: None,
+            method_id: 0,
+            deploy: false,
+            body: hex::decode(message["body"].as_str()?).unwrap(),
+            event_index: 0,
+        };
+        Some((event, inbound))
     }
 }
 
 /// A Block Manager whose `deploy.order` rows are `orders`, each a record and whether its proof
 /// holds; every other query has no rows.
 fn block_manager(orders: Vec<(Vec<u8>, bool)>) -> impl Fn(&Observed) -> Reply + Send + Sync {
+    events_manager("deploy.order", orders)
+}
+
+/// `block_manager` whose rows are the events `name`.
+fn events_manager(
+    name: &'static str,
+    orders: Vec<(Vec<u8>, bool)>,
+) -> impl Fn(&Observed) -> Reply + Send + Sync {
     move |request| {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         let query = body["query"].as_str().unwrap();
@@ -1656,7 +1780,7 @@ fn block_manager(orders: Vec<(Vec<u8>, bool)>) -> impl Fn(&Observed) -> Reply + 
         } else if query.contains("bkSetUpdates") {
             json!({"bkSetUpdates": {"edges": [], "pageInfo": {"endCursor": null, "hasNextPage": false}}})
         } else {
-            let rows: Vec<Value> = if body["variables"]["name"] == "deploy.order" {
+            let rows: Vec<Value> = if body["variables"]["name"] == name {
                 orders
                     .iter()
                     .enumerate()
@@ -1683,6 +1807,19 @@ fn block_manager(orders: Vec<(Vec<u8>, bool)>) -> impl Fn(&Observed) -> Reply + 
 
 /// The seller program's network inputs (technical section 3.5) for a Block Manager at `origin`
 /// with the trust root `root`.
+/// The code and descriptor hashes of the test wallet, whose package is the tenth packaged id.
+const WALLET_CODE: [[u8; 32]; 2] = [[0x61; 32], [0x62; 32]];
+
+fn package_ids() -> [u8; 320] {
+    let mut ids = [0; 320];
+    for (id, bytes) in (1..).zip(ids.chunks_mut(32)) {
+        bytes.fill(id);
+    }
+    let code = tee_market_api::k1::child_code(&WALLET_CODE[0], &WALLET_CODE[1]);
+    ids[288..].copy_from_slice(&code.package_id);
+    ids
+}
+
 fn network_inputs(origin: &str, root: &[u8]) -> Value {
     let hex64 = |byte: u8| hex::encode([byte; 32]);
     json!({
@@ -1697,24 +1834,30 @@ fn network_inputs(origin: &str, root: &[u8]) -> Value {
         "max_message_execution_fuel": 1_000_000,
         "fuel_per_shell": 1,
         "gosh": hex64(9),
-        "packages": hex::encode((1..=10u8).flat_map(|id| [id; 32]).collect::<Vec<_>>()),
+        "packages": hex::encode(package_ids()),
         "platform": "snp",
         "fees": {"rent_per_day": "0", "payout": "0", "work": "0", "deploy": "0"},
+        "storage_attachment": "1",
+        "storage_interval_s": 1,
     })
 }
 
 fn deploy_order(order: u64) -> Vec<u8> {
+    deploy_order_of([8; 64], b"vpsbg", &[6; 32], order)
+}
+
+fn deploy_order_of(contract: [u8; 64], provider: &[u8], release: &[u8], order: u64) -> Vec<u8> {
     use crate::local_stand::tests::{event, Field};
     let fields = [
-        ("name", Field::Data(b"vpsbg")),
+        ("name", Field::Data(provider)),
         ("order", Field::Number(order)),
         ("price", Field::Wide(900)),
         ("provider", Field::Number(1)),
-        ("release_id", Field::Data(&[6; 32])),
+        ("release_id", Field::Data(release)),
         ("wallet", Field::Data(&[7; 64])),
     ];
     event(
-        [8; 64],
+        contract,
         crate::event_log_capnp::EventKind::External,
         "deploy.order",
         &fields,
@@ -1724,6 +1867,10 @@ fn deploy_order(order: u64) -> Vec<u8> {
 /// A packaged bundle with only the network inputs that `network_chain` reads.
 fn network_bundle(network: Option<Value>) -> Vec<u8> {
     let mut bundle = packaged_bundle();
+    bundle["wallet_code"] = json!({
+        "code_hash": hex::encode(WALLET_CODE[0]),
+        "descriptor_hash": hex::encode(WALLET_CODE[1]),
+    });
     match network {
         Some(network) => bundle["network"] = network,
         None => {
@@ -1807,6 +1954,316 @@ async fn an_unproved_order_fails_the_read_and_a_foreign_root_reads_nothing() {
     assert!(foreign.snapshot().await.is_err());
 }
 
+/// 3.1, D1: a read whose later query fails moves no cursor, also not that of a query already read,
+/// so the next read gives each order once.
+#[tokio::test]
+async fn a_failed_snapshot_moves_no_cursor_and_the_next_one_reads_every_order() {
+    use crate::orders::DeploymentChain;
+    let (config, root) = localhost_tls();
+    let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let all = served.clone();
+    let manager = block_manager(vec![(deploy_order(7), true), (deploy_order(8), true)]);
+    // Once the orders are read, the next query of the same read fails.
+    let orders_read = std::sync::atomic::AtomicBool::new(false);
+    let block_manager = TlsPeer::start(config, move |request: &Observed| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let events = body["query"].as_str().unwrap().contains("avm_events");
+        if body["variables"]["name"] == "deploy.order" {
+            orders_read.store(true, std::sync::atomic::Ordering::SeqCst);
+        } else if events
+            && orders_read.load(std::sync::atomic::Ordering::SeqCst)
+            && !all.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Reply::json(200, json!({"errors": [{"message": "Request timeout"}]}));
+        }
+        manager(request)
+    })
+    .await;
+    let parent = fake_parent(Some(block_manager.address)).await;
+    let directory = socket_directory();
+    let relays = Relays::for_test(directory.path().to_owned(), parent.address);
+    let origin = format!("https://localhost:{}", block_manager.address.port());
+    let chain = proved_chain(&origin, &root, &relays);
+    assert!(chain.snapshot().await.is_err());
+    served.store(true, std::sync::atomic::Ordering::SeqCst);
+    let snapshot = chain.snapshot().await.unwrap();
+    let orders: Vec<_> = snapshot.orders.iter().map(|order| order.order).collect();
+    assert_eq!((orders, snapshot.event_count), (vec![7, 8], 2));
+}
+
+/// A row of a Block Manager: its account, its event name and its node.
+type AccountRow = ([u8; 64], &'static str, Value);
+/// The account and the event name of the `avm_events` requests that fail.
+type Failing = Arc<Mutex<Option<([u8; 64], Option<&'static str>)>>>;
+
+/// A Block Manager with `rows`, in chain order, whose requests for `failing` fail.
+fn rows_manager(
+    rows: Arc<Mutex<Vec<AccountRow>>>,
+    failing: Failing,
+) -> impl Fn(&Observed) -> Reply + Send + Sync {
+    let rest = block_manager(vec![]);
+    move |request| {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if !body["query"].as_str().unwrap().contains("avm_events") {
+            return rest(request);
+        }
+        let wanted = &body["variables"];
+        let of = |account: &[u8; 64]| {
+            wanted["dapp"] == hex::encode(&account[..32])
+                && wanted["account"] == hex::encode(&account[32..])
+        };
+        if failing
+            .lock()
+            .unwrap()
+            .is_some_and(|(account, name)| of(&account) && wanted["name"] == json!(name))
+        {
+            return Reply::json(200, json!({"errors": [{"message": "Request timeout"}]}));
+        }
+        let edges: Vec<_> = (0..)
+            .zip(rows.lock().unwrap().iter())
+            .filter(|(index, (account, name, _))| {
+                (wanted["account"].is_null() || of(account))
+                    && (wanted["name"].is_null() || wanted["name"] == *name)
+                    && wanted["after"]
+                        .as_str()
+                        .is_none_or(|after| format!("{index:04}").as_str() > after)
+            })
+            .map(|(index, (_, _, node))| {
+                let mut node = node.clone();
+                node["chain_order"] = json!(format!("{index:04}"));
+                node["block_id"] = json!("b1");
+                json!({"node": node})
+            })
+            .collect();
+        let end = edges.last().map(|row| row["node"]["chain_order"].clone());
+        let page = json!({"endCursor": end, "hasNextPage": false});
+        let events = json!({"avm_events": {"edges": edges, "pageInfo": page}});
+        Reply::json(200, json!({"data": {"blockchain": events}}))
+    }
+}
+
+/// The `tee.module.active` row of the wallet of `key`, as a record and as a message.
+fn active_row(inputs: &crate::orders::ChainInputs, key: [u8; 32]) -> AccountRow {
+    use crate::local_stand::tests::{event, Field};
+    let wallet = inputs.wallet_of(&key);
+    let fields = [
+        ("module_pubkey", Field::Data(&key)),
+        ("nitro_epoch", Field::Number(1)),
+        ("operator", Field::Data(&crate::tests::support::OPERATOR)),
+        ("release_id", Field::Data(&[0x71; 32])),
+    ];
+    let kind = crate::event_log_capnp::EventKind::External;
+    let record = event(wallet, kind, "tee.module.active", &fields);
+    let mut row = message_row(wallet, "tee.module.active", json!([]), &[]);
+    row.2["record"] = json!(hex::encode(record));
+    row
+}
+
+/// A row that proves the event `name` of `account` with the inbound body `body`.
+fn message_row(account: [u8; 64], name: &'static str, fields: Value, body: &[u8]) -> AccountRow {
+    let class = tee_seller::method_id(name).to_string();
+    let message = json!({"emitter": hex::encode(account), "name": name, "class": class,
+        "fields": fields, "body": hex::encode(body)});
+    (account, name, json!({"message": message}))
+}
+
+/// 3.1, D5: a read of the daughter facts in which one query fails moves no cursor, also not that
+/// of a query already read: the next read gets every row, and the one after it only newer ones.
+#[tokio::test]
+async fn a_failed_read_of_the_daughter_facts_moves_no_cursor() {
+    use crate::orders::DeploymentChain;
+    use crate::tests::support::OPERATOR;
+    let (admitted, ordered) = ("tee.daughter_release.admitted", "deploy.daughter.ordered");
+    for stage in ["orders", "answers"] {
+        let (rows, failing): (Arc<Mutex<Vec<AccountRow>>>, Failing) = Default::default();
+        let (config, root) = localhost_tls();
+        let peer = TlsPeer::start(config, rows_manager(rows.clone(), failing.clone())).await;
+        let parent = fake_parent(Some(peer.address)).await;
+        let directory = socket_directory();
+        let relays = Relays::for_test(directory.path().to_owned(), parent.address);
+        let origin = format!("https://localhost:{}", peer.address.port());
+        let module = tls_module();
+        let (chain, inputs) = answer_chain(&origin, &root, &relays, &module);
+        let chain = chain.with_daughters(vec![crate::tests::daughter_chain::packaged()]);
+        let contract = inputs.order_contract(&OPERATOR);
+        let data = |length: usize| hex::encode(vec![7; length]);
+        rows.lock().unwrap().extend([
+            active_row(&inputs, module.core.signing_pubkey()),
+            message_row(inputs.code_store, admitted, json!([]), &[]),
+            message_row(
+                contract,
+                ordered,
+                json!([
+                    ["module_generation", "u64", "1"],
+                    ["module_release_id", "data", data(32)],
+                    ["order", "u64", "5"],
+                    ["provider", "u64", "1"],
+                    ["release_id", "data", data(32)],
+                    ["service", "data", data(64)],
+                    ["wallet", "data", data(64)],
+                ]),
+                &[],
+            ),
+            message_row(
+                contract,
+                "deploy.daughter.recorded",
+                json!([
+                    ["delivery_answer_sha256", "data", data(32)],
+                    ["order", "u64", "5"],
+                ]),
+                &[],
+            ),
+        ]);
+        *failing.lock().unwrap() = Some(match stage {
+            "orders" => (contract, None),
+            _ => (inputs.nitro_verifier, Some("deploy.result")),
+        });
+        // The cursors that the daughter reads of the last snapshot started from.
+        let read = || {
+            let mut requests = peer.requests.lock().unwrap();
+            let cursors = |account: [u8; 64], name: Value| -> Vec<Value> {
+                requests
+                    .iter()
+                    .map(|request| serde_json::from_slice::<Value>(&request.body).unwrap())
+                    .filter(|body| {
+                        body["query"].as_str().unwrap().contains("avm_events")
+                            && body["variables"]["account"] == hex::encode(&account[32..])
+                            && body["variables"]["name"] == name
+                    })
+                    .map(|body| body["variables"]["after"].clone())
+                    .collect()
+            };
+            let read = [
+                cursors(inputs.code_store, json!(admitted)),
+                cursors(contract, Value::Null),
+            ];
+            requests.clear();
+            read
+        };
+        assert!(chain.snapshot().await.is_err(), "{stage}");
+        assert_eq!(read(), [[Value::Null], [Value::Null]], "{stage}");
+        *failing.lock().unwrap() = None;
+        chain.snapshot().await.unwrap();
+        assert_eq!(read(), [[Value::Null], [Value::Null]], "{stage}");
+        chain.snapshot().await.unwrap();
+        assert_eq!(read(), [[json!("0001")], [json!("0003")]], "{stage}");
+    }
+}
+
+/// T §22, Extensions X14: K3 admitted the packaged release with another manifest, so its orders stay
+/// pending; the status names that under a fixed label, and the read and the other orders go on.
+#[tokio::test]
+async fn a_daughter_manifest_that_the_code_store_did_not_admit_is_reported() {
+    use crate::tests::support::OPERATOR;
+    let packaged = crate::tests::daughter_chain::packaged;
+    for (manifest, label) in [
+        ([0x22; 32], json!("daughter_manifest_mismatch")),
+        (packaged().manifest_sha256, Value::Null),
+    ] {
+        let (rows, failing): (Arc<Mutex<Vec<AccountRow>>>, Failing) = Default::default();
+        let (config, root) = localhost_tls();
+        let peer = TlsPeer::start(config, rows_manager(rows.clone(), failing)).await;
+        let parent = fake_parent(Some(peer.address)).await;
+        let directory = socket_directory();
+        let relays = Relays::for_test(directory.path().to_owned(), parent.address);
+        let origin = format!("https://localhost:{}", peer.address.port());
+        let module = tls_module();
+        let (chain, inputs) = answer_chain(&origin, &root, &relays, &module);
+        let chain = chain.with_daughters(vec![packaged()]);
+        let contract = inputs.order_contract(&OPERATOR);
+        let record = deploy_order_of(contract, b"dummy", &[6; 32], 5);
+        let mut order = message_row(contract, "deploy.order", json!([]), &[]);
+        order.2["record"] = json!(hex::encode(record));
+        rows.lock().unwrap().extend([
+            active_row(&inputs, module.core.signing_pubkey()),
+            message_row(
+                inputs.code_store,
+                "tee.daughter_release.admitted",
+                json!([
+                    ["manifest_sha256", "data", hex::encode(manifest)],
+                    ["platform", "data", hex::encode("snp")],
+                    [
+                        "release_id",
+                        "data",
+                        hex::encode(packaged().manifest.release_id)
+                    ],
+                ]),
+                &[],
+            ),
+            order,
+        ]);
+        let view = module.read_view(&chain, &inputs).await.unwrap().unwrap();
+        assert_eq!(view.orders.len(), 1);
+        assert_eq!(module.status()["order_worker"]["snapshot_error"], label);
+    }
+}
+
+/// 3.1, D3: while the events of one earlier module wallet cannot be read, the module has no list of
+/// earlier sends; the next read gives the sends of every earlier wallet once.
+#[tokio::test]
+async fn a_failed_read_of_an_earlier_wallet_gives_no_sends_and_the_next_one_gives_all() {
+    use crate::answer::{self, Answer, AnswerBody, Step};
+    use crate::orders::{DeployAnswer, DeploymentChain};
+    use crate::tests::support::OPERATOR;
+    let (rows, failing): (Arc<Mutex<Vec<AccountRow>>>, Failing) = Default::default();
+    let (config, root) = localhost_tls();
+    let peer = TlsPeer::start(config, rows_manager(rows.clone(), failing.clone())).await;
+    let parent = fake_parent(Some(peer.address)).await;
+    let directory = socket_directory();
+    let relays = Relays::for_test(directory.path().to_owned(), parent.address);
+    let origin = format!("https://localhost:{}", peer.address.port());
+    let module = tls_module();
+    let (chain, inputs) = answer_chain(&origin, &root, &relays, &module);
+    let contract = inputs.order_contract(&OPERATOR);
+    let order = deploy_order_of(contract, b"dummy", &[6; 32], 5);
+    rows.lock().unwrap().extend([
+        active_row(&inputs, module.core.signing_pubkey()),
+        active_row(&inputs, [0x44; 32]),
+        active_row(&inputs, [0x45; 32]),
+        (
+            contract,
+            "deploy.order",
+            json!({"record": hex::encode(order)}),
+        ),
+    ]);
+    for (key, order) in [([0x44; 32], 5), ([0x45; 32], 6)] {
+        let answer = answer::encode(&Answer {
+            module_pubkey: key,
+            module_release_id: [0x71; 32],
+            wallet: [7; 64],
+            order,
+            attempt: 1,
+            delete_failures: vec![],
+            body: AnswerBody::Failure {
+                code: "provider_error".into(),
+                step: Step::Upload,
+                machine_id: "123".into(),
+                image_id: String::new(),
+            },
+        })
+        .unwrap();
+        let arguments = DeployAnswer {
+            nitro_verifier: inputs.nitro_verifier,
+            answer,
+            answer_sig: [1; 64],
+            relay: None,
+        }
+        .wallet_arguments(7);
+        let body = [&(arguments.len() as u32).to_le_bytes()[..], &arguments].concat();
+        let fields = json!([["nonce", "u64", "77"]]);
+        let sent = message_row(inputs.wallet_of(&key), "tee.wallet.sent", fields, &body);
+        rows.lock().unwrap().push(sent);
+    }
+    *failing.lock().unwrap() = Some((inputs.wallet_of(&[0x45; 32]), None));
+    assert!(chain.snapshot().await.is_err());
+    *failing.lock().unwrap() = None;
+    for _ in 0..2 {
+        let sends = chain.snapshot().await.unwrap().prior_sends.unwrap();
+        let orders: Vec<_> = sends.iter().map(|send| send.order).collect();
+        assert_eq!(orders, [5, 6]);
+    }
+}
+
 #[tokio::test]
 async fn the_normal_build_chain_needs_the_release_network_inputs_and_k1_addresses() {
     let directory = socket_directory();
@@ -1825,13 +2282,7 @@ async fn the_normal_build_chain_needs_the_release_network_inputs_and_k1_addresse
     let (_, inputs) =
         crate::runtime::network_chain(&network_bundle(Some(plain)), module.clone(), &relays)
             .unwrap();
-    let packages = tee_seller::k1::PackageIds::Legacy(
-        (1..=10u8)
-            .flat_map(|id| [id; 32])
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap(),
-    );
+    let packages = tee_seller::k1::PackageIds::Legacy(package_ids());
     assert_eq!(
         inputs.nitro_verifier,
         tee_seller::k1::nitro_verifier(&packages, &[9; 32])
@@ -2004,4 +2455,456 @@ async fn signed_answer_keeps_the_outcome_pending_after_an_http_error() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "POST");
     assert_eq!(&posted_message(&requests[0])[32..40], &nonce.to_le_bytes());
+}
+
+/// Test builds: a bundle with `network` runs the release's network chain, and the pinned
+/// existing machine still takes one deployment attempt per `MACHINE_INTERVAL`.
+#[cfg(feature = "test-certificates")]
+#[tokio::test]
+async fn a_test_build_deploys_network_orders_onto_its_pinned_machine_once_per_interval() {
+    use crate::orders::MACHINE_INTERVAL;
+    use crate::tests::orders::{pinned_module, state, Attempt};
+    let console = state(vec![Attempt::Success, Attempt::Success]);
+    let module = pinned_module(console.clone());
+    let orders = Arc::new(Mutex::new(Vec::new()));
+    let registrations = Arc::new(Mutex::new(Vec::new()));
+    let (served, registered) = (orders.clone(), registrations.clone());
+    let (config, root) = localhost_tls();
+    let peer = TlsPeer::start(config, move |request| {
+        match (request.method.as_str(), request.target.as_str()) {
+            ("POST", "/v2/avm/messages") => Reply::json(
+                200,
+                json!({"result": {"message_hash": native_message_id(&posted_message(request))}}),
+            ),
+            ("GET", _) => Reply::json(200, json!({"result": {"status": "consumed"}})),
+            _ if contains(&request.body, b"\"tee.module.active\"") => {
+                let registrations = registered.lock().unwrap().clone();
+                events_manager("tee.module.active", registrations)(request)
+            }
+            _ => block_manager(served.lock().unwrap().clone())(request),
+        }
+    })
+    .await;
+    let parent = fake_parent(Some(peer.address)).await;
+    let directory = socket_directory();
+    let relays = Relays::for_test(directory.path().to_owned(), parent.address);
+    let origin = format!("https://localhost:{}", peer.address.port());
+    let mut network = network_inputs(&origin, &root);
+    network["node"] = json!(origin);
+    let bundle = network_bundle(Some(network));
+    assert!(crate::runtime::test_stand(&bundle).unwrap().is_none());
+    let (chain, inputs) = crate::runtime::network_chain_proved_by(
+        &bundle,
+        module.clone(),
+        &relays,
+        Some(Arc::new(RecordProof)),
+    )
+    .unwrap();
+    let active = crate::local_stand::tests::event(
+        inputs.wallet_of(&module.core.signing_pubkey()),
+        crate::event_log_capnp::EventKind::External,
+        "tee.module.active",
+        &[],
+    );
+    registrations.lock().unwrap().push((active, true));
+    // The orders come after the module's first read of the chain.
+    module.process_chain(&chain, &inputs).await.unwrap();
+    let contract = inputs.order_contract(&module.core.owner_account().unwrap());
+    let release: [u8; 32] = Sha256::digest(IMAGE).into();
+    let order = |order| (deploy_order_of(contract, b"dummy", &release, order), true);
+    let answers = || {
+        let requests = peer.requests.lock().unwrap();
+        let sent = |request: &&Observed| request.target == "/v2/avm/messages";
+        requests.iter().filter(sent).count()
+    };
+    let plans = || console.lock().unwrap().plans.len();
+    orders.lock().unwrap().push(order(1));
+    module.process_chain(&chain, &inputs).await.unwrap();
+    assert_eq!((plans(), answers()), (1, 1));
+    let calls = console.lock().unwrap().calls.len();
+    orders.lock().unwrap().push(order(2));
+    module.process_chain(&chain, &inputs).await.unwrap();
+    assert_eq!(console.lock().unwrap().calls.len(), calls);
+    assert_eq!((plans(), answers()), (1, 1));
+    tokio::time::pause();
+    tokio::time::advance(MACHINE_INTERVAL).await;
+    tokio::time::resume();
+    module.process_chain(&chain, &inputs).await.unwrap();
+    assert_eq!((plans(), answers()), (2, 2));
+}
+
+/// M D3 on a network: what the module does with an order that is open when it starts follows
+/// from the executed sends of the operator's earlier module wallets. The recorded failure of
+/// the earlier module leads to the next attempt; an order with no earlier send is taken; an
+/// earlier send with neither a result nor a refusal holds the order until that fact comes.
+#[tokio::test]
+async fn a_network_order_open_at_the_start_follows_the_earlier_wallets_native_outcome() {
+    use crate::answer::{self, Answer, AnswerBody, Step};
+    use crate::local_stand::tests::{event, Field};
+    use crate::orders::{DeployAnswer, DeployResult, DEPLOY_RETRY};
+    use crate::tests::orders::{module, state, Attempt};
+    use crate::tests::support::OPERATOR;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Earlier {
+        Failed,
+        NoSend,
+        Unresolved,
+    }
+    /// The account, the event name and the node of a Block Manager row.
+    type Row = ([u8; 64], &'static str, Value);
+    for case in [Earlier::Failed, Earlier::NoSend, Earlier::Unresolved] {
+        let console = state(vec![Attempt::Success]);
+        let module = module(console.clone());
+        let rows: Arc<Mutex<Vec<Row>>> = Arc::default();
+        let served = rows.clone();
+        let (config, root) = localhost_tls();
+        let peer = TlsPeer::start(config, move |request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                ("POST", "/v2/avm/messages") => {
+                    let id = native_message_id(&posted_message(request));
+                    return Reply::json(200, json!({"result": {"message_hash": id}}));
+                }
+                ("GET", _) => return Reply::json(200, json!({"result": {"status": "consumed"}})),
+                _ => {}
+            }
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            if !body["query"].as_str().unwrap().contains("avm_events") {
+                return block_manager(vec![])(request);
+            }
+            let wanted = &body["variables"];
+            let edges: Vec<_> = (0..)
+                .zip(served.lock().unwrap().iter())
+                .filter(|(index, (account, name, _))| {
+                    (wanted["account"].is_null()
+                        || wanted["dapp"] == hex::encode(&account[..32])
+                            && wanted["account"] == hex::encode(&account[32..]))
+                        && (wanted["name"].is_null() || wanted["name"] == *name)
+                        && wanted["after"]
+                            .as_str()
+                            .is_none_or(|after| format!("{index:04}").as_str() > after)
+                })
+                .map(|(index, (_, _, node))| {
+                    let mut node = node.clone();
+                    node["chain_order"] = json!(format!("{index:04}"));
+                    node["block_id"] = json!("b1");
+                    json!({"node": node})
+                })
+                .collect();
+            let end = edges.last().map(|row| row["node"]["chain_order"].clone());
+            let page = json!({"endCursor": end, "hasNextPage": false});
+            let events = json!({"avm_events": {"edges": edges, "pageInfo": page}});
+            Reply::json(200, json!({"data": {"blockchain": events}}))
+        })
+        .await;
+        let parent = fake_parent(Some(peer.address)).await;
+        let directory = socket_directory();
+        let relays = Relays::for_test(directory.path().to_owned(), parent.address);
+        let origin = format!("https://localhost:{}", peer.address.port());
+        let (chain, inputs) = answer_chain(&origin, &root, &relays, &module);
+
+        let record = |account, name, fields: &[(&str, Field<'_>)]| {
+            let kind = crate::event_log_capnp::EventKind::External;
+            let record = event(account, kind, name, fields);
+            (account, name, json!({"record": hex::encode(record)}))
+        };
+        let active = |key: [u8; 32]| {
+            let fields = [
+                ("module_pubkey", Field::Data(&key)),
+                ("nitro_epoch", Field::Number(1)),
+                ("operator", Field::Data(&OPERATOR)),
+                ("release_id", Field::Data(&[0x71; 32])),
+            ];
+            record(inputs.wallet_of(&key), "tee.module.active", &fields)
+        };
+        let result = |answer: &[u8]| {
+            let envelope = DeployAnswer {
+                nitro_verifier: inputs.nitro_verifier,
+                answer: answer.to_vec(),
+                answer_sig: [0; 64],
+                relay: None,
+            };
+            let result = DeployResult::from_answer(&envelope, OPERATOR).unwrap();
+            let mut code = [0; 32];
+            code[..result.code.len()].copy_from_slice(result.code.as_bytes());
+            let fields = [
+                ("answer_sha256", Field::Data(&result.answer_sha256)),
+                ("attempt", Field::Number(result.attempt.into())),
+                ("code", Field::Data(&code)),
+                ("failed_ids", Field::Data(&[])),
+                ("image_id_sha256", Field::Data(&result.image_id_sha256)),
+                ("kind", Field::Number(result.kind)),
+                ("machine_id_sha256", Field::Data(&result.machine_id_sha256)),
+                ("operator", Field::Data(&OPERATOR)),
+                ("order", Field::Number(result.order)),
+                ("step", Field::Number(result.step as u64)),
+                ("wallet", Field::Data(&result.wallet)),
+            ];
+            record(inputs.nitro_verifier, "deploy.result", &fields)
+        };
+        let earlier = inputs.wallet_of(&[0x44; 32]);
+        let message = |name, fields: Value, body: &[u8]| {
+            let message = json!({"emitter": hex::encode(earlier), "name": name, "fields": fields,
+                "body": hex::encode(body)});
+            (earlier, name, json!({"message": message}))
+        };
+        let first = answer::encode(&Answer {
+            module_pubkey: [0x44; 32],
+            module_release_id: [0x71; 32],
+            wallet: [7; 64],
+            order: 5,
+            attempt: 1,
+            delete_failures: vec![],
+            body: AnswerBody::Failure {
+                code: "provider_error".into(),
+                step: Step::Upload,
+                machine_id: "123".into(),
+                image_id: String::new(),
+            },
+        })
+        .unwrap();
+
+        let contract = inputs.order_contract(&OPERATOR);
+        let release: [u8; 32] = Sha256::digest(IMAGE).into();
+        let order = deploy_order_of(contract, b"dummy", &release, 5);
+        let mut registered = active([0x44; 32]);
+        registered.2["message"] = message(registered.1, json!([]), &[]).2["message"].take();
+        rows.lock().unwrap().extend([
+            registered,
+            active(module.core.signing_pubkey()),
+            (
+                contract,
+                "deploy.order",
+                json!({"record": hex::encode(order)}),
+            ),
+        ]);
+        if case != Earlier::NoSend {
+            let envelope = DeployAnswer {
+                nitro_verifier: inputs.nitro_verifier,
+                answer: first.clone(),
+                answer_sig: [1; 64],
+                relay: None,
+            };
+            let arguments = envelope.wallet_arguments(7);
+            let body = [&(arguments.len() as u32).to_le_bytes()[..], &arguments].concat();
+            let fields = json!([["nonce", "u64", "77"]]);
+            let sent = message("tee.wallet.sent", fields, &body);
+            rows.lock().unwrap().push(sent);
+        }
+        if case == Earlier::Failed {
+            rows.lock().unwrap().push(result(&first));
+        }
+        // The answers that the module has sent.
+        let answers = || -> Vec<(Vec<u8>, Answer)> {
+            let requests = peer.requests.lock().unwrap();
+            let sent = |request: &&Observed| request.target == "/v2/avm/messages";
+            requests
+                .iter()
+                .filter(sent)
+                .map(|request| {
+                    let message = posted_message(request);
+                    let fields = (0..message.len())
+                        .filter(|&at| message[at..].starts_with(b"{\"answer\""))
+                        .find_map(|at| {
+                            let text = serde_json::Deserializer::from_slice(&message[at..]);
+                            text.into_iter::<Value>().next()?.ok()
+                        })
+                        .unwrap();
+                    let bytes = hex::decode(fields["answer"].as_str().unwrap()).unwrap();
+                    let decoded = answer::decode(&bytes).unwrap();
+                    (bytes, decoded)
+                })
+                .collect()
+        };
+
+        module.process_chain(&chain, &inputs).await.unwrap();
+        if case == Earlier::Unresolved {
+            assert!(answers().is_empty(), "the earlier answer has no outcome");
+            let to = hex::encode(inputs.nitro_verifier);
+            let to = format!("{}:{}", &to[..64], &to[64..]);
+            let refused = json!([
+                ["nonce", "u64", "77"],
+                ["status", "u64", "1003"],
+                ["to", "address", to]
+            ]);
+            let refused = message("tee.call.failed", refused, &[]);
+            rows.lock().unwrap().push(refused);
+            module.process_chain(&chain, &inputs).await.unwrap();
+        }
+        // Section 22.6: the order open at the start is first answered with `restarted`.
+        let sent = answers();
+        assert_eq!(sent.len(), 1, "{case:?}");
+        let (bytes, restarted) = &sent[0];
+        let attempt = if case == Earlier::Failed { 2 } else { 1 };
+        assert_eq!(
+            (restarted.order, restarted.attempt),
+            (5, attempt),
+            "{case:?}"
+        );
+        assert!(matches!(&restarted.body, AnswerBody::Failure { code, .. } if code == "restarted"));
+        rows.lock().unwrap().push(result(bytes));
+        module.process_chain(&chain, &inputs).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(DEPLOY_RETRY).await;
+        tokio::time::resume();
+        module.process_chain(&chain, &inputs).await.unwrap();
+        let sent = answers();
+        assert_eq!(sent.len(), 2, "{case:?}");
+        assert_eq!(sent[1].1.attempt, attempt + 1, "{case:?}");
+        assert!(
+            matches!(sent[1].1.body, AnswerBody::Success { .. }),
+            "{case:?}"
+        );
+    }
+}
+
+/// A producer that the node names as a bare host is reached at the HTTPS port.
+#[tokio::test]
+async fn signed_answer_follows_a_producer_named_without_a_port() {
+    use crate::orders::{DeployAnswer, DeploymentChain};
+    let (config, root) = localhost_tls();
+    let node = TlsPeer::start(config, |request| match request.method.as_str() {
+        "POST" if request.headers["host"].ends_with(":8601") => Reply::json(
+            400,
+            json!({"error": {"code": "WRONG_PRODUCER", "data": {"producers": ["localhost"]}}}),
+        ),
+        "POST" => Reply::json(
+            200,
+            json!({"result": {"message_hash": native_message_id(&posted_message(request))}}),
+        ),
+        _ => Reply::json(200, json!({"result": {"status": "consumed"}})),
+    })
+    .await;
+    let parent = fake_parent(Some(node.address)).await;
+    let directory = socket_directory();
+    let relays = Relays::for_test(directory.path().to_owned(), parent.address);
+    let (chain, inputs) = answer_chain("https://localhost:8601", &root, &relays, &tls_module());
+    let answer = DeployAnswer {
+        nitro_verifier: inputs.nitro_verifier,
+        answer: vec![1],
+        answer_sig: [0; 64],
+        relay: None,
+    };
+    let sent = chain.send(inputs.nitro_verifier, answer).await;
+    assert!(matches!(sent, Ok(Some(_))), "{sent:?}");
+    assert_eq!(
+        *parent.lines.lock().unwrap(),
+        ["localhost:8601", "localhost:443", "localhost:443"]
+    );
+}
+
+/// Market K1, D2: a module on the network serves the signed deploy of its own wallet, exactly as
+/// the AVM SDK's `network-deploy --committed` makes it for the same key, time and nonce.
+#[tokio::test]
+async fn status_serves_the_native_deploy_of_the_modules_own_wallet() {
+    use avm_test_harness::network_client::{
+        build_network_deploy, network_client_config, NetworkDeploy, NetworkDeployCode,
+    };
+    use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+
+    let (_, root) = localhost_tls();
+    let directory = socket_directory();
+    let relays = Relays::for_test(directory.path().to_owned(), "127.0.0.1:1".parse().unwrap());
+    let module = tls_module();
+    assert!(module.status().get("wallet_deploy").is_none());
+    let (_, inputs) = answer_chain("https://localhost:8601", &root, &relays, &module);
+    let key = module.core.signing_pubkey();
+    let served = module.status()["wallet_deploy"].clone();
+    let packages = tee_seller::k1::PackageIds::Legacy(package_ids());
+    let address = tee_seller::k1::wallet(&packages, &[9; 32], &key);
+    assert_eq!(address, inputs.wallet_of(&key));
+    assert_eq!(served["address"], hex::encode(address));
+    let message = hex::decode(served["message"].as_str().unwrap()).unwrap();
+    assert_eq!(served["message_hash"], native_message_id(&message));
+    let number = |at: usize| u32::from_le_bytes(message[at..at + 4].try_into().unwrap());
+    let (created_at, expire_at) = (number(40), number(44));
+    assert_eq!(served["expire_at"], expire_at);
+    assert_eq!(
+        u64::from(expire_at - created_at),
+        crate::orders::INGRESS_LIFETIME_S
+    );
+
+    // The SDK signs with a key that it holds, so the public key and the signature differ.
+    let profile = directory.path().join("profile");
+    std::fs::write(&profile, b"profile").unwrap();
+    let config = network_client_config(&profile, Some([0x33; 32])).unwrap();
+    let code = tee_market_api::k1::child_code(&WALLET_CODE[0], &WALLET_CODE[1]);
+    let sdk_key = [0x55; 32];
+    let sdk = build_network_deploy(
+        &config,
+        sdk_key,
+        &NetworkDeploy {
+            dapp_id: [1; 32],
+            code: NetworkDeployCode::Committed {
+                package_id: code.package_id,
+                selected_code_id: code.selected_code_id,
+                code_hash: code.wasm_hash,
+                descriptor_hash: code.descriptor_hash,
+            },
+            salt: key.to_vec(),
+            init_data: package_ids().to_vec(),
+            owner_id: [9; 32],
+            fuel_fee_shells: 1_000_000,
+            created_at,
+            expire_at,
+        },
+    )
+    .unwrap()
+    .canonical_message;
+    let (unsigned, signature) = message.split_at(message.len() - 64);
+    let mut expected = sdk[..sdk.len() - 64].to_vec();
+    let sdk_public = SigningKey::from_bytes(&sdk_key).verifying_key().to_bytes();
+    assert_eq!(expected[112..144], sdk_public);
+    expected[112..144].copy_from_slice(&key);
+    assert_eq!(unsigned, expected);
+
+    let verify = |unsigned: &[u8]| {
+        let mut payload = blake3::Hasher::new();
+        payload.update(b"AVM_EXTERNAL_SIGNED_PAYLOAD");
+        payload.update(&[0x33; 32]);
+        payload.update(unsigned);
+        VerifyingKey::from_bytes(&key).unwrap().verify_strict(
+            payload.finalize().as_bytes(),
+            &Signature::from_slice(signature).unwrap(),
+        )
+    };
+    verify(unsigned).unwrap();
+    for at in [16, 44, 48, 200, unsigned.len() - 1] {
+        let mut changed = unsigned.to_vec();
+        changed[at] ^= 1;
+        verify(&changed).unwrap_err();
+    }
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let later = module.status()["wallet_deploy"].clone();
+    assert!(later["expire_at"].as_u64().unwrap() > u64::from(expire_at));
+    assert_ne!(later["message_hash"], served["message_hash"]);
+    assert_eq!(later["address"], served["address"]);
+}
+
+/// Market K1: the packaged wallet code is needed with `network` and is of the wallet package.
+#[tokio::test]
+async fn the_network_needs_the_code_of_the_packaged_wallet_package() {
+    let (_, root) = localhost_tls();
+    let directory = socket_directory();
+    let relays = Relays::for_test(directory.path().to_owned(), "127.0.0.1:1".parse().unwrap());
+    let bundle = network_bundle(Some(network_inputs("https://localhost:1", &root)));
+    let refusal = |change: fn(&mut Value)| {
+        let mut bundle: Value = serde_json::from_slice(&bundle).unwrap();
+        change(&mut bundle);
+        let bytes = serde_json::to_vec(&bundle).unwrap();
+        crate::runtime::network_chain(&bytes, tls_module(), &relays).err()
+    };
+    assert_eq!(refusal(|_| ()), None);
+    assert_eq!(
+        refusal(|bundle| {
+            bundle.as_object_mut().unwrap().remove("wallet_code");
+        })
+        .as_deref(),
+        Some("missing packaged wallet code")
+    );
+    assert_eq!(
+        refusal(|bundle| bundle["wallet_code"]["code_hash"] = json!("63".repeat(32))).as_deref(),
+        Some("the wallet code is not of the packaged wallet package")
+    );
 }

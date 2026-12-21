@@ -1347,11 +1347,11 @@ pub(crate) struct Shared {
 }
 
 /// The seller program's state with one owner; `Runtime` shares it among
-/// its tasks. The facade's guest clock is in memory: its caller states the
+/// its tasks. The interface's guest clock is in memory: its caller states the
 /// guest clock at each chain read.
 pub struct Seller(pub(crate) Shared, MemoryClock);
 
-/// The facade's guest clock in Unix milliseconds and its monotonic clock.
+/// The interface's guest clock in Unix milliseconds and its monotonic clock.
 #[derive(Default)]
 pub(crate) struct MemoryClock(AtomicU64, AtomicU64);
 impl GuestClock for MemoryClock {
@@ -1385,7 +1385,7 @@ impl Seller {
     pub fn update_status(&mut self, status: Value) -> Result<(), SellerError> {
         self.0.update_status(status)
     }
-    /// P10: the facade's monotonic clock reads `ms` from now on.
+    /// P10: the interface's monotonic clock reads `ms` from now on.
     pub fn set_monotonic_ms(&mut self, ms: u64) {
         self.1 .1.store(ms, SeqCst);
     }
@@ -1414,7 +1414,7 @@ impl Seller {
         self.1 .0.store(guest_ms, SeqCst);
         self.0.apply_read(block_time_ms, events, &self.1)
     }
-    /// The guest time of the last chain read: the facade's uses of the
+    /// The guest time of the last chain read: the interface's uses of the
     /// clock act at it.
     fn now(&self) -> u64 {
         self.0.program().now()
@@ -2247,6 +2247,10 @@ impl Shared {
         }
         program.admitted_sent = None;
         false
+    }
+    /// P17: the `critical_at` of the last body that the miner accepted.
+    pub(crate) fn accepted_critical_at(&self) -> u64 {
+        self.program().accepted_critical_at
     }
     /// P17: the miner accepted `body` and kept its keys.
     pub(crate) fn admitted_accepted(&self, body: &Value) {

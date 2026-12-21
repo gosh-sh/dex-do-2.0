@@ -92,6 +92,9 @@ impl<'a> From<&'a str> for OrderLabel<'a> {
 #[async_trait]
 pub trait ConsolePlugin: Send + Sync {
     fn name(&self) -> &'static str;
+    /// The exact bytes of this plugin's adapter artifact, whose SHA-256 is the
+    /// `adapter_release_id` of its daughter hosting profiles (GOSH Sandbox Extensions X14).
+    fn adapter(&self) -> &'static [u8];
     fn check_profile(&self, profile: &Profile) -> Result<(), String>;
     /// Activate a console session using the module operator's account credential.
     /// Return a daughter tenant commitment only if the authenticated console proves the
@@ -138,6 +141,19 @@ pub trait ConsolePlugin: Send + Sync {
         session: &Session,
         label: &str,
     ) -> Result<ConsoleResources, PluginError>;
+    /// Reconcile every operation for this exact order in the authenticated console session,
+    /// including operations submitted before restart. Return `None` if complete coverage
+    /// cannot be proved. An empty list requires proof that no operations were submitted.
+    /// Daughter adapters also need to account for every resource, including ephemeral disks,
+    /// through order discovery and confirmed deletion across restart.
+    async fn order_operation_results(
+        &self,
+        _net: &Origins,
+        _session: &Session,
+        _label: &str,
+    ) -> Option<Vec<ProviderOperationResult>> {
+        None
+    }
     /// Delete this exact unused machine or an authorized daughter and its ephemeral disks
     /// (section 22.6), succeeding only after console-confirmed absence.
     async fn delete_machine(
@@ -153,6 +169,16 @@ pub trait ConsolePlugin: Send + Sync {
         session: &Session,
         image_id: &str,
     ) -> Result<(), PluginError>;
+}
+
+/// Provider-authenticated result of an operation matched to its original request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderOperationResult {
+    Succeeded,
+    FinalRefusal,
+    /// The provider proves the request never took effect and cannot do so later.
+    NoEffect,
+    Unknown,
 }
 
 /// Console-confirmed resources carrying one order's label.

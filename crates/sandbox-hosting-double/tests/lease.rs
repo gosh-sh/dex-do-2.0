@@ -329,6 +329,10 @@ impl Ledger {
 /// The seller program's chain, seller wallet and measured parent signer.
 #[async_trait]
 impl Market for Ledger {
+    /// The direct route reads no Nitro selection.
+    async fn current_nitro_epoch(&self) -> Option<u64> {
+        None
+    }
     async fn orders(
         &self,
         after: Option<String>,
@@ -390,6 +394,9 @@ impl Market for Ledger {
     }
     async fn buyer_wallet_init(&self, _key: &[u8; 32]) -> Option<Checkpoint> {
         None
+    }
+    async fn rent(&self, _account: &A64) -> Result<Option<sandbox::Rent>, String> {
+        Ok(None)
     }
     async fn send(&self, call: WalletCall) -> Submission {
         self.state().sent.push(call.method.clone());
@@ -584,6 +591,10 @@ async fn two_independent_orders_deliver_run_and_release_the_same_seller_slot() {
         seller_pubkey: public(SELLER),
         parent_addresses: Vec::new(),
         wallet_init_funding: 1_010 + tee_market_api::WALLET_BOOSTS_FUNDING,
+        storage: sandbox::StorageFunding {
+            attachment: 1_000_000_000,
+            interval_s: 864_000,
+        },
     });
     let mut seller = {
         let (ledger, hosting) = (ledger.clone(), hosting.clone());

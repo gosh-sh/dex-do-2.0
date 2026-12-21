@@ -82,6 +82,9 @@ impl MinerTransport for HttpFixtureTransport {
             peer_certificate,
         })
     }
+    async fn daughter_boot(&self, _: &str, _: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        unreachable!("the module called a daughter")
+    }
 }
 
 struct Harness {
@@ -1182,6 +1185,9 @@ impl ConsolePlugin for GuardPlugin {
     fn name(&self) -> &'static str {
         "guard"
     }
+    fn adapter(&self) -> &'static [u8] {
+        b"console double"
+    }
     fn check_profile(&self, _: &Profile) -> Result<(), String> {
         Ok(())
     }
@@ -1381,6 +1387,9 @@ struct GatePlugin {
 impl ConsolePlugin for GatePlugin {
     fn name(&self) -> &'static str {
         "guard"
+    }
+    fn adapter(&self) -> &'static [u8] {
+        b"console double"
     }
     fn check_profile(&self, _: &Profile) -> Result<(), String> {
         Ok(())

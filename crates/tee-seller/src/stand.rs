@@ -574,6 +574,10 @@ impl Chain for StandChain {
             Some(true) => BookAccount::Initialized,
         })
     }
+    /// X1: whether the account has code, as the stand shows it.
+    async fn initialized(&self, account: [u8; 64]) -> Result<bool, String> {
+        Ok(self.account_code(&account).await? == Some(true))
+    }
     /// P7, K2: the same approved fixed funding used by the network seller.
     async fn book_init_funding(&self) -> Result<u128, String> {
         Ok(tee_market_api::BOOK_START)
@@ -671,6 +675,27 @@ impl StandProofs {
     /// 3.1 on the stand: the time of its newest block, the stand's chain time.
     pub async fn newest_block_time(&self) -> Result<u64, String> {
         Ok(self.stand.inspect().await?.0)
+    }
+
+    /// GOSH Sandbox S8.4: the storage rent state of `account` in the stand's committed state.
+    pub async fn rent(&self, account: &[u8; 64]) -> Result<Option<crate::sandbox::Rent>, String> {
+        let state = self.stand.command("inspect", vec![]).await?;
+        let accounts = state["accounts"].as_array();
+        let account = address(account);
+        let accounts = accounts.ok_or("invalid stand accounts")?;
+        let Some(info) = accounts.iter().find(|a| a["address"] == account) else {
+            return Ok(None);
+        };
+        let last_paid = info["storage_last_paid"].as_u64();
+        let due = info["storage_due_payment"].as_str();
+        Ok(Some(crate::sandbox::Rent {
+            last_paid: last_paid
+                .and_then(|time| time.try_into().ok())
+                .ok_or("invalid stand account time")?,
+            due: due
+                .and_then(|due| due.parse().ok())
+                .ok_or("invalid stand account debt")?,
+        }))
     }
 
     /// M C2, S1: the successful Stream Init emitted its first funding in the same execution.
@@ -843,6 +868,8 @@ pub struct StandSandboxMarket {
     pub release: sandbox_records::NetworkRelease,
     pub runtime: Arc<Runtime>,
     pub signer: reqwest::Client,
+    /// K4: the executables that open the selections of the stand's Nitro verifier contract.
+    pub nitro_verifier_wasms: Vec<Vec<u8>>,
     pub clock: Arc<dyn crate::GuestClock>,
     pub block: std::time::Duration,
 }
@@ -931,8 +958,28 @@ impl crate::sandbox_run::Market for StandSandboxMarket {
             .ok()?;
         crate::daughter_chain::buyer_wallet_init(&self.release, key, &rows)
     }
+    async fn current_nitro_epoch(&self) -> Option<u64> {
+        use crate::daughter_chain as dc;
+        let nitro = dc::verifier(&self.release, "nitro")?;
+        let now = self.proofs.newest_block_time().await.ok()?;
+        let mut rows = Vec::new();
+        for name in [dc::ACCOUNT_INIT, dc::CODE_SELECTED] {
+            rows.extend(
+                self.proofs
+                    .proved(Some(&nitro), Some(name), None)
+                    .await
+                    .ok()?
+                    .0,
+            );
+        }
+        let wasms = self.nitro_verifier_wasms.iter().map(Vec::as_slice);
+        dc::nitro_epoch(&self.release, &rows, wasms, now)
+    }
     async fn send(&self, call: WalletCall) -> crate::sandbox_run::Submission {
         self.runtime.sandbox_send(call).await
+    }
+    async fn rent(&self, account: &[u8; 64]) -> Result<Option<crate::sandbox::Rent>, String> {
+        self.proofs.rent(account).await
     }
     async fn sign(&self, request: Vec<u8>) -> Option<Vec<u8>> {
         let response = self

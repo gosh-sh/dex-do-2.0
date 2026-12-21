@@ -31,7 +31,7 @@ pub struct Module<'a> {
 /// Interfaces §4.3: the original DeliveryEvidence opens exactly the committed hashes of the
 /// delivered Delivery, under the stamped parent and the original allocation key: the direct Boot
 /// key, or on the module route the dedicated ordering-wallet key of the authenticated delivery,
-/// whose K3 certification, R7 recording and W6 machine the evidence names.
+/// whose K3 certification, R7 recording and V12 answer the evidence names.
 pub fn check_evidence(
     selected: &VerifiedDelivery,
     evidence: &DeliveryEvidence,
@@ -130,7 +130,7 @@ pub fn check_evidence(
 /// binding and returns the currently authorized Session. Each replacement opens its complete
 /// RekeyEvidence: the candidate openings and the authorization the original stamped parent
 /// signed for exactly them. On the module route the authorization names the successful recheck of
-/// the original delivery (V12 mode 1) whose signed TDA2 commits its Boot, on that recheck's W6
+/// the original delivery (V12 mode 1) whose signed TDA2 commits its Boot, on that recheck's
 /// hardware.
 pub fn current_binding(
     selected: &VerifiedDelivery,

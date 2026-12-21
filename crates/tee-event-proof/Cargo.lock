@@ -29,7 +29,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "avm-account-codec"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -41,7 +41,7 @@ dependencies = [
 [[package]]
 name = "avm-block"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-account-codec",
  "avm-canonical",
@@ -60,7 +60,7 @@ dependencies = [
 [[package]]
 name = "avm-canonical"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "blake3",
  "rayon",
@@ -69,7 +69,7 @@ dependencies = [
 [[package]]
 name = "avm-code-registry"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -81,7 +81,7 @@ dependencies = [
 [[package]]
 name = "avm-config"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "tracing",
@@ -90,7 +90,7 @@ dependencies = [
 [[package]]
 name = "avm-event-binary-codec"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -100,7 +100,7 @@ dependencies = [
 [[package]]
 name = "avm-event-capnp-codec"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -113,7 +113,7 @@ dependencies = [
 [[package]]
 name = "avm-event-ring"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -126,7 +126,7 @@ dependencies = [
 [[package]]
 name = "avm-external-ingress"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -139,7 +139,7 @@ dependencies = [
 [[package]]
 name = "avm-message-codec"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -150,7 +150,7 @@ dependencies = [
 [[package]]
 name = "avm-state-index"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "avm-canonical",
  "avm-config",
@@ -162,7 +162,7 @@ dependencies = [
 [[package]]
 name = "avm-types"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 
 [[package]]
 name = "base64"
@@ -731,7 +731,7 @@ dependencies = [
 [[package]]
 name = "proof-data"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=54ec233286adc07a53f33545bb41cd3f2a5305f2#54ec233286adc07a53f33545bb41cd3f2a5305f2"
+source = "git+https://github.com/gosh-sh/avm-sdk.git?rev=9e56dad96f38491373796e544e8101a222c761fc#9e56dad96f38491373796e544e8101a222c761fc"
 dependencies = [
  "sha2",
 ]
@@ -1023,13 +1023,10 @@ version = "1.0.0"
 dependencies = [
  "avm-block",
  "avm-canonical",
- "avm-code-registry",
  "avm-config",
  "avm-event-binary-codec",
  "avm-event-capnp-codec",
- "avm-event-ring",
  "avm-message-codec",
- "avm-state-index",
  "avm-types",
  "base64",
  "bincode",

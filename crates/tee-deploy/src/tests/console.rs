@@ -17,6 +17,9 @@ impl ConsolePlugin for TestConsole {
     fn name(&self) -> &'static str {
         "vpsbg"
     }
+    fn adapter(&self) -> &'static [u8] {
+        b"console double"
+    }
     fn check_profile(&self, p: &Profile) -> Result<(), String> {
         tee_deploy_vpsbg::Vpsbg.check_profile(p)
     }

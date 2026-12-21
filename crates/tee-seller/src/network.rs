@@ -5,27 +5,35 @@
 //! the event is proved from the proof that the same Block Manager serves.
 
 use crate::{
-    k1, mining_eligibility, sandbox, sdk_key_file,
+    daughter::{Appraiser, Daughter, DaughterAppraiser, Trust},
+    daughter_chain as dc,
+    daughter_tls::Tls,
+    k1, mining_eligibility, sandbox,
+    sandbox::Rent,
+    sdk_key_file,
     state::{decode_hex, strict_json, Terms},
     stream_opening::{ExtendedStream, S1_FIELD},
-    BookAccount, Chain, ChainUpdate, Event, Fees, Identities, Runtime, Seller, SendError,
-    SystemClock, WalletCall,
+    BookAccount, Chain, ChainUpdate, Event, Fees, Identities, Runtime, SandboxRun, Seller,
+    SendError, SystemClock, WalletCall,
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
+use sandbox_records::{sbc3, NetworkRelease, Record};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::Output,
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard,
     },
     time::Duration,
 };
+use tee_event_proof::{BkSet, BkSetChange, Checkpoint};
 use tokio::{process::Command, sync::Mutex as AsyncMutex, time::Instant};
 use zeroize::Zeroizing;
 
@@ -71,29 +79,33 @@ pub struct BookArtifacts {
     pub descriptor: PathBuf,
 }
 
+/// The block and BK set changes fetched for one event, with the checkpoint used for the read.
+pub struct EventEvidence {
+    pub block: Value,
+    pub changes: Vec<(Value, Value)>,
+    checkpoint: Option<Checkpoint>,
+}
+
 /// 3.1: the check of an event's proof with the AVM SDK, from the BK set that the program holds.
 pub trait EventProof: Send + Sync {
-    /// The height of the held BK set, from which its changes are read.
+    /// The height of the pinned BK set.
     fn held_height(&self) -> u64;
-    /// Whether the event of `row`, an `avm_events` node, is in `block`, its block as
-    /// `block(hash)` serves it, with the quorum of the BK set followed from the held one through
-    /// `changes`: each `bkSetUpdates` node since the held set with its block.
-    fn proves(&self, row: &Value, block: &Value, changes: &[(Value, Value)]) -> bool;
+    /// Selects the BK set and starting height before reading the event's BK set changes.
+    fn checkpoint(&self, _thread: &str, _height: u64) -> Option<Checkpoint> {
+        None
+    }
+    /// Whether the event of `row`, an `avm_events` node, is in its block, with the quorum of
+    /// the BK set followed through the changes in the evidence.
+    fn proves(&self, row: &Value, evidence: EventEvidence) -> bool;
     /// M N5: as `proves`, with the method id and the body of the inbound message of the event's
-    /// transaction to its contract from the same block; `None` when either does not hold.
-    fn linked_input(
-        &self,
-        row: &Value,
-        block: &Value,
-        changes: &[(Value, Value)],
-    ) -> Option<(u64, Vec<u8>)>;
+    /// transaction to its contract from the same block.
+    fn linked_input(&self, row: &Value, evidence: EventEvidence) -> Option<(u64, Vec<u8>)>;
     /// GOSH Sandbox §2: as `proves`, and the proven event with the inbound message of its
-    /// transaction from the same block; `None` when that is not proven.
+    /// transaction from the same block.
     fn prove_message(
         &self,
         _row: &Value,
-        _block: &Value,
-        _changes: &[(Value, Value)],
+        _evidence: EventEvidence,
     ) -> Option<(tee_event_proof::Event, tee_event_proof::Inbound)> {
         None
     }
@@ -102,19 +114,17 @@ pub trait EventProof: Send + Sync {
     fn prove_message_with_handler(
         &self,
         row: &Value,
-        block: &Value,
-        changes: &[(Value, Value)],
+        evidence: EventEvidence,
     ) -> Option<(
         tee_event_proof::Event,
         tee_event_proof::Inbound,
         Option<u64>,
     )> {
-        self.prove_message(row, block, changes)
+        self.prove_message(row, evidence)
             .map(|(event, input)| (event, input, None))
     }
-    /// As `proves`, with the event's exact canonical record from its block (D1); `None` when the
-    /// proof does not hold.
-    fn record(&self, _row: &Value, _block: &Value, _changes: &[(Value, Value)]) -> Option<Vec<u8>> {
+    /// As `proves`, with the event's exact canonical record from its block (D1).
+    fn record(&self, _row: &Value, _evidence: EventEvidence) -> Option<Vec<u8>> {
         None
     }
 }
@@ -397,10 +407,7 @@ impl NetworkChain {
             .arg(nonce_ms.to_string())
             .arg("--created-at")
             .arg((nonce_ms / 1000).to_string());
-        let output = self
-            .call_sdk(command, &seed)
-            .await
-            .map_err(|_| SendError::unknown())?;
+        let output = self.call_sdk(command, &seed).await?;
         // A consumed message may have failed in the wallet or been in a
         // discarded block. The matching wallet or target event can confirm it.
         Err(send_error(&output.stdout))
@@ -422,9 +429,13 @@ impl NetworkChain {
         command
     }
 
-    /// Runs the SDK with the key file of `seed`.
-    async fn call_sdk(&self, command: Command, seed: &[u8; 32]) -> io::Result<Output> {
-        sdk_key_file::run(command, seed, &self.settings.key_dir).await
+    /// Runs the SDK with the key file of `seed`. Only the SDK process sends the message, so without
+    /// that process nothing was sent; after its start a failure leaves the send unknown.
+    async fn call_sdk(&self, command: Command, seed: &[u8; 32]) -> Result<Output, SendError> {
+        sdk_key_file::start(command, seed, &self.settings.key_dir)
+            .map_err(|error| SendError::Refused(format!("the AVM SDK did not start: {error}")))?
+            .await
+            .map_err(|_| SendError::unknown())
     }
 
     /// The FUEL reserve of the external message and of the message that the wallet sends: the
@@ -468,14 +479,22 @@ impl NetworkChain {
         Ok(reply["data"]["blockchain"].take())
     }
 
-    /// 3.1: the rows of `account`'s events, of `name` if given, after `after`, in ascending
-    /// `chain_order` until a page has no next page, and the cursor after the last row.
+    /// 3.1: the rows of `account`'s events, of `name` and since the time `from` if given, after
+    /// `after`, in ascending `chain_order` until a page has no next page, and the cursor after the last row.
     async fn rows(
         &self,
         account: Option<&[u8; 64]>,
         name: Option<&str>,
+        from: Option<u64>,
         mut after: Option<String>,
     ) -> Result<(Vec<Value>, Option<String>), String> {
+        let query = match from {
+            Some(from) => &EVENTS.replace(
+                "after: $after)",
+                &format!("after: $after, time_from: {from})"),
+            ),
+            None => EVENTS,
+        };
         let mut rows = Vec::new();
         loop {
             let variables = json!({
@@ -484,7 +503,7 @@ impl NetworkChain {
                 "name": name,
                 "after": after,
             });
-            let mut page = self.graphql(EVENTS, variables).await?;
+            let mut page = self.graphql(query, variables).await?;
             let mut page = page["avm_events"].take();
             let Value::Array(edges) = page["edges"].take() else {
                 return Err("invalid events page".into());
@@ -531,11 +550,11 @@ impl NetworkChain {
         name: Option<&str>,
         after: Option<String>,
     ) -> Result<(Vec<Vec<u8>>, Option<String>), String> {
-        let (rows, after) = self.rows(account, name, after).await?;
+        let (rows, after) = self.rows(account, name, None, after).await?;
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
-            let (block, changes) = self.evidence(&row).await?;
-            let record = self.proof.record(&row, &block, &changes);
+            let evidence = self.evidence(&row).await?;
+            let record = self.proof.record(&row, evidence);
             records.push(record.ok_or("the event's proof does not hold")?);
         }
         Ok((records, after))
@@ -545,8 +564,8 @@ impl NetworkChain {
     /// all from the same Block Manager; an event whose proof fails, or whose proof cannot be
     /// obtained, is not acted on, as after a failed read.
     async fn prove(&self, row: &Value) -> Result<(), String> {
-        let (block, changes) = self.evidence(row).await?;
-        if self.proof.proves(row, &block, &changes) {
+        let evidence = self.evidence(row).await?;
+        if self.proof.proves(row, evidence) {
             Ok(())
         } else {
             Err("the event's proof does not hold".into())
@@ -559,9 +578,9 @@ impl NetworkChain {
         &self,
         row: &Value,
     ) -> Result<(tee_event_proof::Event, tee_event_proof::Inbound), String> {
-        let (block, changes) = self.evidence(row).await?;
+        let evidence = self.evidence(row).await?;
         self.proof
-            .prove_message(row, &block, &changes)
+            .prove_message(row, evidence)
             .ok_or_else(|| "the event's proof does not hold".into())
     }
 
@@ -575,7 +594,9 @@ impl NetworkChain {
         release: &sandbox_records::NetworkRelease,
         after: Option<String>,
     ) -> Result<(Vec<sandbox::VerifiedOrder>, Option<String>), String> {
-        let (rows, after) = self.rows(None, Some(sandbox::ORDER_CREATED), after).await?;
+        let (rows, after) = self
+            .rows(None, Some(sandbox::ORDER_CREATED), None, after)
+            .await?;
         let mut orders = Vec::new();
         for row in rows {
             if sandbox::hint(&row, release).is_err() {
@@ -627,7 +648,7 @@ impl NetworkChain {
         ),
         String,
     > {
-        let (rows, after) = self.rows(Some(account), name, after).await?;
+        let (rows, after) = self.rows(Some(account), name, None, after).await?;
         let mut events = Vec::with_capacity(rows.len());
         for row in rows {
             events.push(self.prove_message(&row).await?);
@@ -635,11 +656,36 @@ impl NetworkChain {
         Ok((events, after))
     }
 
+    /// V12, X12: the proved answers of the Nitro verifier contract `nitro` to the orders of
+    /// `wallet` since the time `from`: its `deploy.result` that name the wallet, the others are
+    /// dropped before any proof, and its `deploy.daughter.rechecked`.
+    pub async fn module_answers(
+        &self,
+        nitro: &[u8; 64],
+        wallet: &[u8; 64],
+        from: u64,
+    ) -> Result<Vec<(tee_event_proof::Event, tee_event_proof::Inbound)>, String> {
+        use crate::daughter_chain::{DAUGHTER_RECHECKED, DEPLOY_RESULT};
+        let wallet = hex::encode(wallet);
+        let mut answers = Vec::new();
+        for name in [DEPLOY_RESULT, DAUGHTER_RECHECKED] {
+            let (rows, _) = self.rows(Some(nitro), Some(name), Some(from), None).await?;
+            for row in rows {
+                let fields = row["fields"].as_array();
+                let names = |f: &Value| f["name"] == "wallet" && f["value"] == *wallet;
+                if name == DAUGHTER_RECHECKED || fields.is_some_and(|f| f.iter().any(names)) {
+                    answers.push(self.prove_message(&row).await?);
+                }
+            }
+        }
+        Ok(answers)
+    }
+
     /// M N4, N5: proves the event of `row` as `prove` does and gives the body of the exact N3
     /// input of its transaction, which must call `method` of the event's contract.
     async fn linked_input(&self, row: &Value, method: &str) -> Result<Vec<u8>, String> {
-        let (block, changes) = self.evidence(row).await?;
-        match self.proof.linked_input(row, &block, &changes) {
+        let evidence = self.evidence(row).await?;
+        match self.proof.linked_input(row, evidence) {
             Some((id, body)) if id == crate::method_id(method) => Ok(body),
             _ => Err("the event's linked input does not hold".into()),
         }
@@ -647,18 +693,22 @@ impl NetworkChain {
 
     /// The block of the event of `row` and the BK set changes since the held set, each with its
     /// block.
-    async fn evidence(&self, row: &Value) -> Result<(Value, Vec<(Value, Value)>), String> {
+    async fn evidence(&self, row: &Value) -> Result<EventEvidence, String> {
         let block = self.block(&row["block_id"]).await?;
         let thread = block["thread_id"].as_str().ok_or("invalid block")?;
         let height = block["height"].as_u64().ok_or("invalid block")?;
+        let checkpoint = self.proof.checkpoint(thread, height);
+        let start = checkpoint
+            .as_ref()
+            .map_or_else(|| self.proof.held_height(), Checkpoint::height);
         // `bkSetUpdates` from the held set's height through the event's block (Block Manager
-        // `latest_bk_set.md`).
+        // `latest_bk_set.md`). Without `first` the Block Manager serves its default page of 50
+        // rows and no `hasNextPage`, so the changes after them would be missing.
         let query = format!(
             "query($thread: String, $after: String) {{ blockchain {{ bkSetUpdates(thread_id: \
-             $thread, height_start: {}, height_end: {height}, after: $after) {{ edges {{ node {{ \
-             block_id chain_order height thread_id bk_set_update }} }} pageInfo {{ endCursor \
-             hasNextPage }} }} }} }}",
-            self.proof.held_height()
+             $thread, height_start: {start}, height_end: {height}, first: 50, after: $after) {{ edges {{ \
+             node {{ block_id chain_order height thread_id bk_set_update }} }} pageInfo {{ endCursor \
+             hasNextPage }} }} }} }}"
         );
         let mut changes = Vec::new();
         let mut after = Value::Null;
@@ -682,7 +732,11 @@ impl NetworkChain {
                 _ => return Err("invalid BK set updates".into()),
             }
         }
-        Ok((block, changes))
+        Ok(EventEvidence {
+            block,
+            changes,
+            checkpoint,
+        })
     }
 
     /// The block `id` as `block(hash)` serves it.
@@ -733,7 +787,7 @@ impl NetworkChain {
             "tee.stream.extended",
         ];
         for name in names.into_iter().take(if buyer { 3 } else { 2 }) {
-            let (rows, _) = self.rows(None, Some(name), None).await?;
+            let (rows, _) = self.rows(None, Some(name), None, None).await?;
             for row in rows {
                 let Some((_, event)) = emitter(&row).and_then(|source| decoded(&row, &source))
                 else {
@@ -839,10 +893,10 @@ impl NetworkChain {
             self.prove(row).await?;
         }
         if event.name == sandbox::CONFIGURED && service == Some(&event.source) {
-            let (block, changes) = self.evidence(row).await?;
+            let evidence = self.evidence(row).await?;
             let (_, input, handler) = self
                 .proof
-                .prove_message_with_handler(row, &block, &changes)
+                .prove_message_with_handler(row, evidence)
                 .ok_or("the event's proof does not hold")?;
             let wallet = (
                 seller.wallet[..32].try_into().unwrap(),
@@ -913,7 +967,7 @@ impl NetworkChain {
         let to = hex::encode(configured_event.source);
         let config = configured(&configured_event.data)?;
         let (rows, _) = self
-            .rows(Some(&seller.wallet), Some("tee.wallet.sent"), None)
+            .rows(Some(&seller.wallet), Some("tee.wallet.sent"), None, None)
             .await
             .ok()?;
         for row in rows {
@@ -1016,7 +1070,7 @@ impl NetworkChain {
                 .and_then(|seller| seller.sandbox.as_ref())
                 .is_some_and(|(_, service)| *service == query.account);
             let rows = self
-                .rows(Some(&query.account), None, query.after.clone())
+                .rows(Some(&query.account), None, None, query.after.clone())
                 .await;
             let (rows, after) = match rows {
                 Ok(rows) => rows,
@@ -1369,7 +1423,7 @@ impl Chain for NetworkChain {
         for query in queries.iter().filter(|query| query.book && known.is_none()) {
             let name = Some("tee.stream.deployed");
             let (rows, _) = self
-                .rows(Some(&query.account), name, query.after.clone())
+                .rows(Some(&query.account), name, None, query.after.clone())
                 .await?;
             for row in rows {
                 let Some((_, event)) = decoded(&row, &query.account) else {
@@ -1395,6 +1449,7 @@ impl Chain for NetworkChain {
                     .rows(
                         Some(&query.account),
                         Some("tee.stream.extended"),
+                        None,
                         query.after.clone(),
                     )
                     .await?;
@@ -1424,7 +1479,12 @@ impl Chain for NetworkChain {
         let mine = |event: &Event| self.deal(event).is_some_and(|(_, mine, _)| mine);
         let remember = followed.is_none() && (known.is_some() || events.iter().any(mine));
         let (rows, after) = self
-            .rows(Some(&deal), Some("tee.stream.handover"), known.flatten())
+            .rows(
+                Some(&deal),
+                Some("tee.stream.handover"),
+                None,
+                known.flatten(),
+            )
             .await?;
         if remember {
             self.looked_up
@@ -1475,6 +1535,12 @@ impl Chain for NetworkChain {
             Account::Uninitialized { .. } => BookAccount::Uninitialized,
             Account::Initialized { .. } => BookAccount::Initialized,
         })
+    }
+
+    /// X1: whether the account is initialized in its last finalized state.
+    async fn initialized(&self, account: [u8; 64]) -> Result<bool, String> {
+        let account = self.account(&account).await?;
+        Ok(matches!(account, Account::Initialized { .. }))
     }
 
     /// P7, K2: the approved fixed funding of an absent Book.
@@ -1607,6 +1673,97 @@ impl NetworkChain {
             .await
     }
 
+    /// GOSH Sandbox Extensions X2: the Sandbox service of the seller with this wallet key, at its
+    /// address: the key's own external deploy of the published service code `artifacts`, prefunded
+    /// from the seller wallet up to `funding`. A service that is already there costs nothing, and
+    /// no unknown submission is repeated (P19): the account at the address decides it.
+    pub async fn deploy_service(
+        &self,
+        wallet: &[u8],
+        artifacts: &BookArtifacts,
+        release: &NetworkRelease,
+        funding: u128,
+    ) -> Result<[u8; 64], SendError> {
+        let refused = |text: &str| SendError::Refused(text.into());
+        let key = seed(wallet).map_err(SendError::Refused)?;
+        let wasm = std::fs::read(&artifacts.wasm).map_err(|error| refused(&error.to_string()))?;
+        let code = tee_market_api::k1::child_code(blake3::hash(&wasm).as_bytes(), &[0; 32]);
+        if code.package_id != release.service_package {
+            return Err(refused("the service code is not the code of the release"));
+        }
+        let init = sbc3::ServiceInit {
+            network: release.network,
+            vector: release.market_package_vector,
+            seller_key: SigningKey::from_bytes(&key).verifying_key().to_bytes(),
+            order_package: release.order_package,
+            sponsor: release.sponsor,
+        };
+        let address = init
+            .address(&release.service_package)
+            .map_err(|_| refused("invalid network release"))?;
+        let held = match self.account(&address).await.map_err(SendError::Refused)? {
+            Account::Initialized { .. } => return Ok(address),
+            Account::Uninitialized { shell } => shell,
+            Account::Absent => 0,
+        };
+        if held < funding {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |now| now.as_millis() as u64);
+            let call = WalletCall {
+                to: address,
+                method: "receive".into(),
+                body: json!({}),
+                value: funding - held,
+            };
+            let sent = self.wallet_send(wallet, now, call).await;
+            self.reached(
+                &address,
+                sent,
+                |account| matches!(account, Account::Uninitialized { shell } if *shell >= funding),
+            )
+            .await?;
+        }
+        let sent = self
+            .deploy_committed(&key, artifacts, sbc3::SERVICE_SALT, &init.to_bytes(), None)
+            .await;
+        self.reached(&address, sent, |account| {
+            matches!(account, Account::Initialized { .. })
+        })
+        .await?;
+        Ok(address)
+    }
+
+    /// Waits until the account at `address` shows the effect of the submission `sent`: one read
+    /// per block production time, at which a failed read decides nothing. A refusal, also one that
+    /// the queuing node reports later (P19), ends the wait.
+    async fn reached(
+        &self,
+        address: &[u8; 64],
+        sent: Result<(), SendError>,
+        effect: impl Fn(&Account) -> bool,
+    ) -> Result<(), SendError> {
+        let queued = match sent {
+            Err(SendError::Refused(text)) => return Err(SendError::Refused(text)),
+            Err(SendError::Unknown {
+                message_hash: Some(hash),
+                node: Some(node),
+            }) => Some((node, hash)),
+            _ => None,
+        };
+        loop {
+            tokio::time::sleep(self.block_production()).await;
+            if self.account(address).await.is_ok_and(|a| effect(&a)) {
+                return Ok(());
+            }
+            if let Some((node, hash)) = &queued {
+                if let Some(text) = self.message_status(node, hash).await {
+                    return Err(SendError::Refused(text));
+                }
+            }
+        }
+    }
+
     /// A committed-code external deploy signed with `seed` (nonce 1), with this salt, init bytes
     /// and owner (default: the key).
     async fn deploy_committed(
@@ -1636,10 +1793,7 @@ impl NetworkChain {
         command
             .arg("--fuel-fee-shells")
             .arg(self.fuel_fee_shells().to_string());
-        let output = self
-            .call_sdk(command, seed)
-            .await
-            .map_err(|_| SendError::unknown())?;
+        let output = self.call_sdk(command, seed).await?;
         if output.status.success() {
             return Ok(());
         }
@@ -1668,6 +1822,14 @@ impl NetworkChain {
     /// GOSH Sandbox §2: the actual account state and SHELL balance at `address`, which the
     /// customer reconciles before funding its order address.
     pub async fn account(&self, address: &[u8; 64]) -> Result<Account, String> {
+        Ok(self.account_rent(address).await?.0)
+    }
+
+    /// `account` and the storage rent state of the same answer; none without an AVM account.
+    pub async fn account_rent(
+        &self,
+        address: &[u8; 64],
+    ) -> Result<(Account, Option<Rent>), String> {
         let response = self
             .client
             .get(format!("{}/v2/account", self.settings.block_manager))
@@ -1679,7 +1841,7 @@ impl NetworkChain {
             .await
             .map_err(|_| "cannot reach the Block Manager")?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(Account::Absent);
+            return Ok((Account::Absent, None));
         }
         if !response.status().is_success() {
             return Err("the Block Manager refused the account read".into());
@@ -1692,7 +1854,8 @@ impl NetworkChain {
         let boc = base64::engine::general_purpose::STANDARD
             .decode(reply["boc"].as_str().ok_or("invalid account")?)
             .map_err(|_| "invalid account")?;
-        account_state(&boc, &address[32..]).ok_or_else(|| "invalid account".into())
+        let (account, rent, _) = read_account(&boc, &address[32..]).ok_or("invalid account")?;
+        Ok((account, rent))
     }
 
     /// X1: the data of the account at `address` in the same authenticated Block Manager read;
@@ -1722,8 +1885,8 @@ impl NetworkChain {
         let boc = base64::engine::general_purpose::STANDARD
             .decode(reply["boc"].as_str().ok_or("invalid account")?)
             .map_err(|_| "invalid account")?;
-        match account_with_data(&boc, &address[32..]).ok_or("invalid account")? {
-            (Account::Initialized { .. }, data) => Ok(Some(data.to_vec())),
+        match read_account(&boc, &address[32..]).ok_or("invalid account")? {
+            (Account::Initialized { .. }, _, data) => Ok(Some(data.to_vec())),
             _ => Ok(None),
         }
     }
@@ -1735,21 +1898,29 @@ impl NetworkChain {
 /// payload, and one whose fields disagree with the table or whose data hash is not the BLAKE3 of
 /// its data, is `None`: an error, not a missing account.
 pub fn account_state(boc: &[u8], account_id: &[u8]) -> Option<Account> {
-    account_with_data(boc, account_id).map(|(account, _)| account)
+    read_account(boc, account_id).map(|(account, ..)| account)
 }
 
-/// `account_state` and the account's data, empty for a native account.
-pub fn account_with_data<'a>(boc: &'a [u8], account_id: &[u8]) -> Option<(Account, &'a [u8])> {
+/// `account_state`, the account's storage rent state and its data; a native account has neither.
+pub fn read_account<'a>(
+    boc: &'a [u8],
+    account_id: &[u8],
+) -> Option<(Account, Option<Rent>, &'a [u8])> {
     if boc.starts_with(&[0xb5, 0xee, 0x9c, 0x72]) {
-        return native_account(boc).then_some((Account::Absent, &[][..]));
+        return native_account(boc).then_some((Account::Absent, None, &[][..]));
     }
     let rest = &mut boc.strip_prefix(&[2, 0, 0, 0])?;
     take(rest, 32)?;
     if take(rest, 32)? != account_id {
         return None;
     }
-    take(rest, 8)?;
-    option(rest, 16)?;
+    // The storage used bytes.
+    take(rest, 4)?;
+    let last_paid = u32::from_le_bytes(take(rest, 4)?.try_into().ok()?);
+    let due = option(rest, 16)?.map_or(Some(0), |due| {
+        Some(u128::from_le_bytes(due.try_into().ok()?))
+    })?;
+    let rent = Some(Rent { last_paid, due });
     take(rest, 8)?;
     let count = u64::from_le_bytes(take(rest, 8)?.try_into().ok()?);
     let mut shell = 0u128;
@@ -1784,8 +1955,8 @@ pub fn account_with_data<'a>(boc: &'a [u8], account_id: &[u8]) -> Option<(Accoun
         return None;
     }
     match state {
-        0 => Some((Account::Uninitialized { shell }, data)),
-        1 | 2 => Some((Account::Initialized { shell }, data)),
+        0 => Some((Account::Uninitialized { shell }, rent, data)),
+        1 | 2 => Some((Account::Initialized { shell }, rent, data)),
         _ => None,
     }
 }
@@ -1851,11 +2022,10 @@ pub fn wallet_public(wallet: &[u8]) -> Result<[u8; 32], String> {
 }
 
 /// 3.1: the proof check of the AVM's own code (`tee-event-proof`), with the network's AVM
-/// configuration and the BK set that the image pins at its block height.
+/// configuration, the BK set that the image pins at its block height and the sets proven after it.
 pub struct AvmProof {
     network: tee_event_proof::Network,
-    held: tee_event_proof::BkSet,
-    height: u64,
+    held: tee_event_proof::HeldSets,
 }
 
 impl AvmProof {
@@ -1870,79 +2040,90 @@ impl AvmProof {
         let invalid = |_| "invalid network or BK set".to_owned();
         Ok(Self {
             network: tee_event_proof::Network::new(network_id, system_minters).map_err(invalid)?,
-            held: tee_event_proof::BkSet::new(signers).map_err(invalid)?,
-            height,
+            held: tee_event_proof::HeldSets::new(
+                tee_event_proof::BkSet::new(signers).map_err(invalid)?,
+                height,
+            ),
         })
     }
 }
 
+/// The changes as `tee-event-proof` takes them.
+fn bk_set_changes(changes: &[(Value, Value)]) -> Vec<BkSetChange<'_>> {
+    changes
+        .iter()
+        .map(|(update, block)| BkSetChange { update, block })
+        .collect()
+}
+
 impl EventProof for AvmProof {
     fn held_height(&self) -> u64 {
-        self.height
+        self.held.pinned_height()
     }
-    fn proves(&self, row: &Value, block: &Value, changes: &[(Value, Value)]) -> bool {
-        let changes: Vec<_> = changes
-            .iter()
-            .map(|(update, block)| tee_event_proof::BkSetChange { update, block })
-            .collect();
-        tee_event_proof::prove_event(&self.network, &self.held, &changes, block, row).is_ok()
+    fn checkpoint(&self, thread: &str, height: u64) -> Option<Checkpoint> {
+        Some(self.held.checkpoint(thread, height))
+    }
+    fn proves(&self, row: &Value, evidence: EventEvidence) -> bool {
+        let EventEvidence {
+            block,
+            changes,
+            checkpoint,
+        } = evidence;
+        let Some(checkpoint) = checkpoint else {
+            return false;
+        };
+        let prove = |held: &BkSet, own: &[BkSetChange<'_>]| {
+            tee_event_proof::prove_event(&self.network, held, own, &block, row)
+        };
+        self.held
+            .prove(checkpoint, &bk_set_changes(&changes), &block, prove)
+            .is_ok()
     }
     fn prove_message(
         &self,
         row: &Value,
-        block: &Value,
-        changes: &[(Value, Value)],
+        evidence: EventEvidence,
     ) -> Option<(tee_event_proof::Event, tee_event_proof::Inbound)> {
-        let changes: Vec<_> = changes
-            .iter()
-            .map(|(update, block)| tee_event_proof::BkSetChange { update, block })
-            .collect();
-        tee_event_proof::prove_event_message(&self.network, &self.held, &changes, block, row).ok()
+        self.prove_message_with_handler(row, evidence)
+            .map(|(event, input, _)| (event, input))
     }
     fn prove_message_with_handler(
         &self,
         row: &Value,
-        block: &Value,
-        changes: &[(Value, Value)],
+        evidence: EventEvidence,
     ) -> Option<(
         tee_event_proof::Event,
         tee_event_proof::Inbound,
         Option<u64>,
     )> {
-        let changes: Vec<_> = changes
-            .iter()
-            .map(|(update, block)| tee_event_proof::BkSetChange { update, block })
-            .collect();
-        tee_event_proof::prove_event_message_with_handler(
-            &self.network,
-            &self.held,
-            &changes,
+        let EventEvidence {
             block,
-            row,
-        )
-        .ok()
+            changes,
+            checkpoint,
+        } = evidence;
+        let prove = |held: &BkSet, own: &[BkSetChange<'_>]| {
+            tee_event_proof::prove_event_message_with_handler(&self.network, held, own, &block, row)
+        };
+        self.held
+            .prove(checkpoint?, &bk_set_changes(&changes), &block, prove)
+            .ok()
     }
-    fn linked_input(
-        &self,
-        row: &Value,
-        block: &Value,
-        changes: &[(Value, Value)],
-    ) -> Option<(u64, Vec<u8>)> {
-        let changes: Vec<_> = changes
-            .iter()
-            .map(|(update, block)| tee_event_proof::BkSetChange { update, block })
-            .collect();
-        let (_, input) =
-            tee_event_proof::prove_event_message(&self.network, &self.held, &changes, block, row)
-                .ok()?;
+    fn linked_input(&self, row: &Value, evidence: EventEvidence) -> Option<(u64, Vec<u8>)> {
+        let (_, input) = self.prove_message(row, evidence)?;
         Some((input.method_id, input.body))
     }
-    fn record(&self, row: &Value, block: &Value, changes: &[(Value, Value)]) -> Option<Vec<u8>> {
-        let changes: Vec<_> = changes
-            .iter()
-            .map(|(update, block)| tee_event_proof::BkSetChange { update, block })
-            .collect();
-        tee_event_proof::prove_event_record(&self.network, &self.held, &changes, block, row).ok()
+    fn record(&self, row: &Value, evidence: EventEvidence) -> Option<Vec<u8>> {
+        let EventEvidence {
+            block,
+            changes,
+            checkpoint,
+        } = evidence;
+        let prove = |held: &BkSet, own: &[BkSetChange<'_>]| {
+            tee_event_proof::prove_event_record(&self.network, held, own, &block, row)
+        };
+        self.held
+            .prove(checkpoint?, &bk_set_changes(&changes), &block, prove)
+            .ok()
     }
 }
 
@@ -1974,6 +2155,11 @@ struct Inputs {
     /// The miner's platform kind, `snp` or `tdx`, as `tee.release.admitted` names it (P17).
     platform: String,
     fees: FeeInputs,
+    /// GOSH Sandbox Security Protocol S8.4: the storage funding of an ordering wallet and of a
+    /// CLOSED order, operational parameters: the SHELL for each started interval of unpaid
+    /// storage, and that interval.
+    storage_attachment: String,
+    storage_interval_s: u64,
 }
 
 #[derive(Deserialize)]
@@ -2003,24 +2189,61 @@ struct FeeInputs {
     deploy: String,
 }
 
+/// Approved release openings, not authority. Names only locate files; BLAKE3 must open the
+/// actual native selection. Numeric suffixes permit older executables without changing network.json.
+/// An image directory that does not exist holds none.
+pub fn nitro_artifacts(image: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let mut paths = Vec::new();
+    let entries = match std::fs::read_dir(image) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(|e| e.to_string())?,
+    };
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name == "nitro-verifier.wasm"
+                    || name
+                        .strip_prefix("nitro-verifier-")
+                        .and_then(|name| name.strip_suffix(".wasm"))
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            })
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    paths
+        .iter()
+        .map(|path| std::fs::read(path).map_err(|e| e.to_string()))
+        .collect()
+}
+
 /// What the start of the seller program on the network takes from its image.
 pub struct Start {
     pub settings: Settings,
     pub proof: Arc<AvmProof>,
     pub platform: String,
     pub fees: Fees,
+    pub storage: sandbox::StorageFunding,
     /// K4, T §15: the exact public executable of the platform's verifier from the approved
     /// release, `verifier.wasm` of the image, when the image carries it; without it no selection
     /// has its opening.
     pub verifier_wasm: Option<Vec<u8>>,
+    /// K4: public openings of the fixed Nitro verifier's initial and subsequent executable selections.
+    pub nitro_verifier_wasms: Vec<Vec<u8>>,
+    /// GOSH Sandbox §3: `sandbox.json` of the image, when the image names a deployment module.
+    pub sandbox: Option<SandboxInputs>,
 }
 
 impl Start {
     /// T §3.5, §15: the network inputs `network.json` of the image directory `image`, whose files
     /// `avm-local-stand`, `wasmtime-profile`, `wallet.acab`, `book.wasm`, `book.acab` and
     /// `book.descriptor` it names, and its `verifier.wasm` if present; the key files go into
-    /// `keys`. A Sandbox daughter's image also holds `wallet.wasm` and `wallet.descriptor`
-    /// (`NetworkChain::init_wallet`).
+    /// `keys`. A Sandbox daughter's or parent's image also holds `wallet.wasm` and
+    /// `wallet.descriptor` (`NetworkChain::init_wallet`).
     pub fn read(json: &[u8], image: &Path, keys: &Path) -> Result<Self, String> {
         let inputs: Inputs = strict_json(json)
             .ok()
@@ -2067,6 +2290,13 @@ impl Start {
             work: amount(&f.work)?,
             deploy: amount(&f.deploy)?,
         };
+        let storage = sandbox::StorageFunding {
+            attachment: amount(&inputs.storage_attachment)?,
+            interval_s: inputs.storage_interval_s,
+        };
+        if storage.attachment == 0 || storage.interval_s == 0 {
+            return Err(invalid());
+        }
         let gosh = hex32(&inputs.gosh)?;
         let packages = k1::PackageIds::from_hex(&inputs.packages).ok_or_else(invalid)?;
         let settings = Settings {
@@ -2090,6 +2320,8 @@ impl Start {
             },
         };
         Ok(Self {
+            sandbox: SandboxInputs::read(image, &gosh, &packages)?,
+            nitro_verifier_wasms: nitro_artifacts(image)?,
             proof: Arc::new(AvmProof::new(
                 network_id,
                 &minters,
@@ -2099,6 +2331,7 @@ impl Start {
             settings,
             platform: inputs.platform,
             fees,
+            storage,
             verifier_wasm: match std::fs::read(image.join("verifier.wasm")) {
                 Ok(wasm) => Some(wasm),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -2181,37 +2414,282 @@ pub async fn run() -> Result<(), String> {
     let json = std::fs::read(Path::new(IMAGE).join("network.json"))
         .map_err(|_| "no network inputs in the image")?;
     let start = Start::read(&json, Path::new(IMAGE), Path::new(KEYS))?;
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:8701")
+        .await
+        .map_err(|_| "cannot listen on the buyer port")?;
+    let proof = start.proof.clone();
+    let socket = PathBuf::from("/run/miner/seller/miner.sock");
+    serve(start, proof, socket, Arc::new(SystemClock), listener).await
+}
+
+/// `run` with the inputs of its image, over the miner's tool socket `socket`.
+pub async fn serve(
+    start: Start,
+    proof: Arc<dyn EventProof>,
+    socket: PathBuf,
+    clock: Arc<dyn crate::GuestClock>,
+    mut listener: tokio::net::TcpListener,
+) -> Result<(), String> {
     let inputs = start.seller_inputs();
     let seller =
         |tls_spki_sha256, wallet, miner| inputs.build(&start, tls_spki_sha256, wallet, miner);
-    let socket = PathBuf::from("/run/miner/seller/miner.sock");
-    let mut listener = tokio::net::TcpListener::bind("0.0.0.0:8701")
-        .await
-        .map_err(|_| "cannot listen on the buyer port")?;
     loop {
         let settings = start.settings.clone();
-        let chain = NetworkChain::new(settings, &[], &inputs.contracts, start.proof.clone())?;
-        let runtime = Runtime::start(
-            socket.clone(),
-            Arc::new(chain),
-            &seller,
-            Arc::new(SystemClock),
-        )
-        .await?;
-        // No hosting route of the Sandbox exists in a release yet, so the release seller program
-        // serves without its Sandbox run (`Runtime::serve_with_sandbox`).
-        listener = runtime.serve(listener).await?;
+        let chain = NetworkChain::new(settings, &[], &inputs.contracts, proof.clone())?;
+        let chain = Arc::new(chain);
+        let runtime = Runtime::start(socket.clone(), chain.clone(), &seller, clock.clone()).await?;
+        listener = match &start.sandbox {
+            Some(inputs) => {
+                let market = Arc::new(SandboxMarket {
+                    chain,
+                    release: inputs.release,
+                    runtime: runtime.clone(),
+                    signer: SandboxMarket::signer(socket.clone())?,
+                    nitro_verifier_wasms: start.nitro_verifier_wasms.clone(),
+                    nitro_selections: Default::default(),
+                });
+                let sandbox = inputs.run(&start, market);
+                runtime.serve_with_sandbox(listener, sandbox).await?
+            }
+            None => runtime.serve(listener).await?,
+        };
+    }
+}
+
+/// GOSH Sandbox §3, Interfaces §3: the image's inputs of the seller program's Sandbox run. The
+/// DaughterManifest and the hosting entry come from proved chain events.
+pub struct SandboxInputs {
+    /// `/etc/tee-miner/network-release.json`, which the miner reads too.
+    release: NetworkRelease,
+    /// The module operator, whose order contract takes the daughter orders.
+    operator: [u8; 32],
+    /// Where its deployment module answers. `module_hosting::AttestedModule` authenticates it.
+    module: SocketAddr,
+    /// The `release_id` of the daughter that the parent buys.
+    daughter: [u8; 32],
+}
+
+/// `sandbox.json` of the image directory.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxFile {
+    daughter_release: String,
+    module_address: SocketAddr,
+    module_operator: String,
+}
+
+impl SandboxInputs {
+    /// The inputs of the image directory `image` for the market of `gosh` and `packages`; `None`
+    /// when the image names no module.
+    fn read(
+        image: &Path,
+        gosh: &[u8; 32],
+        packages: &k1::PackageIds,
+    ) -> Result<Option<Self>, String> {
+        let invalid = || "invalid sandbox inputs".to_owned();
+        let json = match std::fs::read(image.join("sandbox.json")) {
+            Ok(json) => json,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("cannot read sandbox.json".to_owned()),
+        };
+        let file: SandboxFile = strict_json(&json)
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .ok_or_else(invalid)?;
+        let release = std::fs::read(image.with_file_name("network-release.json"))
+            .map_err(|_| "cannot read network-release.json")?;
+        let release = NetworkRelease::from_canonical(&release).map_err(|_| invalid())?;
+        // The release is of this image's market (K1).
+        if release.network != *gosh
+            || dc::code_store(&release) != Some(k1::code_store(packages, gosh))
+        {
+            return Err(invalid());
+        }
+        Ok(Some(Self {
+            release,
+            operator: decode_hex(&file.module_operator).map_err(|_| invalid())?,
+            module: file.module_address,
+            daughter: decode_hex(&file.daughter_release).map_err(|_| invalid())?,
+        }))
+    }
+
+    /// The Sandbox run, once the seller's wallet key is known and K3 has admitted the daughter.
+    async fn run(&self, start: &Start, market: Arc<SandboxMarket>) -> SandboxRun {
+        loop {
+            match self.build(start, &market).await {
+                Ok(run) => return run,
+                // The next block can hold what this pass lacks (M 3.1).
+                Err(_) => {
+                    let block = Duration::from_millis(start.settings.block_production_ms);
+                    tokio::time::sleep(block).await;
+                }
+            }
+        }
+    }
+
+    async fn build(
+        &self,
+        start: &Start,
+        market: &Arc<SandboxMarket>,
+    ) -> Result<SandboxRun, String> {
+        use crate::{module_hosting as module, sandbox_run};
+        let release = self.release;
+        let (network, vector) = (&release.network, &release.market_package_vector);
+        let wallet = market.runtime.wallet().await.ok_or("no wallet key yet")?;
+        let key = SigningKey::from_bytes(&*seed(&wallet)?);
+        let seller_pubkey = key.verifying_key().to_bytes();
+        // X14: the manifest is the opening that K3 admitted. A retired release stays open to the
+        // cleanup of its rentals (M D5); the purchase and the appraiser refuse it.
+        let k3 = dc::code_store(&release).ok_or("invalid market contracts")?;
+        let (admitted, _) = market.chain.proved_events(&k3, None, None).await?;
+        let (manifest, _) = dc::published_openings(network, vector, &self.daughter, &admitted)
+            .filter(|(_, opened)| *opened == release)
+            .ok_or("K3 has not admitted the daughter release")?;
+        let verifier = dc::verifier(&release, manifest.platform()).ok_or("invalid platform")?;
+        let hosting = module::ModuleHosting::new(
+            release,
+            module::Target {
+                operator: self.operator,
+                manifest: manifest.clone(),
+            },
+            key,
+            Arc::new(module::AttestedModule::new(self.module)),
+            market.clone(),
+            Tls::daughters()?,
+            start.storage,
+        )?;
+        let appraiser = ChainAppraiser {
+            market: market.clone(),
+            verifier_wasm: start.verifier_wasm.clone().unwrap_or_default(),
+            manifest: manifest.to_canonical(),
+            // K4: the selections, an upgrade after the Init.
+            facts: tokio::sync::Mutex::new([
+                Facts::of(k3, None),
+                Facts::of(verifier, Some(dc::ACCOUNT_INIT)),
+                Facts::of(verifier, Some(dc::CODE_SELECTED)),
+            ]),
+            current: RwLock::default(),
+        };
+        let inputs = sandbox_run::Inputs {
+            release,
+            manifest,
+            seller_wallet: sbc3::wallet(network, vector, &seller_pubkey)
+                .map_err(|_| "invalid seller wallet")?,
+            seller_pubkey,
+            // The seller program has no measured source of the parent's public address, so the
+            // run accepts no order with BYOP (§5 "Customer BYOP").
+            parent_addresses: Vec::new(),
+            wallet_init_funding: market.chain.wallet_init_funding(),
+            storage: start.storage,
+        };
+        Ok(SandboxRun {
+            lifecycle: sandbox_run::Lifecycle::new(inputs),
+            market: market.clone(),
+            hosting: Arc::new(hosting),
+            appraiser: Arc::new(appraiser),
+        })
+    }
+}
+
+/// The proved events of one contract, each read once.
+struct Facts {
+    account: [u8; 64],
+    name: Option<&'static str>,
+    after: Option<String>,
+    rows: Vec<(tee_event_proof::Event, tee_event_proof::Inbound)>,
+}
+
+impl Facts {
+    fn of(account: [u8; 64], name: Option<&'static str>) -> Self {
+        Self {
+            account,
+            name,
+            after: None,
+            rows: Vec::new(),
+        }
+    }
+
+    async fn read(&mut self, chain: &NetworkChain) -> Result<(), String> {
+        let after = self.after.clone();
+        let (rows, after) = chain.proved_events(&self.account, self.name, after).await?;
+        self.rows.extend(rows);
+        self.after = after;
+        Ok(())
+    }
+}
+
+/// Interfaces §3: the appraiser that the current proved K3 and verifier events authorize.
+struct ChainAppraiser {
+    market: Arc<SandboxMarket>,
+    verifier_wasm: Vec<u8>,
+    manifest: Vec<u8>,
+    /// The K3 events, then the Init and the later selections of the platform's verifier.
+    facts: tokio::sync::Mutex<[Facts; 3]>,
+    current: RwLock<Option<DaughterAppraiser>>,
+}
+
+impl ChainAppraiser {
+    async fn authorized(&self) -> Result<Option<DaughterAppraiser>, String> {
+        let chain = &self.market.chain;
+        let mut facts = self.facts.lock().await;
+        for facts in facts.iter_mut() {
+            facts.read(chain).await?;
+        }
+        let [admitted, init, upgrades] = &*facts;
+        let selections = [&init.rows[..], &upgrades.rows[..]].concat();
+        let trust = Trust {
+            critical_at: self.market.runtime.accepted_critical_at(),
+            verifier_wasm: self.verifier_wasm.clone(),
+        };
+        let now = chain.newest_block_time().await?;
+        let release = &self.market.release;
+        Ok(DaughterAppraiser::authorized(
+            &trust,
+            release,
+            &self.manifest,
+            &admitted.rows,
+            &selections,
+            now,
+        ))
+    }
+
+    fn current(&self) -> RwLockReadGuard<'_, Option<DaughterAppraiser>> {
+        self.current.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[async_trait]
+impl Appraiser for ChainAppraiser {
+    async fn refresh(&self) {
+        let current = self.authorized().await.ok().flatten();
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = current;
+    }
+    fn appraise(
+        &self,
+        evidence: &[u8],
+        collateral: &[Vec<u8>],
+        report_data: &[u8; 64],
+    ) -> Option<Daughter> {
+        self.current()
+            .as_ref()?
+            .appraise(evidence, collateral, report_data)
+    }
+    fn view(&self, decision_block: &[u8; 32]) -> Option<sandbox_records::AppraisalView> {
+        self.current().as_ref()?.view(decision_block)
     }
 }
 
 /// GOSH Sandbox §§2-5: the chain, the seller wallet and the measured signer of the seller
-/// program's Sandbox run. `signer` reaches the measured parent sandbox service's tool socket
-/// (Interfaces §4.1).
+/// program's Sandbox run. `signer` reaches the seller program's own tool socket (Security
+/// Protocol S4).
 pub struct SandboxMarket {
     pub chain: Arc<NetworkChain>,
     pub release: sandbox_records::NetworkRelease,
     pub runtime: Arc<crate::Runtime>,
     pub signer: reqwest::Client,
+    pub nitro_verifier_wasms: Vec<Vec<u8>>,
+    pub nitro_selections:
+        tokio::sync::Mutex<(u64, Vec<(tee_event_proof::Event, sandbox::Inbound)>)>,
 }
 
 impl SandboxMarket {
@@ -2285,6 +2763,36 @@ impl crate::sandbox_run::Market for SandboxMarket {
             .0;
         crate::daughter_chain::buyer_wallet_init(&self.release, key, &rows)
     }
+    async fn current_nitro_epoch(&self) -> Option<u64> {
+        use crate::daughter_chain as dc;
+        let nitro = dc::verifier(&self.release, "nitro")?;
+        let mut known = self.nitro_selections.lock().await;
+        let now = self.chain.newest_block_time().await.ok()?;
+        let mut rows = self
+            .chain
+            .proved_events(&nitro, Some(dc::ACCOUNT_INIT), None)
+            .await
+            .ok()?
+            .0;
+        rows.extend(
+            self.chain
+                .proved_events(&nitro, Some(dc::CODE_SELECTED), None)
+                .await
+                .ok()?
+                .0,
+        );
+        if now < known.0 || !dc::extends_known(&known.1, &rows) {
+            return None;
+        }
+        *known = (now, rows);
+        dc::nitro_epoch(
+            &self.release,
+            &known.1,
+            self.nitro_verifier_wasms.iter().map(Vec::as_slice),
+            now,
+        )
+    }
+
     async fn module_recheck(
         &self,
         placement: &sandbox_records::Placement,
@@ -2301,26 +2809,29 @@ impl crate::sandbox_run::Market for SandboxMarket {
         let nitro = dc::verifier(&self.release, "nitro")?;
         let nitro = self
             .chain
-            .proved_events(&nitro, Some(dc::DAUGHTER_RECHECKED), None)
+            .module_answers(&nitro, ordering_wallet, lineage.ordered_at)
             .await
-            .ok()?
-            .0;
-        let wallet = self
-            .chain
-            .proved_events(ordering_wallet, Some(dc::MACHINE), None)
-            .await
-            .ok()?
-            .0;
+            .ok()?;
         let chain = ModuleChain {
             code_store: &[],
             order_contract: &[],
-            wallet: &wallet,
             nitro: &nitro,
         };
-        dc::rechecked(&self.release, placement, lineage, boot_sha256, &chain)
+        let epoch = self.current_nitro_epoch().await?;
+        dc::rechecked_at_epoch(
+            &self.release,
+            placement,
+            lineage,
+            boot_sha256,
+            &chain,
+            epoch,
+        )
     }
     async fn send(&self, call: WalletCall) -> crate::sandbox_run::Submission {
         self.runtime.sandbox_send(call).await
+    }
+    async fn rent(&self, account: &[u8; 64]) -> Result<Option<Rent>, String> {
+        Ok(self.chain.account_rent(account).await?.1)
     }
     async fn not_consumed(&self, node: &str, message_hash: &str) -> bool {
         self.chain
@@ -2349,6 +2860,14 @@ impl crate::sandbox_run::Market for SandboxMarket {
     fn block_production(&self) -> Duration {
         self.chain.block_production()
     }
+}
+
+/// The key of the file at `path` in the formats of `seed`; the SDK's key file may end its line, as
+/// `openssl rand -hex 32` writes it.
+pub fn read_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let file = std::fs::read(path).map(Zeroizing::new);
+    let file = file.map_err(|error| format!("{}: {error}", path.display()))?;
+    seed(file.trim_ascii()).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// P1: the wallet key in the AVM SDK's key file format: the 32-byte seed as 64 hex digits, or
@@ -2562,7 +3081,13 @@ mod tests {
                 work: 1,
                 deploy: 1,
             },
+            storage: sandbox::StorageFunding {
+                attachment: 1,
+                interval_s: 1,
+            },
             verifier_wasm: None,
+            nitro_verifier_wasms: Vec::new(),
+            sandbox: None,
         }
     }
 

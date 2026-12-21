@@ -1,19 +1,20 @@
 //! The chain facts of daughters, read from proved events and the inbound messages of their
 //! transactions (`NetworkChain::proved_events`), never from a caller (GOSH Sandbox §3, Interfaces
-//! §§3, 4.3; market K3, K4, V2, R2, R7, V12, W6): the K3 daughter admission and retirement, the
+//! §§3, 4.3; market K3, K4, V2, R2, R7, V12): the K3 daughter admission and retirement, the
 //! effective V2 CSP entry of a VLEK-capable release, the critical policy changes of K4, the R7
 //! serving pair and hosting entry that a module purchase names, and the module delivery lineage of
-//! K3 certification, R7 recording and W6 machine.
+//! K3 certification, R7 recording and the V12 answer.
 #![forbid(unsafe_code)]
 
 use crate::sandbox::{Event, Inbound, NetworkRelease, A64};
+use sandbox_records::canon::Origin;
 use sandbox_records::crypto::{sha256, verify_strict};
 use sandbox_records::{
     sbc3, AppraisalView, Checkpoint, DaughterManifest, DaughterOrder, Launch, Placement, Record,
 };
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
-use tee_market_api::{k1, platform, AddArgs, Decode};
+use tee_market_api::{k1, platform, AddArgs, Decode, DeployCert, DeployCertFields};
 
 /// K3 (C11.6): the daughter release events of the contract with the deployer and miner code.
 pub const DAUGHTER_ADMITTED: &str = "tee.daughter_release.admitted";
@@ -27,8 +28,8 @@ pub const DAUGHTER_ORDERED: &str = "deploy.daughter.ordered";
 pub const DAUGHTER_RECORDED: &str = "deploy.daughter.recorded";
 /// V12 (C10.2): a mode 1 TDA2 recheck at the Nitro verifier contract.
 pub const DAUGHTER_RECHECKED: &str = "deploy.daughter.rechecked";
-/// W6: the machine of a `deploy.order.success` at the ordering wallet.
-pub const MACHINE: &str = "tee.machine";
+/// V12: the Nitro verifier's summary of a module answer, whose input carries the signed answer.
+pub const DEPLOY_RESULT: &str = "deploy.result";
 const RELEASE_ADDED: &str = "tee.release.added";
 const RELEASE_ADMITTED: &str = "tee.release.admitted";
 const RELEASE_RETIRING: &str = "tee.release.retiring";
@@ -435,13 +436,28 @@ pub fn admission(
     admitted
 }
 
-/// X14: open the canonical records in the original successful K3 publication.
+/// X14: `published_openings` of a release that is not retired at `now`.
 pub fn daughter_openings(
     network: &[u8; 32],
     vector: &sbc3::Vector,
     release_id: &[u8; 32],
     events: &[(Event, Inbound)],
     now: u64,
+) -> Option<(DaughterManifest, NetworkRelease)> {
+    let k3 = pinned_code_store(network, vector)?;
+    if !admission(&k3, release_id, events)?.current(now) {
+        return None;
+    }
+    published_openings(network, vector, release_id, events)
+}
+
+/// X14: open the canonical records in the original successful K3 publication, also of a release
+/// that retired since.
+pub fn published_openings(
+    network: &[u8; 32],
+    vector: &sbc3::Vector,
+    release_id: &[u8; 32],
+    events: &[(Event, Inbound)],
 ) -> Option<(DaughterManifest, NetworkRelease)> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -458,9 +474,6 @@ pub fn daughter_openings(
 
     let k3 = pinned_code_store(network, vector)?;
     let admission = admission(&k3, release_id, events)?;
-    if !admission.current(now) {
-        return None;
-    }
     let (event, inbound) = events.iter().find(|(event, _)| {
         admission_fields(event, &k3).is_some_and(|fields| bytes(fields[2]) == Some(*release_id))
     })?;
@@ -612,6 +625,59 @@ pub fn selection(
         current = Some(selected(verifier, event, inbound));
     }
     current.flatten()
+}
+
+/// K4: independently open every selection in the fixed Nitro verifier's complete native
+/// history, retaining effective critical epochs across subsequent noncritical selections.
+/// A public executable authenticates nothing until its BLAKE3 equals the selected CodeHash.
+/// Missing Init, malformed selection, unavailable opening or regressing order refuses authority.
+pub fn nitro_epoch<'a>(
+    release: &NetworkRelease,
+    events: &[(Event, Inbound)],
+    executables: impl IntoIterator<Item = &'a [u8]>,
+    now: u64,
+) -> Option<u64> {
+    let nitro = verifier(release, "nitro")?;
+    selection(&nitro, events)?;
+    let source = hex::encode(nitro);
+    let executables: Vec<_> = executables.into_iter().collect();
+    let mut epoch = 0;
+    let mut initialized = false;
+    for (event, inbound) in events {
+        if [&event.src_dapp_id[..], &event.src_account[..]].concat() != source
+            || ![ACCOUNT_INIT, CODE_SELECTED].contains(&event.event_name.as_str())
+        {
+            continue;
+        }
+        if event.event_name == ACCOUNT_INIT {
+            if initialized {
+                return None;
+            }
+            initialized = true;
+        } else if !initialized {
+            return None;
+        }
+        let (_, _, hash) = selected(&nitro, event, inbound)?;
+        let opening = executables
+            .iter()
+            .find_map(|wasm| crate::policy_opening::policy_opening(wasm, &hash))?;
+        let mut scope = opening.scope.split(':');
+        let platform = scope.next()?;
+        let product = scope.next()?;
+        let hosting = scope.next()?;
+        if scope.next().is_some()
+            || hosting.is_empty()
+            || product.is_empty()
+            || !["nitro", "snp", "tdx"].contains(&platform)
+            || (platform == "nitro" && product != "*")
+        {
+            return None;
+        }
+        if opening.critical && platform == "nitro" && opening.effective_at <= now {
+            epoch = epoch.max(opening.effective_at);
+        }
+    }
+    initialized.then_some(epoch)
 }
 
 /// Extensions X12: the code selection that the proved `event` of the verifier contract
@@ -795,9 +861,7 @@ pub struct ModuleChain<'a> {
     pub code_store: &'a [(Event, Inbound)],
     /// Of the module operator's order contract (R2 order and R7 recording).
     pub order_contract: &'a [(Event, Inbound)],
-    /// Of the original ordering wallet (W6 machine).
-    pub wallet: &'a [(Event, Inbound)],
-    /// Of the Nitro verifier contract (V12 recheck).
+    /// Of the Nitro verifier contract (V12 answers and rechecks of the order).
     pub nitro: &'a [(Event, Inbound)],
 }
 
@@ -814,16 +878,30 @@ pub struct Lineage {
     pub machine_id_sha256: [u8; 32],
     /// H(Boot) that the signed TDA2 commits.
     pub boot_sha256: [u8; 32],
-    /// The W6 `hw_identity` of the delivery.
+    /// The machine's address in the signed answer.
+    pub endpoint: Origin,
+    /// The `hw_identity` of the delivery.
     pub hw_identity: [u8; 32],
-    /// The `hw_identity` of the ordering wallet's latest W6 machine.
+    /// The `hw_identity` of the latest accepted answer of the order: the delivery or a recheck.
     pub current_hw_identity: [u8; 32],
+    /// W4 stamp of the latest qualifying accepted answer, not the original historical certificate.
+    pub current_nitro_epoch: u64,
+    pub current_answer: Checkpoint,
+    pub original_nitro_epoch: u64,
+    pub original_nitro_lt: u64,
+    pub daughter_release: [u8; 32],
+    pub module_generation: u64,
+    /// The signed time of the delivery; a recheck counts only when its own is strictly later.
+    pub deployed_at: u64,
+    /// The block time of the order (R2); every answer to it is later.
+    pub ordered_at: u64,
 }
 
 /// The fixed fields of a TDA2 answer (T C6.1): the TDA1 head and the inserted daughter fields.
 /// The Nitro verifier contract decoded and checked the whole answer before forwarding it (V12).
 struct Tda2 {
     module_pubkey: [u8; 32],
+    module_release_id: [u8; 32],
     wallet: A64,
     order: u64,
     order_contract: A64,
@@ -835,14 +913,18 @@ struct Tda2 {
     boot: [u8; 32],
 }
 
+const HEAD: usize = 4 + 32 + 32 + 64 + 8 + 4;
+/// The end of the inserted daughter fields.
+const TDA2_FIELDS: usize = HEAD + 64 + 2 + 32 + 8 + 1 + 32 + 32;
+
 fn tda2(a: &[u8]) -> Option<Tda2> {
-    const HEAD: usize = 4 + 32 + 32 + 64 + 8 + 4;
     let at = |from: usize, len: usize| a.get(from..from + len);
     if a.get(..4)? != b"TDA2" {
         return None;
     }
     Some(Tda2 {
         module_pubkey: at(4, 32)?.try_into().ok()?,
+        module_release_id: at(36, 32)?.try_into().ok()?,
         wallet: at(68, 64)?.try_into().ok()?,
         order: u64::from_be_bytes(at(132, 8)?.try_into().ok()?),
         order_contract: at(HEAD, 64)?.try_into().ok()?,
@@ -855,43 +937,193 @@ fn tda2(a: &[u8]) -> Option<Tda2> {
     })
 }
 
-/// A W6 machine event of `wallet` with its `deploy.order.success` from the Nitro verifier
-/// contract `nitro`: the signed answer, its signature check and the `hw_identity`.
-fn machine(
+/// The success body of a signed TDA answer after its daughter fields (T §22.6): the deployment
+/// certificate and the address of the machine.
+fn success(a: &[u8]) -> Option<(DeployCertFields, &str)> {
+    fn string<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (n, tail) = rest.split_first()?;
+        let value = tail.get(..usize::from(*n))?;
+        *rest = &tail[value.len()..];
+        Some(value)
+    }
+    let (failures, mut rest) = a.get(TDA2_FIELDS..)?.split_first()?;
+    for _ in 0..*failures {
+        rest = rest.get(1..)?;
+        string(&mut rest)?;
+    }
+    let (_, tail) = rest.split_first().filter(|(kind, _)| **kind == 0)?;
+    let (certificate, mut rest) = tail.split_at_checked(tee_market_api::DEPLOY_CERT_LEN)?;
+    string(&mut rest)?;
+    let address = std::str::from_utf8(string(&mut rest)?).ok()?;
+    let certificate = DeployCert(certificate.try_into().ok()?).fields()?;
+    Some((certificate, address))
+}
+
+/// A successful module answer that the Nitro verifier contract accepted (V12).
+struct Accepted {
+    answer: Vec<u8>,
+    digest: [u8; 32],
+    tda2: Tda2,
+    certificate: DeployCertFields,
+    nitro_epoch: u64,
+    endpoint: Origin,
+}
+
+/// A paid R2 order as its answers name it.
+struct Paid {
+    contract: A64,
+    order: u64,
+    wallet: A64,
+    provider: u16,
+}
+
+impl Paid {
+    fn at(release: &NetworkRelease, placement: &Placement) -> Option<Self> {
+        let Placement::Module {
+            module_operator,
+            order,
+            ordering_wallet,
+            provider,
+            ..
+        } = placement
+        else {
+            return None;
+        };
+        let (network, vector) = (&release.network, &release.market_package_vector);
+        Some(Self {
+            contract: sbc3::operator_order(network, vector, module_operator).ok()?,
+            order: *order,
+            wallet: *ordering_wallet,
+            provider: *provider,
+        })
+    }
+}
+
+/// V12: the accepted answer of `event`, a `deploy.result` of a delivery or a
+/// `deploy.daughter.rechecked`, for exactly the order `paid`. Everything comes from the signed TDA2
+/// in the proved input: the `tee.deploy_answer` of the wallet of the module key that signed it,
+/// under the registration of the order contract's operator, which that wallet wrote (W4).
+fn accepted(
+    release: &NetworkRelease,
+    paid: &Paid,
     event: &Event,
     inbound: &Inbound,
-    wallet: &A64,
-    nitro: &A64,
-) -> Option<(Vec<u8>, [u8; 32])> {
-    let v = values(
-        event,
-        wallet,
-        MACHINE,
-        &[("hw_identity", "data"), ("nitro_epoch", "u64")],
-    )?;
-    let body = abi_json(&inbound.body)?;
+) -> Option<Accepted> {
+    let (network, vector) = (&release.network, &release.market_package_vector);
+    let nitro = verifier(release, "nitro")?;
+    let (mode, digest) = if event.event_name == DEPLOY_RESULT {
+        let fields = [
+            ("answer_sha256", "data"),
+            ("attempt", "u64"),
+            ("code", "data"),
+            ("failed_ids", "data"),
+            ("image_id_sha256", "data"),
+            ("kind", "u64"),
+            ("machine_id_sha256", "data"),
+            ("operator", "data"),
+            ("order", "u64"),
+            ("step", "u64"),
+            ("wallet", "data"),
+        ];
+        (0, values(event, &nitro, DEPLOY_RESULT, &fields)?[0])
+    } else {
+        let fields = [("answer_sha256", "data")];
+        (1, values(event, &nitro, DAUGHTER_RECHECKED, &fields)?[0])
+    };
+    let (registration, body) = inbound
+        .body
+        .split_at_checked(tee_market_api::MODULE_REGISTRATION_LEN)?;
+    let body = abi_json(body)?;
     let answer = hex::decode(body.get("answer")?.as_str()?).ok()?;
-    let module_pubkey: [u8; 32] = json_hex(&body, "module_pubkey")?;
+    let digest: [u8; 32] = bytes(digest)?;
     let signature: [u8; 64] = json_hex(&body, "answer_sig")?;
-    let hw: [u8; 32] = bytes(v[0])?;
-    if inbound.deploy
-        || inbound.source != Some(split(nitro))
-        || inbound.destination != split(wallet)
-        || inbound.method_id != crate::method_id("deploy.order.success")
-        || json_hex::<32>(&body, "hw_identity")? != hw
-        || body.get("nitro_epoch")?.as_u64()? != number(v[1])?
-        || !verify_strict(&module_pubkey, &sha256(&answer), &signature)
-        || tda2(&answer)?.module_pubkey != module_pubkey
-    {
-        return None;
-    }
-    Some((answer, hw))
+    let tda2 = tda2(&answer)?;
+    let (certificate, address) = success(&answer)?;
+    let module_wallet = sbc3::wallet(network, vector, &tda2.module_pubkey).ok()?;
+    let operator: &[u8; 32] = registration[..32].try_into().ok()?;
+    let nitro_epoch = u64::from_le_bytes(registration.get(64..72)?.try_into().ok()?);
+    let holds = !inbound.deploy
+        && inbound.source == Some(split(&module_wallet))
+        && inbound.destination == split(&nitro)
+        && inbound.method_id == crate::method_id("tee.deploy_answer")
+        && sbc3::operator_order(network, vector, operator).ok()? == paid.contract
+        && registration[32..64] == tda2.module_release_id
+        && sha256(&answer) == digest
+        && verify_strict(&tda2.module_pubkey, &digest, &signature)
+        && tda2.mode == mode
+        && tda2.wallet == paid.wallet
+        && tda2.order == paid.order
+        && tda2.order_contract == paid.contract
+        && tda2.provider == paid.provider
+        && certificate.module_pubkey == tda2.module_pubkey
+        && certificate.module_release_id == tda2.module_release_id;
+    holds.then_some(Accepted {
+        digest,
+        certificate,
+        nitro_epoch,
+        endpoint: Origin(address.parse().ok()?),
+        tda2,
+        answer,
+    })
+}
+
+/// D5, V12: the original signed TDA2 of the delivery `digest` that R7 recorded for `order`, from the
+/// accepted answers `nitro` of the Nitro verifier contract.
+pub fn recorded_answer(
+    release: &NetworkRelease,
+    order: &DaughterOrder,
+    digest: &[u8; 32],
+    nitro: &[(Event, Inbound)],
+) -> Option<Vec<u8>> {
+    let paid = Paid {
+        contract: order.order_contract,
+        order: order.order,
+        wallet: order.ordering_wallet,
+        provider: order.provider,
+    };
+    let of_order = |(event, inbound): &(Event, Inbound)| accepted(release, &paid, event, inbound);
+    let mut answers = nitro.iter().filter_map(of_order);
+    let delivery = answers.find(|a| a.tda2.mode == 0 && a.digest == *digest)?;
+    Some(delivery.answer)
+}
+
+/// The orders of `order_contract` in its events `rows` whose delivery R7 recorded: the number, the
+/// ordering wallet and the time of the R2.
+pub fn recorded_orders(order_contract: &A64, rows: &[(Event, Inbound)]) -> Vec<(u64, A64, u64)> {
+    rows.iter()
+        .filter_map(|(event, _)| {
+            let fields = ordered_fields(event, order_contract)?;
+            let order = number(fields[2])?;
+            let from = recorded_since(order_contract, order, rows)?;
+            Some((order, bytes(fields[6])?, from))
+        })
+        .collect()
+}
+
+/// The block time of the R2 of `order` at `order_contract` once R7 recorded its delivery, the
+/// start of every read of the answers to it; `None` without a recorded delivery.
+pub fn recorded_since(order_contract: &A64, order: u64, rows: &[(Event, Inbound)]) -> Option<u64> {
+    let order = order.to_string();
+    let of = |name: &str| {
+        rows.iter().map(|(event, _)| event).find(|event| {
+            event.event_name == name
+                && [&event.src_dapp_id[..], &event.src_account[..]].concat()
+                    == hex::encode(order_contract)
+                && event
+                    .fields
+                    .iter()
+                    .any(|f| f.name == "order" && f.value.as_deref() == Some(&order))
+        })
+    };
+    of(DAUGHTER_RECORDED)?;
+    Some(of(DAUGHTER_ORDERED)?.time)
 }
 
 /// GOSH Sandbox §3 and Interfaces §4.3: the module delivery of the daughter at `placement` for the
 /// open order `lease` and the seller wallet `seller_wallet`, from the original R2 input,
-/// the K3 certification with its originating Nitro notification, the R7 recording and the W6
-/// machine with its signed mode 0 TDA2. Both W6 and R7 are required, in any order.
+/// the K3 certification with its originating Nitro notification, the R7 recording and the Nitro
+/// verifier's `deploy.result` with its signed mode 0 TDA2. Both R7 and the answer are required, in
+/// any order.
 pub fn module_lineage(
     release: &NetworkRelease,
     placement: &Placement,
@@ -957,7 +1189,12 @@ pub fn module_lineage(
             {
                 return None;
             }
-            ordered = Some((number(v[0])?, bytes::<32>(v[1])?, ordering_pubkey));
+            ordered = Some((
+                number(v[0])?,
+                bytes::<32>(v[1])?,
+                ordering_pubkey,
+                event.time,
+            ));
         } else if let Some(v) = values(
             event,
             &oc,
@@ -965,12 +1202,28 @@ pub fn module_lineage(
             &[("delivery_answer_sha256", "data"), ("order", "u64")],
         ) {
             if v[1] == order_text {
-                recorded = Some((bytes::<32>(v[0])?, checkpoint(event, inbound)?));
+                if recorded.is_some()
+                    || inbound.deploy
+                    || inbound.source != Some(split(&k3))
+                    || inbound.destination != split(&oc)
+                    || inbound.method_id != crate::method_id("miner.order.daughter_delivered")
+                {
+                    return None;
+                }
+                let notice = abi_json(&inbound.body)?;
+                if notice.as_object()?.len() != 10
+                    || notice.get("order")?.as_u64()? != *order
+                    || json_hex::<32>(&notice, "delivery_answer_sha256")? != bytes::<32>(v[0])?
+                {
+                    return None;
+                }
+                json_hex::<32>(&notice, "submitting_release_id")?;
+                recorded = Some((bytes::<32>(v[0])?, checkpoint(event, inbound)?, notice));
             }
         }
     }
-    let (generation, module_release_id, ordering_pubkey) = ordered?;
-    let (answer_sha256, recording) = recorded?;
+    let (generation, module_release_id, ordering_pubkey, ordered_at) = ordered?;
+    let (answer_sha256, recording, recording_notice) = recorded?;
     // K3/C11.6: the certification of exactly this delivery, from the fixed Nitro notification.
     let answer_hex = hex::encode(answer_sha256);
     let mut certified = None;
@@ -994,7 +1247,25 @@ pub fn module_lineage(
             && json_hex::<32>(&n, "delivery_answer_sha256")? == answer_sha256
             && json_hex::<32>(&n, "module_release_id")? == module_release_id
             && n.get("module_generation")?.as_u64()? == generation;
-        if !matches {
+        // A relay may change the authorized submitting release, but K3 authenticates and
+        // forwards exactly the original certified nine-field digest. R7 must open that same
+        // notice from its own proved input, not simply repeat an event digest.
+        let immutable = [
+            "order",
+            "wallet",
+            "provider",
+            "release_id",
+            "machine_id_sha256",
+            "image_id_sha256",
+            "delivery_answer_sha256",
+            "module_release_id",
+            "module_generation",
+        ];
+        if !matches
+            || immutable
+                .iter()
+                .any(|key| recording_notice.get(*key) != n.get(*key))
+        {
             return None;
         }
         certified = Some((
@@ -1003,49 +1274,58 @@ pub fn module_lineage(
         ));
     }
     let (machine_id_sha256, certification) = certified?;
-    // W6: the machine of this signed answer at the original ordering wallet, and its latest.
-    let mut delivery = None;
-    let mut current = None;
-    for (event, inbound) in chain.wallet {
-        let Some((answer, hw)) = machine(event, inbound, ordering_wallet, &nitro) else {
-            continue;
-        };
-        current = Some(hw);
-        if sha256(&answer) != answer_sha256 {
-            continue;
-        }
-        let t = tda2(&answer)?;
-        if t.mode != 0
-            || t.wallet != *ordering_wallet
-            || t.order != *order
-            || t.order_contract != oc
-            || t.provider != *provider
-            || t.release_id != *daughter_release
-            || t.generation != generation
-            || t.original != [0; 32]
-            || t.boot == [0; 32]
-        {
-            return None;
-        }
-        delivery = Some((t.boot, hw, checkpoint(event, inbound)?));
-    }
-    let (boot_sha256, hw_identity, machine) = delivery?;
-    Some(Lineage {
+    // V12: the accepted answer that R7 recorded.
+    let paid = Paid::at(release, placement)?;
+    let of_order = |(event, inbound): &(Event, Inbound)| {
+        Some((
+            accepted(release, &paid, event, inbound)?,
+            checkpoint(event, inbound)?,
+            number(&event.lt)?,
+        ))
+    };
+    let (delivery, machine, original_nitro_lt) =
+        chain.nitro.iter().filter_map(of_order).find(|(a, _, _)| {
+            a.digest == answer_sha256
+                && a.tda2.mode == 0
+                && a.tda2.original == [0; 32]
+                && a.tda2.boot != [0; 32]
+                && a.tda2.release_id == *daughter_release
+                && a.tda2.generation == generation
+                && a.tda2.module_release_id == module_release_id
+                && a.certificate.machine_id_sha256 == machine_id_sha256
+        })?;
+    let mut lineage = Lineage {
         certification,
         recording,
         machine,
         ordering_pubkey,
         answer_sha256,
         machine_id_sha256,
-        boot_sha256,
-        hw_identity,
-        current_hw_identity: current?,
-    })
+        boot_sha256: delivery.tda2.boot,
+        endpoint: delivery.endpoint,
+        hw_identity: delivery.certificate.hw_identity,
+        current_hw_identity: delivery.certificate.hw_identity,
+        current_answer: machine,
+        current_nitro_epoch: delivery.nitro_epoch,
+        original_nitro_epoch: delivery.nitro_epoch,
+        deployed_at: delivery.certificate.deployed_at,
+        original_nitro_lt,
+        daughter_release: *daughter_release,
+        module_generation: generation,
+        ordered_at,
+    };
+    for (at, a) in advancing_rechecks(release, &paid, &lineage, chain)? {
+        lineage.current_hw_identity = a.certificate.hw_identity;
+        lineage.current_answer = at;
+        lineage.current_nitro_epoch = a.nitro_epoch;
+    }
+    Some(lineage)
 }
 
 /// Interfaces §4.4, T C6.1 mode 1: the module recheck at `checkpoint` of the delivery `lineage` for
-/// the replacement Boot `boot_sha256`: the Nitro `deploy.daughter.rechecked` event and the W6
-/// machine of the same signed mode 1 TDA2, which names the original delivery answer.
+/// the replacement Boot `boot_sha256`: the Nitro `deploy.daughter.rechecked` event with its signed
+/// mode 1 TDA2, which names the original delivery answer and is signed strictly later, and that
+/// answer's hardware.
 pub fn recheck(
     release: &NetworkRelease,
     placement: &Placement,
@@ -1058,7 +1338,7 @@ pub fn recheck(
 }
 
 /// Extensions X12: the newest module recheck of the delivery `lineage` for the replacement Boot
-/// `boot_sha256` (as [`recheck`]), its checkpoint and the W6 machine's hardware; the parent names
+/// `boot_sha256` (as [`recheck`]), its checkpoint and the machine's hardware; the parent names
 /// it in the RekeyAuthorization.
 pub fn rechecked(
     release: &NetworkRelease,
@@ -1070,6 +1350,22 @@ pub fn rechecked(
     find_recheck(release, placement, lineage, None, boot_sha256, chain)
 }
 
+/// Fresh rekey authorization requires the exact current effective Nitro epoch. Historical
+/// replay uses `recheck`, deliberately without this current-authority restriction.
+pub fn rechecked_at_epoch(
+    release: &NetworkRelease,
+    placement: &Placement,
+    lineage: &Lineage,
+    boot_sha256: &[u8; 32],
+    chain: &ModuleChain<'_>,
+    epoch: u64,
+) -> Option<(Checkpoint, [u8; 32])> {
+    let paid = Paid::at(release, placement)?;
+    let (at, a) = advancing_rechecks(release, &paid, lineage, chain)?.pop()?;
+    (a.nitro_epoch == epoch && a.tda2.boot == *boot_sha256)
+        .then_some((at, a.certificate.hw_identity))
+}
+
 fn find_recheck(
     release: &NetworkRelease,
     placement: &Placement,
@@ -1078,54 +1374,66 @@ fn find_recheck(
     boot_sha256: &[u8; 32],
     chain: &ModuleChain<'_>,
 ) -> Option<(Checkpoint, [u8; 32])> {
-    let Placement::Module {
-        module_operator,
-        order,
-        ordering_wallet,
-        provider,
-        ..
-    } = placement
-    else {
-        return None;
-    };
-    let contracts = Contracts::of(release)?;
-    let nitro = contracts.verifier(platform::NITRO)?;
-    let oc = sbc3::operator_order(
-        &release.network,
-        &release.market_package_vector,
-        module_operator,
-    )
-    .ok()?;
-    let machine_of = |rechecked: [u8; 32]| {
-        chain.wallet.iter().find_map(|(event, inbound)| {
-            let (answer, hw) = machine(event, inbound, ordering_wallet, &nitro)?;
-            let t = tda2(&answer)?;
-            (sha256(&answer) == rechecked
-                && t.mode == 1
-                && t.original == lineage.answer_sha256
-                && t.boot == *boot_sha256
-                && t.wallet == *ordering_wallet
-                && t.order == *order
-                && t.order_contract == oc
-                && t.provider == *provider)
-                .then_some(hw)
+    let paid = Paid::at(release, placement)?;
+    advancing_rechecks(release, &paid, lineage, chain)?
+        .into_iter()
+        .rev()
+        .find_map(|(found, a)| {
+            (at.is_none_or(|at| *at == found) && a.tda2.boot == *boot_sha256)
+                .then_some((found, a.certificate.hw_identity))
         })
-    };
-    chain.nitro.iter().rev().find_map(|(event, inbound)| {
-        let v = values(
-            event,
-            &nitro,
-            DAUGHTER_RECHECKED,
-            &[("answer_sha256", "data")],
-        )?;
-        let found = checkpoint(event, inbound)?;
-        if at.is_some_and(|at| *at != found) {
+}
+
+/// Fold the authenticated Nitro transaction sequence, never the order of query pages.
+/// The measured module can issue a daughter recheck only after opening the recorded
+/// R7 delivery (tee-deploy orders::original_delivery); Nitro LT supplies order within
+/// the verifier, not a cross-account clock. No artificial timestamp cutoff is used.
+fn advancing_rechecks(
+    release: &NetworkRelease,
+    paid: &Paid,
+    lineage: &Lineage,
+    chain: &ModuleChain<'_>,
+) -> Option<Vec<(Checkpoint, Accepted)>> {
+    let mut candidates = Vec::new();
+    for (event, inbound) in chain.nitro {
+        let Some(a) = accepted(release, paid, event, inbound) else {
+            continue;
+        };
+        if a.tda2.mode != 1
+            || a.tda2.original != lineage.answer_sha256
+            || a.tda2.release_id != lineage.daughter_release
+            || a.tda2.generation != lineage.module_generation
+            || a.certificate.machine_id_sha256 != lineage.machine_id_sha256
+        {
+            continue;
+        }
+        let lt = number(&event.lt)?;
+        if lt <= lineage.original_nitro_lt {
+            continue;
+        }
+        let at = checkpoint(event, inbound)?;
+        candidates.push(((lt, event.seq), at, a));
+    }
+    candidates.sort_by_key(|(position, _, _)| *position);
+    let mut last_position = None;
+    let mut deployed_at = lineage.deployed_at;
+    let mut epoch = lineage.original_nitro_epoch;
+    let mut advancing = Vec::new();
+    for (position, at, a) in candidates {
+        if last_position == Some(position) {
             return None;
         }
-        Some((found, machine_of(bytes::<32>(v[0])?)?))
-    })
+        last_position = Some(position);
+        if a.certificate.deployed_at <= deployed_at || a.nitro_epoch < epoch {
+            continue;
+        }
+        deployed_at = a.certificate.deployed_at;
+        epoch = a.nitro_epoch;
+        advancing.push((at, a));
+    }
+    Some(advancing)
 }
 
 #[cfg(test)]
 #[path = "daughter_chain_tests.rs"]
-mod tests;
+pub(crate) mod tests;

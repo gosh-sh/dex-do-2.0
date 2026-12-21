@@ -45,8 +45,9 @@ fn seller_wallet() -> [u8; 64] {
 
 struct Sign {
     miner: Arc<Miner>,
-    sandbox: Router,
     seller: Router,
+    /// Another measured tool of the same miner.
+    other: Router,
 }
 
 async fn call(router: &Router, method: &str, path: &str, body: Vec<u8>) -> (u16, Value) {
@@ -65,7 +66,7 @@ async fn call(router: &Router, method: &str, path: &str, body: Vec<u8>) -> (u16,
     )
 }
 
-/// A miner with the sandbox and seller tools; optionally owner-bound, with the seller
+/// A miner with the seller tool and another one; optionally owner-bound, with the seller
 /// wallet key and the NetworkRelease release input installed.
 async fn setup(bind: bool, wallet: bool, network_release: Option<NetworkRelease>) -> Sign {
     let profiles = json!({"v":1,"profiles":{"dummy":{
@@ -76,7 +77,7 @@ async fn setup(bind: bool, wallet: bool, network_release: Option<NetworkRelease>
     }}});
     let miner = Miner::new_for_test(
         &serde_json::to_vec(&profiles).unwrap(),
-        vec!["sandbox".to_owned(), "seller".to_owned()],
+        vec!["other".to_owned(), "seller".to_owned()],
         vec![Box::new(DummyPlugin(Arc::new(ProviderState::default())))],
         Arc::new(MockAttestor::default()),
         reqwest::Client::new(),
@@ -111,8 +112,8 @@ async fn setup(bind: bool, wallet: bool, network_release: Option<NetworkRelease>
         assert_eq!(code, 200);
     }
     Sign {
-        sandbox: miner.clone().tool_router("sandbox"),
         seller,
+        other: miner.clone().tool_router("other"),
         miner,
     }
 }
@@ -199,7 +200,7 @@ async fn assignment_signs_the_reconstructed_canonical_assignment() {
         &LEASE,
         &assign_data(&input, co_signature(&input)),
     );
-    let (status, answer) = call(&s.sandbox, "POST", "/v1/sandbox/sign", body).await;
+    let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer.as_object().unwrap().len(), 1);
     let signature =
@@ -240,7 +241,7 @@ async fn assignment_with_a_wrong_co_signature_is_refused() {
         ),
     ] {
         let (status, answer) = call(
-            &s.sandbox,
+            &s.seller,
             "POST",
             "/v1/sandbox/sign",
             request("ASSIGNMENT", &LEASE, &data),
@@ -447,7 +448,7 @@ fn lease_delivered_with(
 
 async fn sign_delivered(s: &Sign, data: &LeaseDelivered, lease: &[u8; 64]) -> (u16, Value) {
     let body = request("LEASE_DELIVERED", lease, &data.to_canonical());
-    call(&s.sandbox, "POST", "/v1/sandbox/sign", body).await
+    call(&s.seller, "POST", "/v1/sandbox/sign", body).await
 }
 
 /// S3, S4: the certificate is the exact SBC3 kind 1 over the Delivery; its `issued_at` is the
@@ -523,7 +524,7 @@ async fn the_former_data_only_lease_delivered_is_refused() {
     let s = ready().await;
     let (data, lease) = lease_delivered(&s, crate::now() / 1000 - 60);
     let body = request("LEASE_DELIVERED", &lease, &delivered_data(&data.delivery));
-    let (status, answer) = call(&s.sandbox, "POST", "/v1/sandbox/sign", body).await;
+    let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
     assert_eq!(status, 400);
     error_body(&answer, "malformed");
 }
@@ -597,7 +598,7 @@ async fn account_final_is_unavailable_in_the_base() {
     data.extend_from_slice(statement);
     data.push(b'}');
     let (status, answer) = call(
-        &s.sandbox,
+        &s.seller,
         "POST",
         "/v1/sandbox/sign",
         request("ACCOUNT_FINAL", &LEASE, &data),
@@ -677,11 +678,11 @@ async fn malformed_or_noncanonical_requests_are_refused_without_signing() {
     }
     bad.push(request("ACCOUNT_FINAL", &LEASE, b"{\"statement\":{}}"));
     for body in bad {
-        let (status, answer) = call(&s.sandbox, "POST", "/v1/sandbox/sign", body.clone()).await;
+        let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body.clone()).await;
         assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
         error_body(&answer, "malformed");
     }
-    let (status, _) = call(&s.sandbox, "POST", "/v1/sandbox/sign?x=1", good).await;
+    let (status, _) = call(&s.seller, "POST", "/v1/sandbox/sign?x=1", good).await;
     assert_eq!(status, 400);
 }
 
@@ -706,7 +707,7 @@ async fn request_body_is_bounded_while_reading() {
             .header("content-type", "application/json")
             .body(Body::from_stream(futures_util::stream::iter(chunks)))
             .unwrap();
-        let response = s.sandbox.clone().oneshot(request).await.unwrap();
+        let response = s.seller.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status().as_u16(), 400);
         let pulled = pulled.load(Ordering::SeqCst);
         if read_all {
@@ -718,7 +719,7 @@ async fn request_body_is_bounded_while_reading() {
 }
 
 #[tokio::test]
-async fn the_route_exists_only_on_the_sandbox_service_socket() {
+async fn the_route_exists_only_on_the_seller_tool_socket() {
     let s = ready().await;
     let input = assign_input();
     let body = request(
@@ -726,16 +727,16 @@ async fn the_route_exists_only_on_the_sandbox_service_socket() {
         &LEASE,
         &assign_data(&input, co_signature(&input)),
     );
-    let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body.clone()).await;
+    let (status, answer) = call(&s.other, "POST", "/v1/sandbox/sign", body.clone()).await;
     assert_eq!(status, 404);
     error_body(&answer, "not_found");
     let operator = s.miner.clone().operator_router();
     let (status, _) = call(&operator, "POST", "/v1/sandbox/sign", body.clone()).await;
     assert_eq!(status, 404);
-    let (status, _) = call(&s.sandbox, "GET", "/v1/sandbox/sign", Vec::new()).await;
+    let (status, _) = call(&s.seller, "GET", "/v1/sandbox/sign", Vec::new()).await;
     assert_eq!(status, 404);
-    // Qualification is a seller tool route (X6, C7.1), never on the Sandbox service socket.
-    let (status, _) = call(&s.sandbox, "POST", "/v1/sandbox/qualify", b"{}".to_vec()).await;
+    // Qualification is a seller tool route too (X6, C7.1).
+    let (status, _) = call(&s.other, "POST", "/v1/sandbox/qualify", b"{}".to_vec()).await;
     assert_eq!(status, 404);
 }
 
@@ -754,7 +755,7 @@ async fn missing_binding_wallet_or_network_release_is_not_ready() {
         // A release input for another network than the owner binding.
         setup(true, true, Some(release([0x42; 32]))).await,
     ] {
-        let (status, answer) = call(&s.sandbox, "POST", "/v1/sandbox/sign", body.clone()).await;
+        let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body.clone()).await;
         assert_eq!(status, 503);
         error_body(&answer, "not_ready");
     }
@@ -852,7 +853,7 @@ async fn rekey_data(s: &Sign, spki: [u8; 32]) -> (RekeyParts, [u8; 64]) {
 
 async fn sign_rekey(s: &Sign, data: &RekeyParts, lease: &[u8; 64]) -> (u16, Value) {
     let body = request("REKEY_AUTHORIZE", lease, &data.encode());
-    call(&s.sandbox, "POST", "/v1/sandbox/sign", body).await
+    call(&s.seller, "POST", "/v1/sandbox/sign", body).await
 }
 
 /// Security Protocol S4 REKEY_AUTHORIZE: the miner signs exactly H(RekeyAuthorization) of the
@@ -938,8 +939,8 @@ async fn rekey_start_signs_the_typed_start_only() {
     };
     let sign = |data: Vec<u8>, lease: [u8; 64]| {
         let body = request("REKEY_START", &lease, &data);
-        let sandbox = s.sandbox.clone();
-        async move { call(&sandbox, "POST", "/v1/sandbox/sign", body).await }
+        let seller = s.seller.clone();
+        async move { call(&seller, "POST", "/v1/sandbox/sign", body).await }
     };
     let (status, answer) = sign(start_data(&parts, &start), lease).await;
     assert_eq!(status, 200, "{answer}");
@@ -952,7 +953,7 @@ async fn rekey_start_signs_the_typed_start_only() {
     // Another kind name than the data selects.
     let body = request("REKEY_AUTHORIZE", &lease, &start_data(&parts, &start));
     assert_eq!(
-        call(&s.sandbox, "POST", "/v1/sandbox/sign", body).await.0,
+        call(&s.seller, "POST", "/v1/sandbox/sign", body).await.0,
         400
     );
     // Another destination, lease or network than the certified order.

@@ -33,12 +33,13 @@ ROOT_DIRECTORIES = ["dev", "proc", "run", "sys", "tmp", "var"]
 TEST_MARKERS = [b"TEE_MINER_BENCH_", b"LOCAL_BENCH_KEY", b"LOCAL DUMMY ATTESTATION", b"LOCAL FAKE NSM DOCUMENT"]
 # The subject of the test CA (crates/tee-miner/test-ca), which only test builds hold (technical section 8.1).
 TEST_CA_MARKER = b"LOCAL TEST CA - NOT TRUSTED"
-# `local_stand` only in test builds and `network`, the seller program's network inputs (technical section 3.5, market
-# D1), only in release builds: the order worker of a test build reads its stand, a release module the network.
+# `network`, the seller program's network inputs (technical section 3.5, market D1), in release builds; a test build has
+# exactly one of `network` and `local_stand`, and its order worker runs on that one.
+# `wallet_code`, the hashes of the committed standard wallet code (market K1), goes with `network`.
 # `verifier_executables` (market K4, technical section 15) and `daughters` (GOSH Sandbox Extensions X14) are optional.
-BUNDLE_FIELDS = {"profiles", "releases", "policy", "collateral", "local_stand", "network", "verifier_executables",
-                 "daughters"}
-OPTIONAL_FIELDS = {"local_stand", "network", "verifier_executables", "daughters"}
+BUNDLE_FIELDS = {"profiles", "releases", "policy", "collateral", "local_stand", "network", "wallet_code",
+                 "verifier_executables", "daughters"}
+OPTIONAL_FIELDS = {"local_stand", "network", "wallet_code", "verifier_executables", "daughters"}
 WASM_MAGIC = b"\0asm\x01\0\0\0"
 # The vCPU type that measures a release for each processor product: the type VPSBG presents on hosts of that
 # product (technical section 3.5).
@@ -321,11 +322,16 @@ def build(inputs_directory, bundle, output, test_certificates=False):
     bundle_bytes = bundle.read_bytes()
     bundle_record = json.loads(bundle_bytes)
     require(isinstance(bundle_record, dict), "invalid module bundle")
-    require(not test_certificates or "network" not in bundle_record,
-            "a test build's module reads its stand, not network inputs")
+    require(not test_certificates or ("local_stand" in bundle_record) != ("network" in bundle_record),
+            "a test bundle needs exactly one of `local_stand` and `network`")
     require(test_certificates or isinstance(bundle_record.get("network"), dict),
             "a release bundle needs the network inputs `network`")
-    required_fields = BUNDLE_FIELDS - OPTIONAL_FIELDS | ({"local_stand"} if test_certificates else {"network"})
+    require(isinstance(bundle_record.get("network", {}), dict), "the network inputs `network` must be an object")
+    code = bundle_record.get("wallet_code")
+    require("network" not in bundle_record or isinstance(code, dict) and set(code) == {"code_hash", "descriptor_hash"}
+            and all(isinstance(text, str) and re.fullmatch("[0-9a-f]{64}", text) for text in code.values()),
+            "the network inputs need `wallet_code` with `code_hash` and `descriptor_hash`")
+    required_fields = BUNDLE_FIELDS - OPTIONAL_FIELDS
     require(required_fields <= set(bundle_record) <= BUNDLE_FIELDS, "invalid module bundle")
     check_packaged_releases(bundle_record)
     stand = bundle_record.get("local_stand")
@@ -414,6 +420,13 @@ def build(inputs_directory, bundle, output, test_certificates=False):
     print(f"PCR0={measurements['PCR0']} module_release_id={module_release_id} eif_sha256={sha256(image)} bytes={len(image)}")
 
 
+def check_network_files(bundle):
+    """Refuses a bundle whose verifier executables or daughter manifests differ from what its network records."""
+    sys.path.insert(0, str(REPO / "deploy"))
+    import network_files
+    network_files.check_bundle(json.loads(bundle.read_bytes()))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fetch", type=Path, help="download the pinned inputs into a new directory, then exit")
@@ -427,6 +440,7 @@ def main():
         download_inputs(args.fetch)
     else:
         require(all([args.inputs, args.bundle, args.output]), "--inputs, --bundle and --output are required")
+        check_network_files(args.bundle)
         build(args.inputs.resolve(), args.bundle.resolve(), args.output, test_certificates=args.test_certificates)
 
 

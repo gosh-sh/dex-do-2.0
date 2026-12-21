@@ -19,8 +19,9 @@ sandbox-records = { path = "../sandbox-records", features = ["std"] }
 # Market K3: the `code_store.add` body that carries the V2 CSP entry of a release; G8: the one
 # minimum-funding calculation shared with the book.
 tee-market-api = { path = "../tee-market-api" }
-# GOSH Sandbox Interfaces §4.2: the daughter appraisal of the shared verifier core.
-tee-miner-verifier = { path = "../tee-miner-verifier" }
+# GOSH Sandbox Interfaces §4.2, §3: the shared verifier core appraises the daughters and the
+# deployment module, a Nitro Enclave.
+tee-miner-verifier = { path = "../tee-miner-verifier", features = ["nitro"] }
 capnp = { version = "=0.27.0", features = ["unaligned"], optional = true }
 async-trait.workspace = true
 blake3 = "1"
@@ -49,6 +50,7 @@ hyper-util = { version = "0.1", features = ["tokio", "service"] }
 # GOSH Sandbox Interfaces §§2, 4: the TLS client of a daughter supervisor and its leaf SPKI.
 http-body-util = "0.1"
 x509-parser = "0.16"
+webpki-roots = "1"
 
 [dev-dependencies]
 p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
@@ -60,6 +62,6 @@ common = { path = "../../contracts/common", features = ["testing"] }
 mining_root = { path = "../../contracts/mining_root" }
 avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
 # A traced stand execution's inbound message, built with the native codec of the proved reader.
-avm-config = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-avm-message-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
-avm-types = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "54ec233286adc07a53f33545bb41cd3f2a5305f2" }
+avm-config = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+avm-message-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+avm-types = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }

@@ -767,9 +767,37 @@ fn configure_and_release_carry_their_canonical_bodies() {
         operator: [0x72; 32],
         order: 1 << 60,
     };
-    let call = release_call(&[0x44; 64], &release_daughter);
+    let rent = |due| Rent {
+        last_paid: 1_000,
+        due,
+    };
+    let funding = StorageFunding {
+        attachment: 700_000_007,
+        interval_s: 500_000,
+    };
+    let storage = |unpaid_s: u64| rent(0).reserve(1_000 + unpaid_s, &funding).unwrap();
+    for (unpaid_s, attachments) in [(0, 1), (499_999, 1), (500_000, 2), (500_001, 2)] {
+        assert_eq!(storage(unpaid_s), attachments * 700_000_007, "{unpaid_s}");
+        assert_eq!(
+            rent(7).reserve(1_000 + unpaid_s, &funding),
+            Some(storage(unpaid_s) + 7)
+        );
+    }
+    assert_eq!(rent(0).reserve(999, &funding), Some(700_000_007));
+    assert_eq!(rent(u128::MAX).reserve(1_000, &funding), None);
+    assert!(rent(0).reserve(u64::MAX, &funding).is_some());
+    let unknown = Rent {
+        last_paid: 0,
+        due: 0,
+    };
+    assert_eq!(unknown.reserve(1_000, &funding), None);
+    let call = release_call(&[0x44; 64], &release_daughter, storage(60));
     assert_eq!(call.to, [0x44; 64]);
-    assert_eq!(call.value, RELEASE_RESERVE);
+    // The closed order holds no SHELL for its rent: one attachment for each started interval,
+    // and its earlier debt.
+    assert_eq!(call.value, 10_002 + 700_000_007);
+    let late = release_call(&[0x44; 64], &release_daughter, storage(1_250_000));
+    assert_eq!(late.value, 10_002 + 3 * 700_000_007);
     let (method, fields) = fields_of(&call);
     assert_eq!(method, crate::method_id("sandbox.release_daughter"));
     assert_eq!(fields, release_daughter.to_canonical());
@@ -1110,7 +1138,7 @@ fn fields_of_valued(call: &WalletCall) -> (u64, Vec<u8>) {
 /// a missing account or a funded address.
 #[test]
 fn the_account_read_decodes_the_sdk_readback_vectors_strictly() {
-    use crate::network::{account_state, Account};
+    use crate::network::{account_state, read_account, Account};
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/sandbox/account-readback-vectors.json"
     ))
@@ -1136,6 +1164,16 @@ fn the_account_read_decodes_the_sdk_readback_vectors_strictly() {
     // The payload of another account is no answer for this address.
     let active = hex::decode(vectors["vectors"][0]["payload"].as_str().unwrap()).unwrap();
     assert_eq!(account_state(&active, &[0x33; 32]), None);
+    // S8.4: the storage last paid time and, with its option byte, the due payment.
+    let last_paid = 0x6b0a_d7d4;
+    let rent = |payload: &[u8]| read_account(payload, &id).unwrap().1;
+    assert_eq!(rent(&active), Some(Rent { last_paid, due: 0 }));
+    let mut owing = active.clone();
+    assert_eq!(owing[76], 0);
+    owing.splice(76..77, [&[1][..], &9u128.to_le_bytes()].concat());
+    assert_eq!(rent(&owing), Some(Rent { last_paid, due: 9 }));
+    let native = hex::decode(vectors["vectors"][3]["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(rent(&native), None);
 }
 
 #[test]

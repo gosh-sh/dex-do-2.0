@@ -1,4 +1,4 @@
-//! Interfaces §§3, 4.2-4.4, GOSH Sandbox §3, market K3/K4/V2/R2/R7/V12/W6: the daughter authority
+//! Interfaces §§3, 4.2-4.4, GOSH Sandbox §3, market K3/K4/V2/R2/R7/V12: the daughter authority
 //! and the module delivery lineage come only from proved events, with synthetic test-root
 //! evidence only.
 
@@ -15,7 +15,7 @@ use sandbox_records::{
 use crate::daughter::tests::synthetic;
 
 #[path = "../../../tests/sandbox/daughter_chain_events.rs"]
-mod fx;
+pub(crate) mod fx;
 
 const RELEASE: [u8; 32] = [0x71; 32];
 const MINER: [u8; 32] = [0x33; 32];
@@ -286,12 +286,12 @@ fn with_body(fact: &fx::Proved, key: &str, value: Value) -> fx::Proved {
 }
 
 /// Interfaces §4.3 and GOSH Sandbox §3: each fact of the module lineage that differs from the
-/// original R2 input, K3 certification, W6 machine or mode 0 TDA2 refuses the lineage.
+/// original R2 input, K3 certification, accepted answer or mode 0 TDA2 refuses the lineage.
 #[test]
 fn every_module_lineage_mismatch_is_refused() {
     let d = delivery();
-    let (r7, k3e, w6) = d.delivered([0x95; 32]);
-    assert!(lineage_of(&d, &r7, &k3e, &w6).is_some());
+    let (r7, k3e, answers) = d.delivered([0x95; 32]);
+    assert!(lineage_of(&d, &r7, &k3e, &answers).is_some());
     let other = [0x99; 64];
     let split = |a: &[u8; 64]| -> ([u8; 32], [u8; 32]) {
         (a[..32].try_into().unwrap(), a[32..].try_into().unwrap())
@@ -325,7 +325,7 @@ fn every_module_lineage_mismatch_is_refused() {
     ));
     for fact in r2 {
         assert!(
-            lineage_of(&d, &[fact.clone(), r7[1].clone()], &k3e, &w6).is_none(),
+            lineage_of(&d, &[fact.clone(), r7[1].clone()], &k3e, &answers).is_none(),
             "{fact:?}"
         );
     }
@@ -333,7 +333,7 @@ fn every_module_lineage_mismatch_is_refused() {
         &d,
         &[r7[0].clone(), r7[0].clone(), r7[1].clone()],
         &k3e,
-        &w6
+        &answers
     )
     .is_none());
     // K3 certification: destination, method, member count and each notified member.
@@ -356,46 +356,69 @@ fn every_module_lineage_mismatch_is_refused() {
     }
     for fact in cert {
         assert!(
-            lineage_of(&d, &r7, std::slice::from_ref(&fact), &w6).is_none(),
+            lineage_of(&d, &r7, std::slice::from_ref(&fact), &answers).is_none(),
             "{fact:?}"
         );
     }
-    // W6 machine: a deploy, another destination or method, an `hw_identity` or `nitro_epoch`
-    // other than the event's, a signature the module key does not verify, a signer that is not
-    // the TDA2's module key.
-    let mut machines: Vec<fx::Proved> = Vec::new();
-    machines.push(w6[0].clone());
-    machines.last_mut().unwrap().1.deploy = true;
-    machines.push(w6[0].clone());
-    machines.last_mut().unwrap().1.destination = split(&other);
-    machines.push(w6[0].clone());
-    machines.last_mut().unwrap().1.method_id = method_id("deploy.order.failure");
-    machines.push(with_body(
-        &w6[0],
-        "hw_identity",
-        hex::encode([0x75; 32]).into(),
-    ));
-    machines.push(with_body(&w6[0], "nitro_epoch", 1.into()));
-    machines.push(with_body(
-        &w6[0],
-        "answer_sig",
-        hex::encode([0x76; 64]).into(),
-    ));
-    let impostor = SigningKey::from_bytes(&[0x77; 32]);
-    let body: Value = serde_json::from_slice(&w6[0].1.body[4..]).unwrap();
-    let answer = hex::decode(body["answer"].as_str().unwrap()).unwrap();
-    let mut forged = with_body(
-        &w6[0],
-        "module_pubkey",
-        hex::encode(impostor.verifying_key().to_bytes()).into(),
-    );
-    forged = with_body(
-        &forged,
-        "answer_sig",
-        hex::encode(ed25519_dalek::Signer::sign(&impostor, &sha256(&answer)).to_bytes()).into(),
-    );
-    machines.push(forged);
-    for fact in machines {
+    // The accepted answer: a deploy, another destination, method or sender; the registration of
+    // another operator or module release; a signature other than the module key's, also under
+    // the placement's module wallet; an event digest other than the answer's.
+    let mut results: Vec<fx::Proved> = vec![answers[0].clone(); 6];
+    results[0].1.deploy = true;
+    results[1].1.destination = split(&other);
+    results[2].1.method_id = method_id("tee.deploy.answer");
+    results[3].1.source = Some(split(&other));
+    results[4].1.body[31] ^= 1;
+    results[5].1.body[63] ^= 1;
+    let good = d.tda2(0, [0; 32], [0x95; 32]);
+    let mut forged = answers[0].clone();
+    let signature =
+        ed25519_dalek::Signer::sign(&SigningKey::from_bytes(&[0x77; 32]), &sha256(&good));
+    let registration = forged.1.body[..tee_market_api::MODULE_REGISTRATION_LEN].to_vec();
+    forged.1.body = registration;
+    forged.1.body.extend(fx::abi(&serde_json::json!({
+        "answer": hex::encode(&good),
+        "answer_sig": hex::encode(signature.to_bytes()),
+    })));
+    results.push(forged);
+    let event = with_field(&answers[0].0, "answer_sha256", &hex::encode([0x78; 32]));
+    results.push((event, answers[0].1.clone()));
+    // An accepted answer to another order, wallet or operator, or on another machine, and one
+    // whose digest is not the recorded one.
+    let vector = &release().market_package_vector;
+    let operator = [0x82; 32];
+    let order_contract = sbc3::operator_order(&release().network, vector, &operator).unwrap();
+    for other in [
+        fx::ModuleDelivery {
+            order: 8,
+            ..delivery()
+        },
+        fx::ModuleDelivery {
+            ordering_wallet: other,
+            ..delivery()
+        },
+        fx::ModuleDelivery {
+            operator,
+            ..delivery()
+        },
+        fx::ModuleDelivery {
+            operator,
+            order_contract,
+            ..delivery()
+        },
+        fx::ModuleDelivery {
+            machine_id_sha256: [0x9c; 32],
+            ..delivery()
+        },
+    ] {
+        let answer = other.tda2(0, [0; 32], [0x95; 32]);
+        let digest = sha256(&answer);
+        let r7 = [d.ordered(), d.recorded(&digest)];
+        let result = other.answered(&answer, 13);
+        assert!(lineage_of(&d, &r7, &[d.certified(&digest)], &[result]).is_none());
+    }
+    results.push(d.answered(&d.tda2(0, [0; 32], [0x94; 32]), 13));
+    for fact in results {
         assert!(
             lineage_of(&d, &r7, &k3e, std::slice::from_ref(&fact)).is_none(),
             "{fact:?}"
@@ -404,7 +427,6 @@ fn every_module_lineage_mismatch_is_refused() {
     // Mode 0 TDA2: mode, wallet, order, provider, release, generation, a nonzero original and a
     // zero Boot, each signed by the real module key and recorded and certified as delivered.
     const HEAD: usize = 4 + 32 + 32 + 64 + 8 + 4;
-    let good = d.tda2(0, [0; 32], [0x95; 32]);
     let mut answers: Vec<Vec<u8>> = vec![
         d.tda2(1, [0; 32], [0x95; 32]),
         d.tda2(0, [0x78; 32], [0x95; 32]),
@@ -426,7 +448,7 @@ fn every_module_lineage_mismatch_is_refused() {
         let lie = (
             vec![d.ordered(), d.recorded(&digest)],
             vec![d.certified(&digest)],
-            vec![d.machine(&answer, &d.hw_identity, 13)],
+            vec![d.answered(&answer, 13)],
         );
         assert!(
             lineage_of(&d, &lie.0, &lie.1, &lie.2).is_none(),
@@ -573,13 +595,17 @@ fn delivery() -> fx::ModuleDelivery {
     let ordering = SigningKey::from_bytes(&[0x91; 32]);
     let ordering_wallet =
         sbc3::wallet(network, vector, &ordering.verifying_key().to_bytes()).unwrap();
+    let module = SigningKey::from_bytes(&[0x92; 32]);
+    let module_wallet = sbc3::wallet(network, vector, &module.verifying_key().to_bytes()).unwrap();
     fx::ModuleDelivery {
+        operator: OPERATOR,
+        module_wallet,
         code_store: k3(),
         nitro: verifier(&r, "nitro").unwrap(),
         order_contract: sbc3::operator_order(network, vector, &OPERATOR).unwrap(),
         ordering,
         ordering_wallet,
-        module: SigningKey::from_bytes(&[0x92; 32]),
+        module,
         order: 7,
         provider: 2,
         release_id: RELEASE,
@@ -588,6 +614,7 @@ fn delivery() -> fx::ModuleDelivery {
         lease: [0x93; 64],
         seller_pubkey: [0x61; 32],
         machine_id_sha256: [0x94; 32],
+        deployed_at: 1_000,
         hw_identity: synthetic::hw_identity(),
     }
 }
@@ -610,13 +637,12 @@ fn lineage_of(
     d: &fx::ModuleDelivery,
     r7: &[fx::Proved],
     k3: &[fx::Proved],
-    w6: &[fx::Proved],
+    answers: &[fx::Proved],
 ) -> Option<Lineage> {
     let chain = ModuleChain {
         code_store: k3,
         order_contract: r7,
-        wallet: w6,
-        nitro: &[],
+        nitro: answers,
     };
     module_lineage(
         &release(),
@@ -629,13 +655,13 @@ fn lineage_of(
 }
 
 #[test]
-fn the_module_lineage_is_read_from_k3_certification_r7_recording_and_w6() {
+fn the_module_lineage_is_read_from_k3_certification_r7_recording_and_the_accepted_answer() {
     let d = delivery();
-    let (r7, k3e, w6) = d.delivered([0x95; 32]);
-    let l = lineage_of(&d, &r7, &k3e, &w6).unwrap();
+    let (r7, k3e, answers) = d.delivered([0x95; 32]);
+    let l = lineage_of(&d, &r7, &k3e, &answers).unwrap();
     assert_eq!(l.recording, checkpoint(&r7[1].0, &r7[1].1).unwrap());
     assert_eq!(l.certification, checkpoint(&k3e[0].0, &k3e[0].1).unwrap());
-    assert_eq!(l.machine, checkpoint(&w6[0].0, &w6[0].1).unwrap());
+    assert_eq!(l.machine, checkpoint(&answers[0].0, &answers[0].1).unwrap());
     // Interfaces §2 Checkpoint: the canonical native block-log index the proof found, not the
     // per-execution `seq`.
     assert_ne!(r7[1].1.event_index, r7[1].0.seq);
@@ -646,22 +672,41 @@ fn the_module_lineage_is_read_from_k3_certification_r7_recording_and_w6() {
     assert_eq!(l.machine_id_sha256, d.machine_id_sha256);
     assert_eq!(l.ordering_pubkey, d.ordering.verifying_key().to_bytes());
     assert_eq!(l.hw_identity, d.hw_identity);
-    // Each of the original R2, the R7 recording, the K3 certification and W6 is required.
-    assert!(lineage_of(&d, &r7[1..], &k3e, &w6).is_none());
-    assert!(lineage_of(&d, &r7[..1], &k3e, &w6).is_none());
-    assert!(lineage_of(&d, &r7, &[], &w6).is_none());
+    let mut invalid_r7 = r7.clone();
+    invalid_r7[1].1.source = Some(([0; 32], [0; 32]));
+    assert!(lineage_of(&d, &invalid_r7, &k3e, &answers).is_none());
+    let mut relayed_r7 = r7.clone();
+    let mut notice = abi_json(&relayed_r7[1].1.body).unwrap();
+    notice["submitting_release_id"] = serde_json::json!(hex::encode([0xa9; 32]));
+    let encode = |notice: &Value| {
+        let bytes = serde_json::to_vec(notice).unwrap();
+        [
+            (bytes.len() as u32).to_le_bytes().as_slice(),
+            bytes.as_slice(),
+        ]
+        .concat()
+    };
+    relayed_r7[1].1.body = encode(&notice);
+    assert_eq!(lineage_of(&d, &relayed_r7, &k3e, &answers), Some(l.clone()));
+    notice["image_id_sha256"] = serde_json::json!(hex::encode([0xaa; 32]));
+    relayed_r7[1].1.body = encode(&notice);
+    assert!(lineage_of(&d, &relayed_r7, &k3e, &answers).is_none());
+    // Each of the original R2, the R7 recording, the K3 certification and the accepted answer is required.
+    assert!(lineage_of(&d, &r7[1..], &k3e, &answers).is_none());
+    assert!(lineage_of(&d, &r7[..1], &k3e, &answers).is_none());
+    assert!(lineage_of(&d, &r7, &[], &answers).is_none());
     assert!(lineage_of(&d, &r7, &k3e, &[]).is_none());
     // The R2 for another lease or another seller.
     let other = fx::ModuleDelivery {
         lease: [0x96; 64],
         ..delivery()
     };
-    assert!(lineage_of(&d, &[other.ordered(), r7[1].clone()], &k3e, &w6).is_none());
+    assert!(lineage_of(&d, &[other.ordered(), r7[1].clone()], &k3e, &answers).is_none());
     let other = fx::ModuleDelivery {
         seller_pubkey: [0x62; 32],
         ..delivery()
     };
-    assert!(lineage_of(&d, &[other.ordered(), r7[1].clone()], &k3e, &w6).is_none());
+    assert!(lineage_of(&d, &[other.ordered(), r7[1].clone()], &k3e, &answers).is_none());
     // A certification whose notification names another generation, or not from Nitro.
     let mut cert = k3e[0].clone();
     let other = fx::ModuleDelivery {
@@ -669,12 +714,12 @@ fn the_module_lineage_is_read_from_k3_certification_r7_recording_and_w6() {
         ..delivery()
     };
     cert.1 = other.certified(&l.answer_sha256).1;
-    assert!(lineage_of(&d, &r7, &[cert], &w6).is_none());
+    assert!(lineage_of(&d, &r7, &[cert], &answers).is_none());
     let mut cert = k3e[0].clone();
     cert.1.source = Some(([0; 32], [0; 32]));
-    assert!(lineage_of(&d, &r7, &[cert], &w6).is_none());
-    // A W6 machine not sent by Nitro, or of a TDA2 for another order contract.
-    let mut machine = w6[0].clone();
+    assert!(lineage_of(&d, &r7, &[cert], &answers).is_none());
+    // An accepted answer not from the module wallet, or of a TDA2 for another order contract.
+    let mut machine = answers[0].clone();
     machine.1.source = Some(([0; 32], [0; 32]));
     assert!(lineage_of(&d, &r7, &k3e, &[machine]).is_none());
     let other = fx::ModuleDelivery {
@@ -686,7 +731,7 @@ fn the_module_lineage_is_read_from_k3_certification_r7_recording_and_w6() {
     let lie = (
         vec![d.ordered(), d.recorded(&digest)],
         vec![d.certified(&digest)],
-        vec![d.machine(&answer, &d.hw_identity, 13)],
+        vec![d.answered(&answer, 13)],
     );
     assert!(lineage_of(&d, &lie.0, &lie.1, &lie.2).is_none());
 }
@@ -694,31 +739,69 @@ fn the_module_lineage_is_read_from_k3_certification_r7_recording_and_w6() {
 #[test]
 fn a_module_recheck_names_the_original_delivery_and_the_new_boot() {
     let d = delivery();
-    let (r7, k3e, mut w6) = d.delivered([0x95; 32]);
-    let l = lineage_of(&d, &r7, &k3e, &w6).unwrap();
+    let (r7, k3e, mut answers) = d.delivered([0x95; 32]);
+    let l = lineage_of(&d, &r7, &k3e, &answers).unwrap();
+    // A recheck of the delivery on the same machine after a platform replacement.
+    let d = fx::ModuleDelivery {
+        hw_identity: [0x99; 32],
+        ..d
+    };
     let answer = d.tda2(1, l.answer_sha256, [0x98; 32]);
-    let rechecked = d.rechecked(&sha256(&answer), 14);
-    w6.push(d.machine(&answer, &[0x99; 32], 15));
-    let l = lineage_of(&d, &r7, &k3e, &w6).unwrap();
+    let rechecked = d.rechecked(&answer, 14);
+    answers.push(rechecked.clone());
+    let l = lineage_of(&d, &r7, &k3e, &answers).unwrap();
+    assert_eq!(l.hw_identity, delivery().hw_identity);
     assert_eq!(l.current_hw_identity, [0x99; 32]);
+    // An equal or earlier signed time, another machine, operator, order or delivery changes
+    // nothing.
+    let deployed_at = d.deployed_at;
+    let changed = |other: &dyn Fn(&mut fx::ModuleDelivery)| {
+        let mut recheck = fx::ModuleDelivery {
+            hw_identity: [0x9a; 32],
+            deployed_at: deployed_at + 1,
+            ..delivery()
+        };
+        other(&mut recheck);
+        recheck
+    };
+    for (recheck, original) in [
+        (changed(&|d| d.deployed_at -= 2), l.answer_sha256),
+        (changed(&|d| d.deployed_at -= 1), l.answer_sha256),
+        (
+            changed(&|d| d.machine_id_sha256 = [0x9c; 32]),
+            l.answer_sha256,
+        ),
+        (changed(&|d| d.operator = [0x82; 32]), l.answer_sha256),
+        (changed(&|d| d.provider = 1), l.answer_sha256),
+        (changed(&|d| d.order = 8), l.answer_sha256),
+        (changed(&|_| ()), [0x79; 32]),
+    ] {
+        let mut rows = answers.clone();
+        rows.push(recheck.rechecked(&recheck.tda2(1, original, [0x98; 32]), 15));
+        let current = lineage_of(&d, &r7, &k3e, &rows).unwrap();
+        assert_eq!(current.current_hw_identity, [0x99; 32]);
+    }
+    let later = changed(&|_| ());
+    let mut rows = answers.clone();
+    rows.push(later.rechecked(&later.tda2(1, l.answer_sha256, [0x98; 32]), 15));
+    let current = lineage_of(&d, &r7, &k3e, &rows).unwrap();
+    assert_eq!(current.current_hw_identity, [0x9a; 32]);
     let at = checkpoint(&rechecked.0, &rechecked.1).unwrap();
     let chain = |nitro: &[fx::Proved]| -> Option<[u8; 32]> {
         let c = ModuleChain {
             code_store: &k3e,
             order_contract: &r7,
-            wallet: &w6,
             nitro,
         };
         recheck(&release(), &placement(&d), &l, &at, &[0x98; 32], &c)
     };
     assert_eq!(chain(std::slice::from_ref(&rechecked)), Some([0x99; 32]));
     assert_eq!(chain(&[]), None);
-    let other = d.rechecked(&[0; 32], 14);
+    let other = d.rechecked(&d.tda2(1, [0x79; 32], [0x98; 32]), 14);
     assert_eq!(chain(&[other]), None);
     let c = ModuleChain {
         code_store: &k3e,
         order_contract: &r7,
-        wallet: &w6,
         nitro: std::slice::from_ref(&rechecked),
     };
     assert!(recheck(&release(), &placement(&d), &l, &at, &[0x95; 32], &c).is_none());
@@ -736,13 +819,10 @@ fn a_module_recheck_names_the_original_delivery_and_the_new_boot() {
         answers.push(a);
     }
     for answer in answers {
-        let mut w6 = w6[..1].to_vec();
-        w6.push(d.machine(&answer, &[0x99; 32], 15));
-        let rechecked = d.rechecked(&sha256(&answer), 14);
+        let rechecked = d.rechecked(&answer, 14);
         let c = ModuleChain {
             code_store: &k3e,
             order_contract: &r7,
-            wallet: &w6,
             nitro: std::slice::from_ref(&rechecked),
         };
         assert!(
@@ -772,7 +852,7 @@ fn module_boot(d: &fx::ModuleDelivery, machine_id: [u8; 32]) -> (Boot, Vec<u8>) 
 }
 
 #[test]
-fn a_module_boot_is_the_one_its_signed_tda2_commits_on_the_w6_hardware() {
+fn a_module_boot_is_the_one_its_signed_tda2_commits_on_the_answered_hardware() {
     let d = delivery();
     let m = manifest(None);
     let facts = vec![fx::daughter_admitted(
@@ -792,8 +872,8 @@ fn a_module_boot_is_the_one_its_signed_tda2_commits_on_the_w6_hardware() {
     let a = DaughterAppraiser::authorized(&t, &release(), &m, &facts, &[selected], NOW).unwrap();
     let (boot, r) = module_boot(&d, d.machine_id_sha256);
     let s = scope(&boot.placement);
-    let (r7, k3e, w6) = d.delivered(boot.sha256());
-    let l = lineage_of(&d, &r7, &k3e, &w6).unwrap();
+    let (r7, k3e, answers) = d.delivered(boot.sha256());
+    let l = lineage_of(&d, &r7, &k3e, &answers).unwrap();
     assert!(check_boot(&r, &CHALLENGE, &s, &a, Some(&l)).is_some());
     // The module route needs its lineage; a direct scope takes none.
     assert!(check_boot(&r, &CHALLENGE, &s, &a, None).is_none());
@@ -802,16 +882,16 @@ fn a_module_boot_is_the_one_its_signed_tda2_commits_on_the_w6_hardware() {
     // Another machine digest, or a Boot the TDA2 does not commit.
     let (_, other) = module_boot(&d, [0x9a; 32]);
     assert!(check_boot(&other, &CHALLENGE, &s, &a, Some(&l)).is_none());
-    let (r7, k3e, w6) = d.delivered([0x95; 32]);
-    let l2 = lineage_of(&d, &r7, &k3e, &w6).unwrap();
+    let (r7, k3e, answers) = d.delivered([0x95; 32]);
+    let l2 = lineage_of(&d, &r7, &k3e, &answers).unwrap();
     assert!(check_boot(&r, &CHALLENGE, &s, &a, Some(&l2)).is_none());
-    // Other hardware than the ordering wallet's current W6 machine.
+    // Other hardware than that of the accepted answer.
     let foreign = fx::ModuleDelivery {
         hw_identity: [0x9b; 32],
         ..delivery()
     };
-    let (r7, k3e, w6) = foreign.delivered(boot.sha256());
-    let l3 = lineage_of(&foreign, &r7, &k3e, &w6).unwrap();
+    let (r7, k3e, answers) = foreign.delivered(boot.sha256());
+    let l3 = lineage_of(&foreign, &r7, &k3e, &answers).unwrap();
     assert!(check_boot(&r, &CHALLENGE, &s, &a, Some(&l3)).is_none());
 }
 
@@ -1118,21 +1198,27 @@ fn a_malformed_latest_selection_or_an_unordered_read_refuses_the_current_selecti
 #[test]
 fn the_parent_finds_the_newest_module_recheck_of_the_new_boot() {
     let d = delivery();
-    let (r7, k3e, mut w6) = d.delivered([0x95; 32]);
-    let l = lineage_of(&d, &r7, &k3e, &w6).unwrap();
-    let older = d.tda2(1, l.answer_sha256, [0x98; 32]);
-    let newer = d.tda2(1, l.answer_sha256, [0x97; 32]);
-    w6.push(d.machine(&older, &[0x99; 32], 15));
-    w6.push(d.machine(&newer, &[0x9a; 32], 16));
+    let (r7, k3e, answers) = d.delivered([0x95; 32]);
+    let l = lineage_of(&d, &r7, &k3e, &answers).unwrap();
+    let on = |hw_identity: [u8; 32]| fx::ModuleDelivery {
+        hw_identity,
+        ..delivery()
+    };
+    let older_hw = on([0x99; 32]);
+    let newer_hw = fx::ModuleDelivery {
+        deployed_at: older_hw.deployed_at + 1,
+        ..on([0x9a; 32])
+    };
+    let older = older_hw.tda2(1, l.answer_sha256, [0x98; 32]);
+    let newer = newer_hw.tda2(1, l.answer_sha256, [0x97; 32]);
     let nitro = [
-        d.rechecked(&sha256(&older), 14),
-        d.rechecked(&sha256(&newer), 17),
-        d.rechecked(&[0; 32], 18),
+        older_hw.rechecked(&older, 14),
+        newer_hw.rechecked(&newer, 17),
+        d.rechecked(&d.tda2(1, [0x79; 32], [0x97; 32]), 18),
     ];
     let c = ModuleChain {
         code_store: &k3e,
         order_contract: &r7,
-        wallet: &w6,
         nitro: &nitro,
     };
     let at = |i: usize| checkpoint(&nitro[i].0, &nitro[i].1).unwrap();
@@ -1140,4 +1226,200 @@ fn the_parent_finds_the_newest_module_recheck_of_the_new_boot() {
     assert_eq!(found([0x98; 32]), Some((at(0), [0x99; 32])));
     assert_eq!(found([0x97; 32]), Some((at(1), [0x9a; 32])));
     assert_eq!(found([0x96; 32]), None);
+}
+
+/// GOSH Sandbox section 9: a recheck counts only with a signed `deployed_at` strictly later than the
+/// delivery's, for the parent that finds it and for each verifier of its checkpoint.
+#[test]
+fn a_recheck_signed_no_later_than_the_delivery_is_refused() {
+    let d = delivery();
+    let (r7, k3e, answers) = d.delivered([0x95; 32]);
+    let l = lineage_of(&d, &r7, &k3e, &answers).unwrap();
+    let boot = [0x98; 32];
+    for (deployed_at, counts) in [(999, false), (1_000, false), (1_001, true)] {
+        let signer = fx::ModuleDelivery {
+            // The fixture signs a recheck one second after its `deployed_at`.
+            deployed_at: deployed_at - 1,
+            hw_identity: [0x99; 32],
+            ..delivery()
+        };
+        let row = signer.rechecked(&signer.tda2(1, l.answer_sha256, boot), 14);
+        let at = checkpoint(&row.0, &row.1).unwrap();
+        let c = ModuleChain {
+            code_store: &k3e,
+            order_contract: &r7,
+            nitro: std::slice::from_ref(&row),
+        };
+        let (release, placement) = (release(), placement(&d));
+        assert_eq!(
+            recheck(&release, &placement, &l, &at, &boot, &c),
+            counts.then_some([0x99; 32]),
+            "{deployed_at}"
+        );
+        assert_eq!(
+            rechecked(&release, &placement, &l, &boot, &c),
+            counts.then_some((at, [0x99; 32])),
+            "{deployed_at}"
+        );
+    }
+}
+
+#[test]
+fn nitro_epoch_opens_native_history_and_retains_effective_critical_changes() {
+    let release = release();
+    let nitro = verifier(&release, "nitro").unwrap();
+    let (initial, ih) = fx::policy_wasm("nitro:*:*", 0, false);
+    let (critical, ch) = fx::policy_wasm("nitro:*:*", 100, true);
+    let (routine, rh) = fx::policy_wasm("nitro:*:*", 200, false);
+    let history = [
+        fx::account_init(&nitro, &[1; 32], &ih),
+        fx::code_selected(&nitro, &[2; 32], &ch),
+        fx::code_selected(&nitro, &[3; 32], &rh),
+    ];
+    let openings = [initial.as_slice(), critical.as_slice(), routine.as_slice()];
+    assert_eq!(nitro_epoch(&release, &history[..1], openings, 99), Some(0));
+    assert_eq!(nitro_epoch(&release, &history[..2], openings, 99), Some(0));
+    assert_eq!(
+        nitro_epoch(&release, &history[..2], openings, 100),
+        Some(100)
+    );
+    assert_eq!(nitro_epoch(&release, &history, openings, 201), Some(100));
+    assert_eq!(
+        nitro_epoch(
+            &release,
+            &history,
+            [initial.as_slice(), routine.as_slice()],
+            201
+        ),
+        None
+    );
+    assert_eq!(nitro_epoch(&release, &history[1..], openings, 201), None);
+    assert_eq!(nitro_epoch(&release, &[], openings, 201), None);
+    let mut malformed = history.clone();
+    malformed[1].0.topics.clear();
+    assert_eq!(nitro_epoch(&release, &malformed, openings, 201), None);
+}
+
+#[test]
+fn fresh_recheck_requires_current_nitro_epoch_without_erasing_original_delivery() {
+    let d = delivery();
+    let (r7, k3, mut rows) = d.delivered([0x95; 32]);
+    let original = lineage_of(&d, &r7, &k3, &rows).unwrap();
+    assert_eq!(original.current_nitro_epoch, 0);
+    let boot = [0x98; 32];
+    let row = d.rechecked(&d.tda2(1, original.answer_sha256, boot), 14);
+    let at = checkpoint(&row.0, &row.1).unwrap();
+    rows.push(row);
+    let chain = ModuleChain {
+        code_store: &k3,
+        order_contract: &r7,
+        nitro: &rows,
+    };
+    assert!(
+        rechecked_at_epoch(&release(), &placement(&d), &original, &boot, &chain, 100).is_none()
+    );
+    assert!(recheck(&release(), &placement(&d), &original, &at, &boot, &chain).is_some());
+    rows[1].1.body[64..72].copy_from_slice(&100u64.to_le_bytes());
+    let current = lineage_of(&d, &r7, &k3, &rows).unwrap();
+    assert_eq!(current.current_nitro_epoch, 100);
+    assert_eq!(current.answer_sha256, original.answer_sha256);
+    assert_eq!(current.certification, original.certification);
+    let chain = ModuleChain {
+        code_store: &k3,
+        order_contract: &r7,
+        nitro: &rows,
+    };
+    assert_eq!(
+        rechecked_at_epoch(&release(), &placement(&d), &current, &boot, &chain, 100),
+        Some((at, d.hw_identity))
+    );
+}
+
+#[test]
+fn rechecks_advance_only_after_original_and_in_native_signed_time_order() {
+    let d = delivery();
+    let (r7, k3e, mut answers) = d.delivered([0x95; 32]);
+    let original = lineage_of(&d, &r7, &k3e, &answers).unwrap();
+    let boot = [0x98; 32];
+    let newer = fx::ModuleDelivery {
+        hw_identity: [0x99; 32],
+        deployed_at: d.deployed_at + 1,
+        ..delivery()
+    };
+    let answer = newer.tda2(1, original.answer_sha256, boot);
+    let mut premature = newer.rechecked(&answer, 14);
+    premature.0.lt = (original.original_nitro_lt - 1).to_string();
+    let equal = fx::ModuleDelivery {
+        deployed_at: d.deployed_at - 1,
+        ..delivery()
+    };
+    let equal = equal.rechecked(&equal.tda2(1, original.answer_sha256, boot), 15);
+    let valid = newer.rechecked(&answer, 16);
+    answers.extend([premature.clone(), equal.clone()]);
+    let l = lineage_of(&d, &r7, &k3e, &answers).unwrap();
+    assert_eq!(l.current_answer, original.machine);
+    let c = ModuleChain {
+        code_store: &k3e,
+        order_contract: &r7,
+        nitro: &answers,
+    };
+    assert_eq!(rechecked(&release(), &placement(&d), &l, &boot, &c), None);
+    for row in [&premature, &equal] {
+        assert_eq!(
+            recheck(
+                &release(),
+                &placement(&d),
+                &l,
+                &checkpoint(&row.0, &row.1).unwrap(),
+                &boot,
+                &c,
+            ),
+            None
+        );
+    }
+    answers.insert(0, valid.clone());
+    let l = lineage_of(&d, &r7, &k3e, &answers).unwrap();
+    assert_eq!(l.current_answer, checkpoint(&valid.0, &valid.1).unwrap());
+    assert_eq!(l.current_hw_identity, [0x99; 32]);
+    let c = ModuleChain {
+        code_store: &k3e,
+        order_contract: &r7,
+        nitro: &answers,
+    };
+    assert_eq!(
+        rechecked(&release(), &placement(&d), &l, &boot, &c),
+        Some((l.current_answer, [0x99; 32]))
+    );
+    // The later event cannot replace the selected hardware with the same signed time.
+    let mut equal_later = newer.rechecked(&answer, 17);
+    equal_later.0.lt = "17".into();
+    answers.push(equal_later);
+    let same_time = lineage_of(&d, &r7, &k3e, &answers).unwrap();
+    assert_eq!(same_time.current_answer, l.current_answer);
+}
+
+/// K3, R7: the recording opens the exact certified delivery, also when a later module release
+/// relays it (`relay: "record"`) as its submitter; another answer or machine is refused.
+#[test]
+fn a_relayed_recording_keeps_the_original_certification() {
+    let d = delivery();
+    let (r7, k3e, answers) = d.delivered([0x95; 32]);
+    let original = lineage_of(&d, &r7, &k3e, &answers).unwrap();
+    let recorded = |name: &str, value: [u8; 32]| {
+        let mut rows = r7.clone();
+        let mut notice = abi_json(&rows[1].1.body).unwrap();
+        notice[name] = hex::encode(value).into();
+        rows[1].1.body = fx::abi(&notice);
+        lineage_of(&d, &rows, &k3e, &answers)
+    };
+    assert_eq!(
+        recorded("submitting_release_id", [0xf1; 32]),
+        Some(original)
+    );
+    assert_eq!(recorded("machine_id_sha256", [0xf2; 32]), None);
+    assert_eq!(recorded("delivery_answer_sha256", [0xf2; 32]), None);
+    // The event and its notice agree on an answer that K3 did not certify.
+    let mut rows = r7.clone();
+    rows[1] = d.recorded(&[0xf2; 32]);
+    assert_eq!(lineage_of(&d, &rows, &k3e, &answers), None);
 }

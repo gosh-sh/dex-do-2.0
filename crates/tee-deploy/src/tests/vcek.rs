@@ -91,6 +91,9 @@ impl MinerTransport for DelayedTransport {
         }
         self.inner.attest(address, nonce).await
     }
+    async fn daughter_boot(&self, _: &str, _: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        unreachable!("the module called a daughter")
+    }
 }
 
 struct VcekHarness {

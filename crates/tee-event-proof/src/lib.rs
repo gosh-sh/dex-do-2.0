@@ -9,12 +9,12 @@
 //! from the block's bytes.
 //!
 //! Source lines cite acki-nacki `bce992d7749e920858e700c237393818362cdcf8`; the AVM
-//! crates it calls are the host libraries of AVM SDK 0.7.4
-//! (`54ec233286adc07a53f33545bb41cd3f2a5305f2`, `host/PROVENANCE.md`).
+//! crates it calls are the host crates of the AVM SDK.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 use avm_block::AvmBlockCommitment;
 pub use avm_config::SystemMinter;
@@ -64,9 +64,10 @@ pub struct Network {
     snapshot: avm_config::ConfigSnapshot,
 }
 
-/// `node/src/config/avm_snapshot.rs:8-11`; the file is
-/// `profiles/wasmtime-release-profile.v1` of AVM SDK 0.7.4.
-const WASMTIME_RELEASE_PROFILE: &[u8] = include_bytes!("../wasmtime-release-profile.v1");
+/// `node/src/config/avm_snapshot.rs:8-11`: the profile of the node version that the network runs,
+/// acki-nacki `696d261e455c5488902abec38f995070b36e8a0e` for Shellnet. A block header commits to its
+/// hash, so a node with another profile needs another file here.
+const WASMTIME_RELEASE_PROFILE: &[u8] = include_bytes!("wasmtime-release-profile.v1");
 
 impl Network {
     /// The canonical AVM config of the network with this AVM network id (`None` is the
@@ -243,6 +244,138 @@ impl BkSet {
     }
 }
 
+/// The pinned BK set with its height and the sets proven after it, in memory only. A set held at
+/// a height signs the block of that height of its thread, before the block's own change.
+pub struct HeldSets {
+    pinned: BkSet,
+    pinned_commitment: Option<[u8; 32]>,
+    height: u64,
+    proven: Mutex<ProvenSets>,
+}
+
+/// The sets by the thread and height of the block they sign.
+type ProvenSets = BTreeMap<(String, u64), ([u8; 32], BkSet)>;
+
+/// The held set and inclusive starting height selected for one event read.
+pub struct Checkpoint {
+    thread: String,
+    event_height: u64,
+    height: u64,
+    commitment: Option<[u8; 32]>,
+    set: BkSet,
+}
+
+impl Checkpoint {
+    pub fn height(&self) -> u64 {
+        self.height
+    }
+}
+
+impl HeldSets {
+    pub fn new(pinned: BkSet, height: u64) -> Self {
+        Self {
+            pinned_commitment: pinned.commitment(),
+            pinned,
+            height,
+            proven: Mutex::default(),
+        }
+    }
+
+    /// The height of the pinned set.
+    pub fn pinned_height(&self) -> u64 {
+        self.height
+    }
+
+    /// Selects the nearest proven set at or below the event in its thread, or the pinned set.
+    pub fn checkpoint(&self, thread: &str, event_height: u64) -> Checkpoint {
+        let proven = self.proven.lock().unwrap_or_else(|e| e.into_inner());
+        let (height, commitment, set) = proven
+            .range((thread.to_owned(), 0)..=(thread.to_owned(), event_height))
+            .next_back()
+            .map_or(
+                (self.height, self.pinned_commitment, &self.pinned),
+                |((_, height), (commitment, set))| (*height, Some(*commitment), set),
+            );
+        Checkpoint {
+            thread: thread.to_owned(),
+            event_height,
+            height,
+            commitment,
+            set: set.clone(),
+        }
+    }
+
+    /// Runs `prove` with the BK set that signs the event block `block`, followed through
+    /// `changes`, and with that block's own change if it has one. The set is kept only when the
+    /// proof holds. The first block to check commits the set from which its changes were read.
+    pub fn prove<T>(
+        &self,
+        checkpoint: Checkpoint,
+        changes: &[BkSetChange<'_>],
+        block: &Value,
+        prove: impl FnOnce(&BkSet, &[BkSetChange<'_>]) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let Checkpoint {
+            thread,
+            event_height,
+            height,
+            commitment,
+            mut set,
+        } = checkpoint;
+        if block["thread_id"].as_str() != Some(thread.as_str())
+            || block["height"].as_u64() != Some(event_height)
+            || height > event_height
+        {
+            return Err(Refusal::Malformed("event block checkpoint"));
+        }
+
+        let mut previous = None;
+        for change in changes {
+            let update_height = change.update["height"]
+                .as_u64()
+                .ok_or(Refusal::Malformed("BK set update height"))?;
+            if change.update["thread_id"].as_str() != Some(thread.as_str())
+                || change.block["thread_id"].as_str() != Some(thread.as_str())
+                || change.block["height"].as_u64() != Some(update_height)
+                || !(height..=event_height).contains(&update_height)
+                || previous.is_some_and(|previous| update_height <= previous)
+                || (update_height == event_height)
+                    != (change.block["block_id"] == block["block_id"])
+            {
+                return Err(Refusal::Malformed("BK set update position"));
+            }
+            previous = Some(update_height);
+        }
+
+        let first = changes.first().map_or(block, |change| change.block);
+        let leaf = |block: &Value, index: usize| {
+            let text = block["block_merkle_tree_leaves"][index]
+                .as_str()
+                .ok_or(Refusal::Malformed("block_merkle_tree_leaves"))?;
+            hex32(text, "block_merkle_tree_leaves")
+        };
+        if commitment != Some(leaf(first, 2)?) {
+            return Err(Refusal::BkSetMismatch);
+        }
+        let own = previous == Some(event_height);
+        if !own && leaf(block, 2)? != leaf(block, 3)? {
+            return Err(Refusal::BkSetChangeMismatch);
+        }
+        let (before, own) = changes.split_at(changes.len() - usize::from(own));
+        for change in before {
+            set = follow(&set, change)?.1;
+        }
+        let proved = prove(&set, own)?;
+        if let (false, Some(commitment)) = (before.is_empty(), set.commitment()) {
+            self.proven
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((thread, event_height), (commitment, set));
+        }
+        Ok(proved)
+    }
+}
+
 /// A 32-byte little-endian field element: `halo2-base` `ScalarField::from_bytes_le`.
 fn field(le: &[u8]) -> Option<Fr> {
     let mut repr = [0u8; 32];
@@ -374,9 +507,76 @@ fn prove_with<T>(
     let block: Block = parse(block, "block")?;
     let (block_id, leaves) = checked_leaves(&block)?;
 
-    let image = block_image(block.data.as_deref().ok_or(Refusal::Malformed("data"))?)?;
+    let matched = committed_event(
+        network,
+        block.data.as_deref(),
+        &block_id,
+        leaves[9],
+        &row,
+        link,
+    )?;
+
+    // A block is signed by the set before its own change, which gives the set of the next
+    // block (`specs/consensus-protocol.md:22`). The inclusive `bkSetUpdates` range ends with
+    // the event block's own change (`specs/block-manager/latest_bk_set.md:69-75`); following
+    // it checks the block of the event's `block_id` with the set before that change.
+    let mut set = held.clone();
+    let mut signed = false;
+    for change in changes {
+        let (changed, next) = follow(&set, change)?;
+        signed = changed == block_id;
+        set = next;
+    }
+    if !signed {
+        check_signed(&block_id, &block, &leaves, &set)?;
+    }
+    Ok(matched)
+}
+
+/// Open the exact input of an event in a block from a trusted archive, checking the block and
+/// message commitments. Image builds trust their configured Block Manager for finality.
+pub fn archived_event_input(
+    network: &Network,
+    block: &Value,
+    row: &Event,
+) -> Result<Inbound, Refusal> {
+    let block_id = block["block_id"]
+        .as_str()
+        .ok_or(Refusal::Malformed("block_id"))?;
+    let leaves: Vec<String> = parse(
+        &block["block_merkle_tree_leaves"],
+        "block_merkle_tree_leaves",
+    )?;
+    let (block_id, leaves) = checked_block_leaves(block_id, &leaves)?;
+    let (_, _, input, _) = committed_event(
+        network,
+        block["data"].as_str(),
+        &block_id,
+        leaves[9],
+        row,
+        |segment, event| {
+            let account = avm_types::AccountAddress {
+                dapp_id: hex32(&event.src_dapp_id, "row")?,
+                account_id: hex32(&event.src_account, "row")?,
+            };
+            linked_message(segment, network, account, hex32(&event.tx_hash, "row")?)
+                .map(|(input, _)| input)
+        },
+    )?;
+    Ok(input)
+}
+
+fn committed_event<T>(
+    network: &Network,
+    data: Option<&str>,
+    block_id: &[u8; 32],
+    commitment: [u8; 32],
+    row: &Event,
+    link: impl FnOnce(&avm_block::AvmApplySegment<'_>, &Event) -> Result<T, Refusal>,
+) -> Result<(Event, u32, T, Vec<u8>), Refusal> {
+    let image = block_image(data.ok_or(Refusal::Malformed("data"))?)?;
     let part = avm_part(&image)?;
-    if avm_block::verify_avm_block_commitment(part, AvmBlockCommitment(leaves[9])).is_err() {
+    if avm_block::verify_avm_block_commitment(part, AvmBlockCommitment(commitment)).is_err() {
         return Err(Refusal::AvmPartMismatch);
     }
     let parsed = avm_block::parse_avm_block_part(part, &network.snapshot)
@@ -393,8 +593,8 @@ fn prove_with<T>(
             &network.snapshot.config,
         )
         .map_err(|_| Refusal::Malformed("AVM event"))?;
-        let event = event_row(&block_id, decoded);
-        if event == row {
+        let event = event_row(block_id, decoded);
+        if &event == row {
             let index = u32::try_from(index).map_err(|_| Refusal::Malformed("AVM event"))?;
             proven = Some((event, index, record.to_vec()));
             break;
@@ -403,20 +603,6 @@ fn prove_with<T>(
     let (event, index, record) = proven.ok_or(Refusal::EventNotInBlock)?;
     let linked = link(&parsed.apply_segment, &event)?;
 
-    // A block is signed by the set before its own change, which gives the set of the next
-    // block (`specs/consensus-protocol.md:22`). The inclusive `bkSetUpdates` range ends with
-    // the event block's own change (`specs/block-manager/latest_bk_set.md:69-75`); following
-    // it checks the block of the event's `block_id` with the set before that change.
-    let mut set = held.clone();
-    let mut signed = false;
-    for change in changes {
-        let (changed, next) = follow(&set, change)?;
-        signed = changed == block_id;
-        set = next;
-    }
-    if !signed {
-        check_signed(&block_id, &block, &leaves, &set)?;
-    }
     Ok((event, index, linked, record))
 }
 
@@ -517,12 +703,19 @@ fn check_signed(
 /// The block's id and its 16 leaves, whose SHA-256 Merkle root it is
 /// (`node/src/types/ackinacki_block/mod.rs:517-609`; `proof-data` `merkle_root`).
 fn checked_leaves(block: &Block) -> Result<([u8; 32], [[u8; 32]; 16]), Refusal> {
-    let block_id = hex32(&block.block_id, "block_id")?;
+    checked_block_leaves(&block.block_id, &block.block_merkle_tree_leaves)
+}
+
+fn checked_block_leaves(
+    id: &str,
+    values: &[String],
+) -> Result<([u8; 32], [[u8; 32]; 16]), Refusal> {
+    let block_id = hex32(id, "block_id")?;
     let mut leaves = [[0u8; 32]; 16];
-    if block.block_merkle_tree_leaves.len() != leaves.len() {
+    if values.len() != leaves.len() {
         return Err(Refusal::Malformed("block_merkle_tree_leaves"));
     }
-    for (leaf, text) in leaves.iter_mut().zip(&block.block_merkle_tree_leaves) {
+    for (leaf, text) in leaves.iter_mut().zip(values) {
         *leaf = hex32(text, "block_merkle_tree_leaves")?;
     }
     if proof_data::merkle::merkle_root(&leaves) != block_id {

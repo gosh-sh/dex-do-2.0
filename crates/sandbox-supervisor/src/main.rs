@@ -7,7 +7,7 @@
 
 #[cfg(not(feature = "test-stand"))]
 use sandbox_records::sbc3;
-use sandbox_records::{Boot, NetworkRelease, Profile, PLATFORM_SNP, PLATFORM_TDX};
+use sandbox_records::{Boot, NetworkRelease, PLATFORM_SNP, PLATFORM_TDX};
 #[cfg(feature = "test-stand")]
 use sandbox_records::{DaughterManifest, Record};
 #[cfg(not(feature = "test-stand"))]
@@ -211,6 +211,7 @@ async fn run() -> Result<(), String> {
     // K4, GOSH Sandbox S3: the image's `verifier.wasm` opens the current selection of the
     // daughter's platform verifier.
     let verifier_wasm = start.verifier_wasm.clone();
+    let nitro_verifiers = start.nitro_verifier_wasms.clone();
     let chain = Arc::new(
         lease_chain(
             start,
@@ -220,17 +221,15 @@ async fn run() -> Result<(), String> {
             #[cfg(not(feature = "test-stand"))]
             events,
         )?
-        .with_verifier(manifest.platform(), verifier_wasm),
+        .with_verifier(manifest.platform(), verifier_wasm)
+        .with_nitro_verifiers(nitro_verifiers),
     );
     let envd = launch.envd_dir.join("envd.sock");
     let files =
         launcher::WORKLOAD_USERS.map(|(name, _)| launch.user_envd_dir(name).join("envd.sock"));
     let workload = Arc::new(Runsc::new(RUNSC.into(), launch, Egress::measured()));
     // The launcher gives the workspace this dedicated tmpfs quota.
-    let observed = Profile {
-        disk_mib: host.profile.disk_mib.min(observed.disk_mib),
-        ..observed
-    };
+    let observed = observed.with_workspace(host.profile.disk_mib);
     let lease = Lease::new(
         boot,
         observed,
@@ -365,7 +364,8 @@ mod tests {
             "bk_set_height":0,"system_minters":[],"network_id":null,"time_to_produce_block_millis":330,
             "max_message_execution_fuel":10000,"fuel_per_shell":1,"gosh":"01".repeat(32),
             "packages":"02".repeat(352),"platform":"snp",
-            "fees":{"rent_per_day":"0","payout":"0","work":"0","deploy":"0"}});
+            "fees":{"rent_per_day":"0","payout":"0","work":"0","deploy":"0"},
+            "storage_attachment":"1","storage_interval_s":1});
         let start = Start::read(
             &facts.to_string().into_bytes(),
             directory.path(),
