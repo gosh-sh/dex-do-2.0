@@ -150,8 +150,8 @@ fn probe(
 
 /// T §3: every record except `seller` keeps no capability; `seller` keeps
 /// exactly `CAP_SYS_TIME`, in all four sets across the exec under
-/// `no_new_privs`. Unprivileged, this test can grant no capability, so there
-/// it checks that keeping `CAP_SYS_TIME` fails instead of passing silently.
+/// `no_new_privs`. When the test cannot grant `CAP_SYS_TIME`, it checks
+/// that retaining it fails instead of passing silently.
 #[test]
 fn only_the_seller_record_keeps_cap_sys_time() {
     assert_eq!(tool_capabilities("seller"), 1 << CAP_SYS_TIME);
@@ -167,7 +167,13 @@ fn only_the_seller_record_keeps_cap_sys_time() {
         json!({"CapInh":none,"CapPrm":none,"CapEff":none,"CapAmb":none})
     );
     let seller = probe(&listener, false, Some(tool_capabilities("seller")));
-    if unsafe { libc::geteuid() } == 0 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let cap_bnd = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapBnd:"))
+        .expect("missing CapBnd in /proc/self/status");
+    let cap_bnd = u64::from_str_radix(cap_bnd.trim(), 16).unwrap();
+    if unsafe { libc::geteuid() } == 0 && cap_bnd & (1u64 << CAP_SYS_TIME) != 0 {
         let only = format!("{:016x}", 1u64 << CAP_SYS_TIME);
         let seller = seller.unwrap();
         assert_eq!(seller["no_new_privs"], 1);
@@ -178,7 +184,7 @@ fn only_the_seller_record_keeps_cap_sys_time() {
     } else {
         assert!(
             seller.is_err(),
-            "an unprivileged process cannot keep CAP_SYS_TIME"
+            "keeping CAP_SYS_TIME must fail when the test cannot grant it"
         );
     }
 }
