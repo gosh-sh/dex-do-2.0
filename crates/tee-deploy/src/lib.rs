@@ -400,7 +400,8 @@ struct Provider {
     /// The daughter tenant commitment with the exact session that returned it (canon
     /// change C5.3: "the digest stored with the active session").
     tenant: RwLock<Option<(Arc<Session>, [u8; 32])>>,
-    /// Test builds: when the last attempt that `orders::MACHINE_INTERVAL` bounds began.
+    /// Test builds: when the last attempt that `orders::MACHINE_INTERVAL` bounds began, or when it
+    /// delivered a miner.
     #[cfg(feature = "test-certificates")]
     last_machine: std::sync::Mutex<Option<tokio::time::Instant>>,
 }

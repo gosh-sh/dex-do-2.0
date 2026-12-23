@@ -11,14 +11,14 @@
     "min_reported_tcb": {
       "bootloader": 3,
       "tee": 0,
-      "snp": 30,
+      "snp": 28,
       "microcode": 222,
       "fmc": null
     },
     "up_to_date_tcb": {
       "bootloader": 3,
       "tee": 0,
-      "snp": 30,
+      "snp": 28,
       "microcode": 222,
       "fmc": null
     }
@@ -35,14 +35,14 @@
     "min_reported_tcb": {
       "bootloader": 3,
       "tee": 0,
-      "snp": 30,
+      "snp": 28,
       "microcode": 71,
       "fmc": null
     },
     "up_to_date_tcb": {
       "bootloader": 3,
       "tee": 0,
-      "snp": 30,
+      "snp": 28,
       "microcode": 71,
       "fmc": null
     }

@@ -582,6 +582,150 @@ async fn x6_unknown_protected_facts_refuse_a_qualification() {
     assert!(h.miner.qualify_inputs.lock().unwrap().is_empty());
 }
 
+/// X6, X6.1: the seller keeps a qualification only when its own core signed it for the exact
+/// question of the buyer, this connection and the seller's current facts, and when the admitted
+/// profile appraises its evidence for this very challenge.
+#[test]
+fn x6_the_seller_keeps_only_the_qualification_of_this_question_and_connection() {
+    use sandbox_records::{protected::*, Record as _};
+    /// The evidence of this double is the challenge that it answers.
+    fn appraise(a: &Appraisal<'_>) -> Result<VerifiedEvidence, AppraisalError> {
+        match a.binding {
+            EvidenceBinding::Qualification {
+                challenge,
+                session_sha256,
+            } if a.evidence == challenge && *session_sha256 == [7; 32] => Ok(VerifiedEvidence {
+                session_sha256: *session_sha256,
+                instance_sha256: [1; 32],
+                upstream_key: vec![1],
+                receipt_key: None,
+                valid_until: 110,
+            }),
+            _ => Err(AppraisalError::Evidence),
+        }
+    }
+    let opening = b"fixture";
+    let digest: [u8; 32] = Sha256::digest(opening).into();
+    let profile: &'static AdmittedProfile = Box::leak(Box::new(AdmittedProfile {
+        profile: EvidenceProfile {
+            provider: PROVIDER.into(),
+            model: MODEL.into(),
+            plugin_release_id: [1; 32],
+            evidence_schema_sha256: digest,
+            receipt_schema_sha256: digest,
+            policy_sha256: digest,
+            trust_roots_sha256: digest,
+            protected_stages_sha256: digest,
+            model_scope_sha256: digest,
+            connection_binding_sha256: digest,
+        },
+        openings: ProfileOpenings {
+            evidence_schema: opening,
+            receipt_schema: opening,
+            policy: opening,
+            trust_roots: opening,
+            protected_stages: opening,
+            model_scope: opening,
+            connection_binding: opening,
+        },
+        source_snapshot: None,
+        evidence: appraise,
+        receipt: None,
+        package_bytes: PACKAGE_BOUND,
+    }));
+    let identities = crate::Identities {
+        wallet: WALLET,
+        wallet_address: SELLER_WALLET,
+        miner: miner_key(),
+        tls_spki_sha256: [5; 32],
+        parameters: PARAMETERS,
+        verifier: VERIFIER,
+        book: books(&[(MODEL, BOOK)]),
+        releases: RELEASES,
+        platform: "tdx".into(),
+    };
+    let facts = evidence::ProtectedFacts {
+        tee_profile_sha256: profile.profile.sha256(),
+        network: [1; 32],
+        registration_sha256: [4; 32],
+        authority: evidence::Authority::Current {
+            profile,
+            time: AppraisalTime {
+                chain_time: 100,
+                policy_selection: [2; 32],
+                policy_effective_at: 20,
+                release_id: [3; 32],
+                measurements_sha256: [6; 32],
+            },
+        },
+    };
+    let question = evidence::QualifyRequest {
+        deal: STREAM,
+        book: BOOK,
+        provider: PROVIDER.into(),
+        model: MODEL.into(),
+        challenge: [8; 32],
+        value: Value::Null,
+    };
+    let good = Qualification {
+        network: facts.network,
+        deal: STREAM,
+        book: BOOK,
+        seller_wallet: SELLER_WALLET,
+        provider: PROVIDER.into(),
+        model: MODEL.into(),
+        registration_sha256: facts.registration_sha256,
+        seller_tls_spki_sha256: identities.tls_spki_sha256,
+        seller_connection_sha256: [9; 32],
+        tee_profile_sha256: facts.tee_profile_sha256,
+        upstream_session_sha256: [7; 32],
+        evidence_sha256: Sha256::digest(question.challenge).into(),
+        challenge: question.challenge,
+    };
+    let kept = |q: &Qualification, seed: &[u8; 32], proof: &[u8]| {
+        let signed = q
+            .sign(&ed25519_dalek::SigningKey::from_bytes(seed))
+            .unwrap();
+        let body = format!(
+            r#"{{"binding":{},"evidence":"{}","signature":"{}"}}"#,
+            q.canonical().unwrap(),
+            hex::encode(proof),
+            hex::encode(signed.to_bytes())
+        );
+        let body = body.as_bytes();
+        evidence::appraise_qualification(body, &question, &facts, &identities, &[9; 32]).ok()
+    };
+    assert_eq!(
+        kept(&good, &MINER_SEED, &good.challenge),
+        Some((good.sha256().unwrap(), 110))
+    );
+    assert_eq!(kept(&good, &[0x22; 32], &good.challenge), None);
+    assert_eq!(kept(&good, &MINER_SEED, &[0; 32]), None);
+    type Change = (&'static str, fn(&mut Qualification));
+    let foreign: [Change; 12] = [
+        ("deal", |q| q.deal[0] ^= 1),
+        ("book", |q| q.book[0] ^= 1),
+        ("provider", |q| q.provider.push('2')),
+        ("model", |q| q.model.push('2')),
+        ("network", |q| q.network[0] ^= 1),
+        ("wallet", |q| q.seller_wallet[0] ^= 1),
+        ("registration", |q| q.registration_sha256[0] ^= 1),
+        ("TLS key", |q| q.seller_tls_spki_sha256[0] ^= 1),
+        ("connection", |q| q.seller_connection_sha256[0] ^= 1),
+        ("profile", |q| q.tee_profile_sha256[0] ^= 1),
+        ("session", |q| q.upstream_session_sha256[0] ^= 1),
+        ("challenge", |q| {
+            q.challenge[0] ^= 1;
+            q.evidence_sha256 = Sha256::digest(q.challenge).into();
+        }),
+    ];
+    for (name, change) in foreign {
+        let mut q = good.clone();
+        change(&mut q);
+        assert_eq!(kept(&q, &MINER_SEED, &q.challenge), None, "{name}");
+    }
+}
+
 /// X6: the seller forwards exactly the eight members with this connection's
 /// binding and the pair's Admission, returns the core's body, and uses a
 /// challenge once; a protected request is forwarded with the three private

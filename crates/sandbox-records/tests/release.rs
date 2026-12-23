@@ -139,6 +139,11 @@ fn a_manifest_of_other_files_is_refused() {
     assert!(refused("profiles", json!([])).contains("no valid manifest"));
     assert!(refused("provider", json!("")).contains("no valid manifest"));
     assert!(refused("snapshot_hash", json!("06")).contains("snapshot_hash"));
+    let mut policy: Value =
+        serde_json::from_slice(&fs::read(files.0.join("policy.json")).unwrap()).unwrap();
+    policy["snp"]["uki"][0]["release_id"] = json!("07".repeat(32));
+    let policy = files.put("another-policy.json", policy.to_string().as_bytes());
+    assert!(refused("policy", json!(policy)).contains("another image"));
     files.put("daughter/tee-miner.efi", b"another image");
     let error = release::manifest(&good).unwrap_err();
     assert!(error.contains("not the image"), "{error}");

@@ -1762,6 +1762,51 @@ fn p8_a_withdraw_after_a_sell_waits_when_that_sell_is_stored() {
     assert_eq!(next.value, OFFER_RENT + 4 * FEE);
 }
 
+/// B1, B7, P8: a stored `sell` ends only the `withdraw` of its own book and provider that the
+/// wallet executed before it and that nothing refused.
+#[test]
+fn p8_a_stored_sell_ends_only_the_withdraw_that_ran_before_it() {
+    const SOLD: u64 = SENT_MS + 5_000;
+    let refusal = Some((NOT_READY, Wait::Event));
+    for (to, provider, nonce, executed, refused, version, kept) in [
+        (BOOK, PROVIDER, SOLD - 1, true, None, NOW + 5, false),
+        (SECOND_BOOK, PROVIDER, SOLD - 1, true, None, NOW + 5, true),
+        (BOOK, SECOND_PROVIDER, SOLD - 1, true, None, NOW + 5, true),
+        (BOOK, PROVIDER, SOLD + 1, true, None, NOW + 5, true),
+        (BOOK, PROVIDER, SOLD - 1, false, None, NOW + 5, true),
+        (BOOK, PROVIDER, SOLD - 1, true, refusal, NOW + 5, true),
+        (BOOK, PROVIDER, SOLD - 1, true, None, NOW + 4, true),
+    ] {
+        let mut s = seller();
+        let flight = |to, method: &str, body, refused| Flight {
+            call: WalletCall {
+                to,
+                method: method.into(),
+                body,
+                value: 0,
+            },
+            wallet_accepted: false,
+            executed,
+            refused,
+            unresolved: false,
+            withdraws_stored: true,
+        };
+        let sell = json!({"offer":{"provider":PROVIDER},"signed_at":NOW + 5});
+        let mut program = s.0.program();
+        program.flights = BTreeMap::from([
+            (SOLD, flight(BOOK, "sell", sell, None)),
+            (
+                nonce,
+                flight(to, "withdraw", json!({"provider":provider}), refused),
+            ),
+        ]);
+        drop(program);
+        stored(&mut s, version);
+        let left = s.0.program().flights.contains_key(&nonce);
+        assert_eq!(left, kept, "{provider} {nonce} {executed} {version}");
+    }
+}
+
 /// P8, B2: an expired offer without a slot left has nothing to withdraw, and
 /// the version after its lost renewal sells the free slots.
 #[test]

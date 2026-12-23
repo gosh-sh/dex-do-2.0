@@ -4753,23 +4753,19 @@ async fn start_socket(dir: &Path) -> PathBuf {
 /// The release seller program's `network::serve` over `image` until `seen` holds of the Block
 /// Manager's event reads.
 async fn serve_until(image: &Path, seen: impl Fn(&[Value]) -> bool) {
-    serve_chain(
-        image,
-        Fake::default(),
-        &[],
-        "the seller program's reads",
-        |fake| seen(&fake.event_reads()),
-    )
+    serve_chain(image, Fake::default(), &[], |fake| {
+        seen(&fake.event_reads())
+    })
     .await;
 }
 
 /// `serve_until` with the further state `fake` and the later proven events `proofs`, until `seen`
-/// holds of the Block Manager, `expected` by then.
+/// holds of the Block Manager. The wait has no time limit: the program reads and proves every event
+/// with its own requests, so the time it takes is that of the machine's load.
 async fn serve_chain(
     image: &Path,
     mut fake: Fake,
     proofs: &[fx::Proved],
-    expected: &str,
     mut seen: impl FnMut(&mut Fake) -> bool,
 ) {
     let (row, proven) = sandbox_image::admitted();
@@ -4806,9 +4802,7 @@ async fn serve_chain(
     };
     tokio::select! {
         ended = serving => panic!("the seller program ended: {ended:?}"),
-        reached = tokio::time::timeout(Duration::from_secs(30), observed) => {
-            reached.expect(expected);
-        }
+        () = observed => {}
     }
 }
 
@@ -5083,7 +5077,7 @@ async fn a_restart_after_the_daughter_retired_disposes_of_earlier_rentals() {
             .count()
     };
     let mut committed = false;
-    serve_chain(&image, fake, &proofs, "the disposals", |fake| {
+    serve_chain(&image, fake, &proofs, |fake| {
         let release = sent(&seller_wallet, &orders[0], "sandbox.release_daughter");
         let deleted = |i: usize| sent(&wallets[i], &operator_order, "miner.order.delete_machine");
         if !committed {
@@ -5094,7 +5088,10 @@ async fn a_restart_after_the_daughter_retired_disposes_of_earlier_rentals() {
                 committed = true;
             }
         }
-        (release, deleted(0), deleted(1)) == (1, 1, 1)
+        // A call is sent once.
+        let sends = [release, deleted(0), deleted(1)];
+        assert!(sends.iter().all(|sends| *sends <= 1), "{sends:?}");
+        sends == [1; 3]
     })
     .await;
     // Nothing is bought, funded or delivered, and no other call is made.

@@ -21,6 +21,8 @@ tee-confidential-verify = { path = "../tee-confidential-verify" }
 # Market K3: the `code_store.add` body that carries the V2 CSP entry of a release; G8: the one
 # minimum-funding calculation shared with the book.
 tee-market-api = { path = "../tee-market-api" }
+# Market K3: the contract's own JSON reading of the `add_daughter` body.
+common = { path = "../../contracts/common" }
 # GOSH Sandbox Interfaces §4.2, §3: the shared verifier core appraises the daughters and the
 # deployment module, a Nitro Enclave.
 tee-miner-verifier = { path = "../tee-miner-verifier", features = ["nitro"] }

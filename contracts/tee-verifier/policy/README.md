@@ -2,8 +2,9 @@
 
 Each build enables exactly one of `snp`, `tdx` and `nitro`. The ordinary build
 takes `production.json` and `production.sha256` from this directory. The owner
-accepted SHA-256 `037d77cc15eddb51f918c77f139bb979e1732206f83abe90e9789a4c60aa62d5`
-as the qualification baseline on 2026-12-11. Live qualification and production
+accepted SHA-256 `f1b31f68d3332bf9606535c9d1f78564164f6f3a3c730d4f00222f812e7969e4`
+as the qualification baseline: the baseline of 2026-12-11 with the Milan SNP
+floor and minimum at 28 since 2026-12-20. Live qualification and production
 authorization follow the owner's release gates. The complete shared core
 `VerificationPolicy` uses provider policy A, pins AMD and AWS trust, and
 leaves release measurements to `tee.admit` under K3. Either every SNP row

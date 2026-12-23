@@ -263,6 +263,89 @@ fn the_csp_entry_is_the_effective_v2_entry_of_the_designated_miner_release() {
     assert!(!authorized(&t, &m, &e, &[opened()]));
 }
 
+/// The JSON object `text` with its first member moved behind the others.
+fn first_member_last(text: &str) -> String {
+    let (first, rest) = text[1..].split_once(',').unwrap();
+    format!("{{{},{first}}}", rest.strip_suffix('}').unwrap())
+}
+
+/// Extensions X3, X14: a nested record of `add_daughter` opens from every text that K3 admits,
+/// and from none that K3 refuses.
+#[test]
+fn the_published_openings_accept_the_texts_that_k3_admits() {
+    let r = release();
+    let m = String::from_utf8(manifest(None)).unwrap();
+    let n = String::from_utf8(r.to_canonical()).unwrap();
+    let digest = sha256(m.as_bytes());
+    let (admitted, _) = fx::daughter_admitted(&k3(), &RELEASE, &digest, "snp", None);
+    let source: A64 = [r.network, r.network].concat().try_into().unwrap();
+    let open = |content: String| {
+        let body = [
+            &(content.len() as u32).to_le_bytes()[..],
+            content.as_bytes(),
+        ]
+        .concat();
+        let inbound = fx::internal(&source, &k3(), "code_store.add_daughter", body);
+        let events = [(admitted.clone(), inbound)];
+        published_openings(&r.network, &r.market_package_vector, &RELEASE, &events)
+    };
+    let body = |digest: [u8; 32], m: &str, n: &str| {
+        format!(
+            r#"{{"release_id":"{}","platform":"snp","manifest_sha256":"{}","manifest":{m},"network_release":{n}}}"#,
+            hex::encode(RELEASE),
+            hex::encode(digest)
+        )
+    };
+    let expected = Some((
+        DaughterManifest::from_canonical(m.as_bytes()).unwrap(),
+        release(),
+    ));
+    let spaced = |text: &str| text.replacen('{', "{ ", 1);
+    let escaped = |text: &str| text.replacen("\"network", "\"\\u006eetwork", 1);
+    for text in [
+        &spaced as &dyn Fn(&str) -> String,
+        &first_member_last,
+        &escaped,
+    ] {
+        assert!(text(&m) != m && text(&n) != n);
+        for (m, n) in [
+            (text(&m), n.clone()),
+            (m.clone(), text(&n)),
+            (text(&m), text(&n)),
+        ] {
+            assert_eq!(open(body(digest, &m, &n)), expected, "{m} {n}");
+        }
+    }
+    // A repeated, unknown or missing member, a changed value, a number for a string.
+    let repeated =
+        |text: &str| format!("{{{},{}", text[1..].split_once(',').unwrap().0, &text[1..]);
+    let unknown = |text: &str| text.replacen('{', r#"{"x":"1","#, 1);
+    let missing = |text: &str| format!("{{{}", text.split_once(',').unwrap().1);
+    let changed = |text: &str| text.replacen(&hex::encode([3; 32]), &hex::encode([8; 32]), 1);
+    let number = |text: &str| text.replacen(&format!("\"{}\"", hex::encode([3; 32])), "3", 1);
+    for text in [
+        &repeated as &dyn Fn(&str) -> String,
+        &unknown,
+        &missing,
+        &changed,
+        &number,
+    ] {
+        assert!(text(&m) != m && text(&n) != n);
+        assert_eq!(open(body(digest, &text(&m), &n)), None, "{}", text(&m));
+        assert_eq!(open(body(digest, &m, &text(&n))), None, "{}", text(&n));
+    }
+    // Another digest, and the same rules for the body itself.
+    assert_eq!(open(body([8; 32], &m, &n)), None);
+    let good = body(digest, &m, &n);
+    assert_eq!(open(repeated(&good)), None);
+    assert_eq!(open(unknown(&good)), None);
+    assert_eq!(
+        open(good.replacen('{', r#"{"vlek_miner_release":null,"#, 1)),
+        None
+    );
+    assert_eq!(open(good), expected);
+}
+
 /// The proved event `event` with the field `name` set to `value`.
 fn with_field(event: &Event, name: &str, value: &str) -> Event {
     let mut event = event.clone();

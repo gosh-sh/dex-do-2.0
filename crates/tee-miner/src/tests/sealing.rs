@@ -318,8 +318,11 @@ impl Stand {
             let (record, path) = (record.clone(), path.clone());
             let maintain: futures_util::future::BoxFuture<'static, Result<(), String>> =
                 Box::pin(async move {
-                    let sealed = std::fs::read(path).unwrap().starts_with(b"TMSTATE1");
-                    record.lock().unwrap().push(sealed);
+                    let mut magic = Vec::new();
+                    let disk = std::fs::File::open(path).unwrap();
+                    std::io::Read::read_to_end(&mut std::io::Read::take(disk, 8), &mut magic)
+                        .unwrap();
+                    record.lock().unwrap().push(magic == b"TMSTATE1");
                     let _ = stop.wait_for(|stopped| *stopped).await;
                     Ok(())
                 });
@@ -1771,7 +1774,8 @@ async fn t9_4_a_dropped_credential_request_is_made_with_its_session() {
     }
     drop(held);
     assert_eq!(stand.key("wallet").await.0, 200);
-    settle().await;
+    // The dropped request's change holds the transaction until it is made.
+    drop(miner.secret_transaction.lock().await);
     let status = stand.status().await;
     assert_eq!(
         (&status["last_seq"], &status["profiles"]["bench"]["ready"]),

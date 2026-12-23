@@ -774,6 +774,43 @@ fn an_offer_is_stored_only_as_its_miner_signed_it() {
     assert_eq!(out.event_intents[0].event_name, event::OFFER_DELETED);
 }
 
+/// B1, G10: a version lives at most the offer lifetime and its registration; a renewal keeps the
+/// replay horizon and, while the offer lives, the backing of its slots.
+#[test]
+fn a_version_keeps_its_limits_and_a_renewal_its_horizon_and_backing() {
+    let now = u64::from(NOW);
+    let sell = |signed_at: u64, expires_at: u64, registered: u64, backing: u128| {
+        let mut args = sell_args(SELLER, signed_at);
+        args.expires_at = expires_at;
+        args.registration.expires_at = registered;
+        args.slot_backing = backing;
+        sign_sell_args(&mut args, &miner(SELLER));
+        to(
+            wallet(SELLER),
+            method::MARKET_SELL,
+            args.to_body(),
+            1_000 * OFFER_DEAL_FEE,
+            signed_at.try_into().unwrap(),
+        )
+    };
+    let life = now + u64::from(values().offer_lifetime_s);
+    let backing = OFFER_DEAL_FEE;
+    let s = ready();
+    ok(&s, sell(now, life, 100_000, backing));
+    let over = sell(now, life + 1, 100_000, backing);
+    assert_eq!(refused(&s, over), status::BAD_OFFER);
+    let unregistered = sell(now, now + 200, now + 199, backing);
+    assert_eq!(refused(&s, unregistered), status::BAD_OFFER);
+
+    let s = ok(&s, sell(now, now + 200, now + 200, backing)).0;
+    ok(&s, sell(now + 1, now + 200, 100_000, backing));
+    let shorter = sell(now + 1, now + 199, 100_000, backing);
+    assert_eq!(refused(&s, shorter), status::BAD_OFFER);
+    let repriced = sell(now + 1, now + 200, 100_000, backing + 1);
+    assert_eq!(refused(&s, repriced), status::BAD_OFFER);
+    ok(&s, sell(now + 200, now + 400, 100_000, backing + 1));
+}
+
 #[test]
 fn an_order_creates_a_stream_with_the_offer_terms() {
     let s = ok(

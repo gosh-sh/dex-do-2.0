@@ -9,7 +9,7 @@ Everything on Shellnet is a test and its SHELL is free.
 | Deploy my own copy of a market contract | Works | [Deploy a contract](#deploy-a-contract) |
 | Read accounts and events | Works | [Read the network](#read-the-network) |
 | Run the miner, the seller and the buyer | Works on your computer | [Run the miner locally](#run-the-miner-locally) |
-| Order a miner on the shared TEE machine | Works, one deployment every 30 minutes | [Order a miner](#order-a-miner-on-the-shared-machine) |
+| Order a miner on the shared TEE machine | Works, a delivered miner keeps the machine for at least 30 minutes | [Order a miner](#order-a-miner-on-the-shared-machine) |
 | Sell and buy inference through that miner | Proved on 2026-12-19; the programs are not published yet | [What is missing](#what-is-missing) |
 | Rent a sandbox from that miner | One shared sandbox server | [Sandboxes](#sandboxes) |
 
@@ -18,7 +18,7 @@ Everything on Shellnet is a test and its SHELL is free.
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-23 12:48 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-20 10:10 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -284,7 +284,8 @@ order 2 is deployed: https://<address>:8700
 An order costs 5,000,000 SHELL base units; a new wallet holds enough for hundreds of them. The installation takes about
 three minutes.
 
-- The module starts **at most one deployment every 30 minutes** on this server.
+- The module starts **at most one deployment every 30 minutes** on this server. A delivered miner keeps the server for
+  **at least 30 minutes after its delivery**; its installation does not count.
 - An order that arrives earlier stays open. It is not refused and needs no new payment. The module installs it once the
   30 minutes have passed. You can stop the script and continue later with `--wait`.
 - A new deployment replaces what ran on the server, with its keys. Use your miner before the next order is installed,
@@ -335,7 +336,8 @@ The network directory contains the miner image's `network.json`, which pins the 
 market settings, plus the SDK executable, Wasmtime profile and matching contract artifacts. The builds above
 produce `contract.wasm`, `contract.acab` and `contract.descriptor` in each contract's `target/avm`. Use the release
 artifacts if your build differs from the code selected on Shellnet. Shellnet's SNP verifier accepts Milan firmware
-28 and later for the shared host, so the verifier built from this source, which requires 30, has a different hash.
+28 and later, as this source does, but its code was built with other memory settings, so a verifier built from this source
+has a different hash.
 
 ### Sell a sandbox
 

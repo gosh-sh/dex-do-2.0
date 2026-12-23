@@ -33,9 +33,11 @@ pub const NOT_ACTIVE: u64 = 1003;
 /// 22.2, wrong host). The value is the owner's.
 pub const WRONG_HOST_LIMIT: u32 = 3;
 /// Test builds: minimum time between attempts on a pinned machine or, on a network,
-/// per provider. On a network the next order then also takes a pinned machine from an
-/// earlier order, a delivered rental included, whatever its state and paid end (owner
-/// decision of 2026-12-21). The buyer's committed paid end still controls the D5 cleanup.
+/// per provider, from the start of the attempt or, once it delivered a miner, from that
+/// delivery (owner decision of 2026-12-23). On a network the next order then also takes a
+/// pinned machine from an earlier order, a delivered rental included, whatever its state and
+/// paid end (owner decision of 2026-12-21). The buyer's committed paid end still controls the
+/// D5 cleanup.
 #[cfg(feature = "test-certificates")]
 pub const MACHINE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
@@ -686,7 +688,8 @@ struct Order {
     cleanup_refused: bool,
     /// The V12 historical relay while the chain read proves it required.
     relay: Option<Pending>,
-    /// Test builds: when this process began the last attempt of the order.
+    /// Test builds: when this process began the last attempt of the order, or when that attempt
+    /// delivered a miner.
     #[cfg(feature = "test-certificates")]
     started: Option<Instant>,
     /// Test builds: the place of the order in the turns on a pinned machine (`process_view`).
@@ -1469,8 +1472,8 @@ impl Deployment {
     }
 
     /// A rental on an ordered machine follows its buyer's finalized state. Every use of a
-    /// pinned machine, a delivery included, ends at the latest `MACHINE_INTERVAL` after its
-    /// attempt began (`machine_due`), or after this process began to serve when that is unknown,
+    /// pinned machine ends at the latest `MACHINE_INTERVAL` after its attempt began or delivered
+    /// a miner (`machine_due`), or after this process began to serve when that is unknown,
     /// whatever the rental's state and paid end (`deploy/nitro/README.md`).
     #[cfg(feature = "test-certificates")]
     fn occupied(
@@ -1984,6 +1987,19 @@ impl Deployment {
                 {
                     keep_failed(order, machine_id, image_id, &session);
                 }
+            }
+        }
+        // Test builds: a delivered miner has the machine for a whole interval from now.
+        #[cfg(feature = "test-certificates")]
+        if matches!(body, AnswerBody::Success { .. }) && order.daughter.is_none() {
+            if let (Some(started), Some(provider)) =
+                (&mut order.started, self.providers.get(&event.provider))
+            {
+                *started = Instant::now();
+                *provider
+                    .last_machine
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(*started);
             }
         }
         let previous = order.last.as_ref().map(|last| last.attempt);

@@ -41,6 +41,11 @@ fn deal(tls_spki_sha256: [u8; 32]) -> Deal {
 
 /// T §12: the original native receipt envelope of request `n` with its TMU3 certificate.
 fn native_receipt(key: &SigningKey, n: u64) -> Vec<u8> {
+    native_receipt_with(key, n, certificate(key, n))
+}
+
+/// The TMU3 certificate of request `n`.
+fn certificate(key: &SigningKey, n: u64) -> serde_json::Value {
     let mut preimage = b"TMU3".to_vec();
     preimage.extend(key.verifying_key().to_bytes());
     preimage.extend(g1_context(&STREAM, n));
@@ -49,12 +54,16 @@ fn native_receipt(key: &SigningKey, n: u64) -> Vec<u8> {
         preimage.extend(tokens.to_be_bytes());
     }
     preimage.extend([1, 0, 0]);
-    let certificate = json!({
+    json!({
         "preimage": hex::encode(&preimage),
         "sig": hex::encode(key.sign(&Sha256::digest(&preimage)).to_bytes()),
-    });
+    })
+}
+
+/// A receipt of the miner for request `n` with `certificate`, signed by `key`.
+fn native_receipt_with(key: &SigningKey, n: u64, certificate: serde_json::Value) -> Vec<u8> {
     let payload = json!({
-        "signer": hex::encode(key.verifying_key().to_bytes()),
+        "signer": hex::encode(miner().verifying_key().to_bytes()),
         "context": hex::encode(g1_context(&STREAM, n)),
         "model": MODEL,
         "certificate": certificate,
@@ -221,6 +230,19 @@ fn x6_an_altered_or_foreign_package_is_incomplete() {
     )));
     let other = package_of(&miner(), qualification(CONNECTION), N + 1, b"evidence");
     assert!(!check(&other));
+    // The native receipt of another request, or signed by another key, with the miner's right
+    // certificate in a package that is right otherwise.
+    for (key, n) in [(miner(), N + 1), (stranger, N)] {
+        let native = native_receipt_with(&key, n, certificate(&miner(), N));
+        let q = qualification(CONNECTION);
+        assert!(!check(&package_with_native(
+            &miner(),
+            q,
+            N,
+            b"evidence",
+            native
+        )));
+    }
     let large = vec![0x55; PACKAGE_BOUND / 2];
     let oversized = package_of(&miner(), qualification(CONNECTION), N, &large);
     assert!(oversized.len() > PACKAGE_BOUND);
@@ -528,6 +550,7 @@ enum Fault {
     Instance,
     Session,
     Challenge,
+    Replay,
     Expired,
     Reconnect,
     Rotation,
@@ -555,6 +578,7 @@ async fn x6_buyer_appraises_exact_listing_and_fresh_evidence_before_a_private_po
         Fault::Instance,
         Fault::Session,
         Fault::Challenge,
+        Fault::Replay,
         Fault::Expired,
         Fault::Reconnect,
         Fault::Rotation,
@@ -580,7 +604,7 @@ async fn x6_buyer_appraises_exact_listing_and_fresh_evidence_before_a_private_po
                 Fault::Key => proof.key = [0x95; 32],
                 Fault::Instance => proof.instance = [0x95; 32],
                 Fault::Session => proof.session = [0x95; 32],
-                Fault::Challenge => proof.challenge = [0x95; 32],
+                Fault::Challenge | Fault::Replay => proof.challenge = [0x95; 32],
                 Fault::Expired => proof.valid_until = 100,
                 _ => {}
             }
@@ -606,6 +630,9 @@ async fn x6_buyer_appraises_exact_listing_and_fresh_evidence_before_a_private_po
                 },
             ))
             .into();
+            if matches!(mode, Fault::Replay) {
+                q.challenge = proof.challenge;
+            }
             if matches!(mode, Fault::Reconnect) {
                 q.seller_connection_sha256 = *first.lock().unwrap().get_or_insert(binding);
             }

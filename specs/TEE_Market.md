@@ -25,7 +25,7 @@ How the parts talk:
   their user sets.
 - No inference request waits for a message to the chain or for its processing. Each deal holds money ahead of its requests, the seller program admits each request from its own state,
   and the seller program and the buyer client follow the chain's events in the background (G8, P10, C8 to C11).
-  The one chain read on a request path is the seller program's read of a deal it does not know yet (P10).
+  The only chain reads on a request path are the seller program's reads of a deal it does not know yet (P10).
   When something goes wrong, the buyer client moves the session to another offer at once (C4).
 - Each program follows the events it needs from the Block Manager (3.1), which delivers nothing unasked: it starts
   a read of its events once per block production time of the network, `time_to_produce_block_millis` of the
@@ -1377,9 +1377,9 @@ account check of P7 through a network node that the AVM SDK selects (introductio
   in the background as it reads them; a deal it reads on the request path is proved within the same bound. Its view's lag is measured on the guest kernel's monotonic clock since the last read of its event view that brought a block newer than every block of the view's earlier reads. A deal whose endpoint it has handed over is served without a pause while the lag is at most that deal's
   closing time less the inference request limit of T §17 and the delivery margin of G5 (300 s at the starting
   values): a closing event it cannot see within that time still leaves each invoice time to arrive before
-  `ends_at`. Further behind, it admits no request of that deal (`503`). While the miner refuses its state with `413 too_large` (T §15), it admits no new request of any deal (`503 not_ready`). An event that does not have the form its rule fixes is skipped, and the other events read with it are applied. For a deal it does not know, the seller program reads that deal's `tee.stream.deployed` event once,
-  within the request-head bound of P9, and at most one such read at a time per connection; this is the only chain
-  read on a request path. A deal read on the request path changes no funds count and does not advance the event view. It admits request
+  `ends_at`. Further behind, it admits no request of that deal (`503`). While the miner refuses its state with `413 too_large` (T §15), it admits no new request of any deal (`503 not_ready`). An event that does not have the form its rule fixes is skipped, and the other events read with it are applied. For a deal it does not know, the seller program reads that deal's `tee.stream.deployed` or `tee.stream.extended` event once, and opens the latter
+  with one read of its Stream account (GOSH Sandbox Extensions X11.1), within the request-head bound of P9, and at
+  most one such lookup at a time per connection; these are the only chain reads on a request path. A deal read on the request path changes no funds count and does not advance the event view. It admits request
   `n` of the deal in `Tee-Deal` when: the deal has a `tee.stream.deployed` event in this model's book with this
   seller's wallet and the model is in the profile named by the terms' provider id (P3), else `401`; it has a `tee.stream.handover` event, which the seller program reads once in the same
   way for a deal whose handover it does not see yet, and no `tee.stream.closing` event, and `n >= 1` has not been admitted in this
@@ -1541,8 +1541,8 @@ and provider id, subject to B4.
 - **C11.** Keeps every chain read out of the request path, so no request waits for the chain; the buyer client applies it while it runs (scenarios 4.4 to 4.8). The buyer client follows the events it reads (§5.9) in the background, for the books of the models in
   use, its deals, the sellers of its offers and the parameters contract; a request never reads or writes the chain itself. The waits that
   remain are named once each: the order and the endpoint handover of a new deal, two blocks, at a session's first
-  call and at a move (C2, C4), and the seller program's one
-  read of a deal it does not know yet (P10).
+  call and at a move (C2, C4), and the seller program's
+  reads of a deal it does not know yet (P10).
 
 ### 5.10 Parameters contract
 

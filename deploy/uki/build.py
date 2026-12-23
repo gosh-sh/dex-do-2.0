@@ -428,7 +428,7 @@ def checked_modules(modules):
 
 def context_identity():
     paths = {REPO / name for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deploy/profiles.json"]}
-    for directory in ["crates", "vendor/reqwest", "vendor/sev-8.0.0", "vendor/dcap-qvl-0.7.0", "vendor/der-0.7.10", "tests/provider-fixture", "deploy/uki"]:
+    for directory in ["crates", "contracts/common", "vendor/reqwest", "vendor/sev-8.0.0", "vendor/dcap-qvl-0.7.0", "vendor/der-0.7.10", "tests/provider-fixture", "deploy/uki"]:
         paths.update(path for path in (REPO / directory).rglob("*") if path.is_file() and "__pycache__" not in path.parts)
     digest = hashlib.sha256()
     for path in sorted(paths):

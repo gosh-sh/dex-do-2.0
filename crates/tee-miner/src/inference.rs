@@ -298,7 +298,7 @@ async fn probe_group(
     session: Arc<Session>,
     (config, limit, ordinary, additional): (u64, usize, usize, usize),
     (admitted, higher, previous): (u64, bool, Value),
-    _guard: tokio::sync::OwnedMutexGuard<()>,
+    group_lock: tokio::sync::OwnedMutexGuard<()>,
 ) {
     let mut group = Vec::new();
     if let Some((model, reported)) = profile
@@ -468,6 +468,8 @@ async fn probe_group(
         Vec::new()
     };
     forget_probe_receipts(&miner, released);
+    // The next claim may come as soon as this one reads as done, so the group ends first.
+    drop(group_lock);
     probes.claims.get_mut(&canonical).expect("held claim").1 = Some(ok);
 }
 

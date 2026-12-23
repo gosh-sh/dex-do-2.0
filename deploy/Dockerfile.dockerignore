@@ -4,6 +4,11 @@
 !rust-toolchain.toml
 !crates/
 !crates/**
+!contracts/
+!contracts/common/
+!contracts/common/**
+!contracts/mining_root/
+!contracts/mining_root/**
 !vendor/
 !vendor/reqwest/
 !vendor/reqwest/**

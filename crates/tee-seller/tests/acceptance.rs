@@ -1461,6 +1461,44 @@ fn p8_p10_a_deal_whose_stream_failed_ends_for_the_slot_count_and_is_never_served
     err(restarted.admit(request(1)), 410, "closed");
 }
 
+/// P8: the slot of a closing deal is free again only when its running request has ended: until then
+/// it is not offered, although the other deal of the provider is idle.
+#[test]
+fn p8_a_closing_deal_keeps_its_slot_until_its_request_ends() {
+    let mut s = fresh();
+    seed(&mut s);
+    for deal in [STREAM, stream_address(BOOK, 0x25)] {
+        event(&mut s, BOOK, "tee.stream.deployed", deployed(deal));
+    }
+    event(&mut s, STREAM, "tee.stream.funded", json!({"amount":1000}));
+    s.stream_balance(STREAM, Some(keep() + 1000));
+    event(&mut s, STREAM, "tee.stream.handover", handover());
+    let of_two = |busy: u32| {
+        let mut slots = status(256, 4, true);
+        slots["profiles"][PROVIDER]["slots"] = json!({"max":2,"busy":busy,"free":2 - busy});
+        slots
+    };
+    let offers = |s: &mut Seller| {
+        s.tick()
+            .iter()
+            .any(|a| matches!(a, Action::SignOffer { .. }))
+    };
+    s.update_status(of_two(0)).unwrap();
+    let running = s.admit(request(1)).unwrap();
+    event(
+        &mut s,
+        STREAM,
+        "tee.stream.closing",
+        json!({"ends_at":NOW+1200}),
+    );
+    s.update_status(of_two(1)).unwrap();
+    assert!(!offers(&mut s));
+    s.finish(&running, Some(certificate(STREAM, 1, 1)), true)
+        .unwrap();
+    s.update_status(of_two(0)).unwrap();
+    assert!(offers(&mut s));
+}
+
 #[test]
 fn p8_a_withdraw_does_not_release_funds_until_the_offer_deleted_event() {
     let mut s = fresh();
@@ -2547,6 +2585,45 @@ fn p8_an_offer_of_before_the_start_is_withdrawn_at_once() {
         seed_uncounted(&mut s);
         assert!(sends(&mut s).is_empty(), "{miner:?}");
     }
+}
+
+/// P8: a start that reads an earlier offer and its deletion withdraws first too: a `sell` of the
+/// run before it can still be on its way.
+#[test]
+fn p8_a_start_withdraws_also_after_a_deleted_offer() {
+    let mut s = fresh();
+    seed_uncounted(&mut s);
+    event(&mut s, BOOK, "tee.offer.stored", chain_offer());
+    event(&mut s, BOOK, "tee.offer.deleted", chain_offer());
+    assert_eq!(sends(&mut s), ["withdraw"]);
+    assert!(!signs(&mut s));
+    withdrawn(&mut s, BOOK);
+    assert!(signs(&mut s));
+}
+
+/// P8, G10: an allocation that the miner signed is not sold once the free slots, and with them the
+/// money that the offer lacks, have changed.
+#[test]
+fn p8_an_allocation_signed_before_the_free_slots_changed_is_not_sold() {
+    let mut s = fresh();
+    seed(&mut s);
+    let request = s.tick().into_iter().find_map(|action| match action {
+        Action::SignOffer { model, body } => Some((model, body)),
+        _ => None,
+    });
+    let (model, body) = request.unwrap();
+    assert_eq!(body["add_slots"], 4);
+    s.update_status(status(256, 2, true)).unwrap();
+    s.signed_offer(
+        &model,
+        json!({"signed_at":NOW,"offer_sig":hex::encode([0x61;64])}),
+    )
+    .unwrap();
+    let next = s.tick();
+    assert!(next
+        .iter()
+        .any(|action| matches!(action, Action::SignOffer { body, .. } if body["add_slots"] == 2)));
+    assert!(wallets(next).is_empty());
 }
 
 /// One chain event whose id stays the same when it is read again (P3).

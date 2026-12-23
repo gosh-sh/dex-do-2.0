@@ -387,6 +387,24 @@ fn v2_v10_release_measurements_csp_and_hex_are_strict() {
     }
 }
 
+#[cfg(feature = "nitro")]
+#[test]
+fn v10_an_admitted_pcr0_is_48_bytes_in_lowercase_hex() {
+    let mut f = Fixture::new();
+    let good = json!({"release_id":hex::encode(RELEASE),"measurements":measurements(),"csp_ids":[],"module":true});
+    assert_eq!(f.call(store(), "tee.admit", &good).status_code, 0);
+    for pcr0 in [
+        "55".repeat(47),
+        "55".repeat(49),
+        "AB".repeat(48),
+        "gg".repeat(48),
+    ] {
+        let mut bad = good.clone();
+        bad["measurements"]["pcr0"] = json!([pcr0]);
+        refused(&f.call(store(), "tee.admit", &bad), 1002);
+    }
+}
+
 #[cfg(feature = "snp")]
 #[test]
 fn v5_unadmitted_release_is_consumed_and_registration_is_collateral_bounded() {

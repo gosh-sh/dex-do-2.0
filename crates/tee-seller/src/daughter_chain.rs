@@ -7,13 +7,14 @@
 #![forbid(unsafe_code)]
 
 use crate::sandbox::{Event, Inbound, NetworkRelease, A64};
+use common::json;
 use sandbox_records::canon::Origin;
 use sandbox_records::crypto::{sha256, verify_strict};
 use sandbox_records::{
     sbc3, AppraisalView, Checkpoint, DaughterManifest, DaughterOrder, Launch, Placement, Record,
 };
 use serde::Deserialize;
-use serde_json::{value::RawValue, Value};
+use serde_json::Value;
 use tee_market_api::{k1, platform, AddArgs, Decode, DeployCert, DeployCertFields};
 
 /// K3 (C11.6): the daughter release events of the contract with the deployer and miner code.
@@ -106,6 +107,49 @@ pub fn abi_json(body: &[u8]) -> Option<Value> {
         Value::Object(o) => Some(Value::Object(o)),
         _ => None,
     }
+}
+
+/// The input of K3 `add_daughter` (Extensions X3), its nested records opened.
+pub struct AddDaughter {
+    pub release_id: [u8; 32],
+    pub platform: String,
+    pub manifest_sha256: [u8; 32],
+    pub manifest: DaughterManifest,
+    pub network_release: NetworkRelease,
+    pub vlek_miner_release: Option<[u8; 32]>,
+}
+
+/// The `add_daughter` body, read with the JSON code of K3 itself: each nested record is a JSON
+/// value and opens from its canonical text, so exactly the texts that K3 admits open.
+pub fn add_daughter(body: &[u8]) -> Option<AddDaughter> {
+    fn nested<R: Record>(v: &json::Value) -> Option<R> {
+        R::from_canonical(&v.canonical()).ok()
+    }
+    let v = json::abi(body)?;
+    let names = [
+        "release_id",
+        "platform",
+        "manifest_sha256",
+        "manifest",
+        "network_release",
+    ];
+    let ([release_id, platform, manifest_sha256, manifest, network_release], vlek) =
+        match v.fields(names) {
+            Some(fields) => (fields, None),
+            None => {
+                let [a, b, c, d, e] = names;
+                let [a, b, c, d, e, vlek] = v.fields([a, b, c, d, e, "vlek_miner_release"])?;
+                ([a, b, c, d, e], Some(vlek.hex()?))
+            }
+        };
+    Some(AddDaughter {
+        release_id: release_id.hex()?,
+        platform: String::from_utf8(platform.str()?.to_vec()).ok()?,
+        manifest_sha256: manifest_sha256.hex()?,
+        manifest: nested(manifest)?,
+        network_release: nested(network_release)?,
+        vlek_miner_release: vlek,
+    })
 }
 
 fn json_hex<const N: usize>(v: &Value, key: &str) -> Option<[u8; N]> {
@@ -459,19 +503,6 @@ pub fn published_openings(
     release_id: &[u8; 32],
     events: &[(Event, Inbound)],
 ) -> Option<(DaughterManifest, NetworkRelease)> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct AddDaughter<'a> {
-        release_id: String,
-        platform: String,
-        manifest_sha256: String,
-        vlek_miner_release: Option<String>,
-        #[serde(borrow)]
-        manifest: &'a RawValue,
-        #[serde(borrow)]
-        network_release: &'a RawValue,
-    }
-
     let k3 = pinned_code_store(network, vector)?;
     let admission = admission(&k3, release_id, events)?;
     let (event, inbound) = events.iter().find(|(event, _)| {
@@ -486,26 +517,21 @@ pub fn published_openings(
     {
         return None;
     }
-    let input: AddDaughter<'_> = serde_json::from_slice(abi_content(&inbound.body)?).ok()?;
-    let manifest = DaughterManifest::from_canonical(input.manifest.get().as_bytes()).ok()?;
-    let release = NetworkRelease::from_canonical(input.network_release.get().as_bytes()).ok()?;
+    let input = add_daughter(&inbound.body)?;
+    let (manifest, release) = (input.manifest, input.network_release);
     let designated = match &manifest.launch {
         Launch::Uki {
             vlek_miner_release, ..
         } => *vlek_miner_release,
         Launch::Dstack { .. } => None,
     };
-    let published_vlek = match input.vlek_miner_release {
-        Some(value) => Some(bytes(&value)?),
-        None => None,
-    };
-    if bytes(&input.release_id)? != *release_id
+    if input.release_id != *release_id
         || manifest.release_id != *release_id
         || input.platform != admission.platform
         || manifest.platform() != admission.platform
-        || bytes(&input.manifest_sha256)? != admission.manifest_sha256
+        || input.manifest_sha256 != admission.manifest_sha256
         || manifest.sha256() != admission.manifest_sha256
-        || published_vlek != admission.vlek_miner_release
+        || input.vlek_miner_release != admission.vlek_miner_release
         || designated != admission.vlek_miner_release
         || release.network != *network
         || release.market_package_vector != *vector

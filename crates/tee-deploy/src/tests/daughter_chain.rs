@@ -6,7 +6,7 @@
 use crate::daughter::{self, BuyerOrder, Gate};
 use crate::daughter_chain::{
     facts, keep_recovered, open_leases, withhold_unfunded, Answers, Read, ORDERED, ORDER_ADMITTED,
-    RELEASE_ADMITTED,
+    RELEASE_ADMITTED, RELEASE_RETIRING,
 };
 use crate::orders::DeployOrder;
 use crate::PackagedManifest;
@@ -404,6 +404,38 @@ fn an_admitted_order_of_the_fixed_seller_starts() {
     assert_eq!(gate(&chain, f), Gate::Start);
 }
 
+/// Extensions X3, X14: the module opens the texts of the nested records that K3 admits, and none
+/// that K3 refuses, for a packaged release and for one out of the bundle.
+#[test]
+fn an_admission_opens_from_the_texts_that_k3_admits() {
+    let good = chain(3);
+    let content = String::from_utf8(good.k3[0].1.body[4..].to_vec()).unwrap();
+    let with = |key: &str, member: &str| {
+        let mut chain = chain(3);
+        let key = format!(r#""{key}":{{"#);
+        let text = content.replacen(&key, &format!("{key}{member}"), 1);
+        assert_ne!(text, content);
+        chain.k3[0].1.body = [&(text.len() as u32).to_le_bytes()[..], text.as_bytes()].concat();
+        chain
+    };
+    let mut other = packaged();
+    other.manifest.release_id = [0x99; 32];
+    for package in [&packaged(), &other] {
+        let expected = read_packaged(&good, package);
+        assert_eq!(expected.len(), 1);
+        for (key, repeated) in [
+            ("manifest", r#""platform":"snp","#.to_owned()),
+            (
+                "network_release",
+                format!(r#""network":"{}","#, hex::encode(release().network)),
+            ),
+        ] {
+            assert_eq!(read_packaged(&with(key, " "), package), expected);
+            assert_ne!(read_packaged(&with(key, &repeated), package), expected);
+        }
+    }
+}
+
 /// GOSH Sandbox §2, step 3: "the funded PENDING observation ... and actual current available
 /// principal/fees" come before a cloud create; "Withhold on invalid or unknown required input".
 #[tokio::test]
@@ -488,6 +520,68 @@ fn sandbox_regression_unpackaged_daughter_keeps_cleanup_facts() {
     assert_eq!(f[0].order.tenant_sha256, TENANT);
     assert_eq!(f[0].buyer, BuyerOrder::Closed);
     assert!(!f[0].admitted);
+}
+
+/// Extensions X14: a release out of the bundle is reopened for cleanup only from its one admission,
+/// whose records agree with its event, with each other and with the module's package vector; its own
+/// K3 retirement is read with it.
+#[test]
+fn a_release_out_of_the_bundle_is_reopened_only_from_its_exact_admission() {
+    let read = |chain: &Chain, vector: &[u8]| {
+        let read = Read {
+            code_store: &CODE_STORE,
+            order_contract: &order_contract(),
+            vector,
+            k3: &chain.k3,
+            orders: &chain.orders,
+            nitro: &chain.nitro,
+            leases: &chain.leases,
+        };
+        facts(&read, &[], NOW)
+    };
+    let vector = release().market_package_vector;
+    let with = |manifest: &DaughterManifest, digest, release: &NetworkRelease| {
+        let mut chain = chain(3);
+        let (event, mut inbound) = admission(digest, release);
+        let mut body: Value = serde_json::from_slice(&inbound.body[4..]).unwrap();
+        body["manifest"] = serde_json::from_slice(&manifest.to_canonical()).unwrap();
+        inbound.body = fx::abi(&body);
+        chain.k3 = vec![(event, inbound)];
+        chain
+    };
+    let exact = packaged().manifest;
+    let good = with(&exact, exact.sha256(), &release());
+    assert!(!read(&good, &vector)[0].retired);
+
+    let mut id = exact.clone();
+    id.release_id = [0x99; 32];
+    id.hosting_profiles[0].artifact_release_ids = vec![id.release_id];
+    let mut binding = exact.clone();
+    binding.service_binding.order_package = [0x99; 32];
+    let mut other = release();
+    other.order_code_hash = [0x33; 32];
+    for (case, chain) in [
+        ("release id", with(&id, id.sha256(), &release())),
+        ("digest", with(&exact, [0x22; 32], &release())),
+        ("network release", with(&exact, exact.sha256(), &other)),
+        ("binding", with(&binding, binding.sha256(), &release())),
+    ] {
+        assert!(read(&chain, &vector).is_empty(), "{case}");
+    }
+    let mut twice = chain(3);
+    twice.k3.push(twice.k3[0].clone());
+    assert!(read(&twice, &vector).is_empty());
+    let mut vector_of_another = vector.to_vec();
+    vector_of_another[0] ^= 1;
+    assert!(read(&good, &vector_of_another).is_empty());
+
+    for (retired, id) in [(false, [0x99; 32]), (true, RELEASE)] {
+        let mut chain = chain(3);
+        let fields = [fx::data("release_id", &id), fx::num("retire_at", NOW)];
+        let event = fx::event(&CODE_STORE, RELEASE_RETIRING, &fields, 4);
+        chain.k3.push((event, chain.k3[0].1.clone()));
+        assert_eq!(read(&chain, &vector)[0].retired, retired);
+    }
 }
 
 /// Market D5: only the events of the exact funded buyer order say that it is delivered until its

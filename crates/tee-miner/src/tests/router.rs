@@ -4761,6 +4761,34 @@ async fn serial_trial_members_do_not_raise_the_limit() {
     );
 }
 
+/// T section 10.9: a claim is refused while a group of its provider runs; once the last claim
+/// reads as done no group runs, so the next claim starts its own group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_that_follows_a_done_claim_starts_its_group() {
+    let s = stand(
+        1,
+        |ports| json!({ROUTER: router_profile(ports[0], &["m1"], 1)}),
+    )
+    .await;
+    s.discover(ROUTER, 1, br#"{"token":"token-a"}"#).await;
+    s.api.configure_probes(&s.operator, 1).await;
+    let mut quick = probe_success("provider/m1");
+    quick.retain(|step| !matches!(step, Step::Sleep(_)));
+    s.providers[0].probe_script("provider/m1", quick);
+    let miner = s.api.miner.clone();
+    tokio::task::spawn_blocking(move || {
+        let claim = |id| crate::inference::probe_claim(&miner, ROUTER, "m1", id, 1, 1);
+        for id in 1..=300 {
+            assert_eq!(claim(id)["done"], false, "claim {id}");
+            while claim(id)["done"] == false {
+                std::hint::spin_loop();
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// T section 10.9, M P8: a provider that queues the second trial member and
 /// generates it only after the first ended has not served two at once,
 /// although the miner sent both together: waiting before the response head

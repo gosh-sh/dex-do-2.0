@@ -847,6 +847,36 @@ async fn a_pinned_machine_takes_one_deployment_attempt_per_interval() {
     assert_eq!(s.lock().unwrap().plans.len(), 2);
 }
 
+/// Test builds, owner decision of 2026-12-23: a delivered miner keeps the pinned machine for one
+/// whole interval from its delivery, however long its installation took.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn a_delivered_miner_keeps_the_pinned_machine_for_an_interval_from_its_delivery() {
+    use crate::orders::MACHINE_INTERVAL;
+    const INSTALLATION: Duration = Duration::from_secs(4 * 60);
+    let s = state(vec![Attempt::Success; 2]);
+    s.lock().unwrap().deployment_delay = Some(INSTALLATION);
+    let m = pinned_module(s.clone());
+    m.on_network.store(true, Ordering::Relaxed);
+    let c = Chain::new(vec![order(1), order(2)]);
+    let began = tokio::time::Instant::now();
+    step(&m, &c).await;
+    assert_eq!(began.elapsed(), INSTALLATION);
+    assert!(matches!(c.decoded()[0].body, AnswerBody::Success { .. }));
+    c.acknowledge();
+    for (wait, plans) in [
+        (MACHINE_INTERVAL - Duration::from_secs(1), 1),
+        (Duration::from_secs(1), 2),
+    ] {
+        tokio::time::advance(wait).await;
+        step(&m, &c).await;
+        assert_eq!(s.lock().unwrap().plans.len(), plans, "{wait:?}");
+    }
+    let answer = c.decoded().pop().unwrap();
+    assert_eq!(answer.order, 2);
+    assert!(matches!(answer.body, AnswerBody::Success { .. }));
+}
+
 /// Test builds: a signed delivery that the network never executed is not sent once another miner
 /// order has the machine; its attempt ends as a failure and the order stays open (D4).
 #[cfg(feature = "test-certificates")]

@@ -724,6 +724,59 @@ async fn raw_transport_gate_refuses_pooled_and_new_socket_writes() {
     assert!(second.captured.lock().unwrap().is_empty());
 }
 
+/// X6, technical section 9.4: a live connection hands nothing more to its socket once its grant
+/// was replaced or revoked, also when its queue already holds the bytes.
+#[tokio::test]
+async fn a_live_connection_writes_nothing_after_the_change_of_its_grant() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (io, mut provider) = tokio::io::duplex(64);
+    let grant = Arc::new(RwLock::new(true));
+    let mut socket = LiveSocket {
+        io,
+        gate: WriteGate::default(),
+        grant: grant.clone(),
+    };
+    socket.write_all(b"before").await.unwrap();
+    *grant.write().unwrap() = false;
+    let refused = socket.write_all(b"after").await.unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionAborted);
+    drop(socket);
+    let mut seen = Vec::new();
+    provider.read_to_end(&mut seen).await.unwrap();
+    assert_eq!(seen, b"before");
+}
+
+/// Technical section 9.4: the client of the production constructor stands under the raw gate of its
+/// grant, pooled and live: the peer gets the start of a TLS handshake, and nothing once the grant
+/// was replaced or revoked.
+#[tokio::test]
+async fn the_production_client_writes_nothing_after_the_change_of_its_grant() {
+    use tokio::io::AsyncReadExt as _;
+    for (live, open) in [(false, true), (false, false), (true, true), (true, false)] {
+        let name = format!("provider-gate-{}-{live}-{open}.sock", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            client.read(&mut [0; 4096]).await.unwrap()
+        });
+        let origins = Origins::through(&profile("https://localhost"), [7; 32], &path).unwrap();
+        if !open {
+            origins.revoke_writes();
+        }
+        // The peer answers no handshake, so the request fails in any case.
+        if live {
+            let answer = origins.connect_live("api", None, b"label").await;
+            assert!(answer.is_err());
+        } else {
+            let answer = origins.client.get("https://localhost/request").send().await;
+            assert!(answer.is_err());
+        }
+        assert_eq!(peer.await.unwrap() > 0, open);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 /// The gate does not undo a write completed before replacement and permits
 /// reading its response. No subsequent request may use that generation.
 #[tokio::test]

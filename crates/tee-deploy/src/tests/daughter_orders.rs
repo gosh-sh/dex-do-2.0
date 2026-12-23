@@ -2217,6 +2217,33 @@ async fn the_pinned_machine_moves_on_at_the_interval_whatever_the_rental() {
     }
 }
 
+/// Test builds, owner decision of 2026-12-21: the installation of a daughter counts in its
+/// interval, unlike a miner's.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn the_installation_of_a_daughter_counts_in_its_interval() {
+    use crate::orders::MACHINE_INTERVAL;
+    const INSTALLATION: Duration = Duration::from_secs(4 * 60);
+    let (s, t) = (state(vec![Attempt::Success; 2]), target(1));
+    s.lock().unwrap().deployment_delay = Some(INSTALLATION);
+    let m = pinned(&s, &t);
+    let began = tokio::time::Instant::now();
+    let (s, t, m, c) = delivered_by(s, t, m).await;
+    assert_eq!(began.elapsed(), INSTALLATION);
+    push_second(&c, &t);
+    for (wait, plans) in [
+        (MACHINE_INTERVAL - INSTALLATION - Duration::from_secs(1), 1),
+        (Duration::from_secs(1), 2),
+    ] {
+        tokio::time::advance(wait).await;
+        step(&m, &c).await;
+        assert_eq!(s.lock().unwrap().plans.len(), plans, "{wait:?}");
+    }
+    let (answer, _) = tda2(&c).pop().unwrap();
+    assert_eq!(answer.order, 2);
+    assert!(matches!(answer.body, AnswerBody::Success { .. }));
+}
+
 /// Test builds: order 1's first attempt ends with `provider_timeout`, which leaves the order
 /// without proof of absence for good (technical section 22.6); its next attempt delivers and
 /// its rental ends at once. Then order 2 arrives.

@@ -22,7 +22,7 @@ fn candidate_pins_vendor_roots_and_leaves_admissions_to_k3() {
     assert_eq!(policy.snp.platforms.len(), 4);
     for key in [SnpKeyType::Vcek, SnpKeyType::Vlek] {
         for (product, stepping, root, tcb, fmc) in [
-            (SnpProduct::Milan, Some(1), MILAN_ARK, [3, 0, 30, 222], None),
+            (SnpProduct::Milan, Some(1), MILAN_ARK, [3, 0, 28, 222], None),
             (SnpProduct::Turin, None, TURIN_ARK, [3, 2, 6, 98], Some(1)),
         ] {
             let matching: Vec<_> = policy

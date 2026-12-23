@@ -8,12 +8,12 @@
 use crate::daughter::{BuyerOrder, Facts};
 use crate::PackagedManifest;
 use sandbox_records::crypto::sha256;
-use sandbox_records::{DaughterManifest, NetworkRelease, Record, Route};
-use serde_json::Value;
+use sandbox_records::{NetworkRelease, Record, Route};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use tee_seller::daughter_chain::{
-    abi_json, bytes, daughter_order_identity, number, paid_daughter_order, recorded_answer, values,
+    add_daughter, bytes, daughter_order_identity, number, paid_daughter_order, recorded_answer,
+    values,
 };
 pub use tee_seller::daughter_chain::{
     linked_daughter_leases as leases, recorded_orders, DEPLOY_RESULT,
@@ -77,11 +77,6 @@ struct Admitted<'a> {
     retire_at: Option<u64>,
 }
 
-/// A nested canonical typed record of a JSON ABI body, from its exact canonical bytes.
-fn nested<R: Record>(body: &Value, key: &str) -> Option<R> {
-    R::from_canonical(&serde_json::to_vec(body.get(key)?).ok()?).ok()
-}
-
 /// The release id and the manifest digest of a proved K3 daughter admission.
 fn release_admitted<'a>(event: &'a Event, code_store: &[u8; 64]) -> Option<(&'a str, &'a str)> {
     let fields = [
@@ -126,8 +121,7 @@ fn admitted<'a>(read: &Read<'_>, packaged: &'a PackagedManifest) -> Option<Admit
             if found.is_some() || bytes(manifest_sha256) != Some(packaged.manifest_sha256) {
                 return None;
             }
-            let body = abi_json(&inbound.body)?;
-            let release: NetworkRelease = nested(&body, "network_release")?;
+            let release = add_daughter(&inbound.body)?.network_release;
             let m = &packaged.manifest;
             if release.sha256() != m.network_release_sha256
                 || release.market_package_vector[..] != *read.vector
@@ -174,9 +168,8 @@ fn cleanup_release(read: &Read<'_>, release_id: [u8; 32]) -> Option<(NetworkRele
             if found.is_some() {
                 return None;
             }
-            let body = abi_json(&inbound.body)?;
-            let manifest: DaughterManifest = nested(&body, "manifest")?;
-            let release: NetworkRelease = nested(&body, "network_release")?;
+            let input = add_daughter(&inbound.body)?;
+            let (manifest, release) = (input.manifest, input.network_release);
             if manifest.release_id != release_id
                 || bytes(v[0]) != Some(manifest.sha256())
                 || release.sha256() != manifest.network_release_sha256

@@ -315,6 +315,33 @@ async fn stand_with(budgets: Option<crate::Budgets>) -> Stand {
     stand
 }
 
+/// T §9.4, §10.13: the removal of a grant, as a replacement or a revocation, closes its connections
+/// below TLS: an open live connection sends nothing more and a new one ends in its handshake.
+#[tokio::test]
+async fn tm13_a_removed_grant_writes_on_no_open_and_no_new_connection() {
+    let request = || Request {
+        origin: "api".to_owned(),
+        subdomain: None,
+        method: Method::GET,
+        path: format!("/evidence/{}", hex::encode([5; 32])),
+        headers: vec![],
+        body: vec![],
+    };
+    for revoke in [false, true] {
+        let stand = stand().await;
+        let profile = stand.miner.profile("dummy").unwrap();
+        let mut open = profile.net.connect_live("api", None, LABEL).await.unwrap();
+        let (_, mut body) = open.send_qualified(request()).await.unwrap();
+        while let Some(chunk) = body.next().await {
+            chunk.unwrap();
+        }
+        profile.remove_grant(revoke);
+        assert!(open.send_qualified(request()).await.is_err());
+        let new = profile.net.connect_live("api", None, LABEL).await;
+        assert!(new.is_err());
+    }
+}
+
 fn qualify_input(stand: &Stand, spki: [u8; 32]) -> Value {
     let profiles = stand.miner.admitted_profiles.lock().unwrap();
     let digest = profiles[&("dummy".to_owned(), "provider/model".to_owned())]

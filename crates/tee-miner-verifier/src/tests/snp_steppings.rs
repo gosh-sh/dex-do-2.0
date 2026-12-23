@@ -119,10 +119,10 @@ fn host_refused(report: &AttestationReport, rows: &[&SnpPlatformPolicy]) -> bool
 
 #[test]
 fn the_milan_rows_that_the_policy_build_adds_are_the_owners_values() {
-    // The owner's decision of 2026-11-23: B1 and B2 differ only in MICROCODE.
+    // B1 and B2 differ only in MICROCODE; SNP 28 is the owner's decision of 2026-12-20.
     let policy = policy();
     for (stepping, microcode) in [(1, 0xde), (2, 0x47)] {
-        let tcb = json!({"bootloader": 3, "tee": 0, "snp": 0x1e, "microcode": microcode,
+        let tcb = json!({"bootloader": 3, "tee": 0, "snp": 0x1c, "microcode": microcode,
             "fmc": null});
         assert_eq!(
             serde_json::to_value(milan(&policy, stepping)).unwrap(),
@@ -135,7 +135,7 @@ fn the_milan_rows_that_the_policy_build_adds_are_the_owners_values() {
 }
 
 #[test]
-fn the_b1_report_of_server_27799_is_refused_by_the_release_rows_for_its_snp_level_alone() {
+fn the_b1_report_of_server_27799_is_admitted_by_the_release_rows_down_to_snp_28() {
     let genuine = AttestationReport::from_bytes(REPORT).unwrap();
     assert_eq!(
         (
@@ -159,21 +159,23 @@ fn the_b1_report_of_server_27799_is_refused_by_the_release_rows_for_its_snp_leve
     }
     let policy = policy();
     let (b1, b2) = (milan(&policy, 1), milan(&policy, 2));
-    // The chain, the CRL and the report signature verify; no row admits it.
-    assert_eq!(verify(&policy), POLICY);
-    assert_eq!(check(&genuine, &b1), POLICY);
-    assert!(host_refused(&genuine, &[&b1, &b2]));
-    // SNP 0x1D below 0x1E is its only refusal: at 0x1E the B1 row admits it.
-    let at_1e = report(0x1e, 0xde, 1);
-    assert_eq!(check(&at_1e, &b1), 0);
-    assert_eq!(crate::snp::tcb_status(&at_1e, &b1), Ok("UpToDate"));
-    assert!(!host_refused(&at_1e, &[&b1, &b2]));
-    // The B2 row is another stepping's, although its microcode floor is lower.
-    assert_eq!(check(&at_1e, &b2), POLICY);
+    // The chain, the CRL and the report signature verify; the B1 row admits it.
+    assert_eq!(verify(&policy), 0);
+    // The floor itself is admitted; SNP 0x1B below it is the only refusal.
+    for admitted in [genuine, report(0x1c, 0xde, 1)] {
+        assert_eq!(check(&admitted, &b1), 0);
+        assert_eq!(crate::snp::tcb_status(&admitted, &b1), Ok("UpToDate"));
+        assert!(!host_refused(&admitted, &[&b1, &b2]));
+        // The B2 row is another stepping's, although its microcode floor is lower.
+        assert_eq!(check(&admitted, &b2), POLICY);
+    }
+    let below = report(0x1b, 0xde, 1);
+    assert_eq!(check(&below, &b1), POLICY);
+    assert!(host_refused(&below, &[&b1, &b2]));
 }
 
 #[test]
-fn candidate_rejects_genuine_vpsbg_milan_b1_below_snp_floor() {
+fn candidate_admits_genuine_vpsbg_milan_b1_and_a_higher_snp_floor_rejects_it() {
     let mut policy: VerificationPolicy = serde_json::from_slice(include_bytes!(
         "../../../../contracts/tee-verifier/policy/production.json"
     ))
@@ -198,18 +200,26 @@ fn candidate_rejects_genuine_vpsbg_milan_b1_below_snp_floor() {
     let floor = row.min_reported_tcb;
     assert_eq!(
         (floor.bootloader, floor.tee, floor.snp, floor.microcode),
-        (3, 0, 30, 222)
+        (3, 0, 28, 222)
     );
 
     let collateral = collateral();
+    let verified = crate::snp::verify_quote(REPORT, &collateral, &policy.snp, NOW, false).unwrap();
+    assert_eq!(verified.tcb_status, "UpToDate");
+    // With the previous floor of 30 the same signed report and collateral are refused.
+    for row in policy
+        .snp
+        .platforms
+        .iter_mut()
+        .filter(|row| row.product == SnpProduct::Milan)
+    {
+        row.min_reported_tcb.snp = 30;
+        row.up_to_date_tcb.as_mut().unwrap().snp = 30;
+    }
     assert_eq!(
         crate::snp::verify_quote(REPORT, &collateral, &policy.snp, NOW, false).err(),
         Some(crate::VerifyError::PolicyRejected)
     );
-    // At SNP 29 in the test control, the same signed report and collateral pass.
-    at_report_level(&mut policy.snp, 1);
-    let verified = crate::snp::verify_quote(REPORT, &collateral, &policy.snp, NOW, false).unwrap();
-    assert_eq!(verified.tcb_status, "UpToDate");
 }
 
 #[test]
@@ -261,7 +271,7 @@ fn a_b2_report_is_judged_by_the_b2_row_and_never_by_the_b1_row() {
 fn a_b2_report_below_the_b2_row_is_a_host_refusal() {
     let policy = policy();
     let (b1, b2) = (milan(&policy, 1), milan(&policy, 2));
-    for below in [report(0x1d, 0x47, 2), report(0x1e, 0x46, 2)] {
+    for below in [report(0x1b, 0x47, 2), report(0x1c, 0x46, 2)] {
         assert_eq!(check(&below, &b2), POLICY);
         assert!(host_refused(&below, &[&b1, &b2]));
         assert!(host_refused(&below, &[&b2]));
@@ -384,16 +394,32 @@ fn the_cached_path_judges_the_b1_report_by_the_rows_of_its_stepping() {
     let owner = policy();
     let mut b1 = owner.clone();
     at_report_level(&mut b1, 1);
-    let mut b2 = owner.clone();
+    // A B1 floor above the report refuses it, whatever the B2 row admits.
+    let mut raised = owner.clone();
+    for row in raised
+        .platforms
+        .iter_mut()
+        .filter(|row| row.stepping == Some(1))
+    {
+        row.min_reported_tcb.snp = 0x1e;
+        row.up_to_date_tcb.as_mut().unwrap().snp = 0x1e;
+    }
+    let mut b2 = raised.clone();
     at_report_level(&mut b2, 2);
     let mut every = b1.clone();
     let mut row = milan(&b1, 1);
     row.stepping = None;
     row.up_to_date_tcb.as_mut().unwrap().microcode += 1;
     every.platforms.push(row);
-    for (index, (policy, expected)) in [(owner, POLICY), (b1, 0), (b2, POLICY), (every, POLICY)]
-        .into_iter()
-        .enumerate()
+    for (index, (policy, expected)) in [
+        (owner, 0),
+        (raised, POLICY),
+        (b1, 0),
+        (b2, POLICY),
+        (every, POLICY),
+    ]
+    .into_iter()
+    .enumerate()
     {
         assert_eq!(verify(&policy), expected, "case {index}");
         let prepared = crate::snp::prepare_collateral(&collateral(), &policy, NOW).unwrap();
