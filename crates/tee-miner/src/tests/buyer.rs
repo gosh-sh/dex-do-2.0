@@ -2851,17 +2851,7 @@ async fn c1_the_history_takes_no_result_of_another_book_or_of_an_unknown_deal() 
 struct Proves;
 
 impl tee_seller::network::EventProof for Proves {
-    fn held_height(&self) -> u64 {
-        1
-    }
-    fn proves(&self, _: &Value, _: tee_seller::network::EventEvidence) -> bool {
-        true
-    }
-    fn linked_input(
-        &self,
-        _: &Value,
-        _: tee_seller::network::EventEvidence,
-    ) -> Option<(u64, Vec<u8>)> {
+    fn linked_input(&self, _: &Value, _: &Value) -> Option<(u64, Vec<u8>)> {
         None
     }
 }
@@ -2895,12 +2885,10 @@ async fn block_manager(rows: Vec<Value>) -> (String, Vec<u8>) {
         let end = edges.last().map(|edge| edge["node"]["chain_order"].clone());
         let blockchain = if query.contains("avm_events") {
             json!({"avm_events":{"edges":edges,"pageInfo":{"endCursor":end,"hasNextPage":false}}})
-        } else if query.contains("bkSetUpdates") {
-            json!({"bkSetUpdates":{"edges":[],"pageInfo":{"endCursor":null,"hasNextPage":false}}})
         } else if query.contains("blocks(") {
             json!({"blocks":{"edges":[{"node":{"gen_utime":NOW}}]}})
         } else {
-            json!({"block":{"height":2,"thread_id":"00"}})
+            json!({"block":{}})
         };
         async move { axum::Json(json!({"data":{"blockchain":blockchain}})) }
     };
@@ -2987,97 +2975,6 @@ async fn c1_a_row_that_the_chain_link_gives_again_is_one_event() {
         let once = ["tee.book.created", "tee.request.closed"];
         assert_eq!(names, once, "read {read}");
     }
-}
-
-/// The proof check of `c1_b2_a_failed_sell_read_...`: a view without linked inputs, then the
-/// proved `market.sell` of each row, except that of row `03` while `fails`.
-struct Sells {
-    fails: std::sync::atomic::AtomicBool,
-}
-
-impl tee_seller::network::EventProof for Sells {
-    fn held_height(&self) -> u64 {
-        1
-    }
-    fn proves(&self, _: &Value, _: tee_seller::network::EventEvidence) -> bool {
-        true
-    }
-    fn linked_input(
-        &self,
-        _: &Value,
-        _: tee_seller::network::EventEvidence,
-    ) -> Option<(u64, Vec<u8>)> {
-        None
-    }
-    fn prove_message(
-        &self,
-        row: &Value,
-        _: tee_seller::network::EventEvidence,
-    ) -> Option<(tee_event_proof::Event, tee_event_proof::Inbound)> {
-        let at = row["chain_order"].as_str().unwrap();
-        if at == "03" && self.fails.load(std::sync::atomic::Ordering::SeqCst) {
-            return None;
-        }
-        let text = |name: &str| row[name].as_str().unwrap().to_owned();
-        let event = tee_event_proof::Event {
-            block_id: text("block_id"),
-            src_dapp_id: text("src_dapp_id"),
-            src_account: text("src_account"),
-            tx_hash: text("tx_hash"),
-            lt: text("lt"),
-            time: NOW,
-            seq: 0,
-            kind: text("kind"),
-            event_class: text("event_class"),
-            event_name: text("event_name"),
-            topics: Vec::new(),
-            fields: Vec::new(),
-        };
-        let inbound = tee_event_proof::Inbound {
-            hash: hex::decode(&event.tx_hash).unwrap().try_into().unwrap(),
-            source: None,
-            destination: ([0; 32], [0; 32]),
-            signer: None,
-            method_id: method_id("market.sell"),
-            deploy: false,
-            body: at.as_bytes().to_vec(),
-            event_index: 0,
-        };
-        Some((event, inbound))
-    }
-}
-
-/// C1, B2, 3.1: the read of the linked sells that the view came without fails as a whole: it opens
-/// no offer and moves no cursor, and the next one opens every offer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn c1_b2_a_failed_sell_read_opens_no_offer_and_the_next_one_opens_all() {
-    let book = fixture_book();
-    let row = |at: &str, name: &str, fields: Value| {
-        json!({"chain_order":at,"block_id":"b","src_dapp_id":hex::encode(&book[..32]),
-            "src_account":hex::encode(&book[32..]),"tx_hash":format!("{at:0>64}"),"lt":"1",
-            "time":NOW,"seq":0,"kind":"EXTERNAL","event_class":"1","event_name":name,
-            "topics":[],"fields":fields})
-    };
-    let hash = hex::encode(Sha256::digest("canonical"));
-    let created = json!([{"name":"model_hash","type":"data","value":hash}]);
-    let rows = vec![
-        row("01", "tee.book.created", created),
-        row("02", "tee.offer.stored", json!([])),
-        row("03", "tee.offer.stored", json!([])),
-    ];
-    let proof = Arc::new(Sells { fails: true.into() });
-    let wallet = linked(book, rows, proof.clone()).await;
-    let inputs = |events: Vec<Event>| -> Vec<Value> {
-        let stored = events.into_iter().filter(|e| e.name == "tee.offer.stored");
-        stored.map(|event| event.data["input"].clone()).collect()
-    };
-    let (events, _) = wallet.event_view().await.unwrap();
-    assert_eq!(inputs(events), [Value::Null, Value::Null]);
-    proof
-        .fails
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let (events, _) = wallet.event_view().await.unwrap();
-    assert_eq!(inputs(events), ["3032", "3033"]);
 }
 
 /// C0, C11: a call without `stream`. The seller program gets its body with `"stream": true` and

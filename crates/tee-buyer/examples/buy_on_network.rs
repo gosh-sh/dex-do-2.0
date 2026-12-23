@@ -38,31 +38,37 @@ fn read(path: &PathBuf) -> Result<Zeroizing<Vec<u8>>, String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// The pause after a failed read: 1 s, each further one in a row 1 s longer.
-async fn pause(seconds: &mut u64) {
+/// The pause after a read that failed for `reason`: 1 s, each further one in a row 1 s longer.
+async fn pause(seconds: &mut u64, reason: Option<String>) {
+    eprintln!("a read failed: {}", reason.as_deref().unwrap_or("no view"));
     *seconds += 1;
     tokio::time::sleep(Duration::from_secs(*seconds)).await;
 }
 
-/// The offers of `model`. A read fails while the block of a new event has no quorum yet.
-async fn offers(client: &Client, model: &str) -> Offers {
+/// The offers of `model`, again after a failed read.
+async fn offers(client: &Client, chain: &NetworkChain, model: &str) -> Offers {
     let mut failed = 0;
     loop {
         let offers = client.offers(model).await;
         if offers.available {
             return offers;
         }
-        pause(&mut failed).await;
+        pause(&mut failed, chain.view_error()).await;
     }
 }
 
 /// `Client::buy`, again after `Error::Transport`, which it gives only before it sends anything.
-async fn buy(client: &Client, model: &str, funding: u128) -> Result<Session, Error> {
+async fn buy(
+    client: &Client,
+    chain: &NetworkChain,
+    model: &str,
+    funding: u128,
+) -> Result<Session, Error> {
     let mut failed = 0;
     loop {
         let bought = client.buy(model, Selection::Auto, Funding::Manual(funding));
         match bought.await {
-            Err(Error::Transport) => pause(&mut failed).await,
+            Err(Error::Transport) => pause(&mut failed, chain.view_error()).await,
             bought => return bought,
         }
     }
@@ -113,7 +119,7 @@ async fn main() -> Result<(), String> {
         hex::encode(&wallet[..32]),
         hex::encode(&wallet[32..])
     );
-    let listed = offers(&client, model).await;
+    let listed = offers(&client, &chain, model).await;
     println!("{} offers of {model} at {}", listed.offers.len(), listed.at);
     for offer in &listed.offers {
         println!(
@@ -131,12 +137,12 @@ async fn main() -> Result<(), String> {
     };
 
     // A purchase below the minimum is refused with that minimum before anything is sent.
-    let funding = match buy(&client, model, 1).await {
+    let funding = match buy(&client, &chain, model, 1).await {
         Err(Error::Insufficient { minimum }) => minimum,
         other => return Err(format!("no purchase: {:?}", other.err())),
     };
     println!("ordering one deal funded with {funding}");
-    let session = buy(&client, model, funding)
+    let session = buy(&client, &chain, model, funding)
         .await
         .map_err(|error| format!("the purchase failed: {error:?}"))?;
     println!("session {}", session.id());
@@ -178,7 +184,7 @@ async fn main() -> Result<(), String> {
             .await
         {
             Ok((closed, _)) => break closed,
-            Err(_) => pause(&mut failed).await,
+            Err(reason) => pause(&mut failed, Some(reason)).await,
         }
     };
     for (event, _) in closed {

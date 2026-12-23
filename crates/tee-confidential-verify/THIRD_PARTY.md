@@ -32,6 +32,11 @@ The byte-for-byte evidence under `tests/fixtures/` is from the pinned tree's
 The Privatemode document embeds a coordinator policy carrying Microsoft Corporation's 2023
 Apache-2.0 notice. The original data is retained byte-for-byte and its license
 is in [THIRD_PARTY_CONTRAST_LICENSE](THIRD_PARTY_CONTRAST_LICENSE).
+`tinfoil-router-v3/` holds Tinfoil's public answers, recorded on 2026-12-21
+without a key over one TLS connection to `inference.tinfoil.sh`: the
+attestation for the challenge in the tests, `/.well-known/tinfoil-proxy` and the
+server leaf certificate. `profiles/tinfoil/sigstore_trusted_root.json` is the
+same Sigstore trusted root as the fixture.
 `genoa-ark.der` and `genoa-ask.der` are the base64-decoded constants from
 `attestation/sev_snp.rs:20-78`. The two DCAP quote and collateral samples
 originate from Phala Network's dcap-qvl and are distributed with

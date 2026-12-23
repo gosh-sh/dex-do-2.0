@@ -19,7 +19,7 @@ use rustls::{
     sign::{CertifiedKey, Signer, SigningKey as RustlsSigningKey},
     SignatureAlgorithm, SignatureScheme,
 };
-use sandbox_records::{protected::release_profile, Record as _};
+use sandbox_records::Record as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,6 +35,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use tee_confidential_verify::release_profile;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -142,6 +143,11 @@ pub trait Chain: Send + Sync {
     /// G8, X1: the native SHELL balance of the stream account `stream` in the
     /// authenticated account read; none when unknown.
     async fn stream_balance(&self, _stream: [u8; 64]) -> Option<u128> {
+        None
+    }
+    /// P19: whether the account `account` is frozen in the authenticated account read; none when
+    /// unknown.
+    async fn frozen(&self, _account: [u8; 64]) -> Option<bool> {
         None
     }
     /// B §2 and §5: the confirmed Mining Root covers this endpoint's whole idle interval.
@@ -638,11 +644,17 @@ impl Runtime {
         }
     }
 
-    /// G8, X1: each deal's actual native balance, read after the event view.
-    async fn read_balances(&self) {
+    /// G8, X1: each deal's actual native balance, read after the event view; P19: so is the state
+    /// of each frozen contract that refused a call.
+    async fn read_accounts(&self) {
         for stream in self.seller.streams() {
             let balance = self.chain.stream_balance(stream).await;
             self.seller.stream_balance(&stream, balance);
+        }
+        for account in self.seller.frozen_accounts() {
+            if self.chain.frozen(account).await == Some(false) {
+                self.seller.unfrozen(&account);
+            }
         }
     }
 
@@ -654,7 +666,7 @@ impl Runtime {
             .read_view(&mut |update| clock = self.apply_update(update))
             .await
             .map_err(|_| SellerError::not_ready())?;
-        self.read_balances().await;
+        self.read_accounts().await;
         self.dispatch_actions().await?;
         local?;
         clock
@@ -1020,18 +1032,18 @@ impl Runtime {
                     failed = true;
                 }
                 Err(SendError::Refused(error)) => {
-                    // P19: an unpaid wallet keeps the call first and sends
-                    // nothing else in this pass; P8 makes a `sell` again.
+                    // P19: the call never ran, so its attempt ends; an unpaid
+                    // wallet keeps the call first and sends nothing else in
+                    // this pass.
                     let unpaid = error.contains(UNPAID);
-                    if call.method != "sell" || unpaid {
-                        self.seller.flight_unsent(next_nonce);
-                        let mut writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
-                        if unpaid {
-                            writes.push_front(call);
-                        } else {
-                            writes.push_back(call);
-                        }
+                    self.seller.flight_unsent(next_nonce);
+                    let mut writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+                    if unpaid {
+                        writes.push_front(call);
+                    } else {
+                        writes.push_back(call);
                     }
+                    drop(writes);
                     failed = true;
                     if unpaid {
                         self.seller.unpaid(&error);
@@ -1406,7 +1418,7 @@ impl Runtime {
                 match background.chain.read_view(&mut apply).await {
                     Ok(()) => {
                         pause = 0;
-                        background.read_balances().await;
+                        background.read_accounts().await;
                         // P10: the event view waits only for the chain.
                         background.wake.notify_one();
                         // P8: while a model of `config` has no passed probe in

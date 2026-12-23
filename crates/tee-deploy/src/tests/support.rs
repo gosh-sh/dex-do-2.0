@@ -56,6 +56,13 @@ pub(super) fn owner() -> SigningKey {
 /// The module operator that `binding_request` names.
 pub(super) const OPERATOR: [u8; 32] = [0x33; 32];
 
+/// The code and descriptor hashes of the test wallet, whose package is the tenth packaged id.
+pub(super) const WALLET_CODE: [[u8; 32]; 2] = [[0x61; 32], [0x62; 32]];
+
+pub(super) fn wallet_package() -> [u8; 32] {
+    tee_market_api::k1::child_code(&WALLET_CODE[0], &WALLET_CODE[1]).package_id
+}
+
 /// The K1 inputs of the local chain doubles.
 pub(super) fn chain_inputs() -> ChainInputs {
     ChainInputs {

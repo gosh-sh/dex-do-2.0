@@ -686,7 +686,7 @@ mod tests {
         convert::Infallible,
         net::SocketAddr,
         sync::{
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
             Mutex,
         },
     };
@@ -964,7 +964,11 @@ mod tests {
         WrongSession,
         WrongChallenge,
         Expired,
+        /// Valid evidence with the finite cutoff `DEADLINE`.
+        Deadline,
     }
+
+    const DEADLINE: u64 = 100;
 
     /// The test-only measured plugin of the dummy profile.
     struct Dummy(Mode);
@@ -1061,6 +1065,7 @@ mod tests {
                         Mode::WrongSession => proof.session = [2; 32],
                         Mode::WrongChallenge => proof.challenge = [2; 32],
                         Mode::Expired => proof.valid_until = 1,
+                        Mode::Deadline => proof.valid_until = DEADLINE,
                         _ => unreachable!(),
                     }
                     evidence = signed_proof(&proof);
@@ -1462,6 +1467,48 @@ mod tests {
             .dispatch(&own, true, Some(&session), "dummy-model", request("/infer"))
             .await
             .is_ok());
+        assert_eq!(private_writes(&upstream), 1);
+    }
+
+    /// X6, P13: a retained qualification is refused at its evidence cutoff;
+    /// one second before it the same route still writes.
+    #[tokio::test]
+    async fn x6_a_retained_qualification_ends_at_its_evidence_cutoff() {
+        let upstream = upstream().await;
+        let session = session();
+        let handle = qualified(&upstream, Mode::Deadline, &session)
+            .await
+            .unwrap();
+        let base = authority().time;
+        let now = Arc::new(AtomicU64::new(DEADLINE - 1));
+        let clock = now.clone();
+        let current = Authority {
+            time: base,
+            current: Arc::new(move || {
+                Some(AppraisalTime {
+                    chain_time: clock.load(Ordering::SeqCst),
+                    ..base
+                })
+            }),
+        };
+        let route = Arc::new(ProtectedRoute::new(
+            qualification_record(seller_connection_sha256(&[12; 32])),
+            handle,
+            &admitted(),
+            "qualification-signature".to_owned(),
+            current,
+        ));
+        let own = seller_connection_sha256(&[12; 32]);
+        assert!(route
+            .dispatch(&own, true, Some(&session), "dummy-model", request("/infer"))
+            .await
+            .is_ok());
+        assert_eq!(private_writes(&upstream), 1);
+        now.store(DEADLINE, Ordering::SeqCst);
+        assert!(route
+            .dispatch(&own, true, Some(&session), "dummy-model", request("/infer"))
+            .await
+            .is_err());
         assert_eq!(private_writes(&upstream), 1);
     }
 

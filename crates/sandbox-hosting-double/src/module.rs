@@ -99,6 +99,11 @@ impl DeploymentChain for Chain {
             leases: &leases,
         };
         snapshot.daughters = daughter_chain::facts(&read, &self.daughters, snapshot.block_time);
+        let now = snapshot.block_time;
+        daughter_chain::withhold_unfunded(&mut snapshot.daughters, now, |order| async move {
+            self.proofs.funds(&order).await.ok().flatten()
+        })
+        .await;
         Ok(snapshot)
     }
     async fn next_event(&self) -> Result<(), String> {

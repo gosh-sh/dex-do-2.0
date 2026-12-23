@@ -27,6 +27,19 @@ const SIX: [&str; 6] = [
     "close",
 ];
 
+/// The refusals that an event of the contract ends: money or, of a frozen
+/// contract, the payment of its whole debt.
+const EVENT_ENDS: [(&str, u64); 8] = [
+    ("challenge", FROZEN),
+    ("verify", FROZEN),
+    ("handover", FROZEN),
+    ("handover", NOT_COVERED),
+    ("invoice", FROZEN),
+    ("invoice", NOT_COVERED),
+    ("refusal", FROZEN),
+    ("close", FROZEN),
+];
+
 /// The wallet calls to `to` with `method` among `actions`.
 fn calls(actions: Vec<Action>, method: &str, to: [u8; 64]) -> Vec<WalletCall> {
     actions
@@ -266,22 +279,13 @@ fn p19_an_accept_event_ends_only_its_own_calls_made_at_or_before_it() {
     }
 }
 
-/// A call refused with a retry status or `VM_ACCOUNT_FROZEN` stays in flight
+/// A call refused with `not_covered` or `VM_ACCOUNT_FROZEN` stays in flight
 /// and waits for the next event of its contract `to`; it goes out again at
 /// the first newer block after that event, once, and never after a timer of
 /// its own.
 #[test]
 fn p19_a_retry_waits_for_an_event_of_its_contract_then_the_first_newer_block() {
-    for (method, status) in [
-        ("challenge", FULL),
-        ("challenge", FROZEN),
-        ("verify", FROZEN),
-        ("handover", FROZEN),
-        ("invoice", FROZEN),
-        ("refusal", FROZEN),
-        ("close", NOT_EXPIRED),
-        ("close", FROZEN),
-    ] {
+    for (method, status) in EVENT_ENDS {
         let mut s = ready();
         let x = built(&mut s, method);
         executed(&mut s, &x, SENT_MS);
@@ -303,6 +307,153 @@ fn p19_a_retry_waits_for_an_event_of_its_contract_then_the_first_newer_block() {
         assert_eq!(sends(&sent), [send(&x)], "{method} {status}");
         assert!(again(&mut s, 282).is_empty(), "{method} {status}: once");
     }
+}
+
+/// A refused call that waits for an event of its contract does not go out
+/// again without it, also not once its `expire_at` passed, which is 300 s
+/// after the send.
+#[test]
+fn p19_the_expiry_of_a_refused_call_does_not_end_its_wait_for_an_event() {
+    for (method, status) in EVENT_ENDS {
+        let mut s = ready();
+        let x = built(&mut s, method);
+        executed(&mut s, &x, SENT_MS);
+        failed(&mut s, &x, status);
+        for at in [280, 300, 301, 302, 601, 602, 900] {
+            let sent = again(&mut s, at);
+            assert!(sent.is_empty(), "{method} {status}: sent again at {at} s");
+        }
+        event_of(&mut s, x.to);
+        let sent = again(&mut s, 901);
+        assert_eq!(sends(&sent), [send(&x)], "{method} {status}");
+    }
+}
+
+/// P19: a frozen contract that a plain `receive` made active emits no event,
+/// so the account state, read after each block, ends the wait as well: the
+/// call goes out again once at the first newer block.
+#[test]
+fn p19_a_frozen_contract_is_followed_by_its_account_state() {
+    for method in SIX {
+        let mut s = ready();
+        let x = built(&mut s, method);
+        executed(&mut s, &x, SENT_MS);
+        assert!(s.0.frozen_accounts().is_empty(), "{method}");
+        failed(&mut s, &x, FROZEN);
+        assert_eq!(s.0.frozen_accounts(), [x.to].into(), "{method}");
+        s.0.unfrozen(&PARAMETERS);
+        assert!(again(&mut s, 1).is_empty(), "{method}: another contract");
+        s.0.unfrozen(&x.to);
+        assert!(s.0.frozen_accounts().is_empty(), "{method}");
+        assert!(again(&mut s, 1).is_empty(), "{method}: the same block");
+        assert_eq!(sends(&again(&mut s, 2)), [send(&x)], "{method}");
+        assert!(again(&mut s, 3).is_empty(), "{method}: once");
+    }
+    // Only a frozen contract is read: money of a stream comes with an event.
+    let mut s = ready();
+    let x = built(&mut s, "invoice");
+    executed(&mut s, &x, SENT_MS);
+    failed(&mut s, &x, NOT_COVERED);
+    assert!(s.0.frozen_accounts().is_empty());
+    s.0.unfrozen(&x.to);
+    assert!(again(&mut s, 1).is_empty());
+}
+
+/// P19, V3, V11: a full verifier has room again when a challenge that it holds
+/// expires, which no event shows: the `challenge` goes out again once every
+/// one that it held at the refusal has expired, and not before.
+#[test]
+fn p19_a_full_verifier_is_asked_again_after_the_lifetime_of_its_challenges() {
+    for changed in [None, Some(900)] {
+        let mut s = ready();
+        let x = built(&mut s, "challenge");
+        if let Some(challenge_s) = changed {
+            let times = json!({"challenge_s":challenge_s,"registration_s":604_800});
+            event(&mut s, x.to, "tee.verifier.times", times);
+        }
+        let lifetime_s = changed.unwrap_or(600);
+        executed(&mut s, &x, SENT_MS);
+        failed(&mut s, &x, FULL);
+        event_of(&mut s, x.to);
+        for at_s in [1, 300, lifetime_s - 1, lifetime_s] {
+            assert!(again(&mut s, at_s).is_empty(), "{at_s}");
+            assert!(!ended_call(&s, &x), "{at_s}");
+        }
+        assert_eq!(sends(&again(&mut s, lifetime_s + 1)), [send(&x)]);
+        assert!(again(&mut s, 2 * lifetime_s).is_empty(), "once");
+    }
+}
+
+/// P15, P19: time alone ends `not_expired` of a close for the idle time and of
+/// the final close: it goes out again at the next block while it is due, and
+/// after a later activity of the deal not before its idle time.
+#[test]
+fn p15_a_close_refused_as_early_goes_out_again_at_the_next_block() {
+    for finally in [false, true] {
+        let mut s = ready();
+        let x = if finally {
+            s.0.deal(&STREAM).unwrap().state().ends_at = Some(NOW - 1);
+            one(calls(s.tick(), "close", STREAM))
+        } else {
+            built(&mut s, "close")
+        };
+        executed(&mut s, &x, SENT_MS);
+        failed(&mut s, &x, NOT_EXPIRED);
+        assert!(again(&mut s, 0).is_empty(), "{finally}: the same block");
+        assert_eq!(sends(&again(&mut s, 1)), [send(&x)], "{finally}");
+        assert!(s.call_allowed(&x), "{finally}");
+        assert!(again(&mut s, 2).is_empty(), "{finally}: once");
+    }
+    let mut s = ready();
+    let x = built(&mut s, "close");
+    executed(&mut s, &x, SENT_MS);
+    event(&mut s, STREAM, "tee.stream.funded", json!({"amount":1}));
+    failed(&mut s, &x, NOT_EXPIRED);
+    again(&mut s, 1);
+    assert!(!s.call_allowed(&x), "the deal is in use");
+    let idle_s = s.0.deal(&STREAM).unwrap().idle_s;
+    again(&mut s, idle_s);
+    assert!(calls(s.tick(), "close", STREAM).is_empty());
+    again(&mut s, idle_s + 1);
+    assert_eq!(one(calls(s.tick(), "close", STREAM)).body, x.body);
+}
+
+/// P8, P19, W1: AVM runs the external messages of a wallet only in the order
+/// of their ingress nonces, so the execution of a later call proves that an
+/// earlier one without `tee.wallet.sent` never runs: it goes out again. No
+/// other call in flight ends so.
+#[test]
+fn p19_a_call_below_an_executed_nonce_never_ran_and_goes_out_again() {
+    for method in SIX {
+        let mut s = ready();
+        let x = built(&mut s, method);
+        s.0.flight_sent(&x, SENT_MS);
+        wallet_sent(&mut s, SENT_MS - 1);
+        assert!(again(&mut s, 1).is_empty(), "{method}: an earlier nonce");
+        wallet_sent(&mut s, SENT_MS + 1);
+        assert!(again(&mut s, 1).is_empty(), "{method}: the same block");
+        assert_eq!(sends(&again(&mut s, 2)), [send(&x)], "{method}");
+        assert!(again(&mut s, 400).is_empty(), "{method}: once");
+
+        let mut s = ready();
+        let x = built(&mut s, method);
+        executed(&mut s, &x, SENT_MS);
+        wallet_sent(&mut s, SENT_MS + 1);
+        assert!(again(&mut s, 2).is_empty(), "{method}: it ran");
+        assert!(!ended_call(&s, &x), "{method}: it ran");
+    }
+    // P7: so is the funding of a book.
+    let mut s = ready();
+    s.0.program().books_ready.remove(MODEL);
+    let x = absent_book(&mut s);
+    s.0.flight_sent(&x, SENT_MS);
+    let step = |s: &Seller| s.0.book_step(MODEL, BookAccount::Absent, BOOK_FUNDING);
+    assert_eq!(step(&s), BookStep::Wait);
+    wallet_sent(&mut s, SENT_MS + 1);
+    again(&mut s, 1);
+    assert_eq!(step(&s), BookStep::Done);
+    let funding = one(calls(s.tick(), "receive", BOOK));
+    assert_eq!(send(&funding), send(&x));
 }
 
 /// Status 6, which a call never gets (AVM `errors.md`), is no status that P19
@@ -516,8 +667,11 @@ fn p19_a_call_without_an_outcome_stays_in_flight_past_its_expire_at() {
     let mut s = ready();
     let x = built(&mut s, "close");
     s.0.flight_sent(&x, NOW * 1000);
+    let reported = |s: &Seller| s.0.program().flights[&(NOW * 1000)].unresolved;
     assert!(again(&mut s, 300).is_empty(), "up to its expire_at");
+    assert!(!reported(&s), "it can still run in this block");
     assert!(again(&mut s, 301).is_empty(), "absence of tee.wallet.sent");
+    assert!(reported(&s));
     assert!(!ended_call(&s, &x), "unresolved, still in flight");
     assert!(calls(s.tick(), "close", STREAM).is_empty());
 

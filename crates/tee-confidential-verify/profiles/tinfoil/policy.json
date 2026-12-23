@@ -1,0 +1,56 @@
+{
+  "repository": "tinfoilsh/confidential-model-router",
+  "artifact_sha256": "6b25ed9c0d992f7f61a825a50c1b122573bfebf96aad26e457f2816409ea5792",
+  "model_project": "tinfoil-inference/gpt-oss-120b",
+  "snp": {
+    "releases": [],
+    "tdx": {
+      "modules": [],
+      "mr_config_ids": [],
+      "mr_owner_configs": [],
+      "mr_owners": [],
+      "root_ca_der": "",
+      "xfam": []
+    },
+    "snp": {
+      "platforms": [
+        {
+          "product": "genoa",
+          "stepping": 1,
+          "key_type": "vcek",
+          "ark_sha256": "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1",
+          "allowed_report_versions": [
+            5
+          ],
+          "vmpl": 0,
+          "min_reported_tcb": {
+            "bootloader": 10,
+            "tee": 0,
+            "snp": 23,
+            "microcode": 84,
+            "fmc": null
+          },
+          "up_to_date_tcb": {
+            "bootloader": 10,
+            "tee": 0,
+            "snp": 23,
+            "microcode": 84,
+            "fmc": null
+          },
+          "required_current_mit_vector": 0,
+          "required_launch_mit_vector": 0,
+          "required_platform_info": 0,
+          "guest_policy": 196608
+        }
+      ],
+      "uki": []
+    },
+    "tcb": {
+      "rules": []
+    },
+    "provider": {
+      "level": "a"
+    },
+    "nitro": null
+  }
+}

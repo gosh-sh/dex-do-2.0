@@ -436,6 +436,7 @@ fn order(seed: u8, terms: Terms) -> VerifiedOrder {
 
 /// GOSH Sandbox §1: one slot per verified order address, counted until actual cleanup;
 /// configured price, profile and capacity apply; disabled starts nothing new.
+#[cfg(not(feature = "test-certificates"))]
 #[test]
 fn slots_count_until_cleanup() {
     let mut slots = Slots::default();
@@ -468,6 +469,40 @@ fn slots_count_until_cleanup() {
     slots.configure(off);
     assert_eq!(slots.consider(&order(4, terms())), Err(Skip::Config));
     assert_eq!(slots.used(), 1);
+}
+
+/// Test builds: a rental takes a slot of the limit only while it is provisioned; every other
+/// rule of `slots_count_until_cleanup` holds.
+#[cfg(feature = "test-certificates")]
+#[test]
+fn slots_of_a_test_build_count_until_delivery() {
+    let mut slots = Slots::default();
+    assert_eq!(slots.consider(&order(1, terms())), Err(Skip::Config));
+    slots.configure(configure(1));
+    assert_eq!(slots.consider(&order(1, terms())), Ok(()));
+    assert_eq!(slots.consider(&order(1, terms())), Err(Skip::Duplicate));
+    let mut cheap = terms();
+    cheap.price_per_minute = 4;
+    assert_eq!(slots.consider(&order(2, cheap)), Err(Skip::Config));
+    let mut big = terms();
+    big.profile.vcpu = 4;
+    assert_eq!(slots.consider(&order(2, big)), Err(Skip::Config));
+    assert_eq!(slots.consider(&order(2, terms())), Err(Skip::Capacity));
+    slots.delivered(&[1; 64]);
+    assert_eq!(slots.consider(&order(2, terms())), Ok(()));
+    // Order 2 closes undelivered: its cleanup holds nothing of the limit.
+    assert_eq!(slots.closed(&[2; 64]), Some(Stop::Cleanup));
+    assert_eq!(slots.used(), 2);
+    assert_eq!(slots.consider(&order(3, terms())), Ok(()));
+    assert!(slots.still_admitted(&order(3, terms())));
+    assert_eq!(slots.consider(&order(4, terms())), Err(Skip::Capacity));
+    slots.cleaned(&[2; 64]);
+    assert_eq!(slots.used(), 2);
+    assert_eq!(slots.consider(&order(2, terms())), Err(Skip::Duplicate));
+    let mut off = configure(5);
+    off.enabled = false;
+    slots.configure(off);
+    assert_eq!(slots.consider(&order(4, terms())), Err(Skip::Config));
 }
 
 /// GOSH Sandbox §§3, 5: the delivery keeps the slot active until close; a close stops.
@@ -770,6 +805,7 @@ fn configure_and_release_carry_their_canonical_bodies() {
     let rent = |due| Rent {
         last_paid: 1_000,
         due,
+        ..Rent::default()
     };
     let funding = StorageFunding {
         attachment: 700_000_007,
@@ -786,11 +822,7 @@ fn configure_and_release_carry_their_canonical_bodies() {
     assert_eq!(rent(0).reserve(999, &funding), Some(700_000_007));
     assert_eq!(rent(u128::MAX).reserve(1_000, &funding), None);
     assert!(rent(0).reserve(u64::MAX, &funding).is_some());
-    let unknown = Rent {
-        last_paid: 0,
-        due: 0,
-    };
-    assert_eq!(unknown.reserve(1_000, &funding), None);
+    assert_eq!(Rent::default().reserve(1_000, &funding), None);
     let call = release_call(&[0x44; 64], &release_daughter, storage(60));
     assert_eq!(call.to, [0x44; 64]);
     // The closed order holds no SHELL for its rent: one attachment for each started interval,
@@ -1120,6 +1152,16 @@ fn the_daughter_order_and_its_r2_body_are_exact() {
     );
 }
 
+/// GOSH Sandbox §5, Extensions X12: the exact bytes that `call` encodes are the method's body,
+/// whatever the method.
+#[test]
+fn every_encoded_call_sends_its_exact_bytes() {
+    for method in ["sandbox.rekey", "sandbox.another"] {
+        let sent = fields_of(&call(&[0x44; 64], method, b"exact"));
+        assert_eq!(sent, (crate::method_id(method), b"exact".to_vec()));
+    }
+}
+
 /// W1 with an attached value: the fields after the value entry.
 fn fields_of_valued(call: &WalletCall) -> (u64, Vec<u8>) {
     let body = call.send_body(7).unwrap();
@@ -1164,16 +1206,53 @@ fn the_account_read_decodes_the_sdk_readback_vectors_strictly() {
     // The payload of another account is no answer for this address.
     let active = hex::decode(vectors["vectors"][0]["payload"].as_str().unwrap()).unwrap();
     assert_eq!(account_state(&active, &[0x33; 32]), None);
-    // S8.4: the storage last paid time and, with its option byte, the due payment.
-    let last_paid = 0x6b0a_d7d4;
+    // S8.4: the storage used bytes, the storage last paid time and, with its option byte, the due
+    // payment; P19: the frozen state.
+    let paid = Rent {
+        last_paid: 0x6b0a_d7d4,
+        due: 0,
+        bytes: 91,
+        frozen: false,
+    };
     let rent = |payload: &[u8]| read_account(payload, &id).unwrap().1;
-    assert_eq!(rent(&active), Some(Rent { last_paid, due: 0 }));
+    assert_eq!(rent(&active), Some(paid));
     let mut owing = active.clone();
     assert_eq!(owing[76], 0);
     owing.splice(76..77, [&[1][..], &9u128.to_le_bytes()].concat());
-    assert_eq!(rent(&owing), Some(Rent { last_paid, due: 9 }));
+    assert_eq!(rent(&owing), Some(Rent { due: 9, ..paid }));
+    let frozen = hex::decode(vectors["vectors"][2]["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        rent(&frozen),
+        Some(Rent {
+            frozen: true,
+            ..paid
+        })
+    );
     let native = hex::decode(vectors["vectors"][3]["payload"].as_str().unwrap()).unwrap();
     assert_eq!(rent(&native), None);
+}
+
+/// §2, step 3: an account owes one SHELL base unit for each of its bytes and seconds since the last
+/// storage phase and its earlier debt (AVM SDK `runtime-limits.md`, "Storage rent"); an order is
+/// funded only if it still holds its payment after that rent at the time of its delivery.
+#[test]
+fn an_order_is_funded_after_the_rent_that_it_owes_at_its_delivery() {
+    let storage = Rent {
+        last_paid: 1_000,
+        due: 7,
+        bytes: 1_200,
+        frozen: false,
+    };
+    for (at_s, owed) in [(999, 7), (1_000, 7), (1_001, 1_207), (4_600, 4_320_007)] {
+        assert_eq!(storage.owed(at_s), Some(owed), "{at_s}");
+        let needed = 50 + tee_market_api::PAYOUT_FEE + owed;
+        assert!(funded(50, needed, &storage, at_s), "{at_s}");
+        assert!(!funded(50, needed - 1, &storage, at_s), "{at_s}");
+    }
+    // Without a storage time nothing is known.
+    assert_eq!(Rent::default().owed(1_000), None);
+    assert!(!funded(50, u128::MAX, &Rent::default(), 1_000));
+    assert!(!funded(u128::MAX, u128::MAX, &storage, 1_000));
 }
 
 #[test]

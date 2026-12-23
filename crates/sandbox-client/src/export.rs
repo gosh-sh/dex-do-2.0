@@ -177,6 +177,10 @@ async fn request(
     query: &str,
     body: Vec<u8>,
 ) -> Result<reqwest::Response> {
+    // The URL drops these path segments after the signature: S3 would refuse the request.
+    if object.split('/').any(|part| part == "." || part == "..") {
+        return Err(Error::Invalid);
+    }
     let endpoint = storage.endpoint.trim_end_matches('/');
     let url = reqwest::Url::parse(endpoint).map_err(|_| Error::Invalid)?;
     let host = match (url.host_str(), url.port()) {
@@ -654,6 +658,28 @@ mod tests {
         let s = store.lock().unwrap();
         assert_eq!(s.objects["/b/out/a%20b.txt"], b"hello");
         assert_eq!(s.unsigned, 0);
+    }
+
+    /// X8: a URL drops the `.` and `..` segments of its path, so an object of such a name would
+    /// go to another path than the signed one.
+    #[tokio::test]
+    async fn an_object_name_with_a_dot_segment_is_refused_before_the_request() {
+        let (endpoint, store) = double(Mode::Honest).await;
+        let (http, storage) = (reqwest::Client::new(), storage(endpoint));
+        for object in ["a/../b", "a/./b", "../other/b", "..", "a/."] {
+            for upload in [Upload::Single, Upload::Multipart { part_size: 1 }] {
+                let r = put(&http, &storage, object, b"x".to_vec(), upload).await;
+                assert_eq!(r, Err(Error::Invalid), "{object}");
+            }
+        }
+        assert!(store.lock().unwrap().objects.is_empty());
+        for object in ["a//b", ".a/b..", "..."] {
+            put(&http, &storage, object, b"x".to_vec(), Upload::Single)
+                .await
+                .unwrap();
+            let path = format!("/b/{object}");
+            assert!(store.lock().unwrap().objects.contains_key(&path), "{path}");
+        }
     }
 
     #[tokio::test]

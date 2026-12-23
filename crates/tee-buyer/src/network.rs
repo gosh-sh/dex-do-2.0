@@ -63,8 +63,6 @@ pub struct NetworkWallet {
     seen: Mutex<Vec<Event>>,
     /// The identities processed from the chain's retained observations.
     ids: Mutex<BTreeSet<Vec<u8>>>,
-    /// C1: separate proof cursors for Books whose linked sell was initially unavailable.
-    sell_proofs: Mutex<BTreeMap<[u8; 64], Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -86,7 +84,6 @@ impl NetworkWallet {
             queued: Mutex::new(BTreeMap::new()),
             seen: Mutex::new(Vec::new()),
             ids: Mutex::default(),
-            sell_proofs: Mutex::default(),
         }
     }
 
@@ -151,46 +148,6 @@ impl NetworkWallet {
         // wallet's events.
         let result = self.chain.send(key.as_bytes(), nonce, &body[4..]).await;
         self.keep(nonce, result).then_some(nonce)
-    }
-
-    async fn recover_sells(&self) {
-        let missing: BTreeMap<_, _> = {
-            let seen = self.seen.lock().unwrap();
-            let cursors = self.sell_proofs.lock().unwrap();
-            seen.iter()
-                .filter(|event| event.name == "tee.offer.stored" && event.data["input"].is_null())
-                .map(|event| (event.source, cursors.get(&event.source).cloned().flatten()))
-                .collect()
-        };
-        for (book, cursor) in missing {
-            let Ok((proved, after)) = self
-                .chain
-                .proved_events(&book, Some("tee.offer.stored"), cursor)
-                .await
-            else {
-                continue;
-            };
-            let inputs: BTreeMap<_, _> = proved
-                .into_iter()
-                .filter_map(|(event, input)| {
-                    let id = [input.hash.as_slice(), &event.seq.to_be_bytes()].concat();
-                    (input.method_id == tee_seller::method_id("market.sell"))
-                        .then_some((id, input.body))
-                })
-                .collect();
-            for event in self
-                .seen
-                .lock()
-                .unwrap()
-                .iter_mut()
-                .filter(|event| event.source == book)
-            {
-                if let Some(input) = inputs.get(&event.id) {
-                    event.data["input"] = serde_json::json!(hex::encode(input));
-                }
-            }
-            self.sell_proofs.lock().unwrap().insert(book, after);
-        }
     }
 
     /// Drops the Wallet's key copy: nothing is signed after it.
@@ -356,7 +313,6 @@ impl Wallet for NetworkWallet {
                     .filter(|event| ids.insert(event.id.clone())),
             );
         }
-        self.recover_sells().await;
         Some((self.seen.lock().unwrap().clone(), now))
     }
     fn network_id(&self) -> Option<[u8; 32]> {

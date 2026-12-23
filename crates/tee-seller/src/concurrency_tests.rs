@@ -604,6 +604,62 @@ fn p8_two_books_never_reserve_the_same_last_common_slot() {
     assert!(signs(s.tick(NOW, 0)).is_empty());
 }
 
+/// P8: a `sell` in flight keeps its slot after its offer is withdrawn, until
+/// the Book stored and deleted it or refused it: no other Book gets the slot
+/// at the mere intent to withdraw.
+#[test]
+fn p8_a_withdrawn_sell_in_flight_keeps_the_last_common_slot() {
+    for refused in [false, true] {
+        let (s, _) = seller(0);
+        s.update_status(slots(1, 1)).unwrap();
+        for (i, model) in MODELS.into_iter().enumerate() {
+            let offers = s.book_offers(model).unwrap();
+            let mut offers = lock(&offers);
+            let offer = offers.get_mut(profile_of(i)).unwrap();
+            offer.funds = Some(0);
+            offer.stored = None;
+            offer.withdrawn_at_start = true;
+        }
+        let reply = json!({"signed_at":NOW,"offer_sig":hex::encode([0x61;64])});
+        assert_eq!(signs(&s.tick(NOW, 0)), 1);
+        let i = MODELS
+            .iter()
+            .position(|model| s.signed_offer(model, reply.clone(), NOW, 0).is_ok())
+            .unwrap();
+        let method = |actions: Vec<Action>, method: &str| {
+            actions.into_iter().find_map(|action| match action {
+                Action::Wallet(call) if call.method == method => Some(call),
+                _ => None,
+            })
+        };
+        let sell = method(s.tick(NOW, 0), "sell").unwrap();
+        let nonce = NOW * 1000 + 1;
+        assert!(s.begin_send(&sell, nonce, NOW, 0));
+        // The pair loses its qualification: its offer is withdrawn.
+        let mut lost = slots(1, 1);
+        lost["profiles"][profile_of(i)]["probe"][MODELS[i]]["ok"] = json!(false);
+        s.update_status(lost).unwrap();
+        assert!(method(s.tick(NOW, 0), "withdraw").is_some());
+        assert_eq!(signs(&s.tick(NOW, 0)), 0, "the sell can still be stored");
+        let seller = hex::encode(SELLER_WALLET);
+        if refused {
+            let data = json!({"to":hex::encode(BOOKS[i]),"nonce":nonce,"status":1});
+            s.observe(event(SELLER_WALLET, "tee.call.failed", data))
+                .unwrap();
+        } else {
+            let provider = hex::encode(provider_digest(profile_of(i)));
+            let data = json!({"seller_wallet":seller,"provider":provider,"signed_at":NOW,
+                "miner_pubkey":hex::encode(miner_key())});
+            s.observe(event(BOOKS[i], "tee.offer.stored", data.clone()))
+                .unwrap();
+            assert_eq!(signs(&s.tick(NOW, 0)), 0, "the withdraw has no outcome");
+            s.observe(event(BOOKS[i], "tee.offer.deleted", data))
+                .unwrap();
+        }
+        assert_eq!(signs(&s.tick(NOW, 0)), 1, "the slot is free again");
+    }
+}
+
 /// T section 10.9, M P8: a probe group is claimed only from unpromised
 /// local slots, after the offers' reservations: a provider that finds none
 /// gets no claim. A held claim is asked again at each dispatch until the
@@ -867,6 +923,58 @@ fn signs(actions: &[Action]) -> usize {
         .iter()
         .filter(|action| matches!(action, Action::SignOffer { .. }))
         .count()
+}
+
+/// P8, P19: the `sell` of a withdrawn offer holds its slot while the Book can
+/// still store it. A refusal, and the execution of a later call of the wallet,
+/// after which AVM never runs it (W1), give the slot to another book at once.
+#[test]
+fn p8_a_sell_that_cannot_be_stored_any_more_gives_its_slot_back() {
+    for refused in [false, true] {
+        let (s, _) = seller(0);
+        s.update_status(slots(1, 1)).unwrap();
+        for (i, model) in MODELS.into_iter().enumerate() {
+            let offers = s.book_offers(model).unwrap();
+            let mut offers = lock(&offers);
+            let offer = offers.get_mut(profile_of(i)).unwrap();
+            offer.funds = Some(0);
+            offer.stored = None;
+            offer.withdrawn_at_start = true;
+        }
+        let reply = json!({"signed_at":NOW,"offer_sig":hex::encode([0x61;64])});
+        assert_eq!(signs(&s.tick(NOW, 0)), 1);
+        let i = MODELS
+            .iter()
+            .position(|model| s.signed_offer(model, reply.clone(), NOW, 0).is_ok())
+            .unwrap();
+        let sent = |method: &str, nonce: u64| {
+            let call = s.tick(NOW, 0).into_iter().find_map(|action| match action {
+                Action::Wallet(call) if call.method == method => Some(call),
+                _ => None,
+            });
+            assert!(s.begin_send(&call.expect(method), nonce, NOW, 0));
+        };
+        let wallet = |name: &str, nonce: u64, status: u64| {
+            let data =
+                json!({"nonce":nonce,"to":hex::encode(BOOKS[i]),"value":"0","status":status});
+            s.observe(event(SELLER_WALLET, name, data)).unwrap();
+        };
+        let (sell, withdraw) = (NOW * 1000 + 1, NOW * 1000 + 2);
+        sent("sell", sell);
+        let mut lost = slots(1, 1);
+        lost["profiles"][profile_of(i)]["probe"][MODELS[i]]["ok"] = json!(false);
+        s.update_status(lost).unwrap();
+        sent("withdraw", withdraw);
+        assert_eq!(signs(&s.tick(NOW, 0)), 0, "the Book can still store it");
+        if refused {
+            wallet("tee.wallet.sent", sell, 0);
+            assert_eq!(signs(&s.tick(NOW, 0)), 0, "the Book can still store it");
+            wallet("tee.call.failed", sell, FULL);
+        } else {
+            wallet("tee.wallet.sent", withdraw, 0);
+        }
+        assert_eq!(signs(&s.tick(NOW, 0)), 1, "refused: {refused}");
+    }
 }
 
 /// P10, S1, P18: two requests of one deal pass the first check together;

@@ -398,6 +398,13 @@ impl Market for Ledger {
     async fn rent(&self, _account: &A64) -> Result<Option<sandbox::Rent>, String> {
         Ok(None)
     }
+    async fn funds(&self, _order: &A64) -> Result<Option<(u128, sandbox::Rent)>, String> {
+        let rent = sandbox::Rent {
+            last_paid: now_s() as u32,
+            ..Default::default()
+        };
+        Ok(Some((u128::MAX, rent)))
+    }
     async fn send(&self, call: WalletCall) -> Submission {
         self.state().sent.push(call.method.clone());
         let outcome = match call.method.as_str() {
@@ -409,6 +416,10 @@ impl Market for Ledger {
             nonce: None,
             status: None,
         }
+    }
+    /// No call of this ledger has an unknown outcome.
+    async fn executed(&self, _: &A64, _: u64, _: u64) -> Result<Option<bool>, String> {
+        unreachable!("no call has an unknown outcome")
     }
     async fn registration(&self, wallet: &A64) -> Option<[u8; sbc3::REGISTRATION_LEN]> {
         assert_eq!(*wallet, seller_wallet());
@@ -477,6 +488,9 @@ impl Market for Ledger {
             .ok()?;
         let signature = key(PARENT).sign(&assignment.sha256()).to_bytes();
         Some(format!("{{\"signature\":\"{}\"}}", hex::encode(signature)).into_bytes())
+    }
+    async fn newest_block_time(&self) -> Result<u64, String> {
+        Ok(self.now_s())
     }
     fn now_s(&self) -> u64 {
         now_s()

@@ -161,6 +161,8 @@ pub(super) enum Attempt {
     SuccessOn(&'static str),
     Panic,
     PanicAt(DeployStep, Option<&'static str>, Option<&'static str>),
+    /// The console accepts the order of this machine and then never answers again.
+    Hang(&'static str),
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -175,6 +177,8 @@ pub(super) struct State {
     lose_delete_response: bool,
     refuse_reuse: bool,
     fail_deletes: bool,
+    /// The status of a failed deletion instead of 503.
+    deletion_status: Option<u16>,
     deployment_delay: Option<Duration>,
     active: usize,
     max_active: usize,
@@ -182,6 +186,8 @@ pub(super) struct State {
     /// The hosts of the deployed machines in order; the last one repeats.
     target_hosts: Vec<(Fixture, Fault)>,
     stop_fails: bool,
+    /// The console accepts a stop and never confirms it.
+    stop_hangs: bool,
     target_panics: bool,
     stop_panics: bool,
     fail_find: bool,
@@ -197,6 +203,10 @@ pub(super) struct State {
     detached: bool,
     /// The image whose deletion fails.
     kept_image: Option<&'static str>,
+    /// The resources whose deletion the console answers with this status.
+    kept: BTreeMap<&'static str, u16>,
+    /// The console accepts a deletion and still lists the resource.
+    lingers: bool,
 }
 /// VPSBG refuses a further upload with status 422.
 const IMAGE_LIMIT: usize = 5;
@@ -258,7 +268,11 @@ impl ConsolePlugin for DummyConsole {
             let s = &mut *guard;
             s.calls.push("deploy".into());
             let uploads = s.plans.len();
-            if let Some(stored) = &mut s.stored_images {
+            let ordered = !matches!(
+                s.attempts.front(),
+                Some(Attempt::UnknownCreate | Attempt::Fail(DeployStep::Request, ..))
+            );
+            if let Some(stored) = s.stored_images.as_mut().filter(|_| ordered) {
                 if stored.len() == IMAGE_LIMIT {
                     s.plans.push(plan.clone());
                     return Err(DeployFailure {
@@ -285,6 +299,18 @@ impl ConsolePlugin for DummyConsole {
             tokio::time::sleep(delay).await;
         }
         tokio::task::yield_now().await;
+        if let Attempt::Hang(machine) = action {
+            self.0
+                .lock()
+                .unwrap()
+                .labelled
+                .entry(label.digest.into())
+                .or_default()
+                .machine_ids
+                .push(machine.into());
+            progress.record(DeployStep::Order, Some(machine), None);
+            return std::future::pending().await;
+        }
         self.0.lock().unwrap().active -= 1;
         let selected_machine = plan
             .get("server_id")
@@ -301,7 +327,10 @@ impl ConsolePlugin for DummyConsole {
             Attempt::Success | Attempt::SuccessOn(_) => {
                 (Some(selected_machine.as_str()), Some(image_id.as_str()))
             }
-            Attempt::Panic | Attempt::UnknownCreate | Attempt::TransportCreate => (None, None),
+            Attempt::Panic
+            | Attempt::UnknownCreate
+            | Attempt::TransportCreate
+            | Attempt::Hang(_) => (None, None),
         };
         {
             let mut state = self.0.lock().unwrap();
@@ -355,6 +384,7 @@ impl ConsolePlugin for DummyConsole {
                 progress.record(step, machine, image);
                 panic!("synthetic deployment panic after receipt");
             }
+            Attempt::Hang(_) => unreachable!("a hanging attempt never returns"),
         }
     }
     async fn inspect(&self, _: &Origins, _: &Session, id: &str) -> Result<Machine, PluginError> {
@@ -387,6 +417,10 @@ impl ConsolePlugin for DummyConsole {
         }
     }
     async fn stop(&self, _: &Origins, _: &Session, id: &str) -> Result<(), PluginError> {
+        if self.0.lock().unwrap().stop_hangs {
+            self.0.lock().unwrap().calls.push(format!("stop:{id}"));
+            return std::future::pending().await;
+        }
         let mut s = self.0.lock().unwrap();
         s.calls.push(format!("stop:{id}"));
         let panics = s.stop_panics;
@@ -478,11 +512,17 @@ fn deletion(
     assert_session(state, session);
     let mut s = state.lock().unwrap();
     s.calls.push(format!("delete-{kind}:{id}"));
+    if let Some(status) = s.kept.get(id) {
+        return Err(PluginError::Provider(*status));
+    }
+    if s.lingers {
+        return Ok(());
+    }
     let attached = s.stored_images.as_ref().filter(|_| !s.detached);
     let attached = attached.and_then(|stored| stored.last());
     let refused = attached.is_some_and(|image| image == id) || s.kept_image == Some(id);
     if s.fail_deletes || (kind == "image" && refused) {
-        Err(PluginError::Provider(503))
+        Err(PluginError::Provider(s.deletion_status.unwrap_or(503)))
     } else {
         if let Some(stored) = &mut s.stored_images {
             stored.retain(|image| kind != "image" || image != id);
@@ -805,6 +845,68 @@ async fn a_pinned_machine_takes_one_deployment_attempt_per_interval() {
     assert_eq!(decoded[1].order, 2);
     assert!(matches!(decoded[1].body, AnswerBody::Success { .. }));
     assert_eq!(s.lock().unwrap().plans.len(), 2);
+}
+
+/// Test builds: a signed delivery that the network never executed is not sent once another miner
+/// order has the machine; its attempt ends as a failure and the order stays open (D4).
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn an_unexecuted_miner_delivery_ends_as_a_failure_once_the_machine_moved_on() {
+    let s = state(vec![Attempt::Success; 2]);
+    let m = pinned_module(s);
+    let c = Chain::new(vec![order(1)]);
+    for wait in [Duration::ZERO, crate::orders::MACHINE_INTERVAL] {
+        *c.send_failure.lock().unwrap() = Some(crate::orders::SendFailure::NotExecuted(
+            "MESSAGE_REJECTED".into(),
+        ));
+        tokio::time::advance(wait).await;
+        step(&m, &c).await;
+        c.snapshot.lock().unwrap().orders = vec![order(1), order(2)];
+    }
+    step(&m, &c).await;
+    step(&m, &c).await;
+    let answers = c.decoded();
+    let sent: Vec<_> = answers.iter().map(|a| (a.order, a.attempt)).collect();
+    assert_eq!(sent, [(1, 1), (1, 1), (2, 1), (1, 1)]);
+    assert!(matches!(answers[2].body, AnswerBody::Success { .. }));
+    assert!(
+        matches!(&answers[3].body, AnswerBody::Failure { code, step: Step::Certify, machine_id, .. }
+            if code == "provider_timeout" && machine_id == "123")
+    );
+}
+
+/// Test builds (`deploy/nitro/README.md`): after a restart, which leaves the start of the earlier
+/// attempt unknown, a delivered miner keeps the pinned machine for one interval more.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_a_delivered_miner_keeps_the_pinned_machine_until_the_interval() {
+    use crate::orders::MACHINE_INTERVAL;
+    let s = state(vec![Attempt::Success; 2]);
+    let module = || {
+        let m = pinned_module(s.clone());
+        m.on_network.store(true, Ordering::Relaxed);
+        m
+    };
+    let c = Chain::new(vec![order(1)]);
+    step(&module(), &c).await;
+    c.acknowledge();
+    c.snapshot.lock().unwrap().orders.push(order(2));
+    c.prime_live.store(false, Ordering::Relaxed);
+    let m = module();
+    for (wait, plans) in [
+        (Duration::ZERO, 1),
+        (RETRY, 1),
+        (MACHINE_INTERVAL - RETRY - Duration::from_secs(1), 1),
+        (Duration::from_secs(1), 2),
+    ] {
+        tokio::time::advance(wait).await;
+        step(&m, &c).await;
+        c.acknowledge();
+        assert_eq!(s.lock().unwrap().plans.len(), plans, "{wait:?}");
+    }
+    let answer = c.decoded().pop().unwrap();
+    assert_eq!(answer.order, 2);
+    assert!(matches!(answer.body, AnswerBody::Success { .. }));
 }
 
 /// Test builds: takes order `number` onto the pinned machine at its first attempt, records the
@@ -3954,12 +4056,13 @@ async fn a_due_discovery_retry_without_credentials_waits_for_the_d3_interval() {
 }
 
 /// Test builds: an open order of a release that this module does not package gets its one
-/// failure answer. It takes no interval of the machine, so a later order deploys at once.
+/// failure answer. It takes no interval of the machine, so a later order deploys at once, and its
+/// failed listing does not shorten the interval of that order.
 #[cfg(feature = "test-certificates")]
 #[tokio::test(start_paused = true)]
 async fn an_order_of_an_unpackaged_release_takes_no_interval_and_is_answered_once() {
     use crate::orders::MACHINE_INTERVAL;
-    let s = state(vec![Attempt::Success]);
+    let s = state(vec![Attempt::Success; 2]);
     let m = pinned_module(s.clone());
     m.on_network.store(true, Ordering::Relaxed);
     let unpackaged = DeployOrder {
@@ -3972,15 +4075,27 @@ async fn an_order_of_an_unpackaged_release_takes_no_interval_and_is_answered_onc
     assert_eq!((decoded.len(), decoded[0].order), (1, 1));
     assert!(matches!(&decoded[0].body, AnswerBody::Failure { code, .. } if code == "not_found"));
     c.acknowledge();
+    for _ in 0..2 {
+        tokio::time::advance(MACHINE_INTERVAL * 2 / 3).await;
+        step(&m, &c).await;
+    }
     c.snapshot.lock().unwrap().orders.push(order(2));
     step(&m, &c).await;
     assert_eq!(s.lock().unwrap().plans, [json!({"server_id":123})]);
     assert!(matches!(c.decoded()[1].body, AnswerBody::Success { .. }));
+    c.acknowledge();
+    c.snapshot.lock().unwrap().orders.push(order(3));
+    for (fails, deployed) in [(true, 1), (false, 1), (false, 2)] {
+        s.lock().unwrap().fail_find = fails;
+        tokio::time::advance(MACHINE_INTERVAL / 3).await;
+        step(&m, &c).await;
+        assert_eq!(s.lock().unwrap().plans.len(), deployed);
+    }
     c.acknowledge();
     for _ in 0..12 {
         tokio::time::advance(MACHINE_INTERVAL / 3).await;
         step(&m, &c).await;
     }
     let orders: Vec<_> = c.decoded().iter().map(|answer| answer.order).collect();
-    assert_eq!(orders, [1, 2]);
+    assert_eq!(orders, [1, 2, 3]);
 }

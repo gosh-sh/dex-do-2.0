@@ -3307,9 +3307,50 @@ async fn the_original_evidence_handoff_is_checked_and_retained() {
     );
     assert_eq!(ack, expected.as_bytes());
     let (status, again) = post(&s.router, 1, "/v1/sandbox/assign", d.handoff.clone()).await;
-    assert_eq!((status, again), (200, ack));
+    assert_eq!((status, &again), (200, &ack));
     let (status, _) = post(&s.router, 5, "/v1/sandbox/session", scope_body(&d.delivery)).await;
     assert_eq!(status, 200);
+    // The acknowledged evidence with another delivery, decision or certificate is checked too,
+    // and the identical upload keeps its answer.
+    let mut delivery = d.delivery.clone();
+    delivery.evidence_sha256 = [0x2c; 32];
+    let mut other = decision;
+    other.block_id = [0x2c; 32];
+    for (certificate, decision, delivery, expected) in [
+        (&certificate, &decision, &delivery, 400),
+        (&certificate, &other, &d.delivery, 400),
+        (&forged, &decision, &d.delivery, 401),
+    ] {
+        let body = handoff_body(certificate, decision, delivery, &evidence_of(&d));
+        let (status, _) = post(&s.router, 1, "/v1/sandbox/assign", body).await;
+        assert_eq!(status, expected);
+    }
+    let (status, again) = post(&s.router, 1, "/v1/sandbox/assign", d.handoff.clone()).await;
+    assert_eq!((status, again), (200, ack));
+}
+
+/// Extensions X12.2: the parent can hand over the evidence of a second Session exchange, after an
+/// acknowledgement that it lost; the committed Delivery names either of them.
+#[tokio::test]
+async fn the_committed_delivery_names_any_acknowledged_evidence_handoff() {
+    for named in [0, 1] {
+        let s = setup();
+        let assigned = assign(&s).await;
+        let mut handed = Vec::new();
+        for challenge in [[0x25; 32], [0x26; 32]] {
+            let request = session_request(challenge, &LEASE, "delivery");
+            let (_, body) = post(&s.router, 1, "/v1/sandbox/attest", request).await;
+            let session = opening::<Session>(challenge, &body);
+            let d = commit(&s, &assigned, session.clone(), 1_000 + 3_600);
+            let (status, _) = post(&s.router, 1, "/v1/sandbox/assign", d.handoff).await;
+            assert_eq!(status, 200);
+            handed.push(session);
+        }
+        let d = commit(&s, &assigned, handed.swap_remove(named), 1_000 + 3_600);
+        live(&s, 5, [0x31; 32]).await;
+        let (status, _) = post(&s.router, 5, "/v1/sandbox/session", scope_body(&d.delivery)).await;
+        assert_eq!(status, 200, "{named}");
+    }
 }
 
 /// The evidence of a test handoff.

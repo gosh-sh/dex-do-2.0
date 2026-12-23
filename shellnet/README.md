@@ -18,7 +18,7 @@ Everything on Shellnet is a test and its SHELL is free.
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-23 11:39 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-20 10:10 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -311,9 +311,10 @@ hosting account and the release build inputs from [deploy](../deploy/README.md).
 ## Sandboxes
 
 A miner sells isolated Linux environments on a second AMD SEV-SNP server. Shellnet has one sandbox server and runs one
-sandbox at a time, with **1 vCPU, 256 MiB RAM and 128 MiB disk**. The server moves on to the next order after 30 minutes
-even if the current sandbox is still in use. Save work before that turnover. Order the sandbox through the rental
-client. The miner orders the host from the deployment module, checks its evidence and delivers it to the buyer.
+sandbox at a time, with **1 vCPU, 256 MiB RAM and 128 MiB disk**. The server moves on to the next order 30 minutes after
+it began to install the current sandbox, even if that sandbox is still in use. The installation takes part of these
+30 minutes. Save work before that turnover. Order the sandbox through the rental client. The miner orders the host from
+the deployment module, checks its evidence and delivers it to the buyer.
 
 ### Build the clients and contract artifacts
 

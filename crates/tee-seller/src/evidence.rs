@@ -269,7 +269,7 @@ pub(crate) type Signed = ([u8; 32], [u8; 32], [u8; 32]);
 /// the exact canonical endpoint and model; `None` while this release commits
 /// none, which disables protected claims only, never ordinary inference.
 pub(crate) fn selected_profile(provider: &str, model: &str) -> Option<[u8; 32]> {
-    let profile = sandbox_records::protected::release_profile(provider, model)?;
+    let profile = tee_confidential_verify::release_profile(provider, model)?;
     Some(profile.profile.sha256())
 }
 

@@ -165,7 +165,12 @@ impl World {
             .as_bytes(),
         );
         let module = module_key().verifying_key().to_bytes();
+        let order = rental().order.order;
+        let deploy = fx::internal(&order, &order, "deploy", Vec::new());
+        let mut created = fx::event(&order, dc::ACCOUNT_INIT, &[], 1);
+        created.time = 1_000;
         let events = vec![
+            (order, (created, deploy)),
             (
                 oc,
                 (
@@ -225,7 +230,7 @@ impl World {
             balances: BTreeMap::new(),
             rent: Rent {
                 last_paid: 1_000,
-                due: 0,
+                ..Rent::default()
             },
             seeds: Vec::new(),
             calls: Vec::new(),
@@ -852,12 +857,11 @@ async fn ordering_wallet_storage_uses_elapsed_chain_time() {
     {
         let mut state = world.state();
         state.finalized_time = Some(1_000 + STORAGE.interval_s);
+        state.rent.bytes = 1;
         state.balances.insert(wallet(&key), (true, CALL_COST));
     }
     assert_eq!(
-        hosting
-            .funded(&rental().identity, &wallet(&key), CALL_COST)
-            .await,
+        hosting.funded(&rental(), &wallet(&key), CALL_COST).await,
         Ok(false)
     );
     assert_eq!(world.sent("receive").len(), 2);
@@ -927,20 +931,84 @@ async fn a_funding_in_flight_is_not_repeated_after_a_restart_or_a_foreign_deposi
     assert_eq!(world.sent("receive").len(), 2);
 }
 
-/// §5, S8.3, S8.4: the reserve of the order pays the wallet's rent within one interval.
-/// After a longer time since its last storage phase the recorded balance is not there, and the
-/// deletion waits for another payment, sent once; with an unknown storage state nothing is sent.
+/// S8.2, S8.3: a payment and an R2 that the node took but no block executed before a restart are
+/// not repeated while they can still run: they run late and count, or their expiry proves that
+/// they never will.
+#[tokio::test]
+async fn a_call_of_an_earlier_run_is_not_repeated_while_it_can_still_run() {
+    let (world, rental) = (World::new(), rental());
+    let expired = |world: &World| {
+        let started = world.state().now / 1000;
+        world.state().finalized_time = Some(started + crate::state::EXTERNAL_EXPIRE_S + 1);
+    };
+    let restarted = |world: &Arc<World>| {
+        world.state().now += 1_000;
+        world.hosting()
+    };
+    let run_late = |world: &World| {
+        let mut state = world.state();
+        let (from, call) = state.calls.last().cloned().unwrap();
+        World::execute(&mut state, from, 1, &call);
+    };
+    world.state().executes = false;
+    world.hosting().provision(&rental).await;
+    assert_eq!(world.sent("receive").len(), 1);
+    let hosting = restarted(&world);
+    for _ in 0..2 {
+        assert_eq!(hosting.find(&rental).await, Ok(Found::None));
+        assert_eq!(hosting.provision(&rental).await, Outcome::Refused);
+        assert_eq!(world.sent("receive").len(), 1);
+    }
+    expired(&world);
+    hosting.provision(&rental).await;
+    assert_eq!(world.sent("receive").len(), 2);
+    run_late(&world);
+
+    // The Init, then an R2 that is not executed yet.
+    assert_eq!(hosting.provision(&rental).await, Outcome::Refused);
+    assert_eq!(hosting.provision(&rental).await, Outcome::Accepted);
+    let time = world.state().finalized_time.unwrap();
+    world.state().now = time * 1000;
+    let hosting = restarted(&world);
+    // Also in the last block that can run it.
+    world.state().finalized_time = Some(time + crate::state::EXTERNAL_EXPIRE_S + 1);
+    assert_eq!(hosting.find(&rental).await, Ok(Found::Unresolved));
+    assert_eq!(hosting.clean(&rental, None).await, Ok(false));
+    let before = world.state().finalized_time;
+    expired(&world);
+    assert_eq!(hosting.find(&rental).await, Ok(Found::None));
+    world.state().finalized_time = before;
+    run_late(&world);
+    for hosting in [&hosting, &restarted(&world)] {
+        assert_eq!(hosting.find(&rental).await, Ok(Found::Attempt));
+    }
+    assert_eq!(world.sent("miner.order.order").len(), 1);
+    assert_eq!(world.sent("receive").len(), 2);
+}
+
+/// §5, S8.3, S8.4: the reserve of the order pays the wallet's rent until it is used up: then the
+/// recorded balance does not cover the deletion after the rent that the wallet owes when the call
+/// runs, at most its lifetime later, and the deletion waits for another payment, sent once; with
+/// an unknown storage state nothing is sent.
 #[tokio::test]
 async fn the_deletion_after_a_long_rental_waits_for_the_rent_of_its_wallet() {
     const PAID: u64 = 1_000;
-    for (unpaid, due, reserves) in [
-        (0, 0, 0),
-        (499_999, 0, 0),
-        (500_000, 0, 2),
-        (500_001, 3, 2),
-        (1_250_000, 0, 3),
-        // No new window, but a debt that the balance does not cover.
-        (60, STORAGE.attachment * 2, 1),
+    const BYTES: u32 = 1_000;
+    // The time in which the wallet's rent uses up one reserve.
+    let covered = (STORAGE.attachment / u128::from(BYTES)) as u64 - EXTERNAL_EXPIRE_S;
+    // A larger wallet, which owes more than one reserve within one interval.
+    const LARGE: u32 = 3_000;
+    let owed = u128::from(LARGE) * u128::from(400_000 + EXTERNAL_EXPIRE_S);
+    assert!(owed > STORAGE.attachment);
+    for (bytes, unpaid, due, paid) in [
+        (BYTES, 0, 0, 0),
+        (BYTES, covered, 0, 0),
+        (BYTES, covered + 1, 0, 2 * STORAGE.attachment),
+        (BYTES, covered + 1, 3, 2 * STORAGE.attachment + 3),
+        (BYTES, 1_250_000, 0, 3 * STORAGE.attachment),
+        // A debt that the balance does not cover.
+        (BYTES, 60, STORAGE.attachment * 2, 3 * STORAGE.attachment),
+        (LARGE, 400_000, 0, owed),
     ] {
         let (world, rental) = (World::new(), rental());
         let hosting = world.hosting();
@@ -950,13 +1018,18 @@ async fn the_deletion_after_a_long_rental_waits_for_the_rent_of_its_wallet() {
         // The time of the wallet's last event does not matter.
         world.state().now = (PAID + unpaid) * 1000;
         world.state().finalized_time = Some(PAID + unpaid);
-        world.state().rent = Rent { last_paid: 0, due };
+        world.state().rent = Rent {
+            last_paid: 0,
+            due,
+            bytes,
+            frozen: false,
+        };
         assert!(hosting.clean(&rental, None).await.is_err());
         assert!(world.sent("miner.order.delete_machine").is_empty());
         assert_eq!(world.sent("receive").len(), 1);
         world.state().rent.last_paid = PAID as u32;
         assert_eq!(hosting.clean(&rental, None).await, Ok(false));
-        if reserves == 0 {
+        if paid == 0 {
             assert_eq!(world.sent("miner.order.delete_machine").len(), 1);
             assert_eq!(world.sent("receive").len(), 1);
             continue;
@@ -964,10 +1037,7 @@ async fn the_deletion_after_a_long_rental_waits_for_the_rent_of_its_wallet() {
         assert!(world.sent("miner.order.delete_machine").is_empty());
         let (_, funding) = world.sent("receive").pop().unwrap();
         assert_eq!(funding.to, wallet(&key));
-        assert_eq!(
-            held + funding.value,
-            CALL_COST + due + reserves * STORAGE.attachment
-        );
+        assert_eq!(held + funding.value, CALL_COST + paid);
         // Sent by the seller wallet after the wallet's Init and not received yet: nothing repeats,
         // also after a restart.
         let sent_at = PAID + unpaid;
@@ -998,10 +1068,8 @@ async fn the_deletion_after_a_long_rental_waits_for_the_rent_of_its_wallet() {
         {
             let mut state = world.state();
             state.balances.insert(wallet(&key), arrived);
-            state.rent = Rent {
-                last_paid: sent_at as u32,
-                due: 0,
-            };
+            state.rent.last_paid = sent_at as u32;
+            state.rent.due = 0;
         }
         assert_eq!(hosting.clean(&rental, None).await, Ok(false));
         assert_eq!(world.sent("miner.order.delete_machine").len(), 1);

@@ -1,8 +1,9 @@
 //! The chain link of a network (`TEE_Market.md` introduction, 3.1): the seller program and the
 //! buyer client send their wallet's messages through a network node that the AVM SDK selects,
 //! and read the contracts' events from a Block Manager of the network over TLS, through its
-//! `blockchain { avm_events }`. Before a decision that its rule makes on a proven event (P10, C2),
-//! the event is proved from the proof that the same Block Manager serves.
+//! `blockchain { avm_events }`, which serves the events of finalized blocks only. Where a rule
+//! needs the inbound message of an event's transaction, or the event's exact record, the event's
+//! block is read from the same Block Manager and its commitments are checked to hold them.
 
 use crate::{
     daughter::{Appraiser, Daughter, DaughterAppraiser, Trust},
@@ -18,11 +19,12 @@ use crate::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
+use futures_util::future::join_all;
 use sandbox_records::{sbc3, NetworkRelease, Record};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -33,7 +35,6 @@ use std::{
     },
     time::Duration,
 };
-use tee_event_proof::{BkSet, BkSetChange, Checkpoint};
 use tokio::{process::Command, sync::Mutex as AsyncMutex, time::Instant};
 use zeroize::Zeroizing;
 
@@ -79,33 +80,18 @@ pub struct BookArtifacts {
     pub descriptor: PathBuf,
 }
 
-/// The block and BK set changes fetched for one event, with the checkpoint used for the read.
-pub struct EventEvidence {
-    pub block: Value,
-    pub changes: Vec<(Value, Value)>,
-    checkpoint: Option<Checkpoint>,
-}
-
-/// 3.1: the check of an event's proof with the AVM SDK, from the BK set that the program holds.
+/// 3.1: the check of an event in its block, whose commitments must hold the event of `row`, an
+/// `avm_events` node, and what is read with it.
 pub trait EventProof: Send + Sync {
-    /// The height of the pinned BK set.
-    fn held_height(&self) -> u64;
-    /// Selects the BK set and starting height before reading the event's BK set changes.
-    fn checkpoint(&self, _thread: &str, _height: u64) -> Option<Checkpoint> {
-        None
-    }
-    /// Whether the event of `row`, an `avm_events` node, is in its block, with the quorum of
-    /// the BK set followed through the changes in the evidence.
-    fn proves(&self, row: &Value, evidence: EventEvidence) -> bool;
-    /// M N5: as `proves`, with the method id and the body of the inbound message of the event's
-    /// transaction to its contract from the same block.
-    fn linked_input(&self, row: &Value, evidence: EventEvidence) -> Option<(u64, Vec<u8>)>;
-    /// GOSH Sandbox §2: as `proves`, and the proven event with the inbound message of its
-    /// transaction from the same block.
+    /// M N5: the method id and the body of the inbound message of the event's transaction to its
+    /// contract.
+    fn linked_input(&self, row: &Value, block: &Value) -> Option<(u64, Vec<u8>)>;
+    /// GOSH Sandbox §2: the event as its block holds it with the inbound message of its
+    /// transaction.
     fn prove_message(
         &self,
         _row: &Value,
-        _evidence: EventEvidence,
+        _block: &Value,
     ) -> Option<(tee_event_proof::Event, tee_event_proof::Inbound)> {
         None
     }
@@ -114,18 +100,48 @@ pub trait EventProof: Send + Sync {
     fn prove_message_with_handler(
         &self,
         row: &Value,
-        evidence: EventEvidence,
+        block: &Value,
     ) -> Option<(
         tee_event_proof::Event,
         tee_event_proof::Inbound,
         Option<u64>,
     )> {
-        self.prove_message(row, evidence)
+        self.prove_message(row, block)
             .map(|(event, input)| (event, input, None))
     }
-    /// As `proves`, with the event's exact canonical record from its block (D1).
-    fn record(&self, _row: &Value, _evidence: EventEvidence) -> Option<Vec<u8>> {
+    /// The event's exact canonical record (D1).
+    fn record(&self, _row: &Value, _block: &Value) -> Option<Vec<u8>> {
         None
+    }
+}
+
+/// The reason of a read whose GraphQL reply has errors.
+const QUERY_FAILED: &str = "the Block Manager query failed";
+
+/// The reason of a read that needs a block which the Block Manager does not hold.
+const NO_BLOCK: &str = "the Block Manager serves no such block";
+
+/// 3.1: how many blocks of the events of one read are read at a time.
+const BLOCK_READS: usize = 32;
+
+/// 3.1: the blocks of the events of one read whose rules need more than the event itself. They are
+/// read ahead in the order of the events, `BLOCK_READS` at a time; `None` is an answer without the
+/// block, an error a failed request.
+struct Blocks {
+    next: VecDeque<String>,
+    read: BTreeMap<String, Result<Option<Value>, String>>,
+}
+
+impl Blocks {
+    /// The blocks of these rows; the events of one block follow each other.
+    fn new<'a>(rows: impl IntoIterator<Item = &'a Value>) -> Self {
+        let id = |row: &Value| row["block_id"].as_str().map(str::to_owned);
+        let mut next: Vec<String> = rows.into_iter().filter_map(id).collect();
+        next.dedup();
+        Self {
+            next: next.into(),
+            read: BTreeMap::new(),
+        }
     }
 }
 
@@ -153,6 +169,8 @@ pub struct NetworkChain {
     /// the last `tee.stream.handover` row read of each, until the view follows the deal.
     looked_up: Mutex<BTreeMap<[u8; 64], Option<String>>>,
     seller_events: OnceLock<SellerEvents>,
+    /// Why the last read of the buyer's event view failed; none after one that succeeded.
+    view_error: Mutex<Option<String>>,
 }
 
 struct SellerEvents {
@@ -265,21 +283,18 @@ struct Query {
     account: [u8; 64],
     /// A book, whose B5 deployments name its deals.
     book: bool,
-    /// A deal whose seller wallet is this wallet (P10).
-    sold: bool,
     after: Option<String>,
     canonical_book: bool,
     sandbox_order: Option<Arc<sandbox::VerifiedOrder>>,
-    /// Proved extended deployments whose account opening could not be read.
+    /// Extended deployments whose account opening could not be read.
     pending_extended: Vec<Value>,
 }
 
 impl Query {
-    fn new(account: [u8; 64], book: bool, sold: bool) -> Self {
+    fn new(account: [u8; 64], book: bool) -> Self {
         Self {
             account,
             book,
-            sold,
             after: None,
             canonical_book: false,
             sandbox_order: None,
@@ -306,14 +321,14 @@ pub const ACCOUNT_INIT_FEE_SHELLS: u128 = tee_market_api::INIT_FEE;
 const NEWEST_BLOCK: &str = "{ blockchain { blocks(last: 1) { edges { node { gen_utime } } } } }";
 const NEWEST_BLOCK_HEIGHT: &str =
     "{ blockchain { blocks(last: 1) { edges { node { height gen_utime } } } } }";
+/// The events a page of 1,000 rows at a time; without `first` the Block Manager gives 50.
 const EVENTS: &str = "query($dapp: String, $account: String, $name: String, $after: String) { \
     blockchain { avm_events(src_dapp_id: $dapp, src_account: $account, event_name: $name, \
-    after: $after) { edges { node { chain_order block_id src_dapp_id src_account tx_hash lt \
-    time seq kind event_class event_name topics fields { name type value } } } \
+    first: 1000, after: $after) { edges { node { chain_order block_id src_dapp_id src_account \
+    tx_hash lt time seq kind event_class event_name topics fields { name type value } } } \
     pageInfo { endCursor hasNextPage } } } }";
-const BLOCK: &str = "query($hash: String!) { blockchain { block(hash: $hash) { block_id seq_no \
-    height thread_id data block_merkle_tree_leaves attestations { block_id parent_block_id \
-    envelope_hash target_type aggregated_signature signature_occurrences } } } }";
+const BLOCK: &str = "query($hash: String!) { blockchain { block(hash: $hash) { block_id data \
+    block_merkle_tree_leaves } } }";
 
 impl NetworkChain {
     /// The link whose view follows the `accounts` from their first rows and, once it has the
@@ -342,7 +357,7 @@ impl NetworkChain {
             .map_err(|_| "cannot build the Block Manager client")?;
         let queries = accounts
             .iter()
-            .map(|account| Query::new(*account, false, false))
+            .map(|account| Query::new(*account, false))
             .collect();
         Ok(Self {
             settings,
@@ -357,6 +372,7 @@ impl NetworkChain {
             unopened: Mutex::default(),
             looked_up: Mutex::new(BTreeMap::new()),
             seller_events: OnceLock::new(),
+            view_error: Mutex::default(),
         })
     }
 
@@ -370,7 +386,7 @@ impl NetworkChain {
     pub fn follow(&self, account: [u8; 64]) {
         let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
         if !queries.iter().any(|query| query.account == account) {
-            queries.push(Query::new(account, false, false));
+            queries.push(Query::new(account, false));
         }
     }
 
@@ -459,6 +475,15 @@ impl NetworkChain {
 
     /// One GraphQL query to the Block Manager; its `blockchain` object.
     async fn graphql(&self, query: &str, variables: Value) -> Result<Value, String> {
+        let mut reply = self.reply(query, variables).await?;
+        if !reply["errors"].is_null() {
+            return Err(QUERY_FAILED.into());
+        }
+        Ok(reply["data"]["blockchain"].take())
+    }
+
+    /// The Block Manager's whole reply to one GraphQL query, with its errors.
+    async fn reply(&self, query: &str, variables: Value) -> Result<Value, String> {
         let response = self
             .client
             .post(format!("{}/graphql", self.settings.block_manager))
@@ -469,14 +494,10 @@ impl NetworkChain {
         if !response.status().is_success() {
             return Err("the Block Manager refused the query".into());
         }
-        let mut reply: Value = response
+        response
             .json()
             .await
-            .map_err(|_| "invalid Block Manager JSON")?;
-        if !reply["errors"].is_null() {
-            return Err("the Block Manager query failed".into());
-        }
-        Ok(reply["data"]["blockchain"].take())
+            .map_err(|_| "invalid Block Manager JSON".into())
     }
 
     /// 3.1: the rows of `account`'s events, of `name` and since the time `from` if given, after
@@ -542,8 +563,8 @@ impl NetworkChain {
     }
 
     /// D1: the exact canonical records of the events of `account` (any if `None`), of `name` if
-    /// given, after `after`, each proved as `prove` does, and the cursor after the last row. An
-    /// event without a holding proof fails the read.
+    /// given, after `after`, each from its block, and the cursor after the last row. An event that
+    /// its block does not hold fails the read.
     pub async fn proved_records(
         &self,
         account: Option<&[u8; 64]>,
@@ -551,36 +572,26 @@ impl NetworkChain {
         after: Option<String>,
     ) -> Result<(Vec<Vec<u8>>, Option<String>), String> {
         let (rows, after) = self.rows(account, name, None, after).await?;
+        let mut blocks = Blocks::new(&rows);
         let mut records = Vec::with_capacity(rows.len());
-        for row in rows {
-            let evidence = self.evidence(&row).await?;
-            let record = self.proof.record(&row, evidence);
+        for row in &rows {
+            let block = self.block_of(&mut blocks, row).await?.ok_or(NO_BLOCK)?;
+            let record = self.proof.record(row, block);
             records.push(record.ok_or("the event's proof does not hold")?);
         }
         Ok((records, after))
     }
 
-    /// 3.1: proves the event of `row` from its block and the BK set changes since the held set,
-    /// all from the same Block Manager; an event whose proof fails, or whose proof cannot be
-    /// obtained, is not acted on, as after a failed read.
-    async fn prove(&self, row: &Value) -> Result<(), String> {
-        let evidence = self.evidence(row).await?;
-        if self.proof.proves(row, evidence) {
-            Ok(())
-        } else {
-            Err("the event's proof does not hold".into())
-        }
-    }
-
-    /// GOSH Sandbox §2: as `prove`, returning the proven event and its transaction's inbound
+    /// GOSH Sandbox §2: the event of `row` as its block holds it and its transaction's inbound
     /// message.
     async fn prove_message(
         &self,
+        blocks: &mut Blocks,
         row: &Value,
     ) -> Result<(tee_event_proof::Event, tee_event_proof::Inbound), String> {
-        let evidence = self.evidence(row).await?;
+        let block = self.block_of(blocks, row).await?.ok_or(NO_BLOCK)?;
         self.proof
-            .prove_message(row, evidence)
+            .prove_message(row, block)
             .ok_or_else(|| "the event's proof does not hold".into())
     }
 
@@ -594,15 +605,14 @@ impl NetworkChain {
         release: &sandbox_records::NetworkRelease,
         after: Option<String>,
     ) -> Result<(Vec<sandbox::VerifiedOrder>, Option<String>), String> {
-        let (rows, after) = self
+        let (mut rows, after) = self
             .rows(None, Some(sandbox::ORDER_CREATED), None, after)
             .await?;
+        rows.retain(|row| sandbox::hint(row, release).is_ok());
+        let mut blocks = Blocks::new(&rows);
         let mut orders = Vec::new();
-        for row in rows {
-            if sandbox::hint(&row, release).is_err() {
-                continue;
-            }
-            let (event, inbound) = self.prove_message(&row).await?;
+        for row in &rows {
+            let (event, inbound) = self.prove_message(&mut blocks, row).await?;
             if let Ok(order) = sandbox::verify(&event, &inbound, release) {
                 orders.push(order);
             }
@@ -649,11 +659,47 @@ impl NetworkChain {
         String,
     > {
         let (rows, after) = self.rows(Some(account), name, None, after).await?;
+        let mut blocks = Blocks::new(&rows);
         let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            events.push(self.prove_message(&row).await?);
+        for row in &rows {
+            events.push(self.prove_message(&mut blocks, row).await?);
         }
         Ok((events, after))
+    }
+
+    /// W1, P19: whether the wallet `wallet` executed its call `nonce`, as one
+    /// `tee.wallet.sent` shows: its own, or that of a later nonce without its own, after which it
+    /// never runs; `None` before either. `from` only shortens the read: a clock ahead of the chain
+    /// (P13) can put it after the call. So the events since `from` show that the call never ran
+    /// only with an earlier nonce before the later one; without it the complete read decides, and
+    /// only once a later nonce was executed.
+    pub async fn executed(
+        &self,
+        wallet: &[u8; 64],
+        nonce: u64,
+        from: u64,
+    ) -> Result<Option<bool>, String> {
+        let name = Some("tee.wallet.sent");
+        for from in [Some(from), None] {
+            let (rows, _) = self.rows(Some(wallet), name, from, None).await?;
+            let (mut whole, mut later) = (from.is_none(), false);
+            for row in &rows {
+                let event = decoded(row, wallet).map(|(_, event)| event);
+                let executed = event.and_then(|event| event.data["nonce"].as_u64());
+                match executed.ok_or("invalid tee.wallet.sent")? {
+                    executed if executed == nonce => return Ok(Some(true)),
+                    executed if executed > nonce => later = true,
+                    _ => whole |= !later,
+                }
+            }
+            if !later {
+                return Ok(None);
+            }
+            if whole {
+                return Ok(Some(false));
+            }
+        }
+        Ok(None)
     }
 
     /// V12, X12: the proved answers of the Nitro verifier contract `nitro` to the orders of
@@ -669,83 +715,76 @@ impl NetworkChain {
         let wallet = hex::encode(wallet);
         let mut answers = Vec::new();
         for name in [DEPLOY_RESULT, DAUGHTER_RECHECKED] {
-            let (rows, _) = self.rows(Some(nitro), Some(name), Some(from), None).await?;
-            for row in rows {
+            let (mut rows, _) = self.rows(Some(nitro), Some(name), Some(from), None).await?;
+            rows.retain(|row| {
                 let fields = row["fields"].as_array();
                 let names = |f: &Value| f["name"] == "wallet" && f["value"] == *wallet;
-                if name == DAUGHTER_RECHECKED || fields.is_some_and(|f| f.iter().any(names)) {
-                    answers.push(self.prove_message(&row).await?);
-                }
+                name == DAUGHTER_RECHECKED || fields.is_some_and(|f| f.iter().any(names))
+            });
+            let mut blocks = Blocks::new(&rows);
+            for row in &rows {
+                answers.push(self.prove_message(&mut blocks, row).await?);
             }
         }
         Ok(answers)
     }
 
-    /// M N4, N5: proves the event of `row` as `prove` does and gives the body of the exact N3
-    /// input of its transaction, which must call `method` of the event's contract.
-    async fn linked_input(&self, row: &Value, method: &str) -> Result<Vec<u8>, String> {
-        let evidence = self.evidence(row).await?;
-        match self.proof.linked_input(row, evidence) {
-            Some((id, body)) if id == crate::method_id(method) => Ok(body),
-            _ => Err("the event's linked input does not hold".into()),
-        }
+    /// M N4, N5: the body of the exact N3 input of the transaction of the event of `row` from the
+    /// event's block. `None` if the Block Manager holds no such block, or the block no such input
+    /// that calls `method` of the event's contract; a failed request is an error.
+    async fn linked_input(
+        &self,
+        blocks: &mut Blocks,
+        row: &Value,
+        method: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let block = self.block_of(blocks, row).await?;
+        let input = block.and_then(|block| self.proof.linked_input(row, block));
+        Ok(input
+            .filter(|(id, _)| *id == crate::method_id(method))
+            .map(|(_, body)| body))
     }
 
-    /// The block of the event of `row` and the BK set changes since the held set, each with its
-    /// block.
-    async fn evidence(&self, row: &Value) -> Result<EventEvidence, String> {
-        let block = self.block(&row["block_id"]).await?;
-        let thread = block["thread_id"].as_str().ok_or("invalid block")?;
-        let height = block["height"].as_u64().ok_or("invalid block")?;
-        let checkpoint = self.proof.checkpoint(thread, height);
-        let start = checkpoint
-            .as_ref()
-            .map_or_else(|| self.proof.held_height(), Checkpoint::height);
-        // `bkSetUpdates` from the held set's height through the event's block (Block Manager
-        // `latest_bk_set.md`). Without `first` the Block Manager serves its default page of 50
-        // rows and no `hasNextPage`, so the changes after them would be missing.
-        let query = format!(
-            "query($thread: String, $after: String) {{ blockchain {{ bkSetUpdates(thread_id: \
-             $thread, height_start: {start}, height_end: {height}, first: 50, after: $after) {{ edges {{ \
-             node {{ block_id chain_order height thread_id bk_set_update }} }} pageInfo {{ endCursor \
-             hasNextPage }} }} }} }}"
-        );
-        let mut changes = Vec::new();
-        let mut after = Value::Null;
-        loop {
-            let variables = json!({"thread": thread, "after": after});
-            let mut page = self.graphql(&query, variables).await?;
-            let mut page = page["bkSetUpdates"].take();
-            let Value::Array(edges) = page["edges"].take() else {
-                return Err("invalid BK set updates".into());
-            };
-            for mut edge in edges {
-                let update = edge["node"].take();
-                let block = self.block(&update["block_id"]).await?;
-                changes.push((update, block));
-            }
-            match page["pageInfo"]["hasNextPage"].as_bool() {
-                Some(false) => break,
-                Some(true) if page["pageInfo"]["endCursor"].is_string() => {
-                    after = page["pageInfo"]["endCursor"].take();
-                }
-                _ => return Err("invalid BK set updates".into()),
-            }
+    /// The block of the event of `row`, one of `blocks`, `None` if the Block Manager holds none:
+    /// one not yet read is read with those that follow it. A failed request fails only the events
+    /// of its own block.
+    async fn block_of<'a>(
+        &self,
+        blocks: &'a mut Blocks,
+        row: &Value,
+    ) -> Result<Option<&'a Value>, String> {
+        let Some(id) = row["block_id"].as_str() else {
+            return Ok(None);
+        };
+        if !blocks.read.contains_key(id) {
+            let at = blocks.next.iter().position(|next| next == id);
+            let at = at.ok_or("invalid block id")?;
+            let end = blocks.next.len().min(at + BLOCK_READS);
+            let ids: Vec<String> = blocks.next.drain(..end).skip(at).collect();
+            let read = join_all(ids.iter().map(|id| self.block(id))).await;
+            blocks.read = ids.into_iter().zip(read).collect();
         }
-        Ok(EventEvidence {
-            block,
-            changes,
-            checkpoint,
-        })
+        let read = blocks.read[id].as_ref();
+        read.map(Option::as_ref).map_err(String::clone)
     }
 
-    /// The block `id` as `block(hash)` serves it.
-    async fn block(&self, id: &Value) -> Result<Value, String> {
-        let id = id.as_str().ok_or("invalid block id")?;
-        let mut reply = self.graphql(BLOCK, json!({"hash": id})).await?;
-        match reply["block"].take() {
-            Value::Object(block) => Ok(Value::Object(block)),
-            _ => Err("the Block Manager serves no such block".into()),
+    /// The block `id` as `block(hash)` serves it, `None` if the answer holds no such block or says
+    /// that the block's data has left the archives.
+    async fn block(&self, id: &str) -> Result<Option<Value>, String> {
+        let mut reply = self.reply(BLOCK, json!({"hash": id})).await?;
+        let archived = |error: &Value| error["extensions"]["code"] == "HISTORY_FIELD_UNAVAILABLE";
+        match &reply["errors"] {
+            Value::Null => {}
+            Value::Array(errors) if !errors.is_empty() && errors.iter().all(archived) => {
+                return Ok(None);
+            }
+            _ => return Err(QUERY_FAILED.into()),
+        }
+        let block = reply.pointer_mut("/data/blockchain/block");
+        match block.map(Value::take) {
+            Some(Value::Object(block)) => Ok(Some(Value::Object(block))),
+            Some(Value::Null) => Ok(None),
+            _ => Err("invalid block".into()),
         }
     }
 
@@ -811,7 +850,7 @@ impl NetworkChain {
                         .deal(&event)
                         .is_some_and(|(_, mine, sold)| if buyer { mine } else { sold }),
                 };
-                // Discovery selects queries. The per-Book read proves the deployment before use.
+                // Discovery selects queries; the per-Book read checks the Book before use.
                 if mine {
                     books.push(event.source);
                 }
@@ -848,7 +887,7 @@ impl NetworkChain {
                 Some(terms)
                     if terms.buyer_wallet.0 == *wallet || terms.seller.wallet.0 == *wallet =>
                 {
-                    // The per-Book read still proves the event and checks the Book.
+                    // The per-Book read still checks the Book.
                     self.follow_book(book);
                 }
                 Some(_) => {}
@@ -858,25 +897,16 @@ impl NetworkChain {
         *self.unopened.lock().unwrap() = unopened;
     }
 
-    async fn observe_book(
-        &self,
-        query: &mut Query,
-        row: &Value,
-        event: &Event,
-    ) -> Result<(), String> {
+    fn observe_book(&self, query: &mut Query, event: &Event) {
         if query.book && !query.canonical_book && event.name == "tee.book.created" {
             let hash = event.data["model_hash"]
                 .as_str()
                 .and_then(|s| decode_hex(s).ok());
-            if hash.is_some_and(|hash| {
+            query.canonical_book = hash.is_some_and(|hash| {
                 k1::book_of_hash(&self.settings.packages, &self.settings.gosh, &hash)
                     == query.account
-            }) {
-                self.prove(row).await?;
-                query.canonical_book = true;
-            }
+            });
         }
-        Ok(())
     }
 
     /// Authenticate the seller-only view before it derives Wallet, Service, Order and Book facts.
@@ -884,19 +914,16 @@ impl NetworkChain {
         &self,
         seller: &SellerEvents,
         query: &mut Query,
+        blocks: &mut Blocks,
         row: &Value,
         event: &mut Event,
     ) -> Result<bool, String> {
         let service = seller.sandbox.as_ref().map(|(_, service)| service);
-        if event.name == "tee.collateral" {
-            // V4, V7: a proved expiry can release a preparation waiting for cache capacity.
-            self.prove(row).await?;
-        }
         if event.name == sandbox::CONFIGURED && service == Some(&event.source) {
-            let evidence = self.evidence(row).await?;
+            let block = self.block_of(blocks, row).await?.ok_or(NO_BLOCK)?;
             let (_, input, handler) = self
                 .proof
-                .prove_message_with_handler(row, evidence)
+                .prove_message_with_handler(row, block)
                 .ok_or("the event's proof does not hold")?;
             let wallet = (
                 seller.wallet[..32].try_into().unwrap(),
@@ -920,34 +947,27 @@ impl NetworkChain {
             let Some(order) = &query.sandbox_order else {
                 return Ok(false);
             };
-            self.prove(row).await?;
             if event.name == sandbox::ORDER_CREATED {
                 sandbox::open_created(event, order);
             }
             return Ok(true);
         }
-        self.observe_book(query, row, event).await?;
+        self.observe_book(query, event);
         if is_seller_book_event(&event.name)
             && event.data["seller_wallet"] == hex::encode(seller.wallet)
+            && !query.canonical_book
         {
-            if !query.canonical_book {
-                return Ok(false);
-            }
-            self.prove(row).await?;
+            return Ok(false);
         }
-        if event.source == seller.wallet {
-            match event.name.as_str() {
-                "tee.wallet.sent"
-                    if service.is_some_and(|service| event.data["to"] == hex::encode(service)) =>
-                {
-                    let body = self.linked_input(row, "wallet.send").await?;
-                    sandbox::open_wallet_send(event, &body)?;
-                }
-                "tee.wallet.sent" | "tee.call.failed" | "tee.registration" => {
-                    self.prove(row).await?
-                }
-                _ => {}
-            }
+        if event.source == seller.wallet
+            && event.name == "tee.wallet.sent"
+            && service.is_some_and(|service| event.data["to"] == hex::encode(service))
+        {
+            let body = self
+                .linked_input(blocks, row, "wallet.send")
+                .await?
+                .ok_or("the event's linked input does not hold")?;
+            sandbox::open_wallet_send(event, &body)?;
         }
         Ok(true)
     }
@@ -955,7 +975,7 @@ impl NetworkChain {
     /// S2: a Wallet event archived after the Wallet cursor passed its position is in no later
     /// incremental read. One complete read of the Wallet's sends finds the original send of the
     /// Service `configured` event: the exact Service, nonce, `sandbox.configure` method and
-    /// configuration, proved and opened from its linked `wallet.send` input. `None` leaves the
+    /// configuration, opened from its linked `wallet.send` input. `None` leaves the
     /// Service cursor at its old position.
     async fn recover_configure_send(
         &self,
@@ -977,7 +997,11 @@ impl NetworkChain {
             if event.data["to"] != to || event.data["nonce"].as_u64() != Some(nonce) {
                 continue;
             }
-            let body = self.linked_input(&row, "wallet.send").await.ok()?;
+            let mut block = Blocks::new([&row]);
+            let body = self
+                .linked_input(&mut block, &row, "wallet.send")
+                .await
+                .ok()??;
             sandbox::open_wallet_send(&mut event, &body).ok()?;
             let requested = event.data["sandbox_config"].as_str().and_then(|bytes| {
                 sandbox_records::SandboxConfigure::from_canonical(&hex::decode(bytes).ok()?).ok()
@@ -1050,7 +1074,7 @@ impl NetworkChain {
                     let query = match queries.iter_mut().find(|q| q.account == order.order) {
                         Some(query) => query,
                         None => {
-                            queries.push(Query::new(order.order, false, false));
+                            queries.push(Query::new(order.order, false));
                             queries.last_mut().unwrap()
                         }
                     };
@@ -1082,14 +1106,37 @@ impl NetworkChain {
             };
             let mut account_events = Vec::new();
             let pending = std::mem::take(&mut query.pending_extended);
-            let rows = pending
+            let rows: Vec<_> = pending
                 .into_iter()
-                .map(|row| (row, true))
-                .chain(rows.into_iter().map(|row| (row, false)));
-            for (row, proved) in rows {
-                let Some((order, mut event)) = decoded(&row, &query.account) else {
-                    continue;
-                };
+                .chain(rows)
+                .filter_map(|row| decoded(&row, &query.account).map(|event| (row, event)))
+                .collect();
+            // The events whose rules below take the inbound message.
+            let linked = |event: &Event| match event.name.as_str() {
+                "tee.release.admitted" | "tee.release.added" => true,
+                "tee.offer.stored" => query.book,
+                sandbox::CONFIGURED => service,
+                "tee.wallet.sent" => seller.is_some_and(|seller| {
+                    event.source == seller.wallet
+                        && seller
+                            .sandbox
+                            .as_ref()
+                            .is_some_and(|(_, service)| event.data["to"] == hex::encode(service))
+                }),
+                _ => false,
+            };
+            let mut blocks = Blocks::new(
+                rows.iter()
+                    .filter(|(_, (_, event))| linked(event))
+                    .map(|(row, _)| row),
+            );
+            // Block or visibility gaps in optional reads leave this account's cursor at its prior
+            // position. Wallet failures still fail the authoritative read.
+            let optional =
+                seller.is_some() && (service || query.sandbox_order.is_some() || query.book);
+            // The deals that the account names, followed once its events are applied.
+            let mut deals = Vec::new();
+            for (row, (order, mut event)) in rows {
                 if let Some(seller) = seller {
                     if event.source == seller.wallet
                         && seller.recovered.lock().unwrap().contains(&event.id)
@@ -1098,14 +1145,12 @@ impl NetworkChain {
                         continue;
                     }
                     match self
-                        .seller_event(seller, &mut query, &row, &mut event)
+                        .seller_event(seller, &mut query, &mut blocks, &row, &mut event)
                         .await
                     {
                         Ok(true) => {}
                         Ok(false) => continue,
-                        // Proof or visibility gaps in optional reads leave this account's cursor
-                        // at its prior position. Wallet failures still fail the authoritative read.
-                        Err(_) if service || query.sandbox_order.is_some() || query.book => {
+                        Err(_) if optional => {
                             at += 1;
                             continue 'accounts;
                         }
@@ -1130,7 +1175,7 @@ impl NetworkChain {
                     }
                 }
                 if spending_wallet.is_some() && query.book && !query.canonical_book {
-                    self.observe_book(&mut query, &row, &event).await?;
+                    self.observe_book(&mut query, &event);
                     if !query.canonical_book {
                         continue;
                     }
@@ -1141,9 +1186,6 @@ impl NetworkChain {
                     .filter(|(_, mine, _)| *mine);
                 if query.book && event.name == "tee.stream.extended" {
                     if let Some(opening) = ExtendedStream::from_event(event.source, &event.data) {
-                        if !proved {
-                            self.prove(&row).await?;
-                        }
                         match self.open_extended(&mut event, opening).await {
                             Ok(true) => deal = self.deal(&event).filter(|(_, mine, _)| *mine),
                             Ok(false) => {}
@@ -1154,44 +1196,37 @@ impl NetworkChain {
                         }
                     }
                 }
-                // P10, C2: the deal's deployment and, of a deal it sells, its funding.
-                // M K4, T §15: a code selection counts only as the actual successful native
-                // selection, an event of its signed block; AVM commits no event of a failed
-                // CODE_UPGRADE.
-                if (deal.is_some() && event.name == "tee.stream.deployed")
-                    || (query.sold && event.name == "tee.stream.funded")
-                    || event.name == "tee.code.selected"
-                    || (spending_wallet == Some(&event.source)
-                        && matches!(event.name.as_str(), "tee.wallet.sent" | "tee.call.failed"))
-                {
-                    self.prove(&row).await?;
-                }
-                // T §10.13, M K3: an added entry and an admitted release open the exact
-                // `measurements` from the linked `code_store.add` input; without it, none.
-                if let ("tee.release.admitted" | "tee.release.added", Value::Object(data)) =
-                    (event.name.as_str(), &mut event.data)
-                {
-                    if let Ok(input) = self.linked_input(&row, "code_store.add").await {
-                        data.insert("input".into(), json!(hex::encode(input)));
-                    }
-                }
-                // B2, C1: a stored offer of a book opens its exact endpoint and signed fields
-                // from the linked original `sell` input; without it, none.
-                if let ("tee.offer.stored", Value::Object(data)) =
-                    (event.name.as_str(), &mut event.data)
-                {
-                    if query.book {
-                        if let Ok(input) = self.linked_input(&row, "market.sell").await {
+                let method = match event.name.as_str() {
+                    // T §10.13, M K3: an added entry and an admitted release open the exact
+                    // `measurements` from the linked `code_store.add` input; without it, none.
+                    "tee.release.admitted" | "tee.release.added" => Some("code_store.add"),
+                    // B2, C1: a stored offer of a book opens its exact endpoint and signed fields
+                    // from the linked original `sell` input; without it, none.
+                    "tee.offer.stored" if query.book => Some("market.sell"),
+                    _ => None,
+                };
+                if let (Some(method), Value::Object(data)) = (method, &mut event.data) {
+                    match self.linked_input(&mut blocks, &row, method).await {
+                        Ok(Some(input)) => {
                             data.insert("input".into(), json!(hex::encode(input)));
                         }
+                        Ok(None) => {}
+                        Err(_) if optional => {
+                            at += 1;
+                            continue 'accounts;
+                        }
+                        Err(error) => return Err(error),
                     }
                 }
-                if let Some((stream, _, sold)) = deal {
-                    if !queries.iter().any(|query| query.account == stream) {
-                        queries.push(Query::new(stream, false, sold));
-                    }
+                if let Some((stream, ..)) = deal {
+                    deals.push(stream);
                 }
                 account_events.push((order, event));
+            }
+            for stream in deals {
+                if !queries.iter().any(|query| query.account == stream) {
+                    queries.push(Query::new(stream, false));
+                }
             }
             events.extend(account_events);
             query.after = after;
@@ -1242,9 +1277,14 @@ impl NetworkChain {
         Ok(applied)
     }
 
-    /// C11, X1, W1: the retained Buyer view, including proved finalized Wallet sends.
+    /// Why the last `next_spending_events` failed; none after one that succeeded.
+    pub fn view_error(&self) -> Option<String> {
+        self.view_error.lock().unwrap().clone()
+    }
+
+    /// C11, X1, W1: the retained Buyer view, including finalized Wallet sends.
     pub async fn next_spending_events(&self, wallet: &[u8; 64]) -> Result<ChainUpdate, String> {
-        self.read_with(Some(wallet), |update| {
+        let read = self.read_with(Some(wallet), |update| {
             let mut views = self.spending_events.lock().unwrap();
             let retained = views.entry(*wallet).or_insert_with(|| ChainUpdate {
                 events: Vec::new(),
@@ -1256,8 +1296,10 @@ impl NetworkChain {
                 events: retained.events.clone(),
                 block_time_ms: retained.block_time_ms,
             }
-        })
-        .await
+        });
+        let read = read.await;
+        *self.view_error.lock().unwrap() = read.as_ref().err().cloned();
+        read
     }
 }
 
@@ -1273,6 +1315,11 @@ impl Chain for NetworkChain {
             Account::Initialized { shell } => Some(shell),
             _ => None,
         }
+    }
+
+    async fn frozen(&self, account: [u8; 64]) -> Option<bool> {
+        let (_, storage) = self.account_rent(&account).await.ok()?;
+        Some(storage?.frozen)
     }
 
     async fn idle_boost_eligible(&self, endpoint: [u8; 32], from: u64, through: u64) -> bool {
@@ -1297,10 +1344,10 @@ impl Chain for NetworkChain {
             let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
             for book in books.iter().rev() {
                 if !promote_book_query(&mut queries, *book) {
-                    queries.insert(0, Query::new(*book, true, false));
+                    queries.insert(0, Query::new(*book, true));
                 }
             }
-            queries.push(Query::new(address, false, false));
+            queries.push(Query::new(address, false));
         }
         Ok(key)
     }
@@ -1386,7 +1433,7 @@ impl Chain for NetworkChain {
         if self.wallet.get().is_some() {
             let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
             if !promote_book_query(&mut queries, book) {
-                queries.push(Query::new(book, true, false));
+                queries.push(Query::new(book, true));
             }
         }
     }
@@ -1429,13 +1476,10 @@ impl Chain for NetworkChain {
                 let Some((_, event)) = decoded(&row, &query.account) else {
                     continue;
                 };
-                let Some((stream, mine, _)) = self.deal(&event) else {
+                let Some((stream, ..)) = self.deal(&event) else {
                     continue;
                 };
                 if stream == deal {
-                    if mine {
-                        self.prove(&row).await?;
-                    }
                     events.push(event);
                 }
             }
@@ -1453,12 +1497,7 @@ impl Chain for NetworkChain {
                         query.after.clone(),
                     )
                     .await?;
-                let rows = query
-                    .pending_extended
-                    .iter()
-                    .map(|row| (row, true))
-                    .chain(rows.iter().map(|row| (row, false)));
-                for (row, proved) in rows {
+                for row in query.pending_extended.iter().chain(&rows) {
                     let Some((_, mut event)) = decoded(row, &query.account) else {
                         continue;
                     };
@@ -1467,10 +1506,11 @@ impl Chain for NetworkChain {
                     else {
                         continue;
                     };
-                    if !proved {
-                        self.prove(row).await?;
-                    }
-                    if self.open_extended(&mut event, opening).await? {
+                    // P10: the request path reads one account, the deal itself, which a
+                    // deal that takes requests has initialized.
+                    let state = self.account_data(&deal).await?;
+                    if let Some(init) = state.and_then(|state| opening.initialized(&state)) {
+                        event.data[S1_FIELD] = json!(hex::encode(init));
                         events.push(event);
                     }
                 }
@@ -1825,6 +1865,15 @@ impl NetworkChain {
         Ok(self.account_rent(address).await?.0)
     }
 
+    /// §2, step 3: the SHELL balance of the contract at `address` and its storage rent state;
+    /// none without the contract.
+    pub async fn contract_funds(&self, address: &[u8; 64]) -> Result<Option<(u128, Rent)>, String> {
+        Ok(match self.account_rent(address).await? {
+            (Account::Initialized { shell }, Some(rent)) => Some((shell, rent)),
+            _ => None,
+        })
+    }
+
     /// `account` and the storage rent state of the same answer; none without an AVM account.
     pub async fn account_rent(
         &self,
@@ -1914,13 +1963,11 @@ pub fn read_account<'a>(
     if take(rest, 32)? != account_id {
         return None;
     }
-    // The storage used bytes.
-    take(rest, 4)?;
+    let bytes = u32::from_le_bytes(take(rest, 4)?.try_into().ok()?);
     let last_paid = u32::from_le_bytes(take(rest, 4)?.try_into().ok()?);
     let due = option(rest, 16)?.map_or(Some(0), |due| {
         Some(u128::from_le_bytes(due.try_into().ok()?))
     })?;
-    let rent = Some(Rent { last_paid, due });
     take(rest, 8)?;
     let count = u64::from_le_bytes(take(rest, 8)?.try_into().ok()?);
     let mut shell = 0u128;
@@ -1954,6 +2001,12 @@ pub fn read_account<'a>(
     {
         return None;
     }
+    let rent = Some(Rent {
+        last_paid,
+        due,
+        bytes,
+        frozen: state == 2,
+    });
     match state {
         0 => Some((Account::Uninitialized { shell }, rent, data)),
         1 | 2 => Some((Account::Initialized { shell }, rent, data)),
@@ -2021,109 +2074,46 @@ pub fn wallet_public(wallet: &[u8]) -> Result<[u8; 32], String> {
     Ok(SigningKey::from_bytes(&seed).verifying_key().to_bytes())
 }
 
-/// 3.1: the proof check of the AVM's own code (`tee-event-proof`), with the network's AVM
-/// configuration, the BK set that the image pins at its block height and the sets proven after it.
-pub struct AvmProof {
-    network: tee_event_proof::Network,
-    held: tee_event_proof::HeldSets,
-}
+/// 3.1: the check of the AVM's own code (`tee-event-proof`), with the network's AVM configuration.
+pub struct AvmProof(tee_event_proof::Network);
 
 impl AvmProof {
-    /// The network of this AVM network id (`None` is the default one) and system minters, and the
-    /// BK set of these signers `(index, BLS public key, node id)` held at `height`.
+    /// The network of this AVM network id (`None` is the default one) and system minters.
     pub fn new(
         network_id: Option<[u8; 32]>,
         system_minters: &[tee_event_proof::SystemMinter],
-        signers: Vec<(u16, [u8; 48], [u8; 32])>,
-        height: u64,
     ) -> Result<Self, String> {
-        let invalid = |_| "invalid network or BK set".to_owned();
-        Ok(Self {
-            network: tee_event_proof::Network::new(network_id, system_minters).map_err(invalid)?,
-            held: tee_event_proof::HeldSets::new(
-                tee_event_proof::BkSet::new(signers).map_err(invalid)?,
-                height,
-            ),
-        })
+        tee_event_proof::Network::new(network_id, system_minters)
+            .map(Self)
+            .map_err(|_| "invalid network".to_owned())
     }
-}
-
-/// The changes as `tee-event-proof` takes them.
-fn bk_set_changes(changes: &[(Value, Value)]) -> Vec<BkSetChange<'_>> {
-    changes
-        .iter()
-        .map(|(update, block)| BkSetChange { update, block })
-        .collect()
 }
 
 impl EventProof for AvmProof {
-    fn held_height(&self) -> u64 {
-        self.held.pinned_height()
-    }
-    fn checkpoint(&self, thread: &str, height: u64) -> Option<Checkpoint> {
-        Some(self.held.checkpoint(thread, height))
-    }
-    fn proves(&self, row: &Value, evidence: EventEvidence) -> bool {
-        let EventEvidence {
-            block,
-            changes,
-            checkpoint,
-        } = evidence;
-        let Some(checkpoint) = checkpoint else {
-            return false;
-        };
-        let prove = |held: &BkSet, own: &[BkSetChange<'_>]| {
-            tee_event_proof::prove_event(&self.network, held, own, &block, row)
-        };
-        self.held
-            .prove(checkpoint, &bk_set_changes(&changes), &block, prove)
-            .is_ok()
-    }
     fn prove_message(
         &self,
         row: &Value,
-        evidence: EventEvidence,
+        block: &Value,
     ) -> Option<(tee_event_proof::Event, tee_event_proof::Inbound)> {
-        self.prove_message_with_handler(row, evidence)
-            .map(|(event, input, _)| (event, input))
+        tee_event_proof::prove_event_message(&self.0, block, row).ok()
     }
     fn prove_message_with_handler(
         &self,
         row: &Value,
-        evidence: EventEvidence,
+        block: &Value,
     ) -> Option<(
         tee_event_proof::Event,
         tee_event_proof::Inbound,
         Option<u64>,
     )> {
-        let EventEvidence {
-            block,
-            changes,
-            checkpoint,
-        } = evidence;
-        let prove = |held: &BkSet, own: &[BkSetChange<'_>]| {
-            tee_event_proof::prove_event_message_with_handler(&self.network, held, own, &block, row)
-        };
-        self.held
-            .prove(checkpoint?, &bk_set_changes(&changes), &block, prove)
-            .ok()
+        tee_event_proof::prove_event_message_with_handler(&self.0, block, row).ok()
     }
-    fn linked_input(&self, row: &Value, evidence: EventEvidence) -> Option<(u64, Vec<u8>)> {
-        let (_, input) = self.prove_message(row, evidence)?;
+    fn linked_input(&self, row: &Value, block: &Value) -> Option<(u64, Vec<u8>)> {
+        let (_, input) = self.prove_message(row, block)?;
         Some((input.method_id, input.body))
     }
-    fn record(&self, row: &Value, evidence: EventEvidence) -> Option<Vec<u8>> {
-        let EventEvidence {
-            block,
-            changes,
-            checkpoint,
-        } = evidence;
-        let prove = |held: &BkSet, own: &[BkSetChange<'_>]| {
-            tee_event_proof::prove_event_record(&self.network, held, own, &block, row)
-        };
-        self.held
-            .prove(checkpoint?, &bk_set_changes(&changes), &block, prove)
-            .ok()
+    fn record(&self, row: &Value, block: &Value) -> Option<Vec<u8>> {
+        tee_event_proof::prove_event_record(&self.0, block, row).ok()
     }
 }
 
@@ -2141,9 +2131,6 @@ struct Inputs {
     block_manager: String,
     /// The DER trust roots of the Block Manager's certificate.
     roots: Vec<String>,
-    /// The BK set that the image pins, as the Block Manager's `bk_set` rows name its signers.
-    bk_set: Vec<Signer>,
-    bk_set_height: u64,
     node: String,
     network_id: Option<String>,
     system_minters: Vec<Minter>,
@@ -2160,14 +2147,6 @@ struct Inputs {
     /// storage, and that interval.
     storage_attachment: String,
     storage_interval_s: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Signer {
-    signer_index: u16,
-    pubkey: String,
-    owner_address: String,
 }
 
 #[derive(Deserialize)]
@@ -2247,7 +2226,13 @@ impl Start {
     pub fn read(json: &[u8], image: &Path, keys: &Path) -> Result<Self, String> {
         let inputs: Inputs = strict_json(json)
             .ok()
-            .and_then(|value| serde_json::from_value(value).ok())
+            .and_then(|mut value| {
+                // An existing directory may still name a BK set, which nothing reads (3.1).
+                let members = value.as_object_mut()?;
+                members.remove("bk_set");
+                members.remove("bk_set_height");
+                serde_json::from_value(value).ok()
+            })
             .ok_or("invalid network inputs")?;
         let invalid = || "invalid network inputs".to_owned();
         let hex32 = |text: &str| decode_hex::<32>(text).map_err(|_| invalid());
@@ -2256,14 +2241,6 @@ impl Start {
             .iter()
             .map(|root| hex::decode(root).map_err(|_| invalid()))
             .collect::<Result<Vec<_>, _>>()?;
-        let signers = inputs
-            .bk_set
-            .iter()
-            .map(|signer| {
-                let pubkey = decode_hex::<48>(&signer.pubkey).map_err(|_| invalid())?;
-                Ok((signer.signer_index, pubkey, hex32(&signer.owner_address)?))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
         let minters = inputs
             .system_minters
             .iter()
@@ -2322,12 +2299,7 @@ impl Start {
         Ok(Self {
             sandbox: SandboxInputs::read(image, &gosh, &packages)?,
             nitro_verifier_wasms: nitro_artifacts(image)?,
-            proof: Arc::new(AvmProof::new(
-                network_id,
-                &minters,
-                signers,
-                inputs.bk_set_height,
-            )?),
+            proof: Arc::new(AvmProof::new(network_id, &minters)?),
             settings,
             platform: inputs.platform,
             fees,
@@ -2830,14 +2802,28 @@ impl crate::sandbox_run::Market for SandboxMarket {
     async fn send(&self, call: WalletCall) -> crate::sandbox_run::Submission {
         self.runtime.sandbox_send(call).await
     }
+    async fn executed(
+        &self,
+        wallet: &[u8; 64],
+        nonce: u64,
+        from: u64,
+    ) -> Result<Option<bool>, String> {
+        self.chain.executed(wallet, nonce, from).await
+    }
     async fn rent(&self, account: &[u8; 64]) -> Result<Option<Rent>, String> {
         Ok(self.chain.account_rent(account).await?.1)
+    }
+    async fn funds(&self, order: &[u8; 64]) -> Result<Option<(u128, Rent)>, String> {
+        self.chain.contract_funds(order).await
     }
     async fn not_consumed(&self, node: &str, message_hash: &str) -> bool {
         self.chain
             .message_status(node, message_hash)
             .await
             .is_some()
+    }
+    async fn newest_block_time(&self) -> Result<u64, String> {
+        self.chain.newest_block_time().await
     }
     async fn sign(&self, request: Vec<u8>) -> Option<Vec<u8>> {
         let response = self
@@ -3072,7 +3058,7 @@ mod tests {
                     descriptor: PathBuf::new(),
                 },
             },
-            proof: Arc::new(AvmProof::new(None, &[], Vec::new(), 0).unwrap()),
+            proof: Arc::new(AvmProof::new(None, &[]).unwrap()),
             platform: "snp".into(),
             fees: Fees {
                 rent_per_day: 1,

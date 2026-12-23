@@ -647,14 +647,14 @@ impl Miner {
         }
         // Section 6.1: a sealed endpoint grant comes back as its profile,
         // without models until its restored activation discovers them again.
-        let adapter = plugins.get(tee_miner_provider_openai::ADAPTER).cloned();
         for (url, credential) in &identity.credentials {
             if profiles.contains_key(url) || !canonical_endpoint(url) {
                 continue;
             }
-            let (Some(plugin), Ok(profile)) =
-                (adapter.clone(), tee_miner_provider_openai::profile(url))
-            else {
+            let (Some(plugin), Ok(profile)) = (
+                endpoint_plugin(&plugins, url),
+                tee_miner_provider_openai::profile(url),
+            ) else {
                 continue;
             };
             let net = make_origins(&profile, keys.sign_public)?;
@@ -1943,11 +1943,7 @@ async fn grant(
         miner.invalidate_protected(&url, None).await;
         return Ok(json!({ "seq": input.seq }));
     };
-    let plugin = miner
-        .plugins
-        .get(tee_miner_provider_openai::ADAPTER)
-        .cloned()
-        .ok_or_else(ApiError::internal)?;
+    let plugin = endpoint_plugin(&miner.plugins, &url).ok_or_else(ApiError::internal)?;
     let profile = tee_miner_provider_openai::profile(&url).map_err(|_| ApiError::malformed())?;
     let net =
         (miner.make_origins)(&profile, miner.keys.sign_public).map_err(|_| ApiError::internal())?;
@@ -2025,6 +2021,28 @@ async fn grant(
         miner.invalidate_protected(&url, None).await;
     }
     Ok(result)
+}
+
+/// T §§4/11, X6.1: the adapter of a granted endpoint. The measured adapter
+/// whose release id an admitted protected profile of this exact endpoint
+/// names serves it; every other endpoint uses the standard adapter.
+fn endpoint_plugin(
+    plugins: &BTreeMap<String, Arc<dyn ProviderPlugin>>,
+    url: &str,
+) -> Option<Arc<dyn ProviderPlugin>> {
+    plugins
+        .values()
+        .find(|plugin| {
+            plugin.protected_release_id().is_some_and(|id| {
+                tee_confidential_verify::RELEASE_PROFILES
+                    .iter()
+                    .any(|admitted| {
+                        admitted.profile.provider == url && admitted.profile.plugin_release_id == id
+                    })
+            })
+        })
+        .or_else(|| plugins.get(tee_miner_provider_openai::ADAPTER))
+        .cloned()
 }
 
 /// A profile of a granted endpoint, with its own provider pool.

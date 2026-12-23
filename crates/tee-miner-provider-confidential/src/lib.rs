@@ -10,7 +10,7 @@ pub mod ehbp;
 mod ppq;
 mod tinfoil;
 
-pub use tinfoil::{TinfoilCapturePlugin, TINFOIL_EXPORTER_LABEL};
+pub use tinfoil::{TinfoilRouter, TINFOIL_EXPORTER_LABEL};
 
 pub use chutes::{ChutesCapturePlugin, CHUTES_EXPORTER_LABEL};
 

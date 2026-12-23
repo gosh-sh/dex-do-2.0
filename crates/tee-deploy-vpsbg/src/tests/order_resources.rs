@@ -4,7 +4,7 @@ use super::harness::*;
 use crate::Vpsbg;
 use serde_json::json;
 use std::sync::Mutex;
-use tee_miner_provider_api::{ConsolePlugin, DeployProgress, DeployStep};
+use tee_miner_provider_api::{ConsolePlugin, DeployProgress, DeployStep, PluginError};
 
 type ProgressRecord = (DeployStep, Option<String>, Option<String>);
 
@@ -520,6 +520,40 @@ async fn deletion_acknowledgement_without_absence_is_not_success() {
     let (net, session) = dummy.activate().await;
     failed(Vpsbg.delete_machine(&net, &session, SERVER_ID).await);
     assert_eq!(dummy.methods(), ["GET", "DELETE", "GET"]);
+}
+
+/// Security Protocol S6: a definitive refusal is the answer to the deletion itself, never that of
+/// a read before or after it.
+#[tokio::test]
+async fn only_the_answer_to_a_deletion_refuses_it() {
+    let image = || Reply::json(json!([{"id":456,"in_use":false}]));
+    let machine = || Reply::json(server(111));
+    let refused = || Reply::raw(403, b"");
+    let done = || Reply::raw(204, b"");
+    for (replies, definitive) in [
+        (vec![refused()], false),
+        (vec![image(), refused()], true),
+        (vec![image(), done(), refused()], false),
+    ] {
+        let dummy = Dummy::start(replies).await;
+        let (net, session) = dummy.activate().await;
+        let result = Vpsbg.delete_image(&net, &session, IMAGE_ID).await;
+        let provider = matches!(result, Err(PluginError::Provider(403)));
+        assert!(result.is_err());
+        assert_eq!(provider, definitive, "{:?}", dummy.methods());
+    }
+    for (replies, definitive) in [
+        (vec![refused()], false),
+        (vec![machine(), refused()], true),
+        (vec![machine(), done(), refused()], false),
+    ] {
+        let dummy = Dummy::start(replies).await;
+        let (net, session) = dummy.activate().await;
+        let result = Vpsbg.delete_machine(&net, &session, SERVER_ID).await;
+        let provider = matches!(result, Err(PluginError::Provider(403)));
+        assert!(result.is_err());
+        assert_eq!(provider, definitive, "{:?}", dummy.methods());
+    }
 }
 
 #[tokio::test]

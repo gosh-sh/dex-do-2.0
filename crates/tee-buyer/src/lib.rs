@@ -20,7 +20,7 @@ use rustls::{
     crypto::{verify_tls13_signature, WebPkiSupportedAlgorithms},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use sandbox_records::protected::{release_profile, AppraisalTime};
+use sandbox_records::protected::AppraisalTime;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -36,6 +36,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tee_confidential_verify::release_profile;
 use tee_market_api::{economics, BookState, Decode, Encode, Prices, ReclaimArgs, StreamTerms};
 use tee_miner_provider_api::endpoint::canonical_endpoint;
 use tee_seller::{
@@ -2731,7 +2732,7 @@ impl Buyer {
     ) -> Option<evidence::ProfileContext<'static>> {
         let now = self.protected_now().max(view.now);
         let listing = offer.protected.as_deref()?;
-        let profile = sandbox_records::protected::RELEASE_PROFILES
+        let profile = tee_confidential_verify::RELEASE_PROFILES
             .iter()
             .find(|candidate| {
                 candidate.matches(
@@ -4804,13 +4805,16 @@ pub fn session(body: &Value, header: Option<&str>) -> String {
     hex::encode(Sha256::digest(json!(first).to_string()))
 }
 
-/// C0: a stream as one Chat Completions answer.
+/// C0: a stream as one Chat Completions answer: its choices, and the tool calls of each, in the
+/// order of their indices, in whichever order they came.
 pub fn collect(stream: &[u8]) -> Value {
     let append = |to: &mut Value, text: &str| {
         let before = to.as_str().unwrap_or_default().to_owned();
         *to = json!(before + text);
     };
-    let mut answer = json!({"object":"chat.completion","choices":[]});
+    let mut answer = json!({"object":"chat.completion"});
+    // Each choice with its tool calls, by the index that the seller gave it.
+    let mut choices: BTreeMap<u64, (Value, BTreeMap<u64, Value>)> = BTreeMap::new();
     for event in events(stream) {
         for name in ["id", "created", "model", "system_fingerprint", "usage"] {
             if !event[name].is_null() {
@@ -4818,35 +4822,30 @@ pub fn collect(stream: &[u8]) -> Value {
             }
         }
         for choice in event["choices"].as_array().into_iter().flatten() {
-            let index = choice["index"].as_u64().unwrap_or(0) as usize;
-            let choices = answer["choices"].as_array_mut().unwrap();
-            while choices.len() <= index {
+            let index = choice["index"].as_u64().unwrap_or(0);
+            let (out, calls) = choices.entry(index).or_insert_with(|| {
                 let message = json!({"role":"assistant","content":""});
-                choices.push(json!({"index":choices.len(),"message":message,"finish_reason":null}));
-            }
-            let (delta, out) = (&choice["delta"], &mut choices[index]);
+                let choice = json!({"index":index,"message":message,"finish_reason":null});
+                (choice, BTreeMap::new())
+            });
+            let delta = &choice["delta"];
             for name in ["content", "reasoning"] {
                 if let Some(text) = delta[name].as_str() {
                     append(&mut out["message"][name], text);
                 }
             }
             for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                let at = call["index"].as_u64().unwrap_or(0) as usize;
-                if out["message"]["tool_calls"].is_null() {
-                    out["message"]["tool_calls"] = json!([]);
-                }
-                let calls = out["message"]["tool_calls"].as_array_mut().unwrap();
-                while calls.len() <= at {
-                    calls.push(json!({"function":{"name":"","arguments":""}}));
-                }
+                let kept = calls
+                    .entry(call["index"].as_u64().unwrap_or(0))
+                    .or_insert_with(|| json!({"function":{"name":"","arguments":""}}));
                 for name in ["id", "type"] {
                     if !call[name].is_null() {
-                        calls[at][name] = call[name].clone();
+                        kept[name] = call[name].clone();
                     }
                 }
                 for name in ["name", "arguments"] {
                     if let Some(text) = call["function"][name].as_str() {
-                        append(&mut calls[at]["function"][name], text);
+                        append(&mut kept["function"][name], text);
                     }
                 }
             }
@@ -4855,6 +4854,13 @@ pub fn collect(stream: &[u8]) -> Value {
             }
         }
     }
+    let choices = choices.into_values().map(|(mut choice, calls)| {
+        if !calls.is_empty() {
+            choice["message"]["tool_calls"] = calls.into_values().collect();
+        }
+        choice
+    });
+    answer["choices"] = choices.collect();
     answer
 }
 
@@ -5070,6 +5076,56 @@ mod referral_tests {
             &purchase
         ));
         assert!(!referral_installed(&[], &buyer, &id, &purchase));
+    }
+}
+
+#[cfg(test)]
+mod collect_tests {
+    use super::collect;
+    use serde_json::{json, Value};
+
+    /// C0: the entries come in any order and stand in the answer in the order of their indices;
+    /// an index of the seller's stream never sizes the buyer's memory.
+    #[test]
+    fn c0_an_entry_is_found_by_its_index_in_whichever_order_it_comes() {
+        let collected = |choices: Value| {
+            collect(format!("data: {}\n\n", json!({"choices":choices})).as_bytes())
+        };
+        for index in [1, 2, 4_000_000_000, u64::MAX] {
+            let choice = |index: u64, text: &str| json!({"index":index,"delta":{"content":text}});
+            let answer = collected(json!([
+                choice(index, "b"),
+                choice(0, "a"),
+                choice(index, "B"),
+                choice(0, "A")
+            ]));
+            let choices = answer["choices"].as_array().unwrap();
+            let read: Vec<_> = choices
+                .iter()
+                .map(|c| (&c["index"], &c["message"]["content"]))
+                .collect();
+            assert_eq!(
+                read,
+                [(&json!(0), &json!("aA")), (&json!(index), &json!("bB"))]
+            );
+
+            let call =
+                |index: u64, text: &str| json!({"index":index,"function":{"arguments":text}});
+            let calls = json!([
+                call(index, "b"),
+                call(0, "a"),
+                call(index, "B"),
+                call(0, "A")
+            ]);
+            let answer = collected(json!([{"index":0,"delta":{"tool_calls":calls}}]));
+            let calls = answer["choices"][0]["message"]["tool_calls"].as_array();
+            let read: Vec<_> = calls
+                .unwrap()
+                .iter()
+                .map(|c| &c["function"]["arguments"])
+                .collect();
+            assert_eq!(read, [&json!("aA"), &json!("bB")]);
+        }
     }
 }
 

@@ -204,13 +204,11 @@ deal it does not know yet (P10), takes the rows after the view's last `chain_ord
 and its newest block is the block of its newest row. A row's block is its `block_id`, and the block's time is the
 row's `time`, the AVM block time in whole seconds, the same as that block's `gen_utime`; in the milliseconds of P13
 it is that value times 1,000. A Block Manager that is behind or does not answer only lets the view lag (P10, C11,
-D1). Before a decision that its rule makes on a proven event (C2, P10, D1), a program proves the event with the AVM
-SDK: it obtains the event's proof from the same Block Manager and checks that the proof holds the row's event, with
-its source DApp and account, transaction, name and fields, in a block whose attestations carry the quorum of the AVM
-consensus of the BK set that signs it, which it follows from the BK set it holds through each change (AVM
-`avm-block.md`, `event-log.md`, `consensus-protocol.md`). The seller program and the deployment module hold the BK
-set that their measured release pins; the buyer client holds the one its user sets. An event that fails its proof,
-or whose proof the program cannot obtain, is not acted on, as after a failed read. Every event carries the
+D1). The Block Manager serves the events of finalized blocks only, and a program takes them as served over its
+authenticated TLS connection: it follows no BK set and checks no block signature itself. Where a rule needs the
+inbound message of an event's transaction, or the event's exact record, the program reads the event's block from the
+same Block Manager and checks that the block's commitments hold that event and that message. An event whose block or
+message the program cannot obtain, or whose check fails, is not acted on, as after a failed read. Every event carries the
 contract's address in its envelope and as its one topic. The sole Sandbox discovery exception is tee.sandbox.order_created: exactly two topics, its full order address and pinned order package id; event class = u64le(BLAKE3(ASCII exact event name)[0..8]) under GOSH Sandbox §2/S7. Other event classes retain their emitter conventions. Unless its rule says otherwise, a field that is an address has
 its 64 bytes `dapp_id ‖ account_id`, of the AVM kind `Address` or `Data`; a key, a hash, a signature, JSON and ASCII text
 are `Data`, a number is `U64`, an amount of money `U128`, and true and false are the numbers 1 and 0; several numbers in

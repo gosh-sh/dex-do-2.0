@@ -269,6 +269,25 @@ fn p8_a_sell_refused_with_a_retry_status_is_signed_anew_once() {
     }
 }
 
+/// P8, W1: a `sell` that was already signed anew and then never ran, as the wallet executed a later
+/// nonce first, is made again: it was refused by no one, so it is not the one that stays active.
+#[test]
+fn p8_a_lost_sell_that_was_signed_anew_is_made_again() {
+    let mut s = offered();
+    new_prices(&mut s, 2_000_000);
+    let y = sell_at(&mut s, NOW + 1).unwrap();
+    executed(&mut s, &y, SENT_MS + 1_000);
+    refused(&mut s, &y, NOT_READY);
+    view(&mut s, 1);
+    let anew = sell_at(&mut s, NOW + 2).unwrap();
+    post(&mut s, &anew, SENT_MS + 2_000);
+    wallet_sent(&mut s, SENT_MS + 2_001);
+    assert!(sell_at(&mut s, NOW + 3).is_none(), "the same block");
+    view(&mut s, 2);
+    let again = sell_at(&mut s, NOW + 3).expect("the lost sell is made again");
+    assert_eq!(again.body["offer"], anew.body["offer"]);
+}
+
 /// P7, B13: a reselected model's existing book is not funded again: a `sell`
 /// refused with `not_ready` goes out again, and no book funding goes with it.
 #[test]
@@ -411,13 +430,14 @@ fn p8_a_withdraw_waits_for_no_sell_in_flight() {
 /// the next `sell` of that model.
 #[test]
 fn p8_a_refused_withdraw_holds_the_sell_and_is_made_again_after_its_wait() {
-    for slots in [0, 4] {
+    let statuses = [FROZEN, NOT_READY, NOT_COVERED, MALFORMED];
+    for (slots, status) in [0, 4].into_iter().flat_map(|n| statuses.map(|s| (n, s))) {
         let mut s = offered();
         free(&mut s, 0);
         let w = withdrawal(&mut s).unwrap();
         executed(&mut s, &w, SENT_MS + 1000);
         assert_eq!(funds(&s), Some(4 * FEE));
-        refused(&mut s, &w, FROZEN);
+        refused(&mut s, &w, status);
         free(&mut s, slots);
         view(&mut s, 1);
         assert!(withdrawal(&mut s).is_none(), "{slots}: its wait");
@@ -1447,4 +1467,350 @@ fn p8_a_held_probe_claim_does_not_withdraw_a_fitting_offer() {
         !wallet.iter().any(|m| m == "withdraw"),
         "the slots of a held probe claim withdrew a standing offer that fits the limit"
     );
+}
+
+/// The slots that every pair reserves together, and those of the pair of
+/// `model` alone: standing ones and ones of a `sell` without its outcome.
+fn reserved(s: &Seller, model: &str) -> (u64, u64, u64) {
+    let all = s.0.reservations(&s.0.program());
+    let pair = &all.pairs[&(model.to_owned(), PROVIDER.to_owned())];
+    (all.total, pair.standing, pair.unresolved)
+}
+/// The slots of the version of `model` that the miner is asked to sign.
+fn asked(actions: &[Action], model: &str) -> Vec<u64> {
+    let of = |action: &Action| match action {
+        Action::SignOffer { model: of, body } if of == model => body["add_slots"].as_u64(),
+        _ => None,
+    };
+    actions.iter().filter_map(of).collect()
+}
+/// The refusals of `sell` after which it is not made again (P19): a defect,
+/// and the second one with a retry status.
+const FINAL_REFUSALS: [&[u64]; 6] = [
+    &[UNAUTHORIZED],
+    &[MALFORMED],
+    &[NOT_READY, NOT_READY],
+    &[FULL, FULL],
+    &[BAD_OFFER, BAD_OFFER],
+    &[NOT_COVERED, NOT_COVERED],
+];
+
+const SECOND_MODEL: &str = "other";
+const SECOND_BOOK: [u8; 64] = [0x63; 64];
+/// An endpoint of eight slots that serves two models, probed `at_s` after `NOW`.
+fn shared_endpoint(at_s: u64) -> Value {
+    let mut local = status(256, 8, true);
+    let probe = json!({"ok":true,"request_id":hex::encode([7;16]),"at":(NOW + at_s) * 1000});
+    let profile = &mut local["profiles"][PROVIDER];
+    profile["models"] = json!([MODEL, SECOND_MODEL]);
+    profile["context_lengths"] = json!({MODEL:CONTEXT_LENGTH,SECOND_MODEL:CONTEXT_LENGTH});
+    profile["probe"] = json!({MODEL:probe,SECOND_MODEL:probe});
+    local
+}
+/// The `sell` of the second model that a pass makes when the miner signs at
+/// once, `at_s` after `NOW`; the first model's `sell` is stored at once.
+fn second_sell(s: &mut Seller, at_s: u64) -> Option<WalletCall> {
+    let mut second = None;
+    for _ in 0..3 {
+        for action in s.tick() {
+            match action {
+                Action::SignOffer { model, .. } => {
+                    let reply = json!({"signed_at":NOW + at_s,"offer_sig":hex::encode([0x61;64])});
+                    s.signed_offer(&model, reply).unwrap();
+                }
+                Action::Wallet(call) if call.method == "sell" && call.to == SECOND_BOOK => {
+                    second = Some(call);
+                }
+                Action::Wallet(call) => {
+                    let open = s.0.program().flights.len() as u64;
+                    executed(s, &call, SENT_MS + at_s * 1000 + open);
+                    if call.method == "sell" {
+                        stored(s, NOW + at_s);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    second
+}
+
+/// P8 "Retain reservations for unresolved sell [...] until authenticated Book
+/// execution/outcome proves the slot no longer orderable": two models share
+/// an endpoint of eight slots and each sells four. The `sell` of the second
+/// one is refused and not made again, so its slots are free and its next
+/// version gets them at the renewal at half of the lifetime, not before.
+#[test]
+fn p8_a_refused_offer_of_a_shared_endpoint_is_renewed() {
+    for refusals in FINAL_REFUSALS {
+        let mut first = test_seller().0;
+        first.identities.book = books(&[(MODEL, BOOK), (SECOND_MODEL, SECOND_BOOK)]);
+        let mut s = Seller::new(first.identities, first.fees).unwrap();
+        s.check_clock(NOW * 1000, NOW * 1000).unwrap();
+        market_state(&mut s);
+        let mut both = config();
+        both["models"][SECOND_MODEL] = both["models"][MODEL].clone();
+        both["models"][MODEL][PROVIDER]["deals"] = json!(4);
+        both["models"][SECOND_MODEL][PROVIDER]["deals"] = json!(8);
+        s.configure(&serde_json::to_vec(&both).unwrap()).unwrap();
+        s.update_status(shared_endpoint(0)).unwrap();
+        let hash = hex::encode(Sha256::digest(SECOND_MODEL.as_bytes()));
+        let created = json!({"model_hash":hash,"flags":0});
+        event(&mut s, SECOND_BOOK, "tee.book.created", created);
+
+        let (mut at, mut sell) = (0, second_sell(&mut s, 0));
+        for status in refusals {
+            let call = sell.expect("the version that is refused");
+            assert_eq!(call.body["add_slots"], 4, "{refusals:?}");
+            at += 1;
+            executed(&mut s, &call, SENT_MS + at * 1000);
+            refused(&mut s, &call, *status);
+            view(&mut s, at);
+            sell = second_sell(&mut s, at);
+        }
+        assert!(sell.is_none(), "{refusals:?}: not made again");
+        assert_eq!(reserved(&s, SECOND_MODEL), (4, 0, 0), "{refusals:?}");
+        let renewal = 149 + refusals.len() as u64;
+        view(&mut s, renewal - 1);
+        s.update_status(shared_endpoint(renewal - 1)).unwrap();
+        assert!(second_sell(&mut s, renewal - 1).is_none(), "{refusals:?}");
+        view(&mut s, renewal + 1);
+        s.update_status(shared_endpoint(renewal + 1)).unwrap();
+        let next = second_sell(&mut s, renewal + 1).expect("sold again");
+        assert_eq!(next.body["add_slots"], 4, "{refusals:?}");
+    }
+}
+
+/// A seller with one live deal and a C_local of 3 whose `sell` of the other
+/// two slots a full Book refused twice; its renewal is due.
+fn refused_twice() -> Seller {
+    let mut s = seller();
+    let mut local = status(256, 8, true);
+    local["slots"] = json!({"max":3,"busy":0,"free":3,"connections":1024});
+    s.update_status(local).unwrap();
+    for at in 0..2 {
+        let sell = sell_at(&mut s, NOW + at).unwrap();
+        assert_eq!(sell.body["add_slots"], 2);
+        executed(&mut s, &sell, SENT_MS + at * 1000);
+        refused(&mut s, &sell, FULL);
+        view(&mut s, at + 1);
+    }
+    assert!(sell_at(&mut s, NOW + 2).is_none());
+    view(&mut s, 152);
+    probed(&mut s, 152);
+    s
+}
+
+/// P8: the slots of the refused version are the ones that its renewal sells.
+#[test]
+fn p8_an_offer_refused_twice_is_sold_again() {
+    let mut s = refused_twice();
+    assert_eq!(asked(&s.tick(), MODEL), [2]);
+    let reply = json!({"signed_at":NOW + 152,"offer_sig":hex::encode([0x61;64])});
+    s.signed_offer(MODEL, reply).unwrap();
+    let sells: Vec<_> = wallets(&mut s)
+        .into_iter()
+        .filter(|call| call.method == "sell")
+        .map(|call| call.body["add_slots"].clone())
+        .collect();
+    assert_eq!(sells, [json!(2)], "sold again");
+    assert_eq!(reserved(&s, MODEL), (3, 0, 2));
+}
+
+/// P8 "Sum of funded standing, unresolved sell, pending deploy and live deal
+/// reservations across every pair <= C_local": new terms while the miner
+/// signs the version after a refused one do not sell the refused slots too.
+#[test]
+fn p8_new_terms_while_the_miner_signs_promise_no_slot_twice() {
+    let mut s = refused_twice();
+    let mut changed = config();
+    changed["models"][MODEL][PROVIDER]["deals"] = json!(4);
+    s.configure(&serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert_eq!(asked(&s.tick(), MODEL), [2]);
+    changed["models"][MODEL][PROVIDER]["prices"] = json!([2_000_000, 250_000, 2_000_000]);
+    s.configure(&serde_json::to_vec(&changed).unwrap()).unwrap();
+    let sell = sell_at(&mut s, NOW + 153).unwrap();
+    assert!(s.0.begin_send(&sell, SENT_MS + 153_000, NOW + 153, 0));
+    assert_eq!(sell.body["add_slots"], 2);
+    assert_eq!(reserved(&s, MODEL), (3, 0, 2));
+}
+
+/// P8: a refused renewal changes nothing in the Book. The offer before it
+/// stays on sale with its own slots only until its signed expiry; it is then
+/// withdrawn, as the Book keeps none of its slots for a later version (B2),
+/// and the next version sells every slot again.
+#[test]
+fn p8_a_refused_renewal_leaves_the_offer_before_it_until_that_expires() {
+    for refusals in FINAL_REFUSALS {
+        let mut s = offered();
+        for (at, status) in (150..).zip(refusals) {
+            view(&mut s, at);
+            probed(&mut s, at);
+            let renewal = sell_at(&mut s, NOW + at).unwrap();
+            assert_eq!(renewal.body["add_slots"], 0, "{refusals:?}");
+            executed(&mut s, &renewal, SENT_MS + at * 1000);
+            refused(&mut s, &renewal, *status);
+        }
+        view(&mut s, 299);
+        probed(&mut s, 299);
+        assert!(wallets(&mut s).is_empty(), "{refusals:?}: still on sale");
+        assert_eq!(reserved(&s, MODEL), (5, 4, 0), "{refusals:?}");
+        view(&mut s, 300);
+        let withdraw = withdrawal(&mut s).expect("its slots return");
+        executed(&mut s, &withdraw, SENT_MS + 300_000);
+        assert!(sell_at(&mut s, NOW + 300).is_none(), "{refusals:?}");
+        deleted_at(&mut s, PROVIDER, NOW);
+        let sell = sell_at(&mut s, NOW + 301).expect("sold again");
+        assert_eq!(sell.body["add_slots"], 4, "{refusals:?}");
+        assert_eq!(sell.value, OFFER_RENT + 4 * FEE, "{refusals:?}");
+    }
+}
+
+/// An offer whose renewal is still in flight when that offer has expired.
+fn renewed_too_late(lost: bool) -> (Seller, WalletCall) {
+    let mut s = offered();
+    view(&mut s, 150);
+    probed(&mut s, 150);
+    let renewal = sell_at(&mut s, NOW + 150).unwrap();
+    assert_eq!(renewal.body["add_slots"], 0);
+    if lost {
+        post(&mut s, &renewal, SENT_MS + 150_000);
+    } else {
+        executed(&mut s, &renewal, SENT_MS + 150_000);
+    }
+    view(&mut s, 301);
+    probed(&mut s, 301);
+    (s, renewal)
+}
+
+/// P8, B2, P19: a renewal that never ran, or was refused for the first time,
+/// after the offer before it expired: that offer is withdrawn first, so the
+/// next version sells its slots and not none of them. Without its outcome the
+/// renewal can still be stored, and nothing is withdrawn.
+#[test]
+fn p8_a_renewal_that_fails_after_the_expiry_is_sold_with_its_slots() {
+    let refusals = [NOT_READY, FULL, BAD_OFFER, NOT_COVERED].map(Some);
+    for outcome in [None].into_iter().chain(refusals) {
+        let (mut s, renewal) = renewed_too_late(outcome.is_none());
+        assert!(wallets(&mut s).is_empty(), "{outcome:?}: still in flight");
+        assert_eq!(funds(&s), Some(4 * FEE), "{outcome:?}");
+        match outcome {
+            None => wallet_sent(&mut s, SENT_MS + 301_000),
+            Some(status) => refused(&mut s, &renewal, status),
+        }
+        view(&mut s, 302);
+        let withdraw = withdrawal(&mut s).expect("its slots return");
+        executed(&mut s, &withdraw, SENT_MS + 302_000);
+        deleted_at(&mut s, PROVIDER, NOW);
+        let sell = sell_at(&mut s, NOW + 303).expect("sold again");
+        assert_eq!(sell.body["add_slots"], 4, "{outcome:?}");
+    }
+    // The renewal is stored after that expiry: it stands.
+    let (mut s, _) = renewed_too_late(false);
+    stored(&mut s, NOW + 150);
+    view(&mut s, 302);
+    assert!(withdrawal(&mut s).is_none());
+}
+
+/// P8, B7: another sender's message can remove the expired offer before the
+/// `withdraw` of it runs, and the Book then answers that call with no event:
+/// it holds back no later version.
+#[test]
+fn p8_a_withdraw_that_finds_the_offer_gone_holds_back_no_renewal() {
+    let (mut s, renewal) = renewed_too_late(false);
+    refused(&mut s, &renewal, NOT_READY);
+    view(&mut s, 302);
+    let withdraw = withdrawal(&mut s).expect("its slots return");
+    post(&mut s, &withdraw, SENT_MS + 302_000);
+    let data = json!({"seller_wallet":hex::encode(SELLER_WALLET),
+        "provider":hex::encode(provider_digest(PROVIDER)),"signed_at":NOW});
+    s.observe(Event {
+        id: b"pruned".to_vec(),
+        source: BOOK,
+        name: "tee.offer.deleted".into(),
+        data,
+        block_time: NOW + 303,
+    })
+    .unwrap();
+    wallet_sent(&mut s, SENT_MS + 302_000);
+    let sell = sell_at(&mut s, NOW + 304).expect("sold again");
+    assert_eq!(sell.body["add_slots"], 4);
+    executed(&mut s, &sell, SENT_MS + 304_000);
+    stored(&mut s, NOW + 304);
+    view(&mut s, 454);
+    probed(&mut s, 454);
+    let renewal = sell_at(&mut s, NOW + 454).expect("renewed");
+    assert_eq!(renewal.body["add_slots"], 0);
+}
+
+/// B1, B7: a `withdraw` that runs after a `sell` waits for its own outcome, also once that `sell`
+/// is stored.
+#[test]
+fn p8_a_withdraw_after_a_sell_waits_when_that_sell_is_stored() {
+    let mut s = offered();
+    new_prices(&mut s, 2_000_000);
+    let sell = sell_at(&mut s, NOW + 1).unwrap();
+    executed(&mut s, &sell, SENT_MS + 1000);
+    free(&mut s, 0);
+    let withdraw = withdrawal(&mut s).unwrap();
+    executed(&mut s, &withdraw, SENT_MS + 2000);
+    stored(&mut s, NOW + 1);
+    free(&mut s, 4);
+    assert!(sell_at(&mut s, NOW + 3).is_none(), "executed, not deleted");
+    deleted_at(&mut s, PROVIDER, NOW + 1);
+    let next = sell_at(&mut s, NOW + 3).unwrap();
+    assert_eq!(next.value, OFFER_RENT + 4 * FEE);
+}
+
+/// P8, B2: an expired offer without a slot left has nothing to withdraw, and
+/// the version after its lost renewal sells the free slots.
+#[test]
+fn p8_an_expired_offer_without_slots_does_not_hold_back_the_next_one() {
+    let (mut s, _) = renewed_too_late(true);
+    lock(&s.0.book_offers(MODEL).unwrap())
+        .get_mut(PROVIDER)
+        .unwrap()
+        .funds = Some(0);
+    wallet_sent(&mut s, SENT_MS + 301_000);
+    view(&mut s, 302);
+    let sell = sell_at(&mut s, NOW + 302).expect("sold again");
+    assert_eq!(sell.body["add_slots"], 4);
+}
+
+/// P8, P19: only the refusal of this `sell` frees its slots: a lost one keeps
+/// them until a later call of the wallet executed; the refusal of a `sell`
+/// whose offer is being withdrawn frees them too, and after a restart the
+/// refusal of a `sell` of the start before changes nothing.
+#[test]
+fn p8_only_the_outcome_of_a_sell_frees_its_slots() {
+    let mut s = seller();
+    let lost = sell_at(&mut s, NOW).unwrap();
+    post(&mut s, &lost, SENT_MS);
+    view(&mut s, 900);
+    probed(&mut s, 900);
+    assert!(sell_at(&mut s, NOW + 900).is_none(), "never on silence");
+    assert_eq!(reserved(&s, MODEL), (5, 0, 4));
+    wallet_sent(&mut s, SENT_MS + 1);
+    view(&mut s, 901);
+    let next = sell_at(&mut s, NOW + 901).expect("the lost one never ran");
+    assert_eq!(next.body["add_slots"], 4);
+
+    let mut s = seller();
+    let sell = sell_at(&mut s, NOW).unwrap();
+    executed(&mut s, &sell, SENT_MS);
+    free(&mut s, 0);
+    let withdraw = withdrawal(&mut s).unwrap();
+    post(&mut s, &withdraw, SENT_MS + 1000);
+    assert_eq!(reserved(&s, MODEL), (5, 0, 4), "withdrawn, not refused");
+    refused(&mut s, &sell, UNAUTHORIZED);
+    assert_eq!(reserved(&s, MODEL), (1, 0, 0));
+    wallet_sent(&mut s, SENT_MS + 1000);
+    free(&mut s, 4);
+    let next = sell_at(&mut s, NOW + 1).expect("sold again");
+    assert_eq!(next.body["add_slots"], 4);
+
+    let mut s = seller();
+    let data = json!({"to":hex::encode(BOOK),"nonce":SENT_MS - 1000,"status":UNAUTHORIZED});
+    event(&mut s, SELLER_WALLET, "tee.call.failed", data);
+    assert_eq!(sell_at(&mut s, NOW).unwrap().body["add_slots"], 4);
 }

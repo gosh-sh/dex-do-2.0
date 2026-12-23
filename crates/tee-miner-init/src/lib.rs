@@ -670,9 +670,45 @@ pub fn configure_child(command: &mut Command, http01: Option<&TcpListener>) -> i
     Ok(())
 }
 
+/// Whether every number token of already parsed JSON `text` is a finite
+/// `f64`. serde_json refuses such numbers only without its
+/// `arbitrary_precision` feature, which another crate may enable.
+fn numbers_finite(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let (mut i, mut in_string) = (0, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            match b {
+                b'\\' => i += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b'-' || b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len()
+                && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+            {
+                i += 1;
+            }
+            if !text[start..i].parse::<f64>().is_ok_and(f64::is_finite) {
+                return false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub fn parse_tools(text: &str) -> Result<Vec<ToolRecord>, String> {
     let record: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| format!("invalid measured tools JSON: {error}"))?;
+    if !numbers_finite(text) {
+        return Err("invalid measured tools JSON: number out of range".into());
+    }
     let records = record
         .get("tools")
         .and_then(serde_json::Value::as_array)

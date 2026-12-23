@@ -44,7 +44,7 @@ use sandbox_records::{
     RekeyOpening, RekeyStart, Scope, Session, SessionInference, Terms, A64,
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
@@ -224,8 +224,8 @@ struct Shared {
     /// original.
     parent_sessions: Vec<AttestationOpening<Session>>,
     /// Extensions X12.2: the complete original evidence of each acknowledged pending delivery
-    /// handoff; the committed Delivery names one of them.
-    handed: Vec<DeliveryEvidence>,
+    /// handoff by its hash; the committed Delivery names one of them.
+    handed: BTreeMap<[u8; 32], DeliveryEvidence>,
     /// The original evidence of the committed Delivery, once its session opened.
     evidence: Option<DeliveryEvidence>,
     /// The verified successful Init of the inference wallet (Interfaces §4.3).
@@ -1317,10 +1317,7 @@ async fn assign_delivery(lease: &Lease, connection: ConnectionId, body: &[u8]) -
     if assigned.connection != connection || !state.serving() {
         return Err(Refusal::NOT_FOUND);
     }
-    if state.handed.contains(&evidence) {
-        return Ok(out);
-    }
-    if state.evidence.is_some() {
+    if !state.handed.contains_key(&evidence_sha256) && state.evidence.is_some() {
         return Err(Refusal::NOT_FOUND);
     }
     let session = &assigned.session;
@@ -1362,7 +1359,7 @@ async fn assign_delivery(lease: &Lease, connection: ConnectionId, body: &[u8]) -
     if !certified {
         return Err(Refusal::BAD_SIGNATURE);
     }
-    state.handed.push(evidence);
+    state.handed.insert(evidence_sha256, evidence);
     Ok(out)
 }
 
@@ -1738,8 +1735,7 @@ async fn open_session(lease: &Arc<Lease>, connection: ConnectionId, scope: Scope
         // Extensions X12.2: the committed Delivery names an acknowledged original handoff.
         let evidence = state
             .handed
-            .iter()
-            .find(|e| e.sha256() == delivery.evidence_sha256)
+            .get(&delivery.evidence_sha256)
             .cloned()
             .ok_or(Refusal::NOT_READY)?;
         state.evidence = Some(evidence);

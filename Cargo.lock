@@ -1225,16 +1225,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blake2b_simd"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3560a7b1951efe814fcd721938313adc56753ca39f4b23847d7e9a2402f5dbff"
-dependencies = [
- "arrayvec",
- "constant_time_eq",
-]
-
-[[package]]
 name = "blake3"
 version = "1.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2445,7 +2435,6 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c0b50bfb653653f9ca9095b427bed08ab8d75a137839d9ad64eb11810d5b6393"
 dependencies = [
- "bitvec",
  "rand_core 0.6.4",
  "subtle",
 ]
@@ -2724,22 +2713,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
-name = "gosh_blst"
-version = "0.3.15"
-source = "git+https://github.com/gosh-sh/gosh_blst.git?rev=a9da6e80b30143e04ca06ea1090525ba8cf1f299#a9da6e80b30143e04ca06ea1090525ba8cf1f299"
-dependencies = [
- "anyhow",
- "cc",
- "glob",
- "hex",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "threadpool",
- "zeroize",
-]
-
-[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2795,34 +2768,6 @@ dependencies = [
  "cfg-if",
  "crunchy",
  "zerocopy",
-]
-
-[[package]]
-name = "halo2curves-axiom"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "276d6c463e0e8e70c1a221baae62b670453f6ef851dd1c73f0764e5215fda64d"
-dependencies = [
- "blake2b_simd",
- "digest 0.10.7",
- "ff 0.13.1",
- "group 0.13.0",
- "hex",
- "lazy_static",
- "num-bigint",
- "num-traits",
- "pairing",
- "pasta_curves",
- "paste",
- "rand 0.8.8",
- "rand_core 0.6.4",
- "rayon",
- "serde",
- "serde_arrays",
- "sha2 0.10.9",
- "static_assertions",
- "subtle",
- "unroll",
 ]
 
 [[package]]
@@ -3929,15 +3874,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pairing"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81fec4625e73cf41ef4bb6846cafa6d44736525f442ba45e407c4a000a13996f"
-dependencies = [
- "group 0.13.0",
-]
-
-[[package]]
 name = "parity-scale-codec"
 version = "3.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3963,21 +3899,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "pasta_curves"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3437083215c505e867eea5478371feba43d7689d6d15ec0a209eb46fb0d4cda6"
-dependencies = [
- "blake2b_simd",
- "ff 0.13.1",
- "group 0.13.0",
- "lazy_static",
- "rand 0.8.8",
- "static_assertions",
- "subtle",
 ]
 
 [[package]]
@@ -4254,15 +4175,6 @@ dependencies = [
  "rand_xorshift",
  "regex-syntax",
  "unarray",
-]
-
-[[package]]
-name = "pse-poseidon"
-version = "0.2.0"
-source = "git+https://github.com/axiom-crypto/pse-poseidon.git?rev=19d3b09481bda0e95e7c005906365d070fceb752#19d3b09481bda0e95e7c005906365d070fceb752"
-dependencies = [
- "halo2curves-axiom",
- "subtle",
 ]
 
 [[package]]
@@ -5144,15 +5056,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_arrays"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38636132857f68ec3d5f3eb121166d2af33cb55174c4d5ff645db6165cbef0fd"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "serde_bytes"
 version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5684,7 +5587,6 @@ dependencies = [
  "tee-confidential-verify",
  "tee-market-api",
  "tee-miner-provider-api",
- "tee-miner-verifier",
  "tee-seller",
  "tempfile",
  "tokio",
@@ -5800,12 +5702,8 @@ dependencies = [
  "avm-types",
  "base64 0.22.1",
  "bincode",
- "gosh_blst",
- "halo2curves-axiom",
  "hex",
- "num-bigint",
  "proof-data",
- "pse-poseidon",
  "serde",
  "serde_json",
  "zstd",
@@ -5860,9 +5758,11 @@ dependencies = [
  "sev",
  "sha2 0.10.9",
  "tee-buyer",
+ "tee-confidential-verify",
  "tee-event-proof",
  "tee-market-api",
  "tee-miner-provider-api",
+ "tee-miner-provider-confidential",
  "tee-miner-provider-fixture",
  "tee-miner-provider-openai",
  "tee-miner-provider-openrouter",
@@ -6069,6 +5969,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "socket2",
+ "tee-confidential-verify",
  "tee-event-proof",
  "tee-market-api",
  "tee-miner-provider-api",
@@ -6486,16 +6387,6 @@ checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
 dependencies = [
  "crypto-common 0.1.7",
  "subtle",
-]
-
-[[package]]
-name = "unroll"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ad948c1cb799b1a70f836077721a92a35ac177d4daddf4c20a633786d4cf618"
-dependencies = [
- "quote",
- "syn 1.0.109",
 ]
 
 [[package]]

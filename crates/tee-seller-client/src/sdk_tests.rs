@@ -333,7 +333,7 @@ impl Chain for Feed {
         use std::sync::atomic::Ordering::SeqCst;
         if self.failing.load(SeqCst) > 0 {
             self.failing.fetch_sub(1, SeqCst);
-            return Err("the block has no quorum".into());
+            return Err("the Block Manager query failed".into());
         }
         let events = self.updates.lock().await.recv().await.ok_or("closed")?;
         Ok(ChainUpdate {

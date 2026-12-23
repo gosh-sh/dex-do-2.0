@@ -720,6 +720,16 @@ async fn p3_a_restart_restores_a_stored_state_above_256_kib() {
 struct BookNode {
     node: Node,
     refused: Mutex<Vec<[u8; 64]>>,
+    /// While set, the node accepts no `sell`; how many it refused.
+    refuse_sells: AtomicBool,
+    refused_sells: AtomicUsize,
+    /// The status with which the called contract refuses the next call (P19).
+    fails: Mutex<Option<u64>>,
+    /// The called contract is frozen; the reads of its state.
+    frozen: AtomicBool,
+    /// While set, the read of that state fails.
+    frozen_unknown: AtomicBool,
+    frozen_reads: AtomicUsize,
     calls: Mutex<Vec<WalletCall>>,
     stored_offers: Mutex<BTreeMap<[u8; 64], Value>>,
     /// The book `BOOK` has its code.
@@ -761,6 +771,12 @@ impl Chain for BookNode {
             .push((endpoint, from, through));
         self.idle_eligible
     }
+    async fn frozen(&self, account: [u8; 64]) -> Option<bool> {
+        assert_eq!(account, BOOK);
+        self.frozen_reads.fetch_add(1, Ordering::SeqCst);
+        let known = !self.frozen_unknown.load(Ordering::SeqCst);
+        known.then(|| self.frozen.load(Ordering::SeqCst))
+    }
     async fn wallet_send(
         &self,
         _: &[u8],
@@ -773,6 +789,10 @@ impl Chain for BookNode {
         if self.refused.lock().unwrap().contains(&call.to) {
             return Err(tee_seller::SendError::Refused("not accepted".into()));
         }
+        if call.method == "sell" && self.refuse_sells.load(Ordering::SeqCst) {
+            self.refused_sells.fetch_add(1, Ordering::SeqCst);
+            return Err(tee_seller::SendError::Refused("not accepted".into()));
+        }
         // W1: the wallet executes the send.
         let sent = json!({"nonce":nonce,"to":hex::encode(call.to),"value":call.value.to_string()});
         let mut outcomes = vec![event(
@@ -782,7 +802,15 @@ impl Chain for BookNode {
             sent,
             nonce.div_ceil(1000),
         )];
-        if call.method == "withdraw" {
+        if let Some(status) = self.fails.lock().unwrap().take() {
+            outcomes.push(event(
+                &format!("failed {nonce}"),
+                SELLER_WALLET,
+                "tee.call.failed",
+                json!({"nonce":nonce,"to":hex::encode(call.to),"status":status}),
+                nonce.div_ceil(1000),
+            ));
+        } else if call.method == "withdraw" {
             if let Some(deleted) = self.stored_offers.lock().unwrap().remove(&call.to) {
                 outcomes.push(event(
                     &format!("withdrawn {nonce}"),
@@ -1062,6 +1090,112 @@ async fn p8_the_first_sell_to_a_book_waits_for_its_accepted_withdraw() {
         assert_eq!(calls, expected);
         node.refused.lock().unwrap().clear();
     }
+    drop(runtime);
+    h.task.abort();
+}
+
+/// The calls of a method that the wallet executed.
+fn executed(node: &BookNode, method: &str) -> usize {
+    let calls = node.calls.lock().unwrap();
+    calls.iter().filter(|call| call.method == method).count()
+}
+
+/// P19: money that makes a frozen Book active again comes without an event. The seller program
+/// reads the state of the contract that refused as frozen, and of no other, and sends the call
+/// again once it is active.
+#[tokio::test(flavor = "multi_thread")]
+async fn p19_a_call_that_a_frozen_book_refused_goes_out_again_once_it_is_active() {
+    let node = Arc::new(BookNode::default());
+    node.frozen.store(true, Ordering::SeqCst);
+    const VM_ACCOUNT_FROZEN: u64 = 12;
+    *node.fails.lock().unwrap() = Some(VM_ACCOUNT_FROZEN);
+    let (h, runtime) = offering(&node, &[(MODEL, BOOK)]).await;
+    let refresh = || async {
+        for _ in 0..6 {
+            let _ = runtime.refresh().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    refresh().await;
+    assert_eq!(
+        (executed(&node, "withdraw"), executed(&node, "sell")),
+        (1, 0)
+    );
+    // An unknown state is not an active one.
+    node.frozen_unknown.store(true, Ordering::SeqCst);
+    let reads = node.frozen_reads.load(Ordering::SeqCst);
+    refresh().await;
+    assert!(node.frozen_reads.load(Ordering::SeqCst) > reads);
+    assert_eq!(executed(&node, "withdraw"), 1);
+    node.frozen_unknown.store(false, Ordering::SeqCst);
+    node.frozen.store(false, Ordering::SeqCst);
+    refresh().await;
+    assert_eq!(
+        (executed(&node, "withdraw"), executed(&node, "sell")),
+        (2, 1)
+    );
+    // Nothing waits for a frozen contract any more: no further read.
+    let reads = node.frozen_reads.load(Ordering::SeqCst);
+    refresh().await;
+    assert_eq!(node.frozen_reads.load(Ordering::SeqCst), reads);
+    drop(runtime);
+    h.task.abort();
+}
+
+/// P19: the running program reads that state itself, after each read of the event view.
+#[tokio::test(flavor = "multi_thread")]
+async fn p19_the_served_program_follows_a_frozen_book() {
+    let node = Arc::new(BookNode::default());
+    node.frozen.store(true, Ordering::SeqCst);
+    const VM_ACCOUNT_FROZEN: u64 = 12;
+    *node.fails.lock().unwrap() = Some(VM_ACCOUNT_FROZEN);
+    let (h, runtime) = offering(&node, &[(MODEL, BOOK)]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let served = tokio::spawn(runtime.serve(listener));
+    let until = |done: fn(&BookNode) -> bool| {
+        let node = node.clone();
+        async move {
+            let wait = async {
+                while !done(&node) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), wait).await
+        }
+    };
+    let read = until(|node| node.frozen_reads.load(Ordering::SeqCst) > 1).await;
+    read.expect("the program reads the frozen book");
+    assert_eq!(executed(&node, "withdraw"), 1);
+    node.frozen.store(false, Ordering::SeqCst);
+    let sent = until(|node| executed(node, "withdraw") == 2 && executed(node, "sell") == 1).await;
+    sent.expect("the refused withdraw goes out again");
+    served.abort();
+    h.task.abort();
+}
+
+/// P8, P19: a `sell` that the node refuses does not run and holds nothing: the same offer goes
+/// out again at the next pass and is stored once after the node takes calls again.
+#[tokio::test(flavor = "multi_thread")]
+async fn p8_a_sell_that_the_node_refused_goes_out_again() {
+    let node = Arc::new(BookNode::default());
+    node.refuse_sells.store(true, Ordering::SeqCst);
+    let (h, runtime) = selling(&node, &[(MODEL, BOOK)], vec![created(MODEL, BOOK)]).await;
+    let refresh = || async {
+        for _ in 0..8 {
+            let _ = runtime.refresh().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    refresh().await;
+    assert!(node.refused_sells.load(Ordering::SeqCst) > 1);
+    assert_eq!(executed(&node, "sell"), 0);
+    node.refuse_sells.store(false, Ordering::SeqCst);
+    refresh().await;
+    assert_eq!(executed(&node, "sell"), 1);
+    let posts = h.miner.calls.lock().unwrap();
+    let signed = posts.iter().filter(|(call, _, _)| call == "POST /v1/offer");
+    assert_eq!(signed.count(), 1, "one signed offer");
+    drop(posts);
     drop(runtime);
     h.task.abort();
 }

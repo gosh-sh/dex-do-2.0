@@ -247,7 +247,7 @@ impl ConsolePlugin for Vpsbg {
         }
         let server = match console.inspect(machine_id).await {
             Err(PluginError::Provider(404)) => return Ok(()),
-            result => result?,
+            result => result.map_err(unconfirmed)?,
         };
         if server_absent(&server) {
             return Ok(());
@@ -276,7 +276,7 @@ impl ConsolePlugin for Vpsbg {
             Ok(_) => Err(invalid_response(
                 "API machine deletion is not yet confirmed",
             )),
-            Err(error) => Err(error),
+            Err(error) => Err(unconfirmed(error)),
         }
     }
 
@@ -288,7 +288,7 @@ impl ConsolePlugin for Vpsbg {
     ) -> Result<(), PluginError> {
         let console = Console::new(net, session)?;
         let image_id = identifier(image_id)?;
-        let images = console.images().await?;
+        let images = console.images().await.map_err(unconfirmed)?;
         if !images
             .iter()
             .all(|image| positive_id(&image["id"]).is_some() && image["in_use"].is_boolean())
@@ -317,7 +317,7 @@ impl ConsolePlugin for Vpsbg {
                 &[204],
             )
             .await?;
-        if console.image_present(image_id).await? {
+        if console.image_present(image_id).await.map_err(unconfirmed)? {
             return Err(invalid_response("API image deletion is not yet confirmed"));
         }
         Ok(())
@@ -1665,6 +1665,15 @@ fn bad_request(message: &str) -> PluginError {
 }
 fn invalid_response(message: &str) -> PluginError {
     PluginError::Transport(message.to_owned())
+}
+/// A refused read around a deletion is no answer to the deletion.
+fn unconfirmed(error: PluginError) -> PluginError {
+    match error {
+        PluginError::Provider(status) => {
+            invalid_response(&format!("API read answered HTTP {status}"))
+        }
+        error => error,
+    }
 }
 
 #[cfg(test)]

@@ -104,6 +104,8 @@ pub enum BuyerOrder {
         seller_wallet: [u8; 64],
         /// `Terms.minutes`, the paid term.
         minutes: u64,
+        /// The rent its contract pays at the delivery.
+        rent: u128,
     },
 }
 
@@ -124,6 +126,8 @@ impl BuyerOrder {
 pub struct Facts {
     /// The exact signed R2 DaughterOrder.
     pub order: DaughterOrder,
+    /// The block time of its `deploy.daughter.ordered`.
+    pub ordered_at: u64,
     /// The seller wallet R2 derived from the order's `seller_pubkey` and stored with it
     /// (GOSH Sandbox §4 DaughterOrder).
     pub seller_wallet: [u8; 64],
@@ -254,6 +258,7 @@ pub fn gate(
             init_hash,
             seller_wallet,
             minutes: _,
+            rent: _,
         } => {
             // GOSH Sandbox Canon Changes: "The module independently verifies the funded
             // buyer order and equality of the seller before provider mutation."

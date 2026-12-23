@@ -363,14 +363,14 @@ fn shortens(issued_at: u64, expires_at: u64, entry: u64, retire_at: u64) -> bool
     entry < (issued_at + term / 2).saturating_add(term)
 }
 
-/// M 3.1, 5.8: one chain read. A failed one, such as one of an event whose block has no quorum yet,
-/// is repeated after a pause of 1 s, each further one in a row after a pause 1 s longer.
+/// M 3.1, 5.8: one chain read. A failed one is repeated after a pause of 1 s, each further one in a
+/// row after a pause 1 s longer.
 async fn read_chain(chain: &dyn Chain) -> ChainUpdate {
     let mut pause = Pause::default();
     loop {
         match chain.next_events().await {
             Ok(update) => return update,
-            Err(error) => println!("a read of the event view failed: {error}"),
+            Err(error) => eprintln!("a read of the event view failed: {error}"),
         }
         pause.next().await;
     }

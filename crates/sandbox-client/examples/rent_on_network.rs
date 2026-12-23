@@ -87,15 +87,16 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// The pause after a failed read: 1 s, each further one in a row 1 s longer.
-async fn pause(seconds: &mut u64) {
+/// The pause after a read that failed for `reason`: 1 s, each further one in a row 1 s longer.
+async fn pause(seconds: &mut u64, reason: &str) {
+    eprintln!("a read failed: {reason}");
     *seconds += 1;
     tokio::time::sleep(Duration::from_secs(*seconds)).await;
 }
 
-/// The running sandbox of `request`: a new order, or the one that an earlier run left. A read
-/// fails while the block of a new event has no quorum yet; the library gives that error only where
-/// nothing unresolved was sent, so the order is read again.
+/// The running sandbox of `request`: a new order, or the one that an earlier run left. The library
+/// gives the error of a failed read only where nothing unresolved was sent, so the order is read
+/// again.
 pub async fn open<C: Chain>(
     client: &Client<C>,
     request: &Request,
@@ -114,7 +115,7 @@ pub async fn open<C: Chain>(
             Err(error) => Err(error),
         };
         match opened {
-            Err(Error::Transport(_)) => pause(&mut failed).await,
+            Err(Error::Transport(reason)) => pause(&mut failed, &reason).await,
             opened => return opened,
         }
     }
@@ -125,7 +126,7 @@ pub async fn close<C: Chain>(client: &Client<C>, order: &Prepared) -> Result<Clo
     let mut failed = 0;
     loop {
         match client.kill(order).await {
-            Err(Error::Transport(_)) => pause(&mut failed).await,
+            Err(Error::Transport(reason)) => pause(&mut failed, &reason).await,
             closed => return closed,
         }
     }

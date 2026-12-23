@@ -18,9 +18,10 @@ import sys
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 # The members of `network.json` other than `fees` and `STORAGE` (`tee_seller::network::Inputs`).
-FACTS = {"block_manager", "roots", "bk_set", "bk_set_height", "node", "network_id", "system_minters",
-         "time_to_produce_block_millis", "max_message_execution_fuel", "fuel_per_shell", "gosh", "packages",
-         "platform"}
+FACTS = {"block_manager", "roots", "node", "network_id", "system_minters", "time_to_produce_block_millis",
+         "max_message_execution_fuel", "fuel_per_shell", "gosh", "packages", "platform"}
+# Members of older facts, which the seller program accepts and does not read (market 3.1).
+IGNORED = {"bk_set", "bk_set_height"}
 # GOSH Sandbox Security Protocol S8.4: the SHELL base units that the seller attaches for each started
 # interval of unpaid storage of an ordering wallet or a CLOSED order, operational parameters.
 STORAGE = {"storage_attachment": "1000000000", "storage_interval_s": 864_000}
@@ -42,7 +43,7 @@ def fees(codec):
 
 
 def network_json(facts, codec):
-    if not isinstance(facts, dict) or set(facts) != FACTS:
+    if not isinstance(facts, dict) or set(facts) - IGNORED != FACTS:
         raise ValueError("network facts must hold exactly " + ", ".join(sorted(FACTS)))
     return json.dumps({**facts, "fees": fees(codec), **STORAGE}, sort_keys=True, separators=(",", ":")).encode()
 

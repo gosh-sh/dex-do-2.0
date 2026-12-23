@@ -157,6 +157,11 @@ fn inference_order(seed: u8) -> VerifiedOrder {
     order
 }
 
+/// The inference wallet key of the daughter of `order`, `key(0x62)` for the order 0x45.
+fn wallet_key(order: &A64) -> [u8; 32] {
+    key(order[0] + 0x1d)
+}
+
 fn origin(seed: u8) -> Origin {
     Origin::parse(&format!("https://203.0.113.{seed}:8700")).unwrap()
 }
@@ -181,6 +186,9 @@ fn field(name: &str, kind: &str, value: &str) -> EventField {
     }
 }
 
+/// The block time of every event of an order.
+const EVENT_TIME: u64 = 2_000;
+
 fn order_event(order: &A64, name: &str, fields: Vec<EventField>) -> Event {
     Event {
         block_id: "00".repeat(32),
@@ -188,7 +196,7 @@ fn order_event(order: &A64, name: &str, fields: Vec<EventField>) -> Event {
         src_account: hex::encode(&order[32..]),
         tx_hash: "bb".repeat(32),
         lt: "8".into(),
-        time: 2_000,
+        time: EVENT_TIME,
         seq: 0,
         kind: "EXTERNAL".into(),
         // The order contract's class of these events, `common::EVENT_CLASS`.
@@ -268,6 +276,17 @@ struct MarketState {
     configuration_unavailable: bool,
     /// The sends the accepting node reports definitively unconsumed.
     unconsumed: Vec<u64>,
+    /// The nonces of the seller wallet's `tee.wallet.sent`; the failing read of them.
+    executed: Vec<u64>,
+    executed_unknown: bool,
+    /// How far the guest clock `now` is ahead of the chain, whose time can be unknown.
+    clock_ahead: u64,
+    chain_unknown: bool,
+    /// The chain's time at each send, when its wallet runs it if ever. For each read of the nonces:
+    /// how long after that time it begins, and the seconds that it covers by the guest clock.
+    sent_at: Vec<u64>,
+    begins: Vec<i64>,
+    covered: Vec<u64>,
     /// The order contract answers `sandbox.release_daughter`: a value below the reserve it debits
     /// is refused (G11 `NOT_COVERED`), any other commits `release_requested`.
     orders_answer_releases: bool,
@@ -283,6 +302,8 @@ struct MarketState {
     nitro_epoch: Option<Option<u64>>,
     /// S8.4: the node's storage state of the order, paid through `now` unless set.
     rent: Option<Result<Option<Rent>, String>>,
+    /// §2: the current SHELL balance of the orders, ample unless set; `rent` states their storage.
+    balance: Option<Result<u128, String>>,
 }
 
 #[derive(Clone, Default)]
@@ -464,6 +485,8 @@ impl Market for FakeMarket {
                 .get_mut(&call.method)
                 .filter(|queue| !queue.is_empty())
                 .map_or(Outcome::Accepted, |queue| queue.remove(0));
+            let chain = state.now.saturating_sub(state.clock_ahead);
+            state.sent_at.push(chain);
             state.sent.push(call.clone());
             (outcome, state.sent.len() as u64)
         };
@@ -493,6 +516,20 @@ impl Market for FakeMarket {
             .unconsumed
             .contains(&message_hash.parse().unwrap())
     }
+    async fn executed(&self, wallet: &A64, nonce: u64, from: u64) -> Result<Option<bool>, String> {
+        assert_eq!(*wallet, SELLER_WALLET);
+        let mut state = self.state();
+        let covered = state.now - from;
+        state.covered.push(covered);
+        let begins = from as i64 - state.sent_at[nonce as usize - 1] as i64;
+        state.begins.push(begins);
+        if state.executed_unknown {
+            return Err("unavailable".into());
+        }
+        let executed = &state.executed;
+        let own = executed.contains(&nonce);
+        Ok((own || executed.iter().any(|later| *later > nonce)).then_some(own))
+    }
     async fn buyer_wallet_init(&self, key: &[u8; 32]) -> Option<Checkpoint> {
         self.state().wallet_inits.get(key).copied()
     }
@@ -513,15 +550,27 @@ impl Market for FakeMarket {
         let state = self.state();
         let paid = Rent {
             last_paid: state.now.max(1) as u32,
-            due: 0,
+            ..Rent::default()
         };
         state.rent.clone().unwrap_or(Ok(Some(paid)))
+    }
+    async fn funds(&self, order: &A64) -> Result<Option<(u128, Rent)>, String> {
+        let rent = self.rent(order).await?;
+        let balance = self.state().balance.clone().unwrap_or(Ok(u128::MAX))?;
+        Ok(rent.map(|rent| (balance, rent)))
     }
     async fn registration(&self, wallet: &A64) -> Option<[u8; sbc3::REGISTRATION_LEN]> {
         assert_eq!(*wallet, SELLER_WALLET);
         let mut registration = [0; sbc3::REGISTRATION_LEN];
         registration[105..].copy_from_slice(&u64::MAX.to_le_bytes());
         Some(registration)
+    }
+    async fn newest_block_time(&self) -> Result<u64, String> {
+        let state = self.state();
+        if state.chain_unknown {
+            return Err("unavailable".into());
+        }
+        Ok(state.now.saturating_sub(state.clock_ahead))
     }
     async fn sign(&self, request: Vec<u8>) -> Option<Vec<u8>> {
         let mut r = Reader::new(&request).unwrap();
@@ -607,6 +656,8 @@ struct HostingState {
     resources: BTreeMap<[u8; 32], Placed>,
     /// The accepted or unknown provisioning attempts without a resource.
     attempts: Vec<[u8; 32]>,
+    /// The rentals for which a call of an earlier run can still be executed.
+    earlier: Vec<[u8; 32]>,
     /// Whether the daughter release of the attempts retired.
     retired: bool,
     /// The resource a provisioning attempt creates, if any.
@@ -625,9 +676,9 @@ struct HostingState {
     fault: Option<&'static str>,
     /// An order event the chain commits while the daughter answers the Boot challenge.
     during_boot: Option<(FakeMarket, Event)>,
-    /// The inference order the daughter serves: its Session names the inference wallet key
-    /// `key(0x62)`, and the final Session waits for `wallet_init` (Security Protocol S8.2).
-    inference: Option<VerifiedOrder>,
+    /// The daughters serve inference orders: the Session names the inference wallet key
+    /// `wallet_key`, and the final Session waits for `wallet_init` (Security Protocol S8.2).
+    inference: bool,
     wallet_init: bool,
     /// The original evidence handoffs the daughter acknowledged (Extensions X12.2): the
     /// Delivery, the evidence and the Decision.
@@ -674,6 +725,7 @@ impl Hosting for FakeHosting {
                 true => Found::Retired,
                 false => Found::Attempt,
             },
+            None if state.earlier.contains(&rental.identity) => Found::Unresolved,
             None => Found::None,
         })
     }
@@ -823,10 +875,10 @@ impl Connection for FakeDaughter {
             }
             "/v1/sandbox/attest" => {
                 let assignment = state.assigned.get(&allocation)?.clone();
-                let order = state
-                    .inference
-                    .clone()
-                    .unwrap_or_else(|| order(assignment.lease[0]));
+                let order = match state.inference {
+                    true => inference_order(assignment.lease[0]),
+                    false => order(assignment.lease[0]),
+                };
                 if order.terms.inference.is_some() && !prepare && !state.wallet_init {
                     return None;
                 }
@@ -851,7 +903,7 @@ impl Connection for FakeDaughter {
                     endpoint: self.placed.endpoint,
                     inference: order.terms.inference_policy_sha256().map(|policy| {
                         sandbox_records::SessionInference {
-                            buyer_wallet_pubkey: key(0x62),
+                            buyer_wallet_pubkey: wallet_key(&assignment.lease),
                             recovery_capsule_sha256: [2; 32],
                             inference_policy_sha256: policy,
                         }
@@ -1205,6 +1257,7 @@ async fn a_verified_order_goes_through_every_lifecycle_step() {
 /// second, created while the first is active, is discovered and waits for the slot; once the first
 /// is closed and actually cleaned up, the second is provisioned, delivered, closed and released
 /// the same way.
+#[cfg(not(feature = "test-certificates"))]
 #[tokio::test]
 async fn a_second_order_is_served_after_the_first_released_its_slot() {
     let (a, b) = (order(0x44), order(0x45));
@@ -1223,9 +1276,119 @@ async fn a_second_order_is_served_after_the_first_released_its_slot() {
     assert_eq!(run.life.used(), 0);
 }
 
+/// Test builds: the deployment module moves its one shared server on during the paid interval, so
+/// with one slot the next order reaches the module as soon as the first is delivered, also after a
+/// restart; a third order waits until the second is delivered.
+#[cfg(feature = "test-certificates")]
+#[tokio::test]
+async fn the_next_order_reaches_the_module_during_a_paid_rental() {
+    for restart in [false, true] {
+        let [a, b, c] = [0x44, 0x45, 0x46].map(order);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.state().creates = Some(module());
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(1).await;
+        market.state().orders.extend([b.clone(), c.clone()]);
+        run.steps(6).await;
+        assert_eq!(hosting.state().provisions, 1);
+        assert_eq!(run.phase(&b.order), Phase::Waiting);
+        market.event(delivered(&a.order, 360_000));
+        if restart {
+            run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        }
+        // The module has the order of `b` and has not delivered yet.
+        hosting.state().creates = None;
+        run.steps(4).await;
+        assert_eq!(hosting.state().provisions, 2, "restart={restart}");
+        assert!(matches!(run.phase(&a.order), Phase::Active { .. }));
+        assert_eq!(run.phase(&b.order), Phase::Ordered);
+        assert_eq!(run.phase(&c.order), Phase::Waiting);
+        assert_eq!(market.sends("sandbox.close"), 0);
+        assert!(hosting.state().cleaned.is_empty());
+    }
+}
+
+/// Test builds: the module may never confirm the cleanup of a closed rental; with one slot the
+/// next order is still sold, also after a restart, and the cleanup stays due.
+#[cfg(feature = "test-certificates")]
+#[tokio::test]
+async fn an_unconfirmed_cleanup_does_not_stop_the_sale() {
+    for restart in [false, true] {
+        let [a, b] = [0x44, 0x45].map(order);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.state().creates = Some(module());
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(7).await;
+        market.event(delivered(&a.order, 3_700));
+        run.steps(1).await;
+        assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+        hosting.state().fault = Some("clean_unconfirmed");
+        market.event(closed(&a.order));
+        run.steps(1).await;
+        market.state().orders.push(b.clone());
+        if restart {
+            run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        }
+        // The module has the order of `b` and has not delivered yet.
+        hosting.state().creates = None;
+        run.steps(4).await;
+        assert_eq!(run.life.stage(&a.order), Some(Stage::Cleanup));
+        assert_eq!(hosting.state().provisions, 2, "restart={restart}");
+        assert_eq!(run.phase(&b.order), Phase::Ordered);
+    }
+}
+
+/// Test builds: an undelivered order that its buyer never closes, one without an answer of the
+/// module and one whose assignment a restart cut off from its invoice, holds the one slot for 30
+/// minutes from its reservation, or from its creation after a restart; then the next order is
+/// bought. A late answer of the freed order buys nothing again and is invoiced once.
+#[cfg(feature = "test-certificates")]
+#[tokio::test]
+async fn an_undelivered_order_holds_the_slot_for_one_interval() {
+    for (assigned, restart) in [(false, false), (false, true), (true, true)] {
+        let [a, b, c] = [0x44, 0x45, 0x46].map(order);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        // The time of the order's own creation event.
+        market.state().now = 2_000;
+        if !assigned {
+            hosting.state().creates = None;
+        }
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(4).await;
+        let delivering = matches!(run.phase(&a.order), Phase::Delivering { sent: None, .. });
+        assert_eq!(delivering, assigned, "{:?}", run.phase(&a.order));
+        hosting.state().creates = None;
+        market.state().orders.extend([b.clone(), c.clone()]);
+        if restart {
+            run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        }
+        for (now, provisions) in [(3_799, 1), (3_800, 2), (5_599, 2), (5_600, 3)] {
+            market.state().now = now;
+            run.steps(4).await;
+            let bought = hosting.state().provisions;
+            assert_eq!(bought, provisions, "at {now}, {assigned} {restart}");
+        }
+        if !assigned {
+            hosting.holds(&a, vlek(1));
+        }
+        for _ in 0..2 {
+            run.steps(6).await;
+            assert_eq!(hosting.state().provisions, 3);
+            assert_eq!(market.sends("sandbox.invoice"), usize::from(!assigned));
+            run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        }
+        market.event(delivered(&a.order, 9_200));
+        run.steps(6).await;
+        assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+        assert_eq!(hosting.state().provisions, 3);
+        assert_eq!(market.sends("sandbox.invoice"), usize::from(!assigned));
+    }
+}
+
 /// One provisioned rental from its reserved slot to the release of that slot: provisioned,
 /// delivered with its invoice (the `n`th), active until its paid end, closed and cleaned up; the
 /// other discovered order waits for the slot meanwhile and takes it in the same pass.
+#[cfg(not(feature = "test-certificates"))]
 async fn serve(run: &mut Run, order: &A64, n: usize) {
     let others: Vec<A64> = run
         .life
@@ -1612,6 +1775,7 @@ async fn a_release_funds_the_order_from_its_current_storage_state() {
                     (now - unpaid) as u32
                 },
                 due,
+                ..Rent::default()
             })
         }));
         let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
@@ -1798,6 +1962,485 @@ async fn the_sellers_close_is_resent_only_after_a_refusal() {
     }
 }
 
+/// A delivered order past its paid end, with `balance` SHELL and the storage state `rent`.
+async fn ended(balance: Result<u128, String>, rent: Result<Option<Rent>, String>) -> (A64, Run) {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting, config(true, 1));
+    run.steps(5).await;
+    market.event(delivered(&a.order, 3_700));
+    run.steps(1).await;
+    assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+    let mut state = market.state();
+    state.now = ENDED;
+    state.balance = Some(balance);
+    state.rent = Some(rent);
+    drop(state);
+    (a.order, run)
+}
+const ENDED: u64 = 2_000_000_000;
+
+/// The storage state of an order that was last paid `unpaid_s` before `ENDED`.
+fn unpaid(unpaid_s: u64, due: u128, frozen: bool) -> Rent {
+    Rent {
+        last_paid: (ENDED - unpaid_s) as u32,
+        due,
+        bytes: 1_200,
+        frozen,
+    }
+}
+
+/// §5, M D5: an order that pays its own storage rent until the call's last block (AVM SDK
+/// `runtime-limits.md`, "Storage rent") is closed without SHELL. For one that cannot, the seller
+/// sends and pays nothing: at the paid end the slot is free, the module deletes its server itself,
+/// the direct route removes its machine, and the next order is taken; the same after a restart. A
+/// later payment of the rent and CLOSED change nothing.
+#[tokio::test]
+async fn a_rental_ends_at_its_paid_end_when_its_order_cannot_pay_for_the_close() {
+    const UNPAID_S: u64 = 30 * 86_400;
+    let rent = 1_200 * u128::from(UNPAID_S + 300);
+    for (balance, due, frozen, pays) in [
+        (0, 0, false, false),
+        (rent - 1, 0, false, false),
+        (rent, 7, false, false),
+        (5, 7, true, false),
+        (rent, 0, false, true),
+        (u128::MAX, 7, false, true),
+    ] {
+        for (placed, restart) in [
+            (module(), false),
+            (module(), true),
+            (vlek(1), false),
+            (vlek(1), true),
+        ] {
+            let direct = placed == vlek(1);
+            let case = format!("{balance} {due} {frozen} direct={direct} restart={restart}");
+            let (a, b) = (order(0x44), order(0x45));
+            let (market, hosting) = fresh(std::slice::from_ref(&a));
+            hosting.holds(&a, placed);
+            market.event(delivered(&a.order, 3_700));
+            let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+            run.steps(1).await;
+            assert_eq!(run.life.stage(&a.order), Some(Stage::Active), "{case}");
+            market.state().now = ENDED;
+            market.state().balance = Some(Ok(balance));
+            market.state().rent = Some(Ok(Some(unpaid(UNPAID_S, due, frozen))));
+            if restart {
+                run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+            }
+            run.steps(3).await;
+            let sent = market.state().sent.clone();
+            if pays {
+                let sent: Vec<_> = sent.iter().map(|c| (c.method.as_str(), c.value)).collect();
+                assert_eq!(sent, [("sandbox.close", 0)], "{case}");
+                assert_eq!(run.life.used(), 1, "{case}");
+                continue;
+            }
+            assert!(sent.is_empty(), "{case}");
+            assert_eq!(run.phase(&a.order), Phase::Done, "{case}");
+            assert_eq!(run.life.used(), 0, "{case}");
+            let cleaned = if direct { vec![a.order] } else { Vec::new() };
+            assert_eq!(hosting.state().cleaned, cleaned, "{case}");
+            // The next order is sold; someone pays the old one's rent and closes it.
+            market.state().balance = None;
+            market.state().rent = None;
+            market.state().orders.push(b.clone());
+            run.steps(2).await;
+            assert_eq!(hosting.state().provisions, 1, "{case}");
+            market.event(closed(&a.order));
+            run.steps(1).await;
+            assert_eq!(run.phase(&a.order), Phase::Done, "{case}");
+            assert_eq!(
+                run.life.stage(&b.order),
+                Some(Stage::Provisioning),
+                "{case}"
+            );
+            assert_eq!(run.life.used(), 1, "{case}");
+            assert_eq!(hosting.state().cleaned, cleaned, "{case}");
+            assert!(
+                market.state().sent.iter().all(|c| c.to != a.order),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// §5, M P13: with a guest clock an hour ahead, a rental whose order cannot pay runs on until a
+/// block of the chain is at its paid end, and an unknown chain time decides nothing. The rent that
+/// the order lacks is counted by the same time.
+#[tokio::test]
+async fn a_clock_ahead_of_the_chain_ends_no_paid_rental() {
+    for placed in [module(), vlek(1)] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.holds(&a, placed.clone());
+        market.event(delivered(&a.order, 3_700));
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        let rent = Rent {
+            last_paid: 2_700,
+            bytes: 1_200,
+            ..Rent::default()
+        };
+        market.state().balance = Some(Ok(1_200 * 1_300 - 1));
+        market.state().rent = Some(Ok(Some(rent)));
+        market.state().clock_ahead = 3_600;
+        market.state().now = 3_700 + 3_599;
+        run.steps(3).await;
+        market.state().now = 3_700 + 3_600;
+        market.state().chain_unknown = true;
+        run.steps(3).await;
+        assert_eq!(run.life.stage(&a.order), Some(Stage::Active), "{placed:?}");
+        assert_eq!(run.life.used(), 1);
+        assert!(hosting.state().cleaned.is_empty());
+        assert!(market.state().sent.is_empty());
+        market.state().chain_unknown = false;
+        // By the chain's time the order pays exactly its rent.
+        market.state().balance = Some(Ok(1_200 * 1_300));
+        run.steps(1).await;
+        assert_eq!(market.sends("sandbox.close"), 1);
+        market.failed(&a.order, "sandbox.close", 12);
+        market.state().balance = Some(Ok(1_200 * 1_300 - 1));
+        run.steps(2).await;
+        assert_eq!((run.phase(&a.order), run.life.used()), (Phase::Done, 0));
+        assert_eq!(market.sends("sandbox.close"), 1);
+    }
+}
+
+/// §§1, 5: after a restart a delivered rental whose placement is not known yet runs on: it keeps
+/// its slot, no release goes out and its machine stays. At its end, or once it is CLOSED, the
+/// placement that the route then finds decides.
+#[tokio::test]
+async fn a_restart_during_the_paid_term_ends_no_rental_without_a_known_placement() {
+    for placed in [module(), vlek(1)] {
+        for (first, close) in [
+            ("delivery", false),
+            ("delivery", true),
+            ("attempt", false),
+            ("attempt", true),
+            ("retired", false),
+            ("nothing", false),
+        ] {
+            let case = format!("{:?} {first} {close}", placed.placement);
+            let a = order(0x44);
+            let (market, hosting) = fresh(std::slice::from_ref(&a));
+            let id = sbc3::rental_correlation(&release().network, &a.order, &SELLER_WALLET);
+            if first != "nothing" {
+                hosting.state().attempts.push(id);
+            }
+            let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+            // What the new run reads before the delivery.
+            if matches!(first, "attempt" | "nothing") {
+                run.steps(1).await;
+            }
+            hosting.state().retired = first == "retired";
+            hosting.state().disposes = first == "retired";
+            market.event(delivered(&a.order, 3_700));
+            let runs = |run: &Run| {
+                assert_eq!(run.life.used(), 1, "{case}");
+                assert_eq!(hosting.state().provisions, 0, "{case}");
+                assert!(hosting.state().cleaned.is_empty(), "{case}");
+                assert!(market.state().sent.is_empty(), "{case}");
+            };
+            run.steps(3).await;
+            runs(&run);
+            if close {
+                market.event(closed(&a.order));
+                run.steps(2).await;
+                assert_eq!(run.life.used(), 1, "{case}");
+                hosting.holds(&a, placed.clone());
+                run.steps(2).await;
+                let direct = placed == vlek(1);
+                let releases = market.sends("sandbox.release_daughter");
+                assert_eq!(releases, usize::from(!direct), "{case}");
+                assert_eq!(hosting.state().cleaned.len(), usize::from(direct), "{case}");
+                continue;
+            }
+            // Its order cannot pay at the end; the unknown placement keeps the slot.
+            market.state().now = ENDED;
+            market.state().balance = Some(Ok(0));
+            market.state().rent = Some(Ok(Some(unpaid(60, 0, false))));
+            run.steps(3).await;
+            runs(&run);
+            market.state().now = 3_000;
+            hosting.holds(&a, placed.clone());
+            run.steps(3).await;
+            runs(&run);
+            assert_eq!(run.life.stage(&a.order), Some(Stage::Active), "{case}");
+            market.state().now = ENDED;
+            run.steps(3).await;
+            assert_eq!((run.phase(&a.order), run.life.used()), (Phase::Done, 0));
+            let cleaned = usize::from(placed == vlek(1));
+            assert_eq!(hosting.state().cleaned.len(), cleaned, "{case}");
+            assert!(market.state().sent.is_empty(), "{case}");
+        }
+    }
+}
+
+/// §5: a machine whose removal the direct route does not confirm keeps its slot, and the removal
+/// goes on without a close.
+#[tokio::test]
+async fn an_unconfirmed_removal_after_the_paid_end_keeps_the_slot() {
+    let (order, mut run) = ended(Ok(0), Ok(Some(unpaid(60, 0, false)))).await;
+    run.hosting.state().fault = Some("clean_unconfirmed");
+    run.steps(3).await;
+    assert_eq!(run.life.stage(&order), Some(Stage::Cleanup));
+    run.market.event(closed(&order));
+    run.steps(1).await;
+    assert_eq!(run.life.used(), 1);
+    run.hosting.state().fault = None;
+    run.steps(1).await;
+    assert_eq!((run.phase(&order), run.life.used()), (Phase::Done, 0));
+    assert_eq!(run.hosting.state().cleaned, [order]);
+    assert_eq!(run.market.sends("sandbox.close"), 0);
+}
+
+/// §5: an unknown balance or storage state decides nothing: no close goes out and the slot stays
+/// held until a pass knows it. An order that refuses the close is read again: once it cannot pay,
+/// the rental is over.
+#[tokio::test]
+async fn a_close_waits_for_the_known_state_of_its_order() {
+    let known = unpaid(60, 0, false);
+    let no_time = Rent {
+        last_paid: 0,
+        ..known
+    };
+    let enough = 1_200 * 360;
+    for (balance, state) in [
+        (Err("unavailable".into()), Ok(Some(known))),
+        (Ok(0), Err("unavailable".into())),
+        (Ok(0), Ok(None)),
+        (Ok(0), Ok(Some(no_time))),
+    ] {
+        let case = format!("{balance:?} {state:?}");
+        let (order, mut run) = ended(balance, state).await;
+        run.steps(3).await;
+        assert_eq!(run.market.sends("sandbox.close"), 0, "{case}");
+        assert_eq!(run.life.stage(&order), Some(Stage::Active), "{case}");
+        run.market.state().balance = Some(Ok(enough));
+        run.market.state().rent = Some(Ok(Some(known)));
+        run.steps(3).await;
+        assert_eq!(run.market.sends("sandbox.close"), 1, "{case}");
+        assert_eq!(run.life.stage(&order), Some(Stage::Active), "{case}");
+        run.market.failed(&order, "sandbox.close", 56);
+        run.market.state().now += 1_000;
+        run.steps(3).await;
+        assert_eq!(run.market.sends("sandbox.close"), 1, "{case}");
+        assert_eq!((run.phase(&order), run.life.used()), (Phase::Done, 0));
+    }
+}
+
+/// §5, W1, P19: a close with an unknown outcome goes out again, once and without SHELL, only when
+/// its wallet executed a later nonce and never its own; no time and no failed read does it.
+#[tokio::test]
+async fn a_close_that_its_wallet_passed_over_goes_out_anew() {
+    for ran in [false, true] {
+        let rent = unpaid(60, 0, false);
+        let (order, mut run) = ended(Ok(u128::MAX), Ok(Some(rent))).await;
+        let market = run.market.clone();
+        market.next("sandbox.close", Outcome::Unknown);
+        market.next("sandbox.close", Outcome::Unknown);
+        run.steps(3).await;
+        let lost = market.nonce_of("sandbox.close");
+        market.state().now += 100_000;
+        market.state().executed.push(lost - 1);
+        run.steps(3).await;
+        assert_eq!(market.sends("sandbox.close"), 1, "{ran}: an earlier nonce");
+        market.state().executed_unknown = true;
+        market.state().executed.push(lost + 1);
+        if ran {
+            market.state().executed.push(lost);
+        }
+        run.steps(3).await;
+        assert_eq!(market.sends("sandbox.close"), 1, "{ran}: a failed read");
+        market.state().executed_unknown = false;
+        // The new close takes that nonce in this double, so its wallet runs it.
+        run.steps(3).await;
+        let sends = if ran { 1 } else { 2 };
+        assert_eq!(market.sends("sandbox.close"), sends, "{ran}");
+        let sent = market.state().sent.clone();
+        let closes = sent.iter().filter(|c| c.method == "sandbox.close");
+        let values: Vec<_> = closes.map(|c| c.value).collect();
+        assert_eq!(values, [0, 0][..sends], "{ran}");
+        market.event(closed(&order));
+        run.steps(2).await;
+        assert_eq!((run.phase(&order), run.life.used()), (Phase::Done, 0));
+    }
+}
+
+/// W1, P13, P19: with a guest clock an hour ahead of the chain, a call whose answer was lost but
+/// which its wallet ran is not sent again after a later call of the wallet; one that never ran is.
+/// The read then begins after the call, and the proved answer ends the reads.
+#[tokio::test]
+async fn a_clock_ahead_of_the_chain_repeats_no_executed_call() {
+    for method in [
+        "receive",
+        "sandbox.invoice",
+        "sandbox.close",
+        "sandbox.release_daughter",
+    ] {
+        for ran in [true, false] {
+            let case = format!("{method} {ran}");
+            let (market, mut run) = match method {
+                "sandbox.close" => {
+                    let paid = Rent {
+                        last_paid: 1,
+                        ..Rent::default()
+                    };
+                    let (_, run) = ended(Ok(0), Ok(Some(paid))).await;
+                    (run.market.clone(), run)
+                }
+                _ => {
+                    let inference = method == "receive";
+                    let a = match inference {
+                        true => inference_order(0x45),
+                        false => order(0x45),
+                    };
+                    let (market, hosting) = fresh(std::slice::from_ref(&a));
+                    hosting.state().inference = inference;
+                    if method == "sandbox.release_daughter" {
+                        hosting.holds(&a, module());
+                        market.event(closed(&a.order));
+                    }
+                    let run = Run::new(market.clone(), hosting, config(true, 1));
+                    (market, run)
+                }
+            };
+            market.state().now += 10_000;
+            market.state().clock_ahead = 3_600;
+            market.next(method, Outcome::Unknown);
+            market.next(method, Outcome::Unknown);
+            run.steps(8).await;
+            assert_eq!(market.sends(method), 1, "{case}");
+            let nonce = market.nonce_of(method);
+            // The new call takes the later nonce in this double, so its wallet runs it.
+            market.state().executed.push(nonce + 1);
+            if ran {
+                market.state().executed.push(nonce);
+            }
+            let reads = market.state().begins.len();
+            run.steps(4).await;
+            let sends = if ran { 1 } else { 2 };
+            assert_eq!(market.sends(method), sends, "{case}");
+            let begins = market.state().begins.clone();
+            assert!(begins.iter().all(|at| *at == 3_300), "{case}: {begins:?}");
+            if ran {
+                assert_eq!(begins.len(), reads + 1, "{case}: proved once");
+            }
+        }
+    }
+}
+
+/// W1, P19: the read of the wallet's nonces begins at the call, so it does not grow with the rental.
+#[tokio::test]
+async fn the_read_that_proves_a_lost_close_does_not_grow_with_the_rental() {
+    for rental in [1_800, 18_000, 30 * 86_400] {
+        let paid = Rent {
+            last_paid: 1,
+            ..Rent::default()
+        };
+        let (_, mut run) = ended(Ok(0), Ok(Some(paid))).await;
+        let market = run.market.clone();
+        market.state().now = EVENT_TIME + rental;
+        market.next("sandbox.close", Outcome::Unknown);
+        run.steps(4).await;
+        assert_eq!(market.sends("sandbox.close"), 1, "{rental}");
+        assert_eq!(market.state().covered, [300; 3], "{rental}");
+    }
+}
+
+/// The nonces of the calls of `method` sent to `to`.
+fn nonces_of(market: &FakeMarket, to: &A64, method: &str) -> Vec<u64> {
+    let sent = market.state().sent.clone();
+    let calls = (1..).zip(&sent);
+    let own = calls.filter(|(_, c)| c.to == *to && c.method == method);
+    own.map(|(nonce, _)| nonce).collect()
+}
+
+/// W1, P19: each order's close is judged by its own nonce, not by that of another order's close.
+#[tokio::test]
+async fn a_lost_close_is_told_from_the_close_of_another_order() {
+    for lost in [0, 1] {
+        let orders = [order(0x44), order(0x45)];
+        let (market, hosting) = fresh(&orders);
+        let mut run = Run::new(market.clone(), hosting, config(true, 2));
+        run.steps(5).await;
+        for a in &orders {
+            market.event(delivered(&a.order, 3_700));
+        }
+        for _ in 0..3 {
+            market.next("sandbox.close", Outcome::Unknown);
+        }
+        market.state().now = 3_700;
+        run.steps(2).await;
+        let closes = |a: &VerifiedOrder| nonces_of(&market, &a.order, "sandbox.close");
+        let nonces = [closes(&orders[0]), closes(&orders[1])].concat();
+        assert_eq!(nonces.len(), 2);
+        // The wallet runs the other close and the one that goes out anew.
+        let next = market.state().sent.len() as u64 + 1;
+        market.state().executed = vec![nonces[1 - lost], next];
+        run.steps(3).await;
+        assert_eq!(closes(&orders[lost]), [nonces[lost], next], "{lost}");
+        assert_eq!(closes(&orders[1 - lost]), [nonces[1 - lost]], "{lost}");
+    }
+}
+
+/// §§3, 5, W1, P19: a release and an invoice with an unknown outcome go out again, once and as they
+/// were, only when their wallet executed a later nonce and never theirs; an invoice only while its
+/// order is pending. An accepted one waits.
+#[tokio::test]
+async fn a_release_or_invoice_that_its_wallet_passed_over_goes_out_anew() {
+    for method in ["sandbox.release_daughter", "sandbox.invoice"] {
+        for (first, ran, over, sends) in [
+            (Outcome::Unknown, false, None, 2),
+            (Outcome::Unknown, true, None, 1),
+            (Outcome::Accepted, false, None, 1),
+            (Outcome::Unknown, false, Some(false), 1),
+            (Outcome::Unknown, false, Some(true), 1),
+        ] {
+            let case = format!("{method} {first:?} {ran} {over:?}");
+            let a = order(0x44);
+            let (market, hosting) = fresh(std::slice::from_ref(&a));
+            let release = method == "sandbox.release_daughter";
+            if release {
+                if over.is_some() {
+                    continue;
+                }
+                hosting.holds(&a, module());
+                market.event(closed(&a.order));
+            }
+            market.next(method, first);
+            market.next(method, Outcome::Unknown);
+            let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+            run.steps(8).await;
+            let lost = market.nonce_of(method);
+            market.state().executed.push(lost - 1);
+            run.steps(3).await;
+            assert_eq!(market.sends(method), 1, "{case}: an earlier nonce");
+            market.state().executed_unknown = true;
+            market.state().executed.push(lost + 1);
+            if ran {
+                market.state().executed.push(lost);
+            }
+            run.steps(3).await;
+            assert_eq!(market.sends(method), 1, "{case}: a failed read");
+            market.state().executed_unknown = false;
+            match over {
+                Some(true) => market.event(delivered(&a.order, ENDED)),
+                Some(false) => market.event(closed(&a.order)),
+                None => {}
+            }
+            // The new call takes that nonce in this double, so its wallet runs it.
+            run.steps(3).await;
+            assert_eq!(market.sends(method), sends, "{case}");
+            let sent = market.state().sent.clone();
+            let calls = sent.iter().filter(|c| c.method == method);
+            let mut calls = calls.map(|c| (c.to, &c.body, c.value));
+            let original = calls.next().unwrap();
+            assert!(calls.all(|c| c == original), "{case}");
+        }
+    }
+}
+
 /// GOSH Sandbox §1: the slot stays charged until the hosting route confirms the cleanup.
 #[tokio::test]
 async fn the_slot_is_kept_until_the_cleanup_is_confirmed() {
@@ -1929,6 +2572,111 @@ async fn a_reserved_rental_does_not_provision_after_a_disable() {
     assert_eq!(hosting.state().provisions, 1);
 }
 
+/// §2, step 3, M G6: an order whose current balance does not cover its rent and the outgoing
+/// funding of that payment, or is unknown, holds no slot and starts no purchase; it is read again
+/// before the purchase.
+#[tokio::test]
+async fn an_order_that_does_not_hold_its_rent_gets_no_slot_and_no_server() {
+    let a = order(0x44);
+    let enough = a.rent + tee_market_api::PAYOUT_FEE;
+    for withheld in [Ok(enough - 1), Ok(0), Err("unavailable".to_owned())] {
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        market.state().balance = Some(withheld.clone());
+        run.steps(3).await;
+        let held = (run.phase(&a.order), run.life.used());
+        assert_eq!(held, (Phase::Waiting, 0), "{withheld:?}");
+        market.state().balance = Some(Ok(enough));
+        run.steps(1).await;
+        assert_eq!(run.phase(&a.order), Phase::Provision);
+        // Less money is left at the order before the purchase.
+        market.state().balance = Some(withheld.clone());
+        run.steps(1).await;
+        let held = (run.phase(&a.order), run.life.used());
+        assert_eq!(held, (Phase::Waiting, 0), "{withheld:?}");
+        assert_eq!(hosting.state().provisions, 0);
+        market.state().balance = Some(Ok(enough));
+        run.steps(2).await;
+        assert_eq!(hosting.state().provisions, 1);
+        assert_eq!(run.phase(&a.order), Phase::Ordered);
+    }
+}
+
+/// §2, step 3: the balance that the node serves does not show the storage rent since the last
+/// storage phase; an order that does not hold it, also for the time until its delivery, gets no
+/// slot, and one that holds it gets one however old it is. The delivery comes at most the
+/// lifetime of the hosting call and the provider's hour later.
+#[tokio::test]
+async fn the_storage_rent_of_an_order_until_its_delivery_is_not_its_money() {
+    let a = order(0x44);
+    let enough = a.rent + tee_market_api::PAYOUT_FEE;
+    let now = 2_000_000_000;
+    const UNTIL_DELIVERY_S: u64 = 300 + 3600;
+    const BYTES: u32 = 1_200;
+    for (unpaid_s, due) in [(0, 0), (0, 7), (60, 0), (700_000, 0), (900_000, 7)] {
+        let missing = u128::from(BYTES) * u128::from(unpaid_s + UNTIL_DELIVERY_S) + due;
+        for (short, expected) in [(1, (Phase::Waiting, 0)), (0, (Phase::Provision, 1))] {
+            let (market, hosting) = fresh(std::slice::from_ref(&a));
+            {
+                let mut state = market.state();
+                state.now = now;
+                state.rent = Some(Ok(Some(Rent {
+                    last_paid: (now - unpaid_s) as u32,
+                    due,
+                    bytes: BYTES,
+                    frozen: false,
+                })));
+                state.balance = Some(Ok(enough + missing - short));
+            }
+            let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+            for _ in 0..3 {
+                run.steps(1).await;
+                if run.phase(&a.order) == Phase::Provision {
+                    break;
+                }
+            }
+            let held = (run.phase(&a.order), run.life.used());
+            assert_eq!(held, expected, "{unpaid_s} s, {due} due, {short} short");
+        }
+    }
+}
+
+/// §1, P19: after a restart a call of the earlier run can still order the server of an old order.
+/// That order holds its own slot until then and starts nothing; the other slots serve new orders,
+/// and the call's expiry gives its slot back.
+#[tokio::test]
+async fn an_earlier_call_of_one_order_holds_back_only_that_order() {
+    for (slots, served) in [(2, 1), (1, 0)] {
+        let (old, new) = (order(0x44), order(0x45));
+        let (market, hosting) = fresh(&[old.clone(), new.clone()]);
+        let identity = |o: &VerifiedOrder| {
+            sbc3::rental_correlation(&release().network, &o.order, &SELLER_WALLET)
+        };
+        hosting.state().creates = None;
+        hosting.state().earlier.push(identity(&old));
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, slots));
+        run.steps(4).await;
+        assert_eq!(hosting.state().attempts, vec![identity(&new); served]);
+        assert_eq!(run.phase(&old.order), Phase::Read);
+        assert_eq!(run.life.used(), slots);
+        // It never ran: the order is served like any other.
+        hosting.state().earlier.clear();
+        run.steps(4).await;
+        let first = if served == 1 {
+            [&new, &old]
+        } else {
+            [&old, &new]
+        };
+        let expected: Vec<_> = first
+            .into_iter()
+            .take(slots as usize)
+            .map(identity)
+            .collect();
+        assert_eq!(hosting.state().attempts, expected);
+        assert_eq!(run.life.used(), slots);
+    }
+}
+
 /// §1 slots, "reconstruct on restart" (review S6): a restart that reserves a new rental before
 /// it reconstructs an active one does not provision beyond the configured slots.
 #[tokio::test]
@@ -1979,6 +2727,7 @@ async fn consolidated_a_pending_hosted_rental_precedes_new_reservations() {
     }
 }
 
+#[cfg(not(feature = "test-certificates"))]
 #[tokio::test]
 async fn a_restart_does_not_provision_beyond_the_slots() {
     let (a, b) = (order(0x44), order(0x45));
@@ -2168,14 +2917,14 @@ fn the_close_forwards_the_canonical_empty_object() {
 async fn an_inference_order_funds_the_daughters_wallet_once_and_delivers_after_its_init() {
     let a = inference_order(0x45);
     let (market, hosting) = fresh(std::slice::from_ref(&a));
-    hosting.state().inference = Some(a.clone());
+    hosting.state().inference = true;
     let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
     run.steps(4).await;
     assert!(matches!(
         run.phase(&a.order),
         Phase::Preparing { funded: None, buyer_wallet_pubkey, .. } if buyer_wallet_pubkey == key(0x62)
     ));
-    // An unknown funding is never sent again.
+    // An unknown funding is not sent again without a proof.
     market.next("receive", Outcome::Unknown);
     run.steps(1).await;
     let wallet = sbc3::wallet(
@@ -2231,13 +2980,86 @@ async fn an_inference_order_funds_the_daughters_wallet_once_and_delivers_after_i
     assert_eq!(market.sends("receive"), 1);
 }
 
+/// Security Protocol S8.2, W1, P19: the funding of a daughter's inference wallet goes out again,
+/// once and as it was, only when the seller wallet executed a later nonce and never its own; an
+/// accepted one never does.
+#[tokio::test]
+async fn a_funding_that_the_wallet_passed_over_goes_out_anew() {
+    for (first, ran, sends) in [
+        (Outcome::Unknown, false, 2),
+        (Outcome::Unknown, true, 1),
+        (Outcome::Accepted, false, 1),
+    ] {
+        let case = format!("{first:?} {ran}");
+        let a = inference_order(0x45);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.state().inference = true;
+        market.next("receive", first);
+        market.next("receive", Outcome::Unknown);
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(8).await;
+        market.state().now += 100_000;
+        let lost = market.nonce_of("receive");
+        market.state().executed.push(lost - 1);
+        run.steps(3).await;
+        assert_eq!(market.sends("receive"), 1, "{case}: an earlier nonce");
+        market.state().executed_unknown = true;
+        market.state().executed.push(lost + 1);
+        if ran {
+            market.state().executed.push(lost);
+        }
+        run.steps(3).await;
+        assert_eq!(market.sends("receive"), 1, "{case}: a failed read");
+        market.state().executed_unknown = false;
+        // The new funding takes that nonce in this double, so the wallet runs it.
+        run.steps(4).await;
+        assert_eq!(market.sends("receive"), sends, "{case}");
+        let sent = market.state().sent.clone();
+        let calls = sent.iter().filter(|c| c.method == "receive");
+        let mut calls = calls.map(|c| (c.to, &c.body, c.value));
+        let original = calls.next().unwrap();
+        assert!(calls.all(|c| c == original), "{case}");
+    }
+}
+
+/// S8.2, W1, P19: each funding is judged by its own nonce, not by that of another order's.
+#[tokio::test]
+async fn a_lost_funding_is_told_from_the_funding_of_another_order() {
+    for lost in [0, 1] {
+        let orders = [inference_order(0x45), inference_order(0x46)];
+        let (market, hosting) = fresh(&orders);
+        hosting.state().inference = true;
+        hosting.holds(&orders[0], vlek(3));
+        hosting.holds(&orders[1], vlek(4));
+        for _ in 0..3 {
+            market.next("receive", Outcome::Unknown);
+        }
+        let mut run = Run::new(market.clone(), hosting, config(true, 2));
+        run.steps(8).await;
+        let r = release();
+        let wallets = orders.map(|a| {
+            let key = wallet_key(&a.order);
+            sbc3::wallet(&r.network, &r.market_package_vector, &key).unwrap()
+        });
+        let fundings = |wallet: &A64| nonces_of(&market, wallet, "receive");
+        let nonces = [fundings(&wallets[0]), fundings(&wallets[1])].concat();
+        assert_eq!(nonces.len(), 2);
+        // The wallet runs the other funding and the one that goes out anew.
+        let next = market.state().sent.len() as u64 + 1;
+        market.state().executed = vec![nonces[1 - lost], next];
+        run.steps(4).await;
+        assert_eq!(fundings(&wallets[lost]), [nonces[lost], next], "{lost}");
+        assert_eq!(fundings(&wallets[1 - lost]), [nonces[1 - lost]], "{lost}");
+    }
+}
+
 /// §5: a close while the seller prepares the inference wallet stops the rental: no funding,
 /// no final Session, and the daughter is cleaned up.
 #[tokio::test]
 async fn a_close_while_preparing_the_inference_wallet_cleans_up() {
     let a = inference_order(0x46);
     let (market, hosting) = fresh(std::slice::from_ref(&a));
-    hosting.state().inference = Some(a.clone());
+    hosting.state().inference = true;
     let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
     run.steps(4).await;
     assert!(matches!(run.phase(&a.order), Phase::Preparing { .. }));
@@ -2337,8 +3159,10 @@ async fn a_new_daughter_key_is_authorized_and_committed_once() {
     );
     let call = market.state().sent.last().cloned().unwrap();
     assert_eq!((call.to, call.method.as_str()), (a.order, "sandbox.rekey"));
-    let bytes = hex::decode(call.body["bytes"].as_str().unwrap()).unwrap();
-    let rekey = SandboxRekey::from_canonical(&bytes).unwrap();
+    // The method's body as the order decodes it: W1 `send` puts it after its own length, the
+    // destination, method, value count and FUEL, and the two lengths of the body.
+    let sent = call.send_body(7).unwrap();
+    let rekey = SandboxRekey::from_canonical(&sent[4 + 64 + 8 + 4 + 16 + 4 + 4..]).unwrap();
     assert_eq!(rekey.delivery, *delivery);
     assert_eq!(rekey.record.generation, 1);
     assert_eq!(rekey.record.previous_binding_sha256, delivery.sha256());

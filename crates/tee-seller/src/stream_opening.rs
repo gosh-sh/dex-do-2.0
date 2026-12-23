@@ -52,6 +52,11 @@ impl ExtendedStream {
         Some(k1::stream_init(&state.terms))
     }
 
+    /// The committed S1 in the data of the initialized Stream itself.
+    pub fn initialized(&self, stream: &[u8]) -> Option<Vec<u8>> {
+        Self::committed_init(stream).filter(|init| self.terms(init).is_some())
+    }
+
     /// The Book retains S1 until the native Init succeeds or the failed deployment is reclaimed.
     pub(crate) async fn load<F>(
         &self,
@@ -71,7 +76,6 @@ impl ExtendedStream {
         Ok(read(self.stream)
             .await?
             .as_deref()
-            .and_then(Self::committed_init)
-            .filter(|init| self.terms(init).is_some()))
+            .and_then(|state| self.initialized(state)))
     }
 }

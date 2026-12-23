@@ -15,6 +15,7 @@ use crate::daughter_chain::Lineage;
 use crate::sandbox::{
     self, AssignmentData, Event, Expected, Outcome, Rent, Skip, Slots, Stage, VerifiedOrder,
 };
+use crate::state::EXTERNAL_EXPIRE_S;
 use crate::WalletCall;
 use async_trait::async_trait;
 use rand_core::{OsRng, RngCore};
@@ -96,9 +97,19 @@ pub trait Market: Send + Sync {
     async fn not_consumed(&self, _node: &str, _message_hash: &str) -> bool {
         false
     }
+    /// W1, P19: whether the wallet `wallet` executed its call `nonce`, by its proved
+    /// `tee.wallet.sent`: `false` once it executed a later nonce and never this one. AVM takes a
+    /// nonce only above the last one, so that call has no effect and never will. `None` before
+    /// either. `from`, about the time of the send, only shortens the read.
+    async fn executed(&self, wallet: &A64, nonce: u64, from: u64) -> Result<Option<bool>, String>;
     /// S8.4: the storage rent state of `account` in its current state at the network's node; `None`
     /// without an account.
     async fn rent(&self, account: &A64) -> Result<Option<Rent>, String>;
+    /// §2, step 3, X1: the SHELL balance and the storage rent state of the order contract `order`
+    /// in its current state; `None` without the contract.
+    async fn funds(&self, order: &A64) -> Result<Option<(u128, Rent)>, String>;
+    /// M P13: the time of the chain's newest block in seconds, which no guest clock ahead moves.
+    async fn newest_block_time(&self) -> Result<u64, String>;
     /// Interfaces §4.1: `POST /v1/sandbox/sign` on the measured parent's tool socket; the exact
     /// response body of a success.
     async fn sign(&self, request: Vec<u8>) -> Option<Vec<u8>>;
@@ -166,6 +177,8 @@ pub enum Found {
     /// produce a resource (§3 "An empty listing while that operation can still produce a
     /// resource leaves capacity charged").
     Attempt,
+    /// A call of an earlier run can still be executed and then be the rental's attempt (P19).
+    Unresolved,
     /// An attempt whose daughter release retired before R7 recorded a delivery: the original
     /// wallet may request its undelivered disposition, also while the order is pending (M D5).
     Retired,
@@ -296,6 +309,16 @@ struct Work {
     lost: bool,
 }
 
+/// A call that this run sent through the seller wallet.
+struct Sent {
+    to: A64,
+    method: String,
+    /// The guest time from which its execution is looked for (`Market::executed`).
+    from: u64,
+    /// P19: whether the wallet executed it, once proved.
+    executed: Option<bool>,
+}
+
 /// The seller's Sandbox run (§§1-5).
 pub struct Lifecycle {
     inputs: Inputs,
@@ -307,8 +330,8 @@ pub struct Lifecycle {
     after: Option<String>,
     /// The cursor of the seller wallet's `tee.call.failed` reads.
     failures: Option<String>,
-    /// M G11: the destination and the method of each call sent, by its W1 ingress nonce.
-    sent: std::sync::Mutex<BTreeMap<u64, (A64, String)>>,
+    /// M G11: each call sent, by its W1 ingress nonce.
+    sent: std::sync::Mutex<BTreeMap<u64, Sent>>,
     work: BTreeMap<A64, Work>,
     /// The assigning connection of each `Preparing` rental: the final Session is attested on it
     /// (Interfaces §4.2). It is not kept across a restart.
@@ -365,6 +388,10 @@ impl Lifecycle {
         hosting: &dyn Hosting,
         appraiser: &dyn Appraiser,
     ) {
+        #[cfg(feature = "test-certificates")]
+        {
+            self.slots.now = market.now_s();
+        }
         self.read_failures(market).await;
         let configured = self.read_configuration(market).await;
         let discovered = if let Ok((orders, after)) = market.orders(self.after.clone()).await {
@@ -502,7 +529,7 @@ impl Lifecycle {
             // M G11: a refusal names its call by the original W1 ingress nonce and destination,
             // whichever of it and the call's `tee.wallet.sent` is read first.
             let method = match self.sent.lock().unwrap().get(&failed.nonce) {
-                Some((to, method)) if *to == failed.to => crate::calls::call_method_id(method),
+                Some(sent) if sent.to == failed.to => crate::calls::call_method_id(&sent.method),
                 _ => continue,
             };
             let named = |name: &str| method == crate::calls::call_method_id(name);
@@ -607,7 +634,7 @@ impl Lifecycle {
                 // Sandbox §5 "Customer BYOP": a missing parent address inventory blocks BYOP.
                 let blocked =
                     !admit || rental.order.terms.byop && self.inputs.parent_addresses.is_empty();
-                let phase = if blocked {
+                let phase = if blocked || !self.funded(market, &rental.order).await {
                     Phase::Waiting
                 } else {
                     match self.slots.consider(&rental.order) {
@@ -630,6 +657,12 @@ impl Lifecycle {
                             self.set(order, Phase::Waiting);
                             return;
                         }
+                        // §2: the balance again before the spending; without it no slot is held.
+                        if !self.funded(market, &rental.order).await {
+                            self.slots.release(order);
+                            self.set(order, Phase::Waiting);
+                            return;
+                        }
                         match hosting.provision(&rental).await {
                             Outcome::Refused => {}
                             Outcome::Accepted | Outcome::Unknown => self.set(order, Phase::Ordered),
@@ -640,7 +673,10 @@ impl Lifecycle {
             }
             Phase::Ordered => match hosting.find(&rental).await {
                 Ok(Found::Placed(placed)) => self.set(order, Phase::Placed(*placed)),
-                Ok(Found::Retired) if hosting.clean(&rental, None).await == Ok(true) => {
+                // Only an undelivered attempt has this disposition (M D5).
+                Ok(Found::Retired)
+                    if self.pending(order) && hosting.clean(&rental, None).await == Ok(true) =>
+                {
                     self.cleaned(order)
                 }
                 _ => {}
@@ -691,17 +727,17 @@ impl Lifecycle {
                 if !self.pending(order) {
                     return;
                 }
-                // S8.2: the seller funds the actual native wallet bootstrap; an accepted or
-                // unknown funding is never sent again.
+                let release = &self.inputs.release;
+                let Ok(wallet) = sbc3::wallet(
+                    &release.network,
+                    &release.market_package_vector,
+                    &buyer_wallet_pubkey,
+                ) else {
+                    return self.set(order, Phase::Stalled(placed));
+                };
+                // S8.2: the seller funds the actual native wallet bootstrap; an accepted funding
+                // is never sent again, an unknown one only when it never ran (P19).
                 if funded.is_none_or(|outcome| outcome == Outcome::Refused) {
-                    let release = &self.inputs.release;
-                    let Ok(wallet) = sbc3::wallet(
-                        &release.network,
-                        &release.market_package_vector,
-                        &buyer_wallet_pubkey,
-                    ) else {
-                        return self.set(order, Phase::Stalled(placed));
-                    };
                     let call = WalletCall {
                         to: wallet,
                         method: "receive".into(),
@@ -723,6 +759,19 @@ impl Lifecycle {
                 // S8.2: the seller verifies the daughter's successful native wallet Init itself
                 // before it asks for the final Session.
                 let Some(init) = market.buyer_wallet_init(&buyer_wallet_pubkey).await else {
+                    if funded == Some(Outcome::Unknown)
+                        && self.never_ran(market, &wallet, "receive").await
+                    {
+                        self.set(
+                            order,
+                            Phase::Preparing {
+                                placed,
+                                accepted,
+                                buyer_wallet_pubkey,
+                                funded: Some(Outcome::Refused),
+                            },
+                        );
+                    }
                     return;
                 };
                 let Some(mut connection) = self.held().remove(order) else {
@@ -765,8 +814,14 @@ impl Lifecycle {
                 delivery,
                 evidence,
                 decision,
-                sent,
+                mut sent,
             } => {
+                // P19: an invoice that its wallet passed over has no effect.
+                if sent == Some(Outcome::Unknown)
+                    && self.never_ran(market, order, "sandbox.invoice").await
+                {
+                    sent = Some(Outcome::Refused);
+                }
                 // §3: an accepted or unknown delivery is never sent again; a proven refusal
                 // is, while the order is still pending.
                 let again = match sent {
@@ -833,7 +888,7 @@ impl Lifecycle {
             Phase::Active {
                 mut placed,
                 ends_at,
-                close,
+                mut close,
             } => {
                 // Extensions X12: a transport replacement of the live delivered daughter, only
                 // while ACTIVE and before the paid end, and only with established original
@@ -862,10 +917,57 @@ impl Lifecycle {
                         }
                     }
                 }
+                // P19: a close that its wallet passed over has no effect and goes out anew.
+                if close == Some(Outcome::Unknown)
+                    && self.never_ran(market, order, "sandbox.close").await
+                {
+                    close = Some(Outcome::Refused);
+                }
                 // §5: the delivering seller submits the normal close after the paid end if needed.
                 if close.is_none_or(|outcome| outcome == Outcome::Refused)
                     && market.now_s() >= ends_at
                 {
+                    // An order that cannot pay its own storage rent runs no close. The seller pays
+                    // nothing for it: the rental is over at its paid end and nothing waits for
+                    // CLOSED. No contract checks that end, so a block of the chain has to show it
+                    // and not the guest clock (M P13). The next pass reads an unknown state again.
+                    let Ok(Some((balance, rent))) = market.funds(order).await else {
+                        return;
+                    };
+                    let lacks = |at_s| {
+                        let owed = rent.owed(at_s + EXTERNAL_EXPIRE_S)?;
+                        Some(balance < owed)
+                    };
+                    let Some(mut unpaid) = lacks(market.now_s()) else {
+                        return;
+                    };
+                    if unpaid {
+                        let Ok(chain_s) = market.newest_block_time().await else {
+                            return;
+                        };
+                        if chain_s < ends_at {
+                            return;
+                        }
+                        unpaid = lacks(chain_s) == Some(true);
+                    }
+                    if unpaid {
+                        // M D5: the module deletes the server itself, and only a CLOSED order
+                        // takes a release call.
+                        match placed.as_ref().map(|p| &p.placement) {
+                            None => return,
+                            Some(Placement::Module { .. }) => return self.cleaned(order),
+                            Some(_) => {}
+                        }
+                        self.slots.closed(order);
+                        return self.set(
+                            order,
+                            Phase::Cleanup {
+                                placed,
+                                created: false,
+                                release: None,
+                            },
+                        );
+                    }
                     let outcome = self.send(market, sandbox::close_call(order)).await;
                     self.set(
                         order,
@@ -897,9 +999,19 @@ impl Lifecycle {
         let closed = work.closed;
         let pending = delivered.is_none() && !closed;
         let (stage, phase) = match hosting.find(&work.rental).await? {
-            Found::None if pending => return Ok(false),
+            // Nothing holds the slot that a call of an earlier run held.
+            Found::None if pending => {
+                self.slots.release(order);
+                return Ok(false);
+            }
             Found::None => (Stage::Done, Phase::Done),
-            Found::Attempt | Found::Retired if pending => (Stage::Provisioning, Phase::Ordered),
+            // The order alone waits for that call; its slot is not another order's.
+            Found::Unresolved => {
+                self.slots.restore(*order, Stage::Provisioning);
+                return Ok(true);
+            }
+            // Also a delivered rental, whose placement the route does not show yet.
+            Found::Attempt | Found::Retired if !closed => (Stage::Provisioning, Phase::Ordered),
             Found::Placed(placed) if pending => (Stage::Provisioning, Phase::Placed(*placed)),
             // An attempt can still produce a resource even after the order closes.
             Found::Attempt | Found::Retired => (
@@ -929,6 +1041,12 @@ impl Lifecycle {
                 ),
             },
         };
+        // Test builds: a restart loses the time of the reservation; the newest verified event of a
+        // pending order is its creation.
+        #[cfg(feature = "test-certificates")]
+        if let Some((_, created)) = work.checkpoint {
+            self.slots.reserved.insert(*order, created);
+        }
         self.slots.restore(*order, stage);
         self.set(order, phase);
         Ok(pending)
@@ -954,6 +1072,9 @@ impl Lifecycle {
         };
         let next = match phase {
             Phase::Active { .. } if !closed => return,
+            // A delivered rental was ordered, also by an earlier run: it is active once the route
+            // shows its placement.
+            Phase::Provision | Phase::Ordered if !closed => return self.set(order, Phase::Ordered),
             Phase::Cleanup { .. } | Phase::Done => return,
             ref live => {
                 if let (Some(d), false) = (delivered, closed) {
@@ -1002,7 +1123,7 @@ impl Lifecycle {
                     }
                     return;
                 }
-                Err(_) => return,
+                Ok(Found::Unresolved) | Err(_) => return,
             },
         };
         if let (
@@ -1016,7 +1137,8 @@ impl Lifecycle {
         {
             // §5: R7 deletes only after the committed release, so the deletion waits for the
             // order's verified `release_requested`. A definitive refusal permits another send.
-            // An accepted send or one with an unknown outcome is still awaiting its native result.
+            // An accepted send or one with an unknown outcome is still awaiting its native result,
+            // unless its wallet passed it over (P19).
             let request = SandboxReleaseDaughter {
                 operator: *module_operator,
                 order: *r2,
@@ -1025,10 +1147,13 @@ impl Lifecycle {
             let committed = work.is_some_and(|work| work.released.contains(&request));
             if !committed {
                 if let Some(original) = release.as_ref().filter(|r| r.outcome != Outcome::Refused) {
-                    let Some((node, hash)) = original.status.as_ref() else {
-                        return;
+                    let unconsumed = match original.status.as_ref() {
+                        Some((node, hash)) => market.not_consumed(node, hash).await,
+                        None => false,
                     };
-                    if !market.not_consumed(node, hash).await {
+                    let unknown = original.outcome == Outcome::Unknown;
+                    let method = "sandbox.release_daughter";
+                    if !unconsumed && !(unknown && self.never_ran(market, &order, method).await) {
                         return;
                     }
                 }
@@ -1335,6 +1460,16 @@ impl Lifecycle {
         Some(Exchange::Prepared(Box::new((delivery, evidence, decision))))
     }
 
+    /// §2, step 3: the order's current balance covers its delivery; an unknown one withholds. The
+    /// delivery comes at most the lifetime of the hosting call and the provider's hour later.
+    async fn funded(&self, market: &dyn Market, order: &VerifiedOrder) -> bool {
+        let Ok(Some((balance, storage))) = market.funds(&order.order).await else {
+            return false;
+        };
+        let delivery_s = market.now_s() + EXTERNAL_EXPIRE_S + sandbox::PROVIDER_RESPONSE_S;
+        sandbox::funded(order.rent, balance, &storage, delivery_s)
+    }
+
     /// §3 "Verify Session attestation, actual enforceable resources ... complete retrievable
     /// delivery bundle", Interfaces §§2-3: the stage-1 appraisal of the Session of this placement,
     /// bound to the appraised Boot, the submitted Assignment, this connection and the release's
@@ -1424,12 +1559,39 @@ impl Lifecycle {
         self.submit(market, call).await.outcome
     }
 
-    /// W1, M G11: sends `call` and keeps its destination and method by its ingress nonce.
+    /// P19: the last `method` sent to `account` never ran and never will: the seller wallet passed
+    /// it over. The proved answer is kept, so the complete read is made once for each call.
+    async fn never_ran(&self, market: &dyn Market, account: &A64, method: &str) -> bool {
+        let last = {
+            let sent = self.sent.lock().unwrap();
+            let mut calls = sent.iter().rev();
+            let last = calls.find(|(_, s)| s.to == *account && s.method == method);
+            last.map(|(nonce, s)| (*nonce, s.from, s.executed))
+        };
+        let Some((nonce, from, mut executed)) = last else {
+            return false;
+        };
+        if executed.is_none() {
+            let wallet = self.inputs.seller_wallet;
+            executed = market.executed(&wallet, nonce, from).await.unwrap_or(None);
+            if let Some(sent) = self.sent.lock().unwrap().get_mut(&nonce) {
+                sent.executed = executed;
+            }
+        }
+        executed == Some(false)
+    }
+
+    /// W1, M G11: sends `call` and keeps it by its ingress nonce.
     async fn submit(&self, market: &dyn Market, call: WalletCall) -> Submission {
-        let (to, method) = (call.to, call.method.clone());
+        let sent = Sent {
+            to: call.to,
+            method: call.method.clone(),
+            from: market.now_s().saturating_sub(EXTERNAL_EXPIRE_S),
+            executed: None,
+        };
         let submission = market.send(call).await;
         if let Some(nonce) = submission.nonce {
-            self.sent.lock().unwrap().insert(nonce, (to, method));
+            self.sent.lock().unwrap().insert(nonce, sent);
         }
         submission
     }

@@ -3,7 +3,7 @@ use crate::policy_opening::{policy_opening, PolicyOpening};
 use crate::stream_opening::{ExtendedStream, S1_FIELD};
 use ed25519_dalek::{Signature, VerifyingKey};
 use rand_core::{OsRng, RngCore};
-use sandbox_records::protected::{release_profile, AppraisalTime};
+use sandbox_records::protected::AppraisalTime;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -16,6 +16,7 @@ use std::{
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+use tee_confidential_verify::release_profile;
 use tee_market_api::economics;
 use tee_miner_provider_api::seller_config::{
     self, PairConfig as PricesConfig, SellerConfig as Config,
@@ -533,6 +534,10 @@ struct Offer {
     /// version, otherwise that of the version it replaced, so a re-sign
     /// does not reset revalidation.
     proven: u64,
+    /// P8: its `sell` was refused and is not made again, so the Book never
+    /// stores it: it reserves no slot, and the pair's next version is due by
+    /// new terms or its renewal.
+    refused: bool,
 }
 
 struct ProtectedOffer {
@@ -762,6 +767,8 @@ struct Program {
     challenge_at: Option<u64>,
     challenge_nonce: Option<[u8; 32]>,
     challenge_expires_at: Option<u64>,
+    /// V11: the verifier's current lifetime of a challenge.
+    challenge_s: u64,
     pending_verification: Option<Value>,
     /// P4, T §22: the hash of this machine's hardware, from the latest
     /// `tee.verified` with this miner's key.
@@ -838,7 +845,8 @@ struct Flight {
     wallet_accepted: bool,
     /// Its `tee.wallet.sent` (W1) was read.
     executed: bool,
-    /// Its refusal's status and what it waits for before it goes out again.
+    /// Its refusal's status, or `NEVER_RAN`, and what it waits for before it
+    /// goes out again.
     refused: Option<(u64, Wait)>,
     /// P19: executed, past its `expire_at` and without an outcome; it stays
     /// in flight until its native outcome is read.
@@ -851,7 +859,8 @@ struct Flight {
 #[derive(Clone, Copy, PartialEq)]
 enum Wait {
     /// The next event of its contract `to`, for a stream contract also a
-    /// `tee.request.closed` of its deal from its book.
+    /// `tee.request.closed` of its deal from its book. A frozen contract may
+    /// become active without an event, so its account state ends the wait too.
     Event,
     /// The first block of the event view newer than this one, in
     /// milliseconds.
@@ -882,6 +891,9 @@ pub(crate) const UNPAID: &str = "cannot pay the external: InsufficientBalance";
 pub(crate) const EXTERNAL_EXPIRE_S: u64 = 300;
 /// P9, T §17: the bound of a buyer request body.
 pub(crate) const REQUEST_BODY: usize = 4 * 1024 * 1024;
+/// W1, P19: no refusal: the wallet executed a later nonce first, so AVM never
+/// runs the call (AVM SDK `owner-key-and-external-calls.md`).
+const NEVER_RAN: u64 = 0;
 /// AVM `errors.md`.
 const FROZEN: u64 = 12;
 /// §3.2.
@@ -938,17 +950,26 @@ fn expire_at(nonce: u64) -> u64 {
     nonce.div_ceil(1000).saturating_add(EXTERNAL_EXPIRE_S)
 }
 /// P19: what follows the refusal of `call` with `status`; `block`: the event
-/// view's newest block.
-fn next_after(call: &WalletCall, status: u64, block: u64) -> Next {
+/// view's newest block; `challenge_s`: V11.
+fn next_after(call: &WalletCall, status: u64, block: u64, challenge_s: u64) -> Next {
     let again = Next::Wait(Wait::Block(block));
     let event = Next::Wait(Wait::Event);
     match (call.method.as_str(), status) {
-        (_, FROZEN) | ("withdraw", _) | ("challenge", FULL) => event,
+        (_, FROZEN) | ("withdraw", _) => event,
+        // S9: the stream's money comes with an event of the stream.
+        ("handover" | "invoice", NOT_COVERED) => event,
+        // V3, V11: a challenge leaves the full verifier only by its lifetime,
+        // and no event shows it: every one that it holds now has ended then.
+        ("challenge", FULL) => {
+            let lifetime_ms = challenge_s.saturating_mul(1000);
+            Next::Wait(Wait::Block(block.saturating_add(lifetime_ms)))
+        }
         ("sell", NOT_READY | FULL | BAD_OFFER | NOT_COVERED) => again,
         ("sell" | "invoice", NOT_ACTIVE) => again,
         // S5: the close for the idle time or the final close follows.
         ("close", NOT_EXPIRED) if call.body["reason"] == 1 => Next::Done,
-        ("close", NOT_EXPIRED) => event,
+        // The time alone ends it; P15 decides whether the close is due.
+        ("close", NOT_EXPIRED) => again,
         ("handover" | "invoice" | "refusal" | "close", CLOSED) => Next::Done,
         _ => Next::Defect,
     }
@@ -990,6 +1011,14 @@ impl Program {
         self.flights.values().any(|f| {
             f.call.to == *book && f.call.method == "sell" && f.call.provider() == Some(provider)
         })
+    }
+    /// P8: the slots of this provider's `sell` in `book` that is in flight
+    /// without a refusal: the Book can still store it.
+    fn unresolved_sell(&self, book: &[u8; 64], provider: &str) -> Option<u64> {
+        let sell = self.flights.values().find(|f| {
+            f.call.to == *book && f.call.method == "sell" && f.call.provider() == Some(provider)
+        });
+        sell.filter(|f| f.refused.is_none())?.call.body["add_slots"].as_u64()
     }
     /// P8, B1: a refused `withdraw` of this provider's offer in `book`, or,
     /// while the book still holds that offer (`stored`), one made for it
@@ -1536,6 +1565,7 @@ impl Shared {
                 challenge_at: None,
                 challenge_nonce: None,
                 challenge_expires_at: None,
+                challenge_s: tee_market_api::CHALLENGE_LIFETIME_S,
                 pending_verification: None,
                 hardware: None,
                 machine: None,
@@ -2458,7 +2488,7 @@ impl Shared {
             .collect();
         for nonce in refused {
             let call = program.flights[&nonce].call.clone();
-            let next = next_after(&call, status, block);
+            let next = next_after(&call, status, block, program.challenge_s);
             if status == NOT_ACTIVE && matches!(next, Next::Wait(_)) {
                 // P6: a call made after the registration was issued ends it
                 // until the next `tee.registration`; P4 renews it at once,
@@ -2503,14 +2533,33 @@ impl Shared {
                     program.hold = Some(Hold::Restart);
                     self.clear_challenge(&mut program);
                 }
+                "sell" => self.sell_refused(&call, false),
                 _ => {}
             }
             program.flights.remove(&nonce);
         }
     }
-    /// P19: a refused call goes out again when its wait ends, and so does one
-    /// without its `tee.wallet.sent` when the event view passes its
-    /// `expire_at`, which ends an executed one without an outcome.
+    /// P19: the contracts that refused a call in flight as frozen.
+    pub(crate) fn frozen_accounts(&self) -> BTreeSet<[u8; 64]> {
+        let program = self.program();
+        let frozen = |f: &&Flight| f.refused == Some((FROZEN, Wait::Event));
+        let flights = program.flights.values().filter(frozen);
+        flights.map(|f| f.call.to).collect()
+    }
+    /// P19: the account state shows that `account` is not frozen any more: the
+    /// calls that it refused go out again at the first newer block.
+    pub(crate) fn unfrozen(&self, account: &[u8; 64]) {
+        let mut program = self.program();
+        let block = program.view_block_ms.unwrap_or(0);
+        for flight in program.flights.values_mut() {
+            if flight.call.to == *account && flight.refused == Some((FROZEN, Wait::Event)) {
+                flight.refused = Some((FROZEN, Wait::Block(block)));
+            }
+        }
+    }
+    /// P19: a refused call goes out again when its wait ends;
+    /// one without an outcome is reported once when the event view passes its
+    /// `expire_at`.
     fn send_again(&self) {
         let mut program = self.program();
         let Some(block) = program.view_block_ms else {
@@ -2519,9 +2568,10 @@ impl Shared {
         let due: Vec<u64> = program
             .flights
             .iter()
-            .filter(|(nonce, f)| {
-                (!f.unresolved && block / 1000 > expire_at(**nonce))
-                    || matches!(f.refused, Some((_, Wait::Block(at))) if block > at)
+            .filter(|(nonce, f)| match f.refused {
+                None => !f.unresolved && block / 1000 > expire_at(**nonce),
+                Some((_, Wait::Block(at))) => block > at,
+                Some((_, Wait::Event)) => false,
             })
             .map(|(nonce, _)| *nonce)
             .collect();
@@ -2576,12 +2626,18 @@ impl Shared {
                         offer.withdraw_again = Some(key.unwrap_or(self.identities.miner));
                     }
                 }
+                // P8 makes a `sell` that never ran again.
+                "sell" if !executed => self.dropped(&call),
                 "sell" if !matches!(refused, Some((FROZEN | NOT_ACTIVE, _))) => {
-                    self.sign_anew(&call)
+                    self.sell_refused(&call, true)
                 }
                 "handover" => self.hand_over_call(call),
-                // P7 makes it again (above).
-                "receive" => {}
+                // P7 makes it again; the funding that never ran is not awaited.
+                "receive" => {
+                    if let (false, Some(model)) = (executed, self.book_model(&call.to)) {
+                        program.books_funded.remove(&model);
+                    }
+                }
                 _ => self.queued().push(Action::Wallet(call)),
             }
         }
@@ -2598,17 +2654,23 @@ impl Shared {
         }
         self.queued().push(Action::Wallet(call));
     }
-    /// P8: a `sell` refused with a retry status or without effect is signed
+    /// P8: a `sell` refused with a retry status is signed
     /// anew with the money that the count then needs; one signed anew so and
-    /// refused so again stays its model's active offer.
-    fn sign_anew(&self, call: &WalletCall) {
+    /// refused so again, or refused with a defect, stays its model's active
+    /// offer, whose slots are free.
+    fn sell_refused(&self, call: &WalletCall, retry: bool) {
         if let (Some(model), Some(provider)) = (self.book_model(&call.to), call.provider()) {
             let offers = self.book_offers(&model).expect("known book");
             let mut offers = lock(&offers);
             if let Some(offer) = offers.get_mut(provider) {
-                let anew = |a: &mut Offer| call.body["signed_at"] == a.signed_at && !a.anew;
-                if offer.active.take_if(anew).is_some() {
-                    offer.anew = true;
+                let sent = |a: &&mut Offer| call.body["signed_at"] == a.signed_at;
+                match offer.active.as_mut().filter(sent) {
+                    Some(active) if retry && !active.anew => {
+                        offer.active = None;
+                        offer.anew = true;
+                    }
+                    Some(active) => active.refused = true,
+                    None => {}
                 }
             }
         }
@@ -3038,6 +3100,9 @@ impl Shared {
                     }
                 }
             }
+            "tee.verifier.times" if source == identities.verifier => {
+                self.program().challenge_s = number(data, "challenge_s")?;
+            }
             "tee.machine" if source == identities.wallet_address => {
                 let hardware = decode_hex::<32>(string(data, "hw_identity")?)?;
                 let epoch = number(data, "nitro_epoch")?;
@@ -3070,12 +3135,20 @@ impl Shared {
             "tee.wallet.sent" if source == identities.wallet_address => {
                 let nonce = number(data, "nonce")?;
                 let mut program = self.program();
+                let block = program.view_block_ms.unwrap_or(0);
                 let Program {
                     flights,
                     books_ready,
                     books_checking,
                     ..
                 } = &mut *program;
+                // P8, P19: the outcome of every earlier call that the wallet
+                // has not executed.
+                for (_, lost) in flights.range_mut(..nonce) {
+                    if !lost.executed && lost.refused.is_none() {
+                        lost.refused = Some((NEVER_RAN, Wait::Block(block)));
+                    }
+                }
                 let withdrawal = flights.get_mut(&nonce).and_then(|flight| {
                     self.apply_wallet_acceptance(flight, books_ready, books_checking);
                     let first = !std::mem::replace(&mut flight.executed, true);
@@ -3153,6 +3226,22 @@ impl Shared {
                         let idle = no_deal
                             && program.registered(event.block_time)
                             && program.qualified(&provider, &model);
+                        // B7: a `withdraw` that ran before this `sell` and found its offer
+                        // already deleted got no event of its own.
+                        let own = |f: &Flight| {
+                            f.call.to == source && f.call.provider() == Some(provider.as_str())
+                        };
+                        let sold = program.flights.iter().find_map(|(nonce, f)| {
+                            let sold = f.call.method == "sell"
+                                && f.call.body["signed_at"] == signed_at
+                                && own(f);
+                            sold.then_some(*nonce)
+                        });
+                        program.flights.retain(|nonce, f| {
+                            let ran = f.call.method == "withdraw" && f.executed;
+                            let passed = ran && f.refused.is_none() && own(f);
+                            !(passed && sold.is_some_and(|sold| *nonce < sold))
+                        });
                         let sell = program.accepted_offer(
                             source,
                             "sell",
@@ -3203,6 +3292,7 @@ impl Shared {
                                 cap: 0,
                                 anew: false,
                                 proven: signed_at,
+                                refused: false,
                             });
                         }
                     }
@@ -4208,6 +4298,7 @@ impl Shared {
                 .deals,
             anew: std::mem::take(&mut state.anew),
             proven,
+            refused: false,
         });
         state.retry_at = 0;
         Ok(())
@@ -4409,17 +4500,9 @@ impl Shared {
                 let desired = terms.filter(|_| program.books_ready.contains(model));
                 // P8, P19: a `sell` of this provider in flight or queued; the
                 // offers of other providers are other effects (P19).
-                let flight = program.flights.values().find(|f| {
-                    f.call.to == book
-                        && f.call.method == "sell"
-                        && f.call.provider() == Some(provider.as_str())
-                });
-                let sell_busy =
-                    flight.is_some() || queued_sells.contains(&(book, Some(provider.clone())));
-                let unresolved = flight
-                    .filter(|f| f.refused.is_none())
-                    .and_then(|f| f.call.body["add_slots"].as_u64())
-                    .unwrap_or(0);
+                let sell_busy = program.sell_in_flight(&book, provider)
+                    || queued_sells.contains(&(book, Some(provider.clone())));
+                let unresolved = program.unresolved_sell(&book, provider).unwrap_or(0);
                 let protected_current = state.active_protection().is_none_or(|offer| {
                     self.protected_offer_current(offer, &program, now, mono_ms)
                 });
@@ -4433,6 +4516,18 @@ impl Shared {
                         .is_some_and(|expires| now >= expires)
                         && program.renewal_unproven(provider, model, active.proven, now)
                 });
+                // P8, B2: the version after the stored one was refused or never
+                // ran, and the Book leaves no slot of an expired offer to a
+                // later version: its slots are withdrawn, and the next one
+                // sells them again. A version without its outcome is active.
+                let outlived = state
+                    .active
+                    .as_ref()
+                    .map_or(state.funds != Some(0), |a| a.refused)
+                    && state
+                        .stored
+                        .and_then(|stored| stored.terms)
+                        .is_some_and(|terms| terms.expires_at <= now);
                 let standing = reservations
                     .pairs
                     .get(&(model.clone(), provider.clone()))
@@ -4447,6 +4542,7 @@ impl Shared {
                 let eligible = desired.is_some()
                     && protected_current
                     && !lapsed
+                    && !outlived
                     && !over_limit
                     && standing.saturating_add(unresolved) <= cap
                     && !fee
@@ -4768,13 +4864,15 @@ impl Shared {
                 let unstored = state
                     .active
                     .as_ref()
-                    .filter(|a| a.miner == self.identities.miner)
+                    .filter(|a| a.miner == self.identities.miner && !a.refused)
                     .filter(|a| {
                         state
                             .stored
                             .is_none_or(|stored| stored.signed_at != a.signed_at)
                     })
                     .and_then(|a| a.body["add_slots"].as_u64())
+                    // A withdrawn offer's `sell` until its outcome.
+                    .or_else(|| program.unresolved_sell(&self.book(model), provider))
                     .unwrap_or(0);
                 let pair = all
                     .pairs

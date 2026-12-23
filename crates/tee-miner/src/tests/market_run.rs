@@ -1015,6 +1015,10 @@ impl Chain for Link {
         balance
     }
 
+    async fn frozen(&self, account: [u8; 64]) -> Option<bool> {
+        self.stand.frozen(account).await
+    }
+
     async fn idle_boost_eligible(&self, endpoint: [u8; 32], from: u64, through: u64) -> bool {
         self.stand
             .idle_boost_eligible(endpoint, from, through)
@@ -1500,6 +1504,10 @@ impl OrderingWallets {
 
 #[async_trait::async_trait]
 impl OrderingChain for OrderingWallets {
+    async fn finalized_time(&self) -> Result<u64, String> {
+        Ok(self.stand.now())
+    }
+
     async fn events(
         &self,
         account: &[u8; 64],
@@ -1587,9 +1595,6 @@ impl OrderingChain for OrderingWallets {
     }
     async fn not_consumed(&self, _node: &str, _message_hash: &str) -> bool {
         false
-    }
-    async fn finalized_time(&self) -> Result<u64, String> {
-        Ok(self.stand.now())
     }
     fn now_ms(&self) -> u64 {
         self.stand.now() * 1000

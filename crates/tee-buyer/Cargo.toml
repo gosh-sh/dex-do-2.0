@@ -15,6 +15,8 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 sandbox-records = { path = "../sandbox-records", features = ["std"] }
+# X6.1: the admitted protected profiles of the measured release.
+tee-confidential-verify = { path = "../tee-confidential-verify" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 hex = "0.4"
@@ -39,9 +41,6 @@ zeroize.workspace = true
 test-access = []
 
 [dev-dependencies]
-# X6: the scoped bridge tests drive the actual reusable provider appraiser.
-tee-confidential-verify = { path = "../tee-confidential-verify" }
-tee-miner-verifier = { path = "../tee-miner-verifier" }
 hyper = { version = "1", features = ["server"] }
 rcgen = "0.13"
 serde.workspace = true

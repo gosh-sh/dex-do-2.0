@@ -1216,9 +1216,10 @@ async fn parent_egress_lines_go_to_stdout() {
         return;
     }
     let reached = echo().await;
-    let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    // Bound without listening: the port refuses connections and nobody else can take it.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind(([127, 0, 0, 1], 0).into()).unwrap();
     let unreached = closed.local_addr().unwrap();
-    drop(closed);
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let egress = listener.local_addr().unwrap();
     let parent = tokio::spawn(serve_egress(listener));
@@ -1689,21 +1690,11 @@ fn the_deployment_answer_encodes_the_w1_call_with_one_fixed_tariff() {
 struct RecordProof;
 
 impl tee_seller::network::EventProof for RecordProof {
-    fn held_height(&self) -> u64 {
-        0
-    }
-    fn proves(&self, _: &Value, _: tee_seller::network::EventEvidence) -> bool {
-        false
-    }
-    fn linked_input(
-        &self,
-        _: &Value,
-        _: tee_seller::network::EventEvidence,
-    ) -> Option<(u64, Vec<u8>)> {
+    fn linked_input(&self, _: &Value, _: &Value) -> Option<(u64, Vec<u8>)> {
         None
     }
-    fn record(&self, row: &Value, evidence: tee_seller::network::EventEvidence) -> Option<Vec<u8>> {
-        (evidence.block["block_id"] == row["block_id"])
+    fn record(&self, row: &Value, block: &Value) -> Option<Vec<u8>> {
+        (block["block_id"] == row["block_id"])
             .then(|| hex::decode(row["record"].as_str()?).ok())
             .flatten()
     }
@@ -1711,9 +1702,8 @@ impl tee_seller::network::EventProof for RecordProof {
     fn prove_message(
         &self,
         row: &Value,
-        evidence: tee_seller::network::EventEvidence,
+        block: &Value,
     ) -> Option<(tee_event_proof::Event, tee_event_proof::Inbound)> {
-        let block = &evidence.block;
         let message = row["message"].as_object()?;
         let text = |value: &Value| value.as_str().unwrap().to_owned();
         let emitter = text(&message["emitter"]);
@@ -1776,9 +1766,7 @@ fn events_manager(
         let data = if query.contains("blocks(last: 1)") {
             json!({"blocks": {"edges": [{"node": {"height": 7, "gen_utime": 1_000}}]}})
         } else if query.contains("block(hash") {
-            json!({"block": {"block_id": body["variables"]["hash"], "thread_id": "00", "height": 7}})
-        } else if query.contains("bkSetUpdates") {
-            json!({"bkSetUpdates": {"edges": [], "pageInfo": {"endCursor": null, "hasNextPage": false}}})
+            json!({"block": {"block_id": body["variables"]["hash"]}})
         } else {
             let rows: Vec<Value> = if body["variables"]["name"] == name {
                 orders
@@ -1805,21 +1793,17 @@ fn events_manager(
     }
 }
 
-/// The seller program's network inputs (technical section 3.5) for a Block Manager at `origin`
-/// with the trust root `root`.
-/// The code and descriptor hashes of the test wallet, whose package is the tenth packaged id.
-const WALLET_CODE: [[u8; 32]; 2] = [[0x61; 32], [0x62; 32]];
-
 fn package_ids() -> [u8; 320] {
     let mut ids = [0; 320];
     for (id, bytes) in (1..).zip(ids.chunks_mut(32)) {
         bytes.fill(id);
     }
-    let code = tee_market_api::k1::child_code(&WALLET_CODE[0], &WALLET_CODE[1]);
-    ids[288..].copy_from_slice(&code.package_id);
+    ids[288..].copy_from_slice(&wallet_package());
     ids
 }
 
+/// The seller program's network inputs (technical section 3.5) for a Block Manager at `origin`
+/// with the trust root `root`.
 fn network_inputs(origin: &str, root: &[u8]) -> Value {
     let hex64 = |byte: u8| hex::encode([byte; 32]);
     json!({
@@ -2195,6 +2179,143 @@ async fn a_daughter_manifest_that_the_code_store_did_not_admit_is_reported() {
         let view = module.read_view(&chain, &inputs).await.unwrap().unwrap();
         assert_eq!(view.orders.len(), 1);
         assert_eq!(module.status()["order_worker"]["snapshot_error"], label);
+    }
+}
+
+/// `RecordProof` for the records; the message of a row is the proved pair that it numbers.
+struct ProvedPairs(Vec<(tee_event_proof::Event, tee_event_proof::Inbound)>);
+
+impl tee_seller::network::EventProof for ProvedPairs {
+    fn linked_input(&self, _: &Value, _: &Value) -> Option<(u64, Vec<u8>)> {
+        None
+    }
+    fn record(&self, row: &Value, block: &Value) -> Option<Vec<u8>> {
+        RecordProof.record(row, block)
+    }
+    fn prove_message(
+        &self,
+        row: &Value,
+        _: &Value,
+    ) -> Option<(tee_event_proof::Event, tee_event_proof::Inbound)> {
+        self.0.get(row["pair"].as_u64()? as usize).cloned()
+    }
+}
+
+/// An account read of a contract with `shell`, whose `bytes` of storage are paid up to `last_paid`.
+fn account_reply(address: [u8; 64], shell: u128, bytes: u32, last_paid: u32) -> Reply {
+    use base64::Engine;
+    let code = [&[1][..], &[7; 32]].concat();
+    let mut boc = vec![2, 0, 0, 0];
+    boc.extend(address);
+    boc.extend(bytes.to_le_bytes());
+    boc.extend(last_paid.to_le_bytes());
+    boc.extend([0; 9]); // no debt, owner nonce.
+    boc.extend(1u64.to_le_bytes());
+    boc.extend(tee_market_api::SHELL_CURRENCY_ID.to_le_bytes());
+    boc.extend(shell.to_le_bytes());
+    boc.extend(&code);
+    boc.extend(1u32.to_le_bytes());
+    boc.extend(&code);
+    boc.push(1);
+    boc.extend(tee_market_api::blake3::hash(b""));
+    boc.push(1);
+    boc.extend(0u64.to_le_bytes());
+    let boc = base64::engine::general_purpose::STANDARD.encode(boc);
+    Reply::json(200, json!({ "boc": boc }))
+}
+
+/// GOSH Sandbox §2, step 3: the chain view of the module reads the balance and the storage rent
+/// of a waiting buyer order; without the money for the rental at the end of the provider's hour,
+/// or without an answer, its daughter order starts no provider create.
+#[tokio::test]
+async fn the_chain_view_withholds_an_order_that_does_not_hold_its_rent() {
+    use crate::daughter::BuyerOrder;
+    use crate::orders::DeploymentChain;
+    use crate::tests::{daughter_chain, support::OPERATOR};
+    let release = daughter_chain::release();
+    let mut daughters = daughter_chain::chain(3);
+    // The newest block is at 1000; the R2 order at 900 is delivered at most an hour later.
+    for (event, _) in &mut daughters.orders {
+        event.time = 900;
+    }
+    let (order, created) = daughters.leases.pop_first().unwrap();
+    let rent = 60 * 5;
+    let needed = rent + tee_market_api::PAYOUT_FEE + 100 * (900 + 3600 - 600);
+    for (balance, funded) in [
+        (Some(needed), true),
+        (Some(needed - 1), false),
+        (None, false),
+    ] {
+        let (rows, failing): (Arc<Mutex<Vec<AccountRow>>>, Failing) = Default::default();
+        let (config, root) = localhost_tls();
+        let graphql = rows_manager(rows.clone(), failing);
+        let peer = TlsPeer::start(config, move |request| {
+            if !request.target.starts_with("/v2/account?") {
+                return graphql(request);
+            }
+            assert!(request.target.contains(&hex::encode(&order[32..])));
+            balance.map_or_else(
+                || Reply::json(404, json!({})),
+                |shell| account_reply(order, shell, 100, 600),
+            )
+        })
+        .await;
+        let parent = fake_parent(Some(peer.address)).await;
+        let directory = socket_directory();
+        let relays = Relays::for_test(directory.path().to_owned(), parent.address);
+        let origin = format!("https://localhost:{}", peer.address.port());
+        let module = tls_module();
+        let mut network = network_inputs(&origin, &root);
+        network["gosh"] = json!(hex::encode(release.network));
+        network["packages"] = json!(hex::encode(release.market_package_vector));
+        let packages =
+            PackageIds::from_hex(network["packages"].as_str().unwrap()).expect("K1 packages");
+        let code_store = tee_seller::k1::code_store(&packages, &release.network);
+        let mut pairs = daughters.k3.clone();
+        for (event, inbound) in &mut pairs {
+            event.src_dapp_id = hex::encode(&code_store[..32]);
+            event.src_account = hex::encode(&code_store[32..]);
+            event.topics = vec![hex::encode(code_store)];
+            inbound.destination = (
+                code_store[..32].try_into().unwrap(),
+                code_store[32..].try_into().unwrap(),
+            );
+        }
+        pairs.extend(daughters.orders.iter().chain(&created).cloned());
+        {
+            let mut rows = rows.lock().unwrap();
+            for (index, (event, _)) in pairs.iter().enumerate() {
+                let source = format!("{}{}", event.src_dapp_id, event.src_account);
+                let source: [u8; 64] = hex::decode(source).unwrap().try_into().unwrap();
+                let mut row = json!({ "pair": index });
+                if event.event_name == "deploy.order" {
+                    let record = deploy_order_of(source, b"dummy", &[0x71; 32], 1);
+                    row["record"] = json!(hex::encode(record));
+                }
+                rows.push((source, event.event_name.clone().leak(), row));
+            }
+        }
+        let (chain, inputs) = crate::runtime::network_chain_proved_by(
+            &network_bundle(Some(network)),
+            module.clone(),
+            &relays,
+            Some(Arc::new(ProvedPairs(pairs))),
+        )
+        .unwrap();
+        assert_eq!(inputs.code_store, code_store);
+        rows.lock()
+            .unwrap()
+            .push(active_row(&inputs, module.core.signing_pubkey()));
+        let chain = chain.with_daughters(vec![daughter_chain::packaged()]);
+        let snapshot = chain.snapshot().await.unwrap();
+        assert_eq!(snapshot.operator, Some(OPERATOR));
+        assert_eq!(snapshot.daughters.len(), 1);
+        let buyer = &snapshot.daughters[0].buyer;
+        if funded {
+            assert!(matches!(buyer, BuyerOrder::Pending { .. }), "{buyer:?}");
+        } else {
+            assert_eq!(*buyer, BuyerOrder::Unknown, "{balance:?}");
+        }
     }
 }
 

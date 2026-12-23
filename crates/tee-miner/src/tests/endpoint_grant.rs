@@ -478,7 +478,10 @@ async fn the_production_launch_has_no_provider_until_a_grant() {
         .await
         .expect("the production launch reads no profile file");
     let stand = Stand::start_with(&profiles, |_| crate::runtime::plugins()).await;
-    assert_eq!(stand.miner.plugins.keys().collect::<Vec<_>>(), [ADAPTER]);
+    assert_eq!(
+        stand.miner.plugins.keys().collect::<Vec<_>>(),
+        [ADAPTER, "tinfoil-router"]
+    );
     assert_eq!(stand.status().await["profiles"], json!({}));
     assert_ne!(stand.infer().await.status(), 200);
     assert!(stand.chat_requests().is_empty());

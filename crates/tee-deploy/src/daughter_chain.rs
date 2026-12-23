@@ -11,13 +11,14 @@ use sandbox_records::crypto::sha256;
 use sandbox_records::{DaughterManifest, NetworkRelease, Record, Route};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use tee_seller::daughter_chain::{
     abi_json, bytes, daughter_order_identity, number, paid_daughter_order, recorded_answer, values,
 };
 pub use tee_seller::daughter_chain::{
     linked_daughter_leases as leases, recorded_orders, DEPLOY_RESULT,
 };
-use tee_seller::sandbox::{self, Event, Inbound};
+use tee_seller::sandbox::{self, Event, Inbound, Rent};
 
 /// K3 (GOSH Sandbox Canon Changes §3.1, Security Protocol names).
 pub const RELEASE_ADMITTED: &str = "tee.daughter_release.admitted";
@@ -290,6 +291,7 @@ fn buyer(read: &Read<'_>, release: &NetworkRelease, lease: &[u8; 64]) -> BuyerOr
                     init_hash: v.init_hash,
                     seller_wallet: v.terms.seller_wallet,
                     minutes: v.terms.minutes,
+                    rent: v.rent,
                 });
             }
         }
@@ -299,6 +301,30 @@ fn buyer(read: &Read<'_>, release: &NetworkRelease, lease: &[u8; 64]) -> BuyerOr
         (Some(_), _) if closed => BuyerOrder::Closed,
         (Some(_), Some(ends_at)) => BuyerOrder::Active { ends_at },
         (Some(pending), None) => pending,
+    }
+}
+
+/// GOSH Sandbox §2, step 3: a waiting buyer order whose current `funds`, its balance and storage
+/// rent state, do not cover its delivery or are unknown at chain time `now` starts no provider
+/// create. The delivery comes at most the provider's hour after the R2 order, as its seller
+/// counted before it paid for that order.
+pub async fn withhold_unfunded<F: Future<Output = Option<(u128, Rent)>>>(
+    facts: &mut [Facts],
+    now: u64,
+    funds: impl Fn([u8; 64]) -> F,
+) {
+    for facts in facts {
+        let BuyerOrder::Pending { order, rent, .. } = facts.buyer else {
+            continue;
+        };
+        let hour = facts
+            .ordered_at
+            .saturating_add(sandbox::PROVIDER_RESPONSE_S);
+        let delivery_s = now.max(hour);
+        let funds = funds(order).await;
+        if !funds.is_some_and(|(balance, s)| sandbox::funded(rent, balance, &s, delivery_s)) {
+            facts.buyer = BuyerOrder::Unknown;
+        }
     }
 }
 
@@ -430,6 +456,7 @@ pub fn facts(read: &Read<'_>, packaged: &[PackagedManifest], now: u64) -> Vec<Fa
         out.push(Facts {
             buyer: buyer(read, release, &order.lease),
             order,
+            ordered_at: event.time,
             seller_wallet,
             serving,
             retired,

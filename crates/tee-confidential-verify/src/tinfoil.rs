@@ -2,18 +2,13 @@
 // Portions adapted from Enclava confidential-inference-sdk, copyright 2026.
 // Pinned source and license are recorded in THIRD_PARTY.md.
 
-use crate::spki_digest;
-use crate::{
-    base64, certificate_spki, check_route, parse_capture, sigstore, snp, Appraisal, Binding,
-    CaptureRoute, Reject, Result, TdxPolicy, Trust, Verified,
-};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use crate::{base64, sigstore, snp, Reject, Result, TdxPolicy};
 use flate2::bufread::GzDecoder;
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
 use tee_miner_verifier::{SnpCollateral, VerificationPolicy};
-use x509_cert::{der::Decode, Certificate};
 
 pub enum TinfoilHardware<'a> {
     GenoaSnp {
@@ -32,12 +27,8 @@ pub struct TinfoilRelease<'a> {
     pub sigstore_roots: &'a Value,
 }
 
-pub struct TinfoilPolicy<'a> {
-    pub route: CaptureRoute<'a>,
-    pub hardware: TinfoilHardware<'a>,
-    pub release: TinfoilRelease<'a>,
-}
-
+/// A legacy v2 router capture, kept for the genuine component vectors.
+#[cfg(test)]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Capture {
@@ -55,11 +46,10 @@ pub(crate) struct Capture {
     pub(crate) raw_attestation_body_base64: String,
 }
 
-pub(crate) const CAPTURE_SCHEMA: &str = "confidential-inference.tinfoil-live-capture.v1";
-pub(crate) const EVIDENCE_FAMILY: &str = "tinfoil_hw_verified_tls";
 pub(crate) const SNP_FORMAT: &str = "https://tinfoil.sh/predicate/sev-snp-guest/v2";
 pub(crate) const TDX_FORMAT: &str = "https://tinfoil.sh/predicate/tdx-guest/v2";
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AttestationDoc {
@@ -67,6 +57,7 @@ struct AttestationDoc {
     body: String,
 }
 
+#[cfg(test)]
 pub(crate) fn decode_attestation(raw: &[u8]) -> Result<(String, Vec<u8>)> {
     let attestation: AttestationDoc = serde_json::from_slice(raw).map_err(|_| Reject::Malformed)?;
     if !matches!(attestation.format.as_str(), SNP_FORMAT | TDX_FORMAT) {
@@ -93,29 +84,6 @@ pub(crate) fn decode_quote_body(body: &str) -> Result<Vec<u8>> {
         return Err(Reject::Malformed);
     }
     Ok(quote)
-}
-
-/// The pinned protocol can prove the live router's SPKI and measured code.
-/// Its capture does not prove which model and downstream processing stages
-/// actually receive this route's plaintext (X6 and X6.1).
-pub fn appraise_tinfoil(input: &Appraisal<'_>, trust: &Trust<'_>) -> Result<Verified> {
-    let Trust::Tinfoil(policy) = trust else {
-        return Err(Reject::MissingTrust);
-    };
-    check_route(input, &policy.route)?;
-    let capture: Capture = parse_capture(input.evidence)?;
-    let (format, quote, spki) = bind_capture(input, &policy.route, &capture)?;
-    let (report_data, observed) =
-        appraise_hardware(&quote, &format, &policy.hardware, input.now_seconds)?;
-    if report_data[..32] != spki {
-        return Err(Reject::Key);
-    }
-    observed.check_release(&policy.release, input.now_seconds)?;
-    // A capture without a nonce binds no issued challenge.
-    if capture.nonce.is_none() && matches!(input.binding, Binding::Qualification { .. }) {
-        return Err(Reject::Challenge);
-    }
-    Err(input.unproved(Reject::MissingTinfoilRouteProof))
 }
 
 pub(crate) fn appraise_hardware(
@@ -151,65 +119,6 @@ pub(crate) fn appraise_hardware(
         }
         _ => Err(Reject::Schema),
     }
-}
-
-/// Package the exact public response and actual TLS leaf for shared appraisal.
-/// The leaf must come from the live connection that carried the response.
-pub fn encode_tinfoil_capture(
-    route: &CaptureRoute<'_>,
-    peer_certificate: &[u8],
-    upstream_response: &[u8],
-) -> Result<Vec<u8>> {
-    crate::check_evidence(upstream_response)?;
-    let certificate = Certificate::from_der(peer_certificate).map_err(|_| Reject::Certificate)?;
-    let capture = Capture {
-        schema: CAPTURE_SCHEMA.to_owned(),
-        provider: "tinfoil".to_owned(),
-        route_id: route.route_id.to_owned(),
-        evidence_family: EVIDENCE_FAMILY.to_owned(),
-        requested_model: route.model.to_owned(),
-        policy_digest: route.policy_digest.to_owned(),
-        nonce: None,
-        evidence_endpoint: route.evidence_endpoint.to_owned(),
-        live_tls_spki_sha256: hex::encode(spki_digest(&certificate)?),
-        live_tls_leaf_certificate_der_base64: STANDARD.encode(peer_certificate),
-        raw_attestation_body_base64: STANDARD.encode(upstream_response),
-    };
-    let wire = serde_json::to_vec(&capture).map_err(|_| Reject::Malformed)?;
-    crate::check_evidence(&wire)?;
-    Ok(wire)
-}
-
-fn bind_capture(
-    input: &Appraisal<'_>,
-    route: &CaptureRoute<'_>,
-    capture: &Capture,
-) -> Result<(String, Vec<u8>, [u8; 32])> {
-    if capture.schema != CAPTURE_SCHEMA
-        || capture.evidence_family != EVIDENCE_FAMILY
-        || capture.provider != "tinfoil"
-    {
-        return Err(Reject::Schema);
-    }
-    route.check_capture(
-        &capture.requested_model,
-        &capture.evidence_endpoint,
-        &capture.route_id,
-        &capture.policy_digest,
-    )?;
-    if let Some(nonce) = &capture.nonce {
-        input.challenge(nonce)?;
-    }
-    let leaf = base64(&capture.live_tls_leaf_certificate_der_base64)?;
-    if input.peer_certificate().is_some_and(|peer| peer != leaf) {
-        return Err(Reject::Certificate);
-    }
-    let spki = certificate_spki(&leaf, input.now_seconds)?;
-    if capture.live_tls_spki_sha256 != hex::encode(spki) {
-        return Err(Reject::Certificate);
-    }
-    let (format, quote) = decode_attestation(&base64(&capture.raw_attestation_body_base64)?)?;
-    Ok((format, quote, spki))
 }
 
 pub(crate) enum Observed {

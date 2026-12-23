@@ -155,7 +155,8 @@ pub trait ConsolePlugin: Send + Sync {
         None
     }
     /// Delete this exact unused machine or an authorized daughter and its ephemeral disks
-    /// (section 22.6), succeeding only after console-confirmed absence.
+    /// (section 22.6), succeeding only after console-confirmed absence. Here and in
+    /// `delete_image`, `PluginError::Provider` is only the answer to the deletion itself.
     async fn delete_machine(
         &self,
         net: &Origins,

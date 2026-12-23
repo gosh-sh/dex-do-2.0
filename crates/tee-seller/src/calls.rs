@@ -155,10 +155,6 @@ impl WalletCall {
             // B3: `withdraw{provider}`. G12: W2 `receive{}` and GOSH Sandbox §5 `sandbox.close{}`
             // hold the empty JSON object `{}` (default arm).
             "withdraw" => provider_reference(body)?,
-            // GOSH Sandbox §5: the exact carrier or canonical body (crate::sandbox).
-            "sandbox.invoice" | "sandbox.configure" | "sandbox.release_daughter" => {
-                hex::decode(text(body, "bytes")?).map_err(|_| SellerError::malformed())?
-            }
             "invoice" => [
                 &REGISTRATION[..],
                 &number(&body["n"])?.to_le_bytes(),
@@ -169,6 +165,11 @@ impl WalletCall {
             "close" => {
                 let reason = u8::try_from(number(&body["reason"])?);
                 vec![reason.map_err(|_| SellerError::malformed())?]
+            }
+            // GOSH Sandbox §5, Extensions X12: the exact carrier or canonical body of any method
+            // that `crate::sandbox` encodes.
+            _ if body.get("bytes").is_some() => {
+                hex::decode(text(body, "bytes")?).map_err(|_| SellerError::malformed())?
             }
             _ => body.to_string().into_bytes(),
         })

@@ -400,7 +400,7 @@ impl NetworkDeploymentChain {
             .partition(|(e, _)| e.event_name == daughter_chain::RELEASE_ADMITTED);
         all_k3.splice(0..0, admissions);
         all_k3.extend(retirements);
-        let facts = daughter_chain::facts(
+        let mut facts = daughter_chain::facts(
             &Read {
                 code_store: &self.inputs.code_store,
                 order_contract: &order_contract,
@@ -413,6 +413,10 @@ impl NetworkDeploymentChain {
             &self.daughters,
             now,
         );
+        daughter_chain::withhold_unfunded(&mut facts, now, |order| async move {
+            self.reader.contract_funds(&order).await.ok().flatten()
+        })
+        .await;
         daughter_chain::keep_recovered(&mut view.answers, &facts);
         view.k3 = all_k3;
         view.k3_after = k3_after;

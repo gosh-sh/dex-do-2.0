@@ -211,7 +211,7 @@ impl Chain for Script {
         let failing = self.failing.load(Ordering::SeqCst);
         if failing > 0 {
             self.failing.store(failing - 1, Ordering::SeqCst);
-            return Err("the block has no quorum".into());
+            return Err("the Block Manager query failed".into());
         }
         let events = self.reads.lock().unwrap().pop_front();
         let Some(events) = events else {
@@ -1192,8 +1192,7 @@ async fn v4_the_call_waits_for_the_wallets_funds() {
     assert_eq!(*configs, [config("203.0.113.7", ADDRESS, 0x02)]);
 }
 
-/// M 3.1, 5.8: an event is visible before its block has a quorum, so its read fails and is repeated
-/// after 1 s, then 2 s, then 3 s; the client's duty goes on.
+/// M 3.1, 5.8: a failed read is repeated after 1 s, then 2 s, then 3 s; the client's duty goes on.
 #[tokio::test(start_paused = true)]
 async fn m5_8_a_failed_read_is_repeated_and_the_duty_goes_on() {
     let script = Script {
@@ -1524,8 +1523,44 @@ fn genoa_evidence(key: u32, cert_chain: Vec<Vec<u8>>) -> EvidenceEnvelope {
     report.key_info = KeyInfo::from(key << 2);
     (report.cpuid_fam_id, report.cpuid_mod_id) = (Some(0x19), Some(0x11));
     let (report, report_data) = (report.to_bytes().unwrap().to_vec(), vec![0u8; 64]);
-    let attestation = json!({"version":1,"platform":{"kind":"sev-snp","data":{"report":report,
-        "cert_chain":cert_chain,"mr_config":"{}"}},"stack":{"kind":"uki","data":{"report_data":report_data}}});
+    // Typed: a `serde_json::Value` number encodes differently when another
+    // crate enables serde_json's `arbitrary_precision` feature.
+    #[derive(serde::Serialize)]
+    struct Kind<T> {
+        kind: &'static str,
+        data: T,
+    }
+    #[derive(serde::Serialize)]
+    struct Snp {
+        report: Vec<u8>,
+        cert_chain: Vec<Vec<u8>>,
+        mr_config: &'static str,
+    }
+    #[derive(serde::Serialize)]
+    struct Uki {
+        report_data: Vec<u8>,
+    }
+    #[derive(serde::Serialize)]
+    struct Attestation {
+        version: u8,
+        platform: Kind<Snp>,
+        stack: Kind<Uki>,
+    }
+    let attestation = Attestation {
+        version: 1,
+        platform: Kind {
+            kind: "sev-snp",
+            data: Snp {
+                report,
+                cert_chain,
+                mr_config: "{}",
+            },
+        },
+        stack: Kind {
+            kind: "uki",
+            data: Uki { report_data },
+        },
+    };
     EvidenceEnvelope {
         v: 1,
         nonce: [0x5a; 32],

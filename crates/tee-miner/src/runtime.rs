@@ -274,7 +274,10 @@ impl Attestor for DstackAttestor {
 /// test builds.
 #[cfg(not(feature = "test-certificates"))]
 pub fn plugins() -> Vec<Box<dyn tee_miner_provider_api::ProviderPlugin>> {
-    vec![Box::new(tee_miner_provider_openai::OpenAiCompatible)]
+    vec![
+        Box::new(tee_miner_provider_openai::OpenAiCompatible),
+        Box::new(tee_miner_provider_confidential::TinfoilRouter),
+    ]
 }
 
 pub(crate) fn evidence_profile(
@@ -282,7 +285,7 @@ pub(crate) fn evidence_profile(
     model: &str,
     digest: &[u8; 32],
 ) -> Option<Arc<crate::qualified::AdmittedProfile>> {
-    let profile = sandbox_records::protected::release_profile(endpoint, model)?;
+    let profile = tee_confidential_verify::release_profile(endpoint, model)?;
     profile
         .matches(endpoint, model, digest)
         .then(|| Arc::new(profile.clone()))
@@ -293,6 +296,7 @@ pub fn plugins() -> Vec<Box<dyn tee_miner_provider_api::ProviderPlugin>> {
     vec![
         Box::new(tee_miner_provider_openai::OpenAiCompatible),
         Box::new(tee_miner_provider_openrouter::OpenRouter),
+        Box::new(tee_miner_provider_confidential::TinfoilRouter),
     ]
 }
 

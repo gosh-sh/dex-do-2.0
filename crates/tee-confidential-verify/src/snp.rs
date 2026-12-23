@@ -4,7 +4,6 @@
 
 use crate::{sha256, Reject, Result};
 use ring::signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED};
-use serde_json::json;
 use sev::{firmware::guest::AttestationReport, parser::ByteParser, Generation};
 use tee_miner_verifier::{
     prepare_collateral, snp_host_refused, snp_row_applies, Collateral, EvidenceEnvelope,
@@ -67,16 +66,51 @@ pub(crate) fn appraise_report(
     // The existing collateral API expects a v1 carrier. The carrier is
     // transient and losslessly embeds the native report. Collateral
     // preparation does not consume any release or key-manifest binding.
-    let carrier = json!({
-        "version": 1,
-        "platform": {
-            "kind": "sev-snp",
-            "data": {"report": quote, "cert_chain": [], "mr_config": ""}
+    // Typed rather than `serde_json::Value`: a `Value` number would encode
+    // differently when another crate enables serde_json's
+    // `arbitrary_precision` feature.
+    #[derive(serde::Serialize)]
+    struct Carrier<'a> {
+        version: u8,
+        platform: Kind<PlatformData<'a>>,
+        stack: Kind<StackData<'a>>,
+    }
+    #[derive(serde::Serialize)]
+    struct Kind<T> {
+        kind: &'static str,
+        data: T,
+    }
+    #[derive(serde::Serialize)]
+    struct PlatformData<'a> {
+        report: &'a [u8],
+        cert_chain: [&'a str; 0],
+        mr_config: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct StackData<'a> {
+        report_data: &'a [u8],
+        runtime_events: [&'a str; 0],
+        config: &'a str,
+    }
+    let carrier = Carrier {
+        version: 1,
+        platform: Kind {
+            kind: "sev-snp",
+            data: PlatformData {
+                report: quote,
+                cert_chain: [],
+                mr_config: "",
+            },
         },
-        "stack": {"kind": "dstack", "data": {
-            "report_data": report.report_data.as_slice(), "runtime_events": [], "config": ""
-        }}
-    });
+        stack: Kind {
+            kind: "dstack",
+            data: StackData {
+                report_data: report.report_data.as_slice(),
+                runtime_events: [],
+                config: "",
+            },
+        },
+    };
     let evidence = EvidenceEnvelope {
         v: 1,
         nonce: [0; 32],

@@ -48,19 +48,38 @@ pub struct StorageFunding {
     pub interval_s: u64,
 }
 
+/// Technical section 22.6: a daughter's provider operation ends within one hour.
+pub const PROVIDER_RESPONSE_S: u64 = 3600;
+
 /// The storage rent state in the account state that the network's node currently serves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rent {
     /// The block time of the account's last storage phase, through which no new rent accrues.
     pub last_paid: u32,
     /// The rent that phase could not collect.
     pub due: u128,
+    /// The canonical account bytes, which pay the rent.
+    pub bytes: u32,
+    /// The account is frozen: it accepts nothing until a message pays its whole debt.
+    pub frozen: bool,
 }
 
 impl Rent {
     /// The unpaid storage time at `now_s`; `None` when the node states no time.
     pub fn unpaid_s(&self, now_s: u64) -> Option<u64> {
         (self.last_paid != 0).then(|| now_s.saturating_sub(self.last_paid.into()))
+    }
+
+    /// The storage rent that a message to the account at `at_s` pays first, which the balance of
+    /// the same answer does not show: the network's price for each canonical account byte and
+    /// second since the last storage phase, and the earlier debt (AVM SDK `runtime-limits.md`,
+    /// "Storage rent").
+    pub fn owed(&self, at_s: u64) -> Option<u128> {
+        let config = avm_config::network_execution_config([0; 32]);
+        u128::from(self.bytes)
+            .checked_mul(self.unpaid_s(at_s)?.into())?
+            .checked_mul(config.economics.storage_price_per_byte_second)?
+            .checked_add(self.due)
     }
 
     /// S8.4: the storage funding of a message to the account at `now_s`: one attachment for each
@@ -111,6 +130,15 @@ pub struct VerifiedOrder {
     /// The salt nonce and the BLAKE3 init-data hash of the committed deploy (R2, §4).
     pub nonce: [u8; 32],
     pub init_hash: [u8; 32],
+}
+
+/// §2, step 3: at `delivery_s` the order's `balance` still covers its `rent`, the outgoing funding
+/// of that payment (M G6), which its contract sends at the delivery, and the `storage` rent that
+/// it owes by then. The delivery itself brings no SHELL.
+pub fn funded(rent: u128, balance: u128, storage: &Rent, delivery_s: u64) -> bool {
+    rent.checked_add(tee_market_api::PAYOUT_FEE)
+        .and_then(|needed| needed.checked_add(storage.owed(delivery_s)?))
+        .is_some_and(|needed| balance >= needed)
 }
 
 /// Open SDK view fields from the authenticated immutable deploy input.
@@ -974,11 +1002,21 @@ pub enum Outcome {
     Unknown,
 }
 
+/// Test builds: how long an undelivered order holds its slot, the `MACHINE_INTERVAL` after which
+/// the deployment module moves its one shared server on to the next order.
+#[cfg(feature = "test-certificates")]
+const SLOT_INTERVAL_S: u64 = 30 * 60;
+
 /// The local slots of this Miner by verified full order address (§1).
 #[derive(Default)]
 pub struct Slots {
     config: Option<SandboxConfigure>,
     orders: BTreeMap<A64, Stage>,
+    /// Test builds: the time of this pass and of each order's reservation, in seconds.
+    #[cfg(feature = "test-certificates")]
+    pub(crate) now: u64,
+    #[cfg(feature = "test-certificates")]
+    pub(crate) reserved: BTreeMap<A64, u64>,
 }
 
 impl Slots {
@@ -995,6 +1033,24 @@ impl Slots {
             .count() as u64
     }
 
+    /// The held slots that count against the configured limit. Test builds: only those still
+    /// provisioned and reserved less than `SLOT_INTERVAL_S` ago, because the deployment module
+    /// moves its one shared server on to the next order during the paid interval
+    /// (`deploy/nitro/README.md`), may never confirm the cleanup of a closed one and may never
+    /// deliver an open one; that next order must reach the module.
+    #[cfg(feature = "test-certificates")]
+    fn taken(&self) -> u64 {
+        let held = |(order, stage): &(&A64, &Stage)| {
+            let at = self.reserved.get(*order).unwrap_or(&self.now);
+            **stage == Stage::Provisioning && self.now.saturating_sub(*at) < SLOT_INTERVAL_S
+        };
+        self.orders.iter().filter(held).count() as u64
+    }
+    #[cfg(not(feature = "test-certificates"))]
+    fn taken(&self) -> u64 {
+        self.used()
+    }
+
     pub fn stage(&self, order: &A64) -> Option<Stage> {
         self.orders.get(order).copied()
     }
@@ -1009,10 +1065,12 @@ impl Slots {
         if self.orders.contains_key(&order.order) {
             return Err(Skip::Duplicate);
         }
-        if self.used() >= config.slots {
+        if self.taken() >= config.slots {
             return Err(Skip::Capacity);
         }
         self.orders.insert(order.order, Stage::Provisioning);
+        #[cfg(feature = "test-certificates")]
+        self.reserved.insert(order.order, self.now);
         Ok(())
     }
 
@@ -1034,11 +1092,17 @@ impl Slots {
         let admitted = self.admits(order)
             && self
                 .config
-                .is_some_and(|config| self.used() <= config.slots);
+                .is_some_and(|config| self.taken() <= config.slots);
         if !admitted {
             self.orders.remove(&order.order);
         }
         admitted
+    }
+
+    /// §2: a reservation whose order cannot be served now is released before any spending; the
+    /// order may be considered again.
+    pub fn release(&mut self, order: &A64) {
+        self.orders.remove(order);
     }
 
     /// The order's verified `lease_delivered`, which only this seller's delivery produces.
@@ -1054,7 +1118,7 @@ impl Slots {
         }
     }
 
-    /// The order's verified `lease_closed`.
+    /// The order's verified `lease_closed`, or its paid end when it can run no close.
     pub fn closed(&mut self, order: &A64) -> Option<Stop> {
         match self.orders.get(order).copied() {
             Some(Stage::Provisioning | Stage::Active) => {

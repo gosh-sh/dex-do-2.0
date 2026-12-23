@@ -5,7 +5,8 @@
 
 use crate::daughter::{self, BuyerOrder, Gate};
 use crate::daughter_chain::{
-    facts, keep_recovered, open_leases, Answers, Read, ORDERED, ORDER_ADMITTED, RELEASE_ADMITTED,
+    facts, keep_recovered, open_leases, withhold_unfunded, Answers, Read, ORDERED, ORDER_ADMITTED,
+    RELEASE_ADMITTED,
 };
 use crate::orders::DeployOrder;
 use crate::PackagedManifest;
@@ -18,7 +19,7 @@ use sandbox_records::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 use tee_seller::method_id;
-use tee_seller::sandbox::{self, Event, EventField, Inbound, Purchase, VerifiedOrder};
+use tee_seller::sandbox::{self, Event, EventField, Inbound, Purchase, Rent, VerifiedOrder};
 
 #[path = "../../../../tests/sandbox/daughter_chain_events.rs"]
 mod fx;
@@ -26,7 +27,7 @@ mod fx;
 const RELEASE: [u8; 32] = [0x71; 32];
 const MODULE: [u8; 32] = [0x61; 32];
 const GENERATION: u64 = 4;
-const OPERATOR: [u8; 32] = [0x81; 32];
+const OPERATOR: [u8; 32] = super::support::OPERATOR;
 const TENANT: [u8; 32] = [0x91; 32];
 const NAME: &str = "dummy";
 const CODE_STORE: [u8; 64] = [0x0c; 64];
@@ -39,10 +40,13 @@ fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-fn release() -> NetworkRelease {
+pub(super) fn release() -> NetworkRelease {
+    let mut market_package_vector = [2; sbc3::VECTOR_LEN];
+    // The packaged wallet code of the module's test bundle.
+    market_package_vector[288..320].copy_from_slice(&super::support::wallet_package());
     NetworkRelease {
         network: [1; 32],
-        market_package_vector: [2; sbc3::VECTOR_LEN],
+        market_package_vector,
         service_package: [3; 32],
         order_package: [4; 32],
         sponsor: [0; 64],
@@ -228,11 +232,11 @@ fn created(terms: &Terms) -> (VerifiedOrder, (Event, Inbound)) {
 
 /// One test chain: the K3 admission of the packaged manifest, the R7 association, the R2 order
 /// of seller 3 for the buyer order of `buyer_seller`, and that buyer order's events.
-struct Chain {
-    k3: Vec<(Event, Inbound)>,
-    orders: Vec<(Event, Inbound)>,
+pub(super) struct Chain {
+    pub(super) k3: Vec<(Event, Inbound)>,
+    pub(super) orders: Vec<(Event, Inbound)>,
     nitro: Vec<(Event, Inbound)>,
-    leases: BTreeMap<[u8; 64], Vec<(Event, Inbound)>>,
+    pub(super) leases: BTreeMap<[u8; 64], Vec<(Event, Inbound)>>,
     ordering_wallet: [u8; 64],
 }
 
@@ -285,7 +289,7 @@ fn association(profile: [u8; 32], name: &str) -> (Event, Inbound) {
     )
 }
 
-fn chain(buyer_seller: u8) -> Chain {
+pub(super) fn chain(buyer_seller: u8) -> Chain {
     let r = release();
     let c = order_contract();
     let terms = terms(buyer_seller);
@@ -398,6 +402,57 @@ fn an_admitted_order_of_the_fixed_seller_starts() {
         matches!(f.buyer, BuyerOrder::Pending { seller_wallet, minutes: 60, .. } if seller_wallet == f.seller_wallet)
     );
     assert_eq!(gate(&chain, f), Gate::Start);
+}
+
+/// GOSH Sandbox §2, step 3: "the funded PENDING observation ... and actual current available
+/// principal/fees" come before a cloud create; "Withhold on invalid or unknown required input".
+#[tokio::test]
+async fn an_order_that_does_not_hold_its_rent_starts_no_attempt() {
+    let chain = chain(3);
+    let rent = terms(3).rent().unwrap();
+    let needed = rent + tee_market_api::PAYOUT_FEE;
+    let lease = *chain.leases.keys().next().unwrap();
+    // The rent of 100 bytes from `last_paid` to the end of the provider's hour after the R2 order,
+    // or to a later `now`, and the earlier debt.
+    const HOUR: u64 = 3600;
+    let ordered_at = NOW - 10;
+    let storage = |due| Rent {
+        last_paid: (NOW - 400) as u32,
+        due,
+        bytes: 100,
+        frozen: false,
+    };
+    let (soon, late) = (100 * (390 + HOUR), 100 * (400 + HOUR));
+    let funds = |balance, due| Some((balance, storage(due)));
+    for (now, funds, expected) in [
+        (NOW, funds(needed + u128::from(soon), 0), Gate::Start),
+        (NOW, funds(needed + u128::from(soon) - 1, 0), Gate::Pending),
+        (NOW, funds(needed + u128::from(soon) + 6, 7), Gate::Pending),
+        (NOW, funds(needed + u128::from(soon) + 7, 7), Gate::Start),
+        (NOW + HOUR, funds(needed + u128::from(late), 0), Gate::Start),
+        (
+            NOW + HOUR,
+            funds(needed + u128::from(late) - 1, 0),
+            Gate::Pending,
+        ),
+        (NOW, None, Gate::Pending),
+    ] {
+        let mut facts = read(&chain);
+        facts[0].ordered_at = ordered_at;
+        withhold_unfunded(&mut facts, now, |order| {
+            assert_eq!(order, lease);
+            std::future::ready(funds)
+        })
+        .await;
+        assert_eq!(gate(&chain, &facts[0]), expected, "{funds:?}");
+    }
+    // Only a waiting order needs its money for a new create.
+    let mut facts = read(&chain);
+    for buyer in [BuyerOrder::Closed, BuyerOrder::Active { ends_at: NOW + 1 }] {
+        facts[0].buyer = buyer.clone();
+        withhold_unfunded(&mut facts, NOW, |_| std::future::ready(None)).await;
+        assert_eq!(facts[0].buyer, buyer);
+    }
 }
 
 #[test]

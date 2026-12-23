@@ -370,20 +370,6 @@ pub struct AdmittedProfile {
     pub package_bytes: usize,
 }
 
-/// Exact X6.1 openings compiled with the release's appraisers. No profile is approved yet.
-pub const RELEASE_PROFILES: &[AdmittedProfile] = &[];
-
-pub fn release_profile(provider: &str, model: &str) -> Option<&'static AdmittedProfile> {
-    let mut matched = RELEASE_PROFILES.iter().filter(|candidate| {
-        let profile = &candidate.profile;
-        profile.provider == provider
-            && profile.model == model
-            && candidate.openings.matches(profile)
-    });
-    let profile = matched.next()?;
-    matched.next().is_none().then_some(profile)
-}
-
 impl AdmittedProfile {
     pub fn matches(&self, provider: &str, model: &str, digest: &[u8; 32]) -> bool {
         self.profile.provider == provider

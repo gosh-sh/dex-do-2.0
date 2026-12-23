@@ -1,0 +1,1 @@
+tls-spki-sha256: the crypto_material tls key equals SHA-256 of the SubjectPublicKeyInfo of the leaf of the pinned live TLS connection; private bytes go only on that connection.

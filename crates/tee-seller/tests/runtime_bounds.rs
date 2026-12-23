@@ -1532,7 +1532,8 @@ async fn p9_the_deal_lookup_of_a_request_stays_inside_the_request_head_bound() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"]["code"], "not_ready");
     assert!(
-        waited > Duration::from_secs(29) && waited <= Duration::from_secs(30),
+        // The runtime's timer rounds a deadline up to its next millisecond.
+        waited > Duration::from_secs(29) && waited <= Duration::from_millis(30_001),
         "the lookup ends at the request-head bound, not later: {waited:?}"
     );
     assert_eq!(h.node.lookups.load(Ordering::SeqCst), 1);

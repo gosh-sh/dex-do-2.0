@@ -24,6 +24,9 @@ tee-miner-provider-api = { path = "../tee-miner-provider-api" }
 # Technical section 4: the historical plugin of the test profile file, only in test builds.
 tee-miner-provider-openrouter = { path = "../tee-miner-provider-openrouter", optional = true }
 tee-miner-provider-openai = { path = "../tee-miner-provider-openai" }
+# X6.1: the admitted protected profiles and their measured adapter.
+tee-confidential-verify = { path = "../tee-confidential-verify" }
+tee-miner-provider-confidential = { path = "../tee-miner-provider-confidential" }
 async-trait.workspace = true
 bytes.workspace = true
 futures-core.workspace = true

@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tee_event_proof::{Event, Inbound};
 use tee_seller::{
     daughter_chain, k1, method_id,
-    network::{BookArtifacts, EventEvidence, EventProof, NetworkChain, Settings, Start},
+    network::{BookArtifacts, EventProof, NetworkChain, Settings, Start},
     sandbox, Chain, SendError, WalletCall,
 };
 use tokio::{net::TcpListener, time::Instant};
@@ -47,9 +47,6 @@ const fn stream(account: u8) -> [u8; 64] {
     }
     address
 }
-/// The height of the BK set that `Proof` holds.
-const HELD: u64 = 5;
-
 /// K1: the wallet of the key of `seed_hex`.
 fn wallet() -> [u8; 64] {
     k1::wallet(&PACKAGES, &GOSH, &wallet_key())
@@ -138,7 +135,10 @@ struct Fake {
     blocks: BTreeMap<String, Value>,
     accounts: BTreeMap<String, String>,
     unavailable_state: Option<String>,
+    /// The account reads, in order.
+    account_reads: Vec<String>,
     updates: Vec<Value>,
+    /// The most rows of an `avm_events` page, whatever the request asks for.
     page: usize,
     fail: bool,
     /// The account whose `avm_events` requests fail.
@@ -147,10 +147,17 @@ struct Fake {
     fail_name: Option<&'static str>,
     /// The answer to the `avm_events` requests of one account that resume after a given row.
     page_after: Option<(String, &'static str, Value)>,
+    /// The block whose next `block(hash)` request has this answer instead.
+    block_answer: Option<(&'static str, Value)>,
     /// Rows archived just before the next named read of one account is answered.
     archived_before_named: Vec<Value>,
     /// A delay of the answer to `blocks(last: 1)`.
     slow: Duration,
+    /// A delay of every other answer.
+    delay: Duration,
+    /// The requests being answered, and the most at one time.
+    open: usize,
+    most_open: usize,
     requests: Vec<(Instant, Value)>,
 }
 
@@ -162,14 +169,19 @@ impl Default for Fake {
             blocks: BTreeMap::new(),
             accounts: BTreeMap::new(),
             unavailable_state: None,
+            account_reads: Vec::new(),
             updates: Vec::new(),
-            page: 50,
+            page: usize::MAX,
             fail: false,
             fail_account: None,
             fail_name: None,
             page_after: None,
+            block_answer: None,
             archived_before_named: Vec::new(),
             slow: Duration::ZERO,
+            delay: Duration::ZERO,
+            open: 0,
+            most_open: 0,
             requests: Vec::new(),
         }
     }
@@ -244,10 +256,16 @@ fn answer(fake: &mut Fake, request: &Value) -> Value {
                 .sort_by(|a, b| a["chain_order"].as_str().cmp(&b["chain_order"].as_str()));
         }
         let after = vars["after"].as_str().unwrap_or_default();
-        let from: Option<u64> = query.split_once("time_from: ").map(|(_, rest)| {
-            let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
-            digits.unwrap().parse().unwrap()
-        });
+        let number = |name: &str| -> Option<u64> {
+            query.split_once(name).map(|(_, rest)| {
+                let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
+                digits.unwrap().parse().unwrap()
+            })
+        };
+        let from = number("time_from: ");
+        // Without `first` the Block Manager serves pages of 50 rows.
+        let first = usize::try_from(number("first: ").unwrap_or(50)).unwrap();
+        let page = fake.page.min(first);
         let matching: Vec<&Value> = fake
             .rows
             .iter()
@@ -261,7 +279,7 @@ fn answer(fake: &mut Fake, request: &Value) -> Value {
             .collect();
         let edges: Vec<Value> = matching
             .iter()
-            .take(fake.page)
+            .take(page)
             .map(|row| json!({"cursor": row["chain_order"], "node": row}))
             .collect();
         let end = edges
@@ -269,10 +287,14 @@ fn answer(fake: &mut Fake, request: &Value) -> Value {
             .map_or(Value::Null, |edge| edge["cursor"].clone());
         return json!({"data": {"blockchain": {"avm_events": {
             "edges": edges,
-            "pageInfo": {"endCursor": end, "hasNextPage": matching.len() > fake.page},
+            "pageInfo": {"endCursor": end, "hasNextPage": matching.len() > page},
         }}}});
     }
     if query.contains("block(hash") {
+        let answer = fake.block_answer.take_if(|(id, _)| vars["hash"] == *id);
+        if let Some((_, answer)) = answer {
+            return answer;
+        }
         let block = fake.blocks.get(vars["hash"].as_str().unwrap()).cloned();
         return json!({"data": {"blockchain": {"block": block}}});
     }
@@ -358,7 +380,8 @@ async fn block_manager(fake: Arc<Mutex<Fake>>) -> (String, Vec<u8>) {
                                 .split('&')
                                 .find_map(|part| part.strip_prefix("account_id="))
                                 .unwrap_or_default();
-                            let state = fake.lock().unwrap();
+                            let mut state = fake.lock().unwrap();
+                            state.account_reads.push(account.to_owned());
                             if state.unavailable_state.as_deref() == Some(account) {
                                 return Ok(Response::builder()
                                     .status(503)
@@ -379,16 +402,24 @@ async fn block_manager(fake: Arc<Mutex<Fake>>) -> (String, Vec<u8>) {
                             .await
                             .unwrap();
                         let request: Value = serde_json::from_slice(&body).unwrap();
-                        let slow = {
-                            let fake = fake.lock().unwrap();
-                            query(&request)
-                                .contains("blocks(last: 1)")
-                                .then_some(fake.slow)
+                        let delay = {
+                            let mut fake = fake.lock().unwrap();
+                            fake.open += 1;
+                            fake.most_open = fake.most_open.max(fake.open);
+                            if query(&request).contains("blocks(last: 1)") {
+                                fake.slow
+                            } else {
+                                fake.delay
+                            }
                         };
-                        if let Some(slow) = slow {
-                            tokio::time::sleep(slow).await;
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
                         }
-                        let reply = answer(&mut fake.lock().unwrap(), &request);
+                        let reply = {
+                            let mut fake = fake.lock().unwrap();
+                            fake.open -= 1;
+                            answer(&mut fake, &request)
+                        };
                         Ok::<_, std::convert::Infallible>(Response::new(Body::from(
                             reply.to_string(),
                         )))
@@ -403,16 +434,12 @@ async fn block_manager(fake: Arc<Mutex<Fake>>) -> (String, Vec<u8>) {
     (format!("https://127.0.0.1:{port}"), root)
 }
 
-/// A row, its block and the BK set changes with their blocks, as the proof check was given them.
-type Checked = (Value, Value, Vec<(Value, Value)>);
-
 /// The proof check, a double that records what it was given.
 #[derive(Default)]
 struct Proof {
     refuses: AtomicBool,
-    /// The proof keeps the set of each event that it proves.
-    keeps: AtomicBool,
-    checked: Mutex<Vec<Checked>>,
+    /// Each row checked, with its block.
+    checked: Mutex<Vec<(Value, Value)>>,
     /// GOSH Sandbox §2: the proven event and inbound message of a row, by its `tx_hash`.
     messages: Mutex<BTreeMap<String, (Event, Inbound)>>,
     /// The authenticated native callback request handler, not a row field.
@@ -423,26 +450,8 @@ struct Proof {
 }
 
 impl EventProof for Proof {
-    fn held_height(&self) -> u64 {
-        HELD
-    }
-    fn checkpoint(&self, thread: &str, height: u64) -> Option<tee_event_proof::Checkpoint> {
-        let checked = self.checked.lock().unwrap();
-        let proven = checked.iter().filter_map(|(_, b, _)| b["height"].as_u64());
-        let kept = proven.filter(|proven| *proven <= height).max();
-        let start = kept
-            .filter(|_| self.keeps.load(Ordering::SeqCst))
-            .unwrap_or(HELD);
-        let held = tee_event_proof::HeldSets::new(tee_event_proof::BkSet::new([]).unwrap(), start);
-        Some(held.checkpoint(thread, height))
-    }
-    fn proves(&self, row: &Value, evidence: EventEvidence) -> bool {
-        let checked = (row.clone(), evidence.block, evidence.changes);
-        self.checked.lock().unwrap().push(checked);
-        !self.refuses.load(Ordering::SeqCst)
-    }
-    fn prove_message(&self, row: &Value, evidence: EventEvidence) -> Option<(Event, Inbound)> {
-        if !self.proves(row, evidence) {
+    fn prove_message(&self, row: &Value, block: &Value) -> Option<(Event, Inbound)> {
+        if !self.holds(row, block) {
             return None;
         }
         let messages = self.messages.lock().unwrap();
@@ -456,9 +465,9 @@ impl EventProof for Proof {
     fn prove_message_with_handler(
         &self,
         row: &Value,
-        evidence: EventEvidence,
+        block: &Value,
     ) -> Option<(Event, Inbound, Option<u64>)> {
-        let (event, input) = self.prove_message(row, evidence)?;
+        let (event, input) = self.prove_message(row, block)?;
         let handler = self
             .handlers
             .lock()
@@ -467,8 +476,8 @@ impl EventProof for Proof {
             .copied();
         Some((event, input, handler))
     }
-    fn linked_input(&self, row: &Value, evidence: EventEvidence) -> Option<(u64, Vec<u8>)> {
-        if !self.proves(row, evidence) {
+    fn linked_input(&self, row: &Value, block: &Value) -> Option<(u64, Vec<u8>)> {
+        if !self.holds(row, block) {
             return None;
         }
         self.input.lock().unwrap().clone()
@@ -476,9 +485,14 @@ impl EventProof for Proof {
 }
 
 impl Proof {
+    fn holds(&self, row: &Value, block: &Value) -> bool {
+        let checked = (row.clone(), block.clone());
+        self.checked.lock().unwrap().push(checked);
+        !self.refuses.load(Ordering::SeqCst)
+    }
     fn rows(&self) -> Vec<Value> {
         let checked = self.checked.lock().unwrap();
-        checked.iter().map(|(row, _, _)| row.clone()).collect()
+        checked.iter().map(|(row, _)| row.clone()).collect()
     }
 }
 
@@ -885,8 +899,8 @@ async fn a_row_of_another_emitter_is_skipped() {
 }
 
 #[tokio::test]
-async fn the_sellers_deals_and_their_funding_are_proved_and_followed() {
-    let mut fake = Fake {
+async fn the_sellers_deals_are_followed_and_read_no_block() {
+    let fake = Fake {
         rows: vec![
             deployed("01", DEAL, wallet(), OTHER_WALLET),
             deployed("02", OTHER_DEAL, OTHER_WALLET, OTHER_WALLET),
@@ -908,18 +922,8 @@ async fn the_sellers_deals_and_their_funding_are_proved_and_followed() {
                 json!([field("amount", "u128", json!("10"))]),
             ),
         ],
-        updates: vec![
-            json!({"block_id": "c1", "chain_order": "x", "height": 6, "thread_id": "0".repeat(68), "bk_set_update": "00"}),
-        ],
         ..Fake::default()
     };
-    for (id, height) in [
-        (format!("{:0>64}", "01"), 7),
-        ("b3".to_owned(), 8),
-        ("c1".to_owned(), 6),
-    ] {
-        fake.blocks.insert(id.clone(), block(&id, height));
-    }
     let link = link(fake, |_| {}).await;
     let update = link.chain.next_events().await.unwrap();
     // P10: the seller's deal is followed in the same read; another seller's deal is not.
@@ -932,111 +936,14 @@ async fn the_sellers_deals_and_their_funding_are_proved_and_followed() {
             "tee.stream.closing"
         ]
     );
-    let fake = link.fake.lock().unwrap();
-    let served = |order: &str| {
-        fake.rows
-            .iter()
-            .find(|row| row["chain_order"] == json!(order))
-            .unwrap()
-            .clone()
-    };
-    // 3.1: the deal's `tee.stream.deployed` and its `tee.stream.funded` are proved, each with its
-    // block and each BK set change since the held set, with that change's block.
-    assert_eq!(link.proof.rows(), [served("01"), served("03")]);
-    let checked = link.proof.checked.lock().unwrap();
-    let deployed_block = format!("{:0>64}", "01");
-    assert_eq!(checked[0].1, block(&deployed_block, 7));
-    assert_eq!(checked[0].2, [(fake.updates[0].clone(), block("c1", 6))]);
-    assert_eq!(checked[1].1, block("b3", 8));
-    let updates: Vec<&str> = fake
-        .requests
-        .iter()
-        .map(|(_, request)| query(request))
-        .filter(|query| query.contains("bkSetUpdates"))
-        .collect();
-    assert_eq!(updates.len(), 2);
-    assert!(updates[0].contains(&format!("height_start: {HELD}, height_end: 7")));
-    assert!(updates[1].contains(&format!("height_start: {HELD}, height_end: 8")));
-}
-
-/// Market 3.1: the proof gets every BK set change since the held set, also past one page.
-#[tokio::test]
-async fn a_proof_reads_every_page_of_bk_set_changes() {
-    let mut fake = Fake {
-        rows: vec![deployed("01", DEAL, wallet(), OTHER_WALLET)],
-        ..Fake::default()
-    };
-    let event_block = format!("{:0>64}", "01");
-    fake.blocks
-        .insert(event_block.clone(), block(&event_block, 200));
-    for change in 0..120u64 {
-        let id = format!("c{change}");
-        let height = HELD + 1 + change;
-        fake.blocks.insert(id.clone(), block(&id, height));
-        fake.updates.push(
-            json!({"block_id": id, "chain_order": format!("{height:08}"), "height": height,
-                                 "thread_id": "0".repeat(68), "bk_set_update": "00"}),
-        );
-    }
-    let link = link(fake, |_| {}).await;
-    link.chain.next_events().await.unwrap();
-    let served: Vec<Value> = link.fake.lock().unwrap().updates.clone();
-    let checked = link.proof.checked.lock().unwrap();
-    let proved: Vec<Value> = checked[0]
-        .2
-        .iter()
-        .map(|(update, _)| update.clone())
-        .collect();
-    assert_eq!(proved, served);
-}
-
-/// Market 3.1: a later event is proved from the set already proven, so no block of a change
-/// before it is read again.
-#[tokio::test]
-async fn a_later_proof_reads_only_the_bk_set_changes_after_the_proven_set() {
-    let mut fake = Fake {
-        rows: vec![
-            deployed("01", DEAL, wallet(), OTHER_WALLET),
-            row(
-                "03",
-                DEAL,
-                "tee.stream.funded",
-                "b3",
-                101,
-                json!([field("amount", "u128", json!("10"))]),
-            ),
-        ],
-        ..Fake::default()
-    };
-    for (id, height) in [(format!("{:0>64}", "01"), 9), ("b3".to_owned(), 12)] {
-        fake.blocks.insert(id.clone(), block(&id, height));
-    }
-    for height in [6u64, 7, 8, 11] {
-        let id = format!("c{height}");
-        fake.blocks.insert(id.clone(), block(&id, height));
-        fake.updates.push(
-            json!({"block_id": id, "chain_order": format!("{height:08}"),
-            "height": height, "thread_id": "0".repeat(68), "bk_set_update": "00"}),
-        );
-    }
-    let link = link(fake, |_| {}).await;
-    link.proof.keeps.store(true, Ordering::SeqCst);
-    link.chain.next_events().await.unwrap();
-    assert_eq!(link.proof.checked.lock().unwrap().len(), 2);
-    let fake = link.fake.lock().unwrap();
-    let read: Vec<&str> = fake
-        .requests
-        .iter()
-        .filter(|(_, request)| query(request).contains("block(hash"))
-        .map(|(_, request)| request["variables"]["hash"].as_str().unwrap())
-        .filter(|id| id.starts_with('c'))
-        .collect();
-    assert_eq!(read, ["c6", "c7", "c8", "c11"]);
+    // 3.1: these events are taken as served.
+    assert_eq!(link.fake.lock().unwrap().other_reads(), ["blocks"]);
+    assert!(link.proof.rows().is_empty());
 }
 
 #[tokio::test]
-async fn a_buyers_deal_is_proved_and_its_funding_is_not() {
-    let mut fake = Fake {
+async fn a_buyers_deal_is_followed_and_reads_no_block() {
+    let fake = Fake {
         rows: vec![
             deployed("01", DEAL, OTHER_WALLET, wallet()),
             row(
@@ -1050,49 +957,346 @@ async fn a_buyers_deal_is_proved_and_its_funding_is_not() {
         ],
         ..Fake::default()
     };
-    let id = format!("{:0>64}", "01");
-    fake.blocks.insert(id.clone(), block(&id, 7));
     let link = link(fake, |_| {}).await;
     let update = link.chain.next_events().await.unwrap();
-    // C2: the buyer's deal is proved and followed; C10 counts its funding unproved.
+    // C2, C10: the buyer's deal and its funding are taken as served.
     assert_eq!(
         names(&update.events),
         ["tee.stream.deployed", "tee.stream.funded"]
     );
-    assert_eq!(link.proof.rows().len(), 1);
-    assert_eq!(link.proof.rows()[0]["chain_order"], json!("01"));
+    assert_eq!(link.fake.lock().unwrap().other_reads(), ["blocks"]);
+    assert!(link.proof.rows().is_empty());
+}
+
+/// W1, P13, P19: a call never ran when its wallet executed a later nonce and not its own. A
+/// failed read shows nothing. A read that begins after the call,
+/// as with a guest clock ahead of the chain, is decided by the complete one, made only then.
+#[tokio::test]
+async fn p19_a_later_executed_nonce_proves_that_a_call_never_ran() {
+    let sent = |order: &str, time: u64, nonce: u64| {
+        let to = format!("{}:{}", dapp(&DEAL), account(&DEAL));
+        let fields = json!([
+            field("nonce", "u64", json!(nonce.to_string())),
+            field("to", "address", json!(to)),
+            field("value", "u128", json!("0")),
+        ]);
+        row(order, wallet(), "tee.wallet.sent", "b1", time, fields)
+    };
+    for (rows, expected, reads) in [
+        (vec![], None, 1),
+        (vec![sent("01", 10, 6)], None, 1),
+        (vec![sent("01", 10, 6), sent("02", 11, 8)], Some(false), 1),
+        (vec![sent("01", 10, 7), sent("02", 11, 8)], Some(true), 1),
+        // Read out of order.
+        (vec![sent("01", 10, 8), sent("02", 11, 7)], Some(true), 1),
+        (vec![sent("01", 9, 8)], None, 1),
+        // The read begins after the call.
+        (vec![sent("01", 9, 7)], None, 1),
+        (vec![sent("01", 9, 7), sent("02", 11, 8)], Some(true), 2),
+        (vec![sent("01", 9, 6), sent("02", 11, 8)], Some(false), 2),
+        (vec![sent("01", 11, 8)], Some(false), 2),
+        // An earlier nonce read after the later one does not show where the read begins.
+        (
+            vec![sent("01", 9, 7), sent("02", 11, 8), sent("03", 11, 6)],
+            Some(true),
+            2,
+        ),
+    ] {
+        let case = format!("{rows:?}");
+        let fake = Fake {
+            rows,
+            ..Fake::default()
+        };
+        let link = link(fake, |_| {}).await;
+        let seller = wallet();
+        let executed = || link.chain.executed(&seller, 7, 10);
+        assert_eq!(executed().await, Ok(expected), "{case}");
+        let read = link.fake.lock().unwrap().event_reads().len();
+        assert_eq!(read, reads, "{case}");
+        assert!(link.proof.rows().is_empty(), "{case}");
+        link.fake.lock().unwrap().fail_account = Some(account(&wallet()));
+        assert!(executed().await.is_err(), "{case}");
+    }
+}
+
+/// W1, P19: the requests of that read depend on its start alone, not on the wallet's calls before
+/// it, here one in each second of a rental.
+#[tokio::test]
+async fn p19_the_requests_for_a_lost_call_do_not_grow_with_the_rental() {
+    let requests = |rental: u64| async move {
+        let sent = |i: u64| {
+            let to = format!("{}:{}", dapp(&DEAL), account(&DEAL));
+            let fields = json!([
+                field("nonce", "u64", json!(i.to_string())),
+                field("to", "address", json!(to)),
+                field("value", "u128", json!("0")),
+            ]);
+            row(
+                &format!("{i:08}"),
+                wallet(),
+                "tee.wallet.sent",
+                "b1",
+                i,
+                fields,
+            )
+        };
+        let fake = Fake {
+            rows: (0..rental).map(sent).collect(),
+            ..Fake::default()
+        };
+        let link = link(fake, |_| {}).await;
+        let executed = link.chain.executed(&wallet(), rental, rental - 300).await;
+        assert_eq!(executed, Ok(None));
+        let reads = link.fake.lock().unwrap().event_reads().len();
+        reads
+    };
+    let short = requests(1_800).await;
+    assert!(short > 0);
+    assert_eq!(requests(18_000).await, short);
 }
 
 #[tokio::test]
 async fn an_event_that_fails_its_proof_or_has_none_fails_the_read() {
-    let mut fake = Fake {
-        rows: vec![deployed("01", DEAL, wallet(), OTHER_WALLET)],
+    // P19: the exact input of a Wallet send to the Service is read from the event's block.
+    let release = sandbox_order::release();
+    let config = sandbox_records::SandboxConfigure {
+        enabled: true,
+        profile: sandbox_order::terms().profile,
+        min_price_per_minute: 5,
+        slots: 1,
+    };
+    let call = sandbox::configure_call(&release, &wallet_key(), &config).unwrap();
+    let to = format!("{}:{}", dapp(&call.to), account(&call.to));
+    let fields = json!([
+        field("to", "address", json!(to)),
+        field("nonce", "u64", json!("100001")),
+    ]);
+    let fake = Fake {
+        rows: vec![row("01", wallet(), "tee.wallet.sent", "b1", 100, fields)],
+        blocks: BTreeMap::from([("b1".into(), block("b1", 7))]),
         ..Fake::default()
     };
-    let id = format!("{:0>64}", "01");
-    fake.blocks.insert(id.clone(), block(&id, 7));
     let link = link(fake, |_| {}).await;
+    let input = (method_id("wallet.send"), call.send_body(1_001).unwrap());
+    *link.proof.input.lock().unwrap() = Some(input);
+    link.chain
+        .observe_seller(wallet(), &wallet_key(), Some(&release));
     link.proof.refuses.store(true, Ordering::SeqCst);
     assert!(link.chain.next_events().await.is_err());
-    // A proof that the Block Manager does not serve: the block is not there.
+    // A block that the Block Manager does not serve.
     link.proof.refuses.store(false, Ordering::SeqCst);
     link.fake.lock().unwrap().blocks.clear();
     assert!(link.chain.next_events().await.is_err());
-    // The view moved past nothing: once the proof holds, the deal is read and followed.
+    // The view moved past nothing: once the block holds the event, it is read.
     link.fake
         .lock()
         .unwrap()
         .blocks
-        .insert(id.clone(), block(&id, 7));
+        .insert("b1".into(), block("b1", 7));
     let update = link.chain.next_events().await.unwrap();
-    assert_eq!(names(&update.events), ["tee.stream.deployed"]);
+    assert_eq!(names(&update.events), ["tee.wallet.sent"]);
     let reads = link.fake.lock().unwrap().event_reads();
-    let book_reads: Vec<&Value> = reads
+    let mut reads = reads
         .iter()
-        .filter(|read| read["account"] == json!(account(&BOOK)))
+        .filter(|read| read["account"] == json!(account(&wallet())));
+    assert!(reads.all(|read| read["after"].is_null()));
+}
+
+/// 3.1: the first view of a book reads its events in one page and each block of the events whose
+/// rules take the inbound message once, at most 32 at a time, and nothing of the network's BK set
+/// changes before it.
+#[tokio::test]
+async fn the_first_view_of_a_book_reads_only_the_blocks_it_needs_and_together() {
+    let book = k1::book(&PACKAGES, &GOSH, "canonical");
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(b"canonical");
+    let created = json!([
+        field("model_hash", "data", data(&hash)),
+        field("flags", "u64", json!("0")),
+    ]);
+    let mut fake = Fake {
+        rows: vec![row("000", book, "tee.book.created", "d0", 10, created)],
+        delay: Duration::from_millis(50),
+        ..Fake::default()
+    };
+    for change in 0..485u64 {
+        let id = format!("c{change}");
+        fake.updates.push(
+            json!({"block_id": id, "chain_order": format!("{change:08}"), "height": change,
+                "thread_id": "0".repeat(68), "bk_set_update": "00"}),
+        );
+        fake.blocks.insert(id.clone(), block(&id, change));
+    }
+    // Two stored offers in a block; every seventh event is one that needs no block.
+    let mut needed = Vec::new();
+    for event in 1..77u64 {
+        let (name, id) = match event % 7 {
+            0 => ("tee.offer.deleted", format!("d{event}")),
+            _ => ("tee.offer.stored", format!("b{}", event / 2)),
+        };
+        if name == "tee.offer.stored" && needed.last() != Some(&id) {
+            needed.push(id.clone());
+        }
+        let order = format!("{event:03}");
+        fake.rows
+            .push(row(&order, book, name, &id, 10 + event, json!([])));
+        fake.blocks.insert(id.clone(), block(&id, 485 + event));
+    }
+    assert!(needed.len() > 32);
+    let served = fake.rows.clone();
+    let fake = Arc::new(Mutex::new(fake));
+    let (url, root) = block_manager(fake.clone()).await;
+    let memory = Memory::new();
+    let proof = Arc::new(Proof::default());
+    *proof.input.lock().unwrap() = Some((method_id("market.sell"), vec![7]));
+    let settings = settings(url, root, &memory.0);
+    let chain = NetworkChain::new(settings, &[book], &[], proof).unwrap();
+    chain.wallet_public_key(seed_hex().as_bytes()).unwrap();
+    let update = chain.next_spending_events(&wallet()).await.unwrap();
+    assert_eq!(chain.view_error(), None);
+    // The rows are applied in their order, each stored offer with its input.
+    let served: Vec<&str> = served
+        .iter()
+        .map(|row| row["event_name"].as_str().unwrap())
         .collect();
-    assert!(book_reads.iter().all(|read| read["after"].is_null()));
-    assert_eq!(reads.last().unwrap()["account"], json!(account(&DEAL)));
+    assert_eq!(names(&update.events), served);
+    for event in &update.events {
+        let stored = event.name == "tee.offer.stored";
+        assert_eq!(event.data["input"] == json!("07"), stored);
+    }
+    let fake = fake.lock().unwrap();
+    assert!(!fake.other_reads().contains(&"bkSetUpdates".to_owned()));
+    let mut pages = fake.event_reads();
+    pages.retain(|read| read["account"] == json!(account(&book)));
+    assert_eq!(pages.len(), 1);
+    let mut read: Vec<&str> = fake
+        .requests
+        .iter()
+        .filter_map(|(_, request)| request["variables"]["hash"].as_str())
+        .collect();
+    read.sort_unstable();
+    needed.sort_unstable();
+    assert_eq!(read, needed);
+    assert!((2..=32).contains(&fake.most_open), "{}", fake.most_open);
+}
+
+/// 3.1: why the last read of the buyer's view failed is kept until a read succeeds.
+#[tokio::test]
+async fn a_failed_read_of_the_buyers_view_gives_its_reason() {
+    let fake = Fake {
+        fail: true,
+        ..Fake::default()
+    };
+    let link = link(fake, |_| {}).await;
+    let error = link.chain.next_spending_events(&wallet()).await.err();
+    assert!(error.is_some());
+    assert_eq!(link.chain.view_error(), error);
+    link.fake.lock().unwrap().fail = false;
+    link.chain.next_spending_events(&wallet()).await.unwrap();
+    assert_eq!(link.chain.view_error(), None);
+}
+
+/// 3.1: a failed request for the block of an event whose input the view opens fails the read, which
+/// applies nothing, and the next read requests the block again. Without such a block, or with the
+/// input of another method, the event has no input and the view moves on.
+#[tokio::test]
+async fn a_failed_block_request_of_an_opened_event_fails_the_read() {
+    let events = [
+        ("tee.release.added", PARAMETERS, "code_store.add"),
+        ("tee.release.admitted", PARAMETERS, "code_store.add"),
+        ("tee.offer.stored", BOOK, "market.sell"),
+    ];
+    let archived = json!({"message": "fields not available for data served from the history proofs \
+        store: data", "extensions": {"code": "HISTORY_FIELD_UNAVAILABLE"}});
+    let corrupt = json!({"message": "history proofs store row at height 7 is corrupt",
+        "extensions": {"code": "HISTORY_DATA_CORRUPT"}});
+    let none = json!({"blockchain": {"block": null}});
+    for (name, source, method) in events {
+        let served = || Fake {
+            rows: vec![row("01", source, name, "b1", 10, json!([]))],
+            blocks: BTreeMap::from([("b1".into(), block("b1", 7))]),
+            ..Fake::default()
+        };
+        for answer in [
+            json!({"errors": [{"message": "Request timeout"}]}),
+            json!({"data": null}),
+            json!({"data": none, "errors": [corrupt]}),
+            json!({"data": none, "errors": [archived, corrupt]}),
+        ] {
+            let case = format!("{name} {answer}");
+            let mut fake = served();
+            fake.block_answer = Some(("b1", answer));
+            let link = link(fake, |_| {}).await;
+            *link.proof.input.lock().unwrap() = Some((method_id(method), vec![7]));
+            assert!(link.chain.next_events().await.is_err(), "{case}");
+            let events = link.chain.next_events().await.unwrap().events;
+            assert_eq!(names(&events), [name], "{case}");
+            assert_eq!(events[0].data["input"], json!("07"), "{case}");
+        }
+        for (method, answer) in [
+            (method, Some(json!({"data": none}))),
+            // The event is still served, the block has left the Block Manager's archives.
+            (method, Some(json!({"data": none, "errors": [archived]}))),
+            ("wallet.send", None),
+        ] {
+            let case = format!("{name} {method} {answer:?}");
+            let mut fake = served();
+            fake.block_answer = answer.map(|answer| ("b1", answer));
+            let link = link(fake, |_| {}).await;
+            *link.proof.input.lock().unwrap() = Some((method_id(method), vec![7]));
+            let events = link.chain.next_events().await.unwrap().events;
+            assert_eq!(names(&events), [name], "{case}");
+            assert_eq!(events[0].data.get("input"), None, "{case}");
+            let events = link.chain.next_events().await.unwrap().events;
+            assert!(events.is_empty(), "{case}");
+        }
+    }
+}
+
+/// 3.1, P10: a failed request for the block of a stored offer leaves the seller's view of that Book
+/// where it was: the other accounts go on, and the Book's events and those of its new deal come
+/// together with the next read.
+#[tokio::test]
+async fn a_failed_block_request_of_a_stored_offer_holds_only_the_sellers_book() {
+    let book = k1::book(&PACKAGES, &GOSH, "canonical");
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(b"canonical");
+    let created = json!([
+        field("model_hash", "data", data(&hash)),
+        field("flags", "u64", json!("0")),
+    ]);
+    let seller = format!("{}:{}", dapp(&wallet()), account(&wallet()));
+    let stored = json!([field("seller_wallet", "address", json!(seller))]);
+    let deal: [u8; 64] = [&book[..32], &DEAL[32..]].concat().try_into().unwrap();
+    let deployed = terms(deal, wallet(), OTHER_WALLET);
+    let closing = json!([field("ends_at", "u64", json!("99"))]);
+    let fake = Fake {
+        rows: vec![
+            row("01", book, "tee.book.created", "b1", 10, created),
+            row("02", book, "tee.stream.deployed", "b2", 11, deployed),
+            row("03", book, "tee.offer.stored", "b3", 12, stored),
+            row("04", deal, "tee.stream.closing", "b4", 13, closing),
+            row("05", PARAMETERS, "tee.params.tuning", "b5", 14, json!([])),
+        ],
+        blocks: BTreeMap::from([("b3".into(), block("b3", 7))]),
+        block_answer: Some(("b3", json!({"errors": [{"message": "Request timeout"}]}))),
+        ..Fake::default()
+    };
+    let link = link(fake, |_| {}).await;
+    *link.proof.input.lock().unwrap() = Some((method_id("market.sell"), vec![7]));
+    link.chain.observe_seller(wallet(), &wallet_key(), None);
+    link.chain.follow_book(book);
+    let events = link.chain.next_events().await.unwrap().events;
+    assert_eq!(names(&events), ["tee.params.tuning"]);
+    let events = link.chain.next_events().await.unwrap().events;
+    assert_eq!(
+        names(&events),
+        [
+            "tee.book.created",
+            "tee.stream.deployed",
+            "tee.offer.stored",
+            "tee.stream.closing"
+        ]
+    );
+    assert_eq!(events[2].data["input"], json!("07"));
 }
 
 /// V12, X12: the answers to one ordering wallet are read by name from the time of its order on, page
@@ -1171,7 +1375,7 @@ async fn the_module_answers_of_one_wallet_are_read_from_its_order_on() {
 }
 
 #[tokio::test]
-async fn k4_a_code_selection_is_acted_on_only_once_its_block_proves_it() {
+async fn k4_a_code_selection_is_taken_as_served() {
     let selected = row(
         "01",
         PARAMETERS,
@@ -1183,31 +1387,24 @@ async fn k4_a_code_selection_is_acted_on_only_once_its_block_proves_it() {
             field("code_hash", "data", data(&[0x12; 32])),
         ]),
     );
-    let mut fake = Fake {
-        rows: vec![selected.clone()],
+    let fake = Fake {
+        rows: vec![selected],
         ..Fake::default()
     };
-    fake.blocks.insert("b1".into(), block("b1", 7));
     let link = link(fake, |_| {}).await;
-    // M K4, T §15: a selection that its block does not prove is no successful native selection.
-    link.proof.refuses.store(true, Ordering::SeqCst);
-    assert!(link.chain.next_events().await.is_err());
-    link.proof.refuses.store(false, Ordering::SeqCst);
+    // M K4, T §15: AVM commits no event of a failed CODE_UPGRADE, so the event of a finalized
+    // block is the successful native selection.
     let update = link.chain.next_events().await.unwrap();
     assert_eq!(names(&update.events), ["tee.code.selected"]);
-    assert_eq!(link.proof.rows(), [selected.clone(), selected]);
+    assert_eq!(link.fake.lock().unwrap().other_reads(), ["blocks"]);
 }
 
 // These are the complete selections needed for the ordinary P10 fixture.
 const POINT_EVENTS: &str = "query($dapp: String, $account: String, $name: String, $after: String) {
     blockchain { avm_events(src_dapp_id: $dapp, src_account: $account, event_name: $name,
-    after: $after) { edges { node { chain_order block_id src_dapp_id src_account tx_hash lt
-    time seq kind event_class event_name topics fields { name type value } } }
+    first: 1000, after: $after) { edges { node { chain_order block_id src_dapp_id src_account
+    tx_hash lt time seq kind event_class event_name topics fields { name type value } } }
     pageInfo { endCursor hasNextPage } } } }";
-const PROOF_BLOCK: &str =
-    "query($hash: String!) { blockchain { block(hash: $hash) { block_id seq_no
-    height thread_id data block_merkle_tree_leaves attestations { block_id parent_block_id
-    envelope_hash target_type aggregated_signature signature_occurrences } } } }";
 
 fn same_selection(actual: &str, required: &str) -> bool {
     // All values are variables or integer literals. Retain every name,
@@ -1218,30 +1415,11 @@ fn same_selection(actual: &str, required: &str) -> bool {
         .eq(required.bytes().filter(|b| !b.is_ascii_whitespace()))
 }
 
-fn check_point_posts(
-    case: &str,
-    posts: &[(Instant, Value)],
-    after: Value,
-    id: &str,
-    reached_handover: bool,
-) {
-    let changes = format!(
-        "query($thread: String, $after: String) {{ blockchain {{ bkSetUpdates(thread_id:
-         $thread, height_start: {HELD}, height_end: 7, first: 50, after: $after) {{ edges {{ node {{
-         block_id chain_order height thread_id bk_set_update }} }} pageInfo {{ endCursor
-         hasNextPage }} }} }} }}"
-    );
-    let mut required = vec![
-        (
-            POINT_EVENTS,
-            json!({"dapp":dapp(&BOOK),"account":account(&BOOK),"name":"tee.stream.deployed","after":after}),
-        ),
-        (PROOF_BLOCK, json!({"hash":id})),
-        (
-            changes.as_str(),
-            json!({"thread":"0".repeat(68),"after":null}),
-        ),
-    ];
+fn check_point_posts(case: &str, posts: &[(Instant, Value)], after: Value, reached_handover: bool) {
+    let mut required = vec![(
+        POINT_EVENTS,
+        json!({"dapp":dapp(&BOOK),"account":account(&BOOK),"name":"tee.stream.deployed","after":after}),
+    )];
     if reached_handover {
         required.push((POINT_EVENTS, json!({"dapp":dapp(&DEAL),"account":account(&DEAL),"name":"tee.stream.handover","after":null})));
     }
@@ -1281,7 +1459,6 @@ async fn a_deal_read_takes_the_rows_after_the_view_and_moves_no_cursor() {
     };
     let link = link(fake, |_| {}).await;
     link.chain.next_events().await.unwrap();
-    let id = format!("{:0>64}", "02");
     let before = {
         let mut fake = link.fake.lock().unwrap();
         fake.rows.push(deployed("02", DEAL, wallet(), OTHER_WALLET));
@@ -1295,10 +1472,9 @@ async fn a_deal_read_takes_the_rows_after_the_view_and_moves_no_cursor() {
             130,
             json!([field("enc", "data", data(&[1]))]),
         ));
-        fake.blocks.insert(id.clone(), block(&id, 7));
         fake.requests.len()
     };
-    // P10: the deal's deployment, proved, and its handover; its newest block is that of its
+    // P10: the deal's deployment and its handover; its newest block is that of its
     // newest row.
     let update = link.chain.lookup_deal(DEAL).await.unwrap();
     assert_eq!(
@@ -1306,7 +1482,7 @@ async fn a_deal_read_takes_the_rows_after_the_view_and_moves_no_cursor() {
         ["tee.stream.deployed", "tee.stream.handover"]
     );
     assert_eq!(update.block_time_ms, 130_000);
-    assert_eq!(link.proof.rows().len(), 1);
+    assert!(link.proof.rows().is_empty());
     {
         let fake = link.fake.lock().unwrap();
         let reads = fake.event_reads();
@@ -1317,13 +1493,7 @@ async fn a_deal_read_takes_the_rows_after_the_view_and_moves_no_cursor() {
         assert_eq!(lookups[1]["account"], json!(account(&DEAL)));
         assert_eq!(lookups[1]["after"], Value::Null);
         assert_eq!(lookups[1]["name"], json!("tee.stream.handover"));
-        check_point_posts(
-            "MK-07.P02",
-            &fake.requests[before..],
-            json!("01"),
-            &id,
-            true,
-        );
+        check_point_posts("MK-07.P02", &fake.requests[before..], json!("01"), true);
         // A read of one event reads no newest block.
         assert_eq!(
             fake.other_reads().iter().filter(|r| *r == "blocks").count(),
@@ -1346,10 +1516,8 @@ async fn a_deal_read_takes_the_rows_after_the_view_and_moves_no_cursor() {
 /// it; for a deal the view follows, it reads only the handover that it does not see yet.
 #[tokio::test]
 async fn a_read_of_a_followed_deal_reads_only_its_handover() {
-    let id = format!("{:0>64}", "01");
     let fake = Fake {
         rows: vec![deployed("01", DEAL, wallet(), OTHER_WALLET)],
-        blocks: BTreeMap::from([(id.clone(), block(&id, 7))]),
         ..Fake::default()
     };
     let link = link(fake, |_| {}).await;
@@ -1378,7 +1546,7 @@ async fn a_read_of_a_followed_deal_reads_only_its_handover() {
     let update = link.chain.lookup_deal(DEAL).await.unwrap();
     assert_eq!(names(&update.events), ["tee.stream.handover"]);
     handover_only(&link, before);
-    assert_eq!(link.proof.rows().len(), 1);
+    assert!(link.proof.rows().is_empty());
 }
 
 /// P10: the request path reads the deployment of a deal that it finds once; while the view's
@@ -1459,39 +1627,20 @@ async fn a_deal_first_read_on_the_request_path_has_its_deployment_read_once() {
 }
 
 #[tokio::test]
-async fn p10_rejected_deployment_proof_stops_the_lookup() {
-    let id = format!("{:0>64}", "02");
-    let intended_row = deployed("02", DEAL, wallet(), OTHER_WALLET);
+async fn p10_a_failed_deployment_read_stops_the_lookup() {
     let fake = Fake {
-        rows: vec![intended_row.clone()],
-        blocks: BTreeMap::from([(id.clone(), block(&id, 7))]),
+        rows: vec![deployed("02", DEAL, wallet(), OTHER_WALLET)],
+        fail_account: Some(account(&BOOK)),
         ..Fake::default()
     };
     let link = link(fake, |_| {}).await;
-    link.proof.refuses.store(true, Ordering::SeqCst);
     let result = link.chain.lookup_deal(DEAL).await;
-    let fake = link.fake.lock().unwrap();
-    assert!(
-        fake.rows.contains(&intended_row),
-        "MK-07.N04 FAIL_TEST: missing deployment input"
-    );
-    let proved = link.proof.rows();
-    assert!(
-        proved.contains(&intended_row),
-        "MK-07.N04 INCONCLUSIVE: refused deployment proof unobserved, posts={:?}, lookup_failed={}",
-        fake.requests,
-        result.is_err()
-    );
-    assert_eq!(
-        proved,
-        [intended_row],
-        "MK-07.N04 FAIL_PRODUCT: unexpected proof attempts"
-    );
     assert!(
         result.is_err(),
-        "MK-07.N04 FAIL_PRODUCT: lookup accepted a failed deployment proof"
+        "MK-07.N04 FAIL_PRODUCT: lookup accepted a failed deployment read"
     );
-    check_point_posts("MK-07.N04", &fake.requests, Value::Null, &id, false);
+    let fake = link.fake.lock().unwrap();
+    check_point_posts("MK-07.N04", &fake.requests, Value::Null, false);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2345,18 +2494,9 @@ fn proof_fixture(name: &str) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-/// T §3.5: a `network.json` of the image, with the shellnet BK set and system minters of the
-/// event proof's fixtures (`crates/tee-event-proof/tests/fixtures/SOURCES.md`).
+/// T §3.5: a `network.json` of the image, with the shellnet system minters of the event proof's
+/// fixtures (`crates/tee-event-proof/tests/fixtures/SOURCES.md`).
 fn network_json() -> Value {
-    let signers: Vec<Value> = proof_fixture("shellnet-bk-set.json")["bk_set"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|signer| {
-            json!({"signer_index": signer["signer_index"], "pubkey": signer["pubkey"],
-                "owner_address": signer["owner_address"]})
-        })
-        .collect();
     let minter = |account: &str, code: &str, currency_id: u32| {
         json!({"dapp_id": account, "account_id": account, "selected_code_id": code,
             "currency_id": currency_id})
@@ -2364,8 +2504,6 @@ fn network_json() -> Value {
     json!({
         "block_manager": "https://block-manager.invalid",
         "roots": [hex::encode(b"root")],
-        "bk_set": signers,
-        "bk_set_height": 9,
         "node": "http://node.invalid:8600",
         "network_id": null,
         "system_minters": [
@@ -2448,7 +2586,6 @@ fn the_network_inputs_of_the_image() {
     assert_eq!(settings.book.wasm, image.join("book.wasm"));
     assert_eq!(settings.book.acab, image.join("book.acab"));
     assert_eq!(settings.book.descriptor, image.join("book.descriptor"));
-    assert_eq!(start.proof.held_height(), 9);
     assert_eq!(start.platform, "snp");
     let fees = start.fees;
     assert_eq!(
@@ -2562,6 +2699,22 @@ fn the_network_inputs_of_the_image() {
     }
 }
 
+/// 3.1: a directory written when a program still followed the BK set starts it too: its two
+/// members are accepted and nothing reads them.
+#[test]
+fn the_network_inputs_may_still_name_a_bk_set() {
+    let read = |json: &Value| {
+        let json = json.to_string();
+        Start::read(json.as_bytes(), Path::new("/image"), Path::new("/keys"))
+    };
+    let mut json = network_json();
+    assert!(read(&json).is_ok());
+    json["bk_set"] = json!([{"signer_index": 0, "pubkey": "ab".repeat(48),
+        "owner_address": "cd".repeat(32)}]);
+    json["bk_set_height"] = json!(9);
+    assert!(read(&json).is_ok());
+}
+
 /// T §3.5, §15: an image without `verifier.wasm` has no verifier executable; a `verifier.wasm`
 /// that cannot be read fails the start, and is not taken as absent.
 #[test]
@@ -2575,15 +2728,12 @@ fn an_unreadable_verifier_wasm_fails_the_start() {
     assert!(Start::read(json.as_bytes(), image.path(), keys).is_err());
 }
 
-/// 3.1: the image's proof check, the AVM's own code under the BK set and network that the image
-/// pins, proves the recorded shellnet event from its block, and no row that differs from it.
-#[tokio::test]
-async fn the_image_proof_checks_an_event_of_its_block() {
+/// The recorded shellnet event and its block, which a Block Manager serves, and the chain link to it
+/// with the image's own proof check.
+async fn image_chain() -> (Arc<Mutex<Fake>>, Arc<dyn EventProof>, NetworkChain) {
     let json = network_json().to_string();
     let mut start = Start::read(json.as_bytes(), Path::new("/image"), Path::new("/keys")).unwrap();
-    let mut block =
-        proof_fixture("shellnet-event-block.json")["data"]["blockchain"]["block"].clone();
-    block["height"] = json!(137117);
+    let block = proof_fixture("shellnet-event-block.json")["data"]["blockchain"]["block"].clone();
     let row = proof_fixture("shellnet-event-row.json")["data"]["blockchain"]["avm_events"]["edges"]
         [0]["node"]
         .clone();
@@ -2595,7 +2745,15 @@ async fn the_image_proof_checks_an_event_of_its_block() {
     let (url, root) = block_manager(fake.clone()).await;
     start.settings.block_manager = url;
     start.settings.roots = vec![root];
-    let chain = NetworkChain::new(start.settings, &[], &[], start.proof).unwrap();
+    let chain = NetworkChain::new(start.settings, &[], &[], start.proof.clone()).unwrap();
+    (fake, start.proof, chain)
+}
+
+/// 3.1: the image's proof check, the AVM's own code under the network that the image names, finds
+/// the recorded shellnet event in its block, and no row that differs from it.
+#[tokio::test]
+async fn the_image_proof_checks_an_event_of_its_block() {
+    let (fake, _, chain) = image_chain().await;
     let (records, _) = chain.proved_records(None, None, None).await.unwrap();
     assert_eq!(records.len(), 1);
     fake.lock().unwrap().rows[0]["seq"] = json!(1);
@@ -2603,6 +2761,73 @@ async fn the_image_proof_checks_an_event_of_its_block() {
         chain.proved_records(None, None, None).await,
         Err("the event's proof does not hold".into())
     );
+}
+
+/// 3.1: a block whose commitments do not hold the event and its inbound message fails the read,
+/// which gives no cursor: the read repeated from the old one takes the event once they do.
+#[tokio::test]
+async fn a_tampered_block_or_row_fails_the_read_of_its_event() {
+    let (fake, proof, chain) = image_chain().await;
+    let (rows, blocks) = {
+        let fake = fake.lock().unwrap();
+        (fake.rows.clone(), fake.blocks.clone())
+    };
+    let id = rows[0]["block_id"].as_str().unwrap();
+    let source: [u8; 64] = [&rows[0]["src_dapp_id"], &rows[0]["src_account"]]
+        .map(|part| hex::decode(part.as_str().unwrap()).unwrap())
+        .concat()
+        .try_into()
+        .unwrap();
+    // Another digit in the place `at`.
+    let flip = |value: &mut Value, at: usize| {
+        let text = value.as_str().unwrap();
+        let other = if text[at..].starts_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        *value = json!(format!("{}{other}{}", &text[..at], &text[at + 1..]));
+    };
+    for case in [
+        "a leaf",
+        "the commitment of the AVM part",
+        "the AVM part",
+        "another event",
+        "another message",
+    ] {
+        {
+            let mut fake = fake.lock().unwrap();
+            let Fake { rows, blocks, .. } = &mut *fake;
+            let block = blocks.get_mut(id).unwrap();
+            match case {
+                "a leaf" => flip(&mut block["block_merkle_tree_leaves"][0], 0),
+                "the commitment of the AVM part" => {
+                    flip(&mut block["block_merkle_tree_leaves"][9], 0)
+                }
+                // The middle of the recorded `data` is in its AVM part.
+                "the AVM part" => {
+                    let middle = block["data"].as_str().unwrap().len() / 2;
+                    flip(&mut block["data"], middle)
+                }
+                "another event" => rows[0]["fields"][1]["value"] = json!("2"),
+                _ => flip(&mut rows[0]["tx_hash"], 0),
+            }
+            assert_eq!(proof.linked_input(&rows[0], block), None, "{case}");
+        }
+        assert_eq!(
+            chain.proved_events(&source, None, None).await,
+            Err("the event's proof does not hold".into()),
+            "{case}"
+        );
+        {
+            let mut fake = fake.lock().unwrap();
+            (fake.rows, fake.blocks) = (rows.clone(), blocks.clone());
+        }
+        assert!(proof.linked_input(&rows[0], &blocks[id]).is_some());
+        let (events, cursor) = chain.proved_events(&source, None, None).await.unwrap();
+        assert_eq!(events[0].0.tx_hash, rows[0]["tx_hash"].as_str().unwrap());
+        assert_eq!(cursor.as_deref(), rows[0]["chain_order"].as_str());
+    }
 }
 
 /// The test against a network, whose settings are the JSON file that `TEE_NETWORK_CHAIN` names:
@@ -2622,7 +2847,6 @@ async fn network_reads_the_view_and_sends_through_the_node() {
     let start = Start::read(&json, &image, &text("keys")).unwrap();
     let (_, contracts) = start.contracts(&[]);
     let (packages, gosh) = (start.settings.packages, start.settings.gosh);
-    // It follows no deal, so it proves no event.
     let chain = NetworkChain::new(start.settings, &[], &contracts, start.proof).unwrap();
     let key = zeroize::Zeroizing::new(fs::read(text("key")).unwrap());
     let wallet = k1::wallet(&packages, &gosh, &chain.wallet_public_key(&key).unwrap());
@@ -3379,6 +3603,38 @@ fn account_payload(address: [u8; 64], state: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(boc)
 }
 
+/// P19: a plain `receive` that makes a contract active again emits no event: its account state
+/// answers, and an account that cannot be read or is not there does not.
+#[tokio::test]
+async fn p19_the_account_state_shows_whether_a_contract_is_frozen() {
+    use base64::Engine as _;
+    let base64 = &base64::engine::general_purpose::STANDARD;
+    let active = account_payload(BOOK, b"state");
+    let mut frozen = base64.decode(&active).unwrap();
+    // The state after the optional init code hash, and the frozen account hash.
+    let at = 4 + 64 + 25 + 33;
+    assert_eq!(frozen[at..at + 4], 1u32.to_le_bytes());
+    frozen.splice(at..at + 4, [&2u32.to_le_bytes()[..], &[9; 32]].concat());
+    let link = link(
+        Fake {
+            accounts: BTreeMap::from([(account(&BOOK), base64.encode(frozen))]),
+            ..Fake::default()
+        },
+        |_| {},
+    )
+    .await;
+    assert_eq!(link.chain.frozen(BOOK).await, Some(true));
+    assert_eq!(link.chain.frozen(PARAMETERS).await, None);
+    let set = |change: &dyn Fn(&mut Fake)| change(&mut link.fake.lock().unwrap());
+    set(&|fake| fake.unavailable_state = Some(account(&BOOK)));
+    assert_eq!(link.chain.frozen(BOOK).await, None);
+    set(&|fake| {
+        fake.unavailable_state = None;
+        fake.accounts.insert(account(&BOOK), active.clone());
+    });
+    assert_eq!(link.chain.frozen(BOOK).await, Some(false));
+}
+
 /// A funded address without code.
 fn uninitialized_payload(address: [u8; 64], shell: u128) -> String {
     use base64::Engine as _;
@@ -3535,20 +3791,8 @@ async fn buyer_discovery_follows_books_of_bought_compact_and_extended_deals() {
         .events
         .iter()
         .any(|e| e.source == other_book && e.data["s1"] == hex::encode(&init)));
-    let checked = proof.checked.lock().unwrap();
-    assert_eq!(
-        checked
-            .iter()
-            .filter(|(row, ..)| row["event_name"] == "tee.book.created")
-            .count(),
-        2
-    );
-    assert!(checked
-        .iter()
-        .any(|(row, ..)| row["event_name"] == "tee.stream.deployed"));
-    assert!(checked
-        .iter()
-        .any(|(row, ..)| row["event_name"] == "tee.stream.extended"));
+    // 3.1: these events are taken as served.
+    assert!(proof.rows().is_empty());
 }
 
 #[tokio::test]
@@ -3696,14 +3940,8 @@ async fn buyer_discovery_revisits_the_extended_deal_when_s1_appears() {
         .events
         .iter()
         .any(|e| e.source == other_book && e.data["s1"] == hex::encode(&init)));
-    let checked = proof.checked.lock().unwrap();
-    assert!(checked
-        .iter()
-        .any(|(row, ..)| row["event_name"] == "tee.book.created"
-            && row["src_account"] == account(&other_book)));
-    assert!(checked
-        .iter()
-        .any(|(row, ..)| row["event_name"] == "tee.stream.extended"));
+    // 3.1: these events are taken as served.
+    assert!(proof.rows().is_empty());
 }
 
 #[tokio::test]
@@ -3847,7 +4085,7 @@ async fn buyer_reconnect_replays_the_spending_events() {
 async fn an_unavailable_extended_opening_does_not_hold_the_book_cursor() {
     use tee_market_api::{
         Address, BookInit, BookState, Decode, Encode, Prices, Protected, Reader, Seller,
-        StreamTerms,
+        StreamState, StreamTerms,
     };
 
     let s1 = StreamTerms {
@@ -3896,6 +4134,20 @@ async fn an_unavailable_extended_opening_does_not_hold_the_book_cursor() {
         ),
     };
     let state = [vec![tee_market_api::ROLE_BOOK], state.to_bytes()].concat();
+    let deal = StreamState {
+        terms: s1,
+        last_activity: 100,
+        ends_at: 0,
+        done: false,
+        handover_sent: false,
+        funded: 0,
+        paid: 0,
+        epoch: Default::default(),
+        low: 0,
+        window: [0; tee_market_api::WINDOW_BYTES],
+        remaining_allocations: None,
+    };
+    let deal = [vec![tee_market_api::ROLE_STREAM], deal.to_bytes()].concat();
     let fake = Fake {
         unavailable_state: Some(account(&BOOK)),
         accounts: BTreeMap::from([(account(&BOOK), account_payload(BOOK, &state))]),
@@ -3935,10 +4187,22 @@ async fn an_unavailable_extended_opening_does_not_hold_the_book_cursor() {
         ["tee.offer.deleted", "tee.params.tuning"]
     );
 
-    link.fake.lock().unwrap().unavailable_state = None;
+    // P10, X11.1: a request opens the deal with one read, of its own account.
+    {
+        let mut fake = link.fake.lock().unwrap();
+        fake.accounts
+            .insert(account(&stream), account_payload(stream, &deal));
+        fake.account_reads.clear();
+    }
     let lookup = link.chain.lookup_deal(stream).await.unwrap();
     assert_eq!(names(&lookup.events), ["tee.stream.extended"]);
     assert_eq!(lookup.events[0].data["s1"], hex::encode(&init));
+    {
+        let mut fake = link.fake.lock().unwrap();
+        assert_eq!(fake.account_reads, [account(&stream)]);
+        fake.accounts.remove(&account(&stream));
+        fake.unavailable_state = None;
+    }
     let second = link.chain.next_events().await.unwrap();
     assert_eq!(
         names(&second.events),

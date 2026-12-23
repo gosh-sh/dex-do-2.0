@@ -1,6 +1,7 @@
 use crate::{tdx, Reject, TdxPlatformFeatures};
 
 mod protected_sizes;
+mod tinfoil_router;
 
 const PADDED_QUOTE: &[u8] = include_bytes!("../tests/fixtures/tdx_quote.bin");
 const COLLATERAL: &[u8] = include_bytes!("../tests/fixtures/tdx_quote_collateral.json");
@@ -83,9 +84,8 @@ fn bad_intel_signature_root_and_expiry_are_rejected() {
 }
 
 use crate::{
-    appraise_tinfoil, certificate_spki, chutes, gpu, parse_capture, sha256, sigstore, snp, tinfoil,
-    Appraisal, Binding, CaptureRoute, TinfoilHardware, TinfoilPolicy, TinfoilRelease, Trust,
-    MAX_EVIDENCE_BYTES,
+    certificate_spki, chutes, gpu, parse_capture, sha256, sigstore, snp, tinfoil, Appraisal,
+    Binding, CaptureRoute, TinfoilHardware, TinfoilRelease, Trust, MAX_EVIDENCE_BYTES,
 };
 
 #[test]
@@ -157,7 +157,6 @@ const CRL_NEXT_UPDATE: u64 = 1_799_456_400;
 const DIGEST: &str = "adc71cdb94b8762993777156f3290463f3a8ee2ea42665289a83d502cdf69d76";
 const REPOSITORY: &str = "tinfoilsh/confidential-model-router";
 const SIGSTORE_TIME: u64 = 1_793_201_575;
-const TINFOIL_ENDPOINT: &str = "https://inference.tinfoil.sh";
 
 fn tinfoil_capture() -> (tinfoil::Capture, Vec<u8>, Vec<u8>) {
     let capture: tinfoil::Capture = serde_json::from_slice(CAPTURE).unwrap();
@@ -331,117 +330,6 @@ fn captured_sigstore_release_and_negative_transparency_vectors() {
     bad["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]["hashes"][0] =
         json!(STANDARD.encode([0; 32]));
     assert!(verify(&bad, REPOSITORY, DIGEST, &roots, SIGSTORE_TIME).is_err());
-}
-
-#[test]
-fn tinfoil_route_and_genuine_independent_release_cannot_authorize() {
-    let (mut capture, leaf, quote) = tinfoil_capture();
-    let (platform, collateral) = snp_inputs();
-    let (bundle, roots) = sigstore_inputs();
-    let measurement = snp::signed_report(&quote, &collateral.vek_der)
-        .unwrap()
-        .measurement;
-    let digest: [u8; 32] = hex::decode(DIGEST).unwrap().try_into().unwrap();
-    let model = capture.requested_model.clone();
-    let route_id = capture.route_id.clone();
-    let evidence_endpoint = capture.evidence_endpoint.clone();
-    let policy_digest = capture.policy_digest.clone();
-    let release = TinfoilRelease {
-        artifact_sha256: &digest,
-        repository: REPOSITORY,
-        sigstore_bundle: &bundle,
-        sigstore_roots: &roots,
-    };
-    let policy = TinfoilPolicy {
-        route: CaptureRoute {
-            endpoint: TINFOIL_ENDPOINT,
-            model: &model,
-            evidence_endpoint: &evidence_endpoint,
-            route_id: &route_id,
-            policy_digest: &policy_digest,
-        },
-        hardware: TinfoilHardware::GenoaSnp {
-            policy: &platform,
-            collateral: &collateral,
-            measurement: &measurement,
-        },
-        release,
-    };
-    let wire = serde_json::to_vec(&capture).unwrap();
-    let request = |evidence, endpoint, model, peer_certificate| Appraisal {
-        evidence,
-        endpoint,
-        model,
-        binding: Binding::Live {
-            challenge: &[3; 32],
-            peer_certificate,
-            exporter: &[7; 32],
-            session_descriptor: &[],
-        },
-        now_seconds: CRL_APPRAISED_AT,
-    };
-    capture.nonce = Some(hex::encode([4; 32]));
-    let nonce = serde_json::to_vec(&capture).unwrap();
-    let mut trailing = wire.clone();
-    trailing.push(b'\n');
-    let expected_error = |evidence, endpoint, model, peer_certificate| {
-        appraise_tinfoil(
-            &request(evidence, endpoint, model, peer_certificate),
-            &Trust::Tinfoil(&policy),
-        )
-    };
-    assert_eq!(
-        expected_error(&wire, TINFOIL_ENDPOINT, &model, &leaf),
-        Err(Reject::Measurement)
-    );
-    assert_eq!(
-        expected_error(&wire, "https://wrong.example", &model, &leaf),
-        Err(Reject::Endpoint)
-    );
-    assert_eq!(
-        expected_error(&wire, TINFOIL_ENDPOINT, "other-model", &leaf),
-        Err(Reject::Model)
-    );
-    assert_eq!(
-        expected_error(&wire, TINFOIL_ENDPOINT, &model, &[]),
-        Err(Reject::Certificate)
-    );
-    assert_eq!(
-        expected_error(&nonce, TINFOIL_ENDPOINT, &model, &leaf),
-        Err(Reject::Challenge)
-    );
-    assert_eq!(
-        expected_error(&trailing, TINFOIL_ENDPOINT, &model, &leaf),
-        Err(Reject::Malformed)
-    );
-    let transferable = |evidence, binding| {
-        appraise_tinfoil(
-            &Appraisal {
-                evidence,
-                endpoint: TINFOIL_ENDPOINT,
-                model: &model,
-                binding,
-                now_seconds: CRL_APPRAISED_AT,
-            },
-            &Trust::Tinfoil(&policy),
-        )
-    };
-    let qualification = Binding::Qualification {
-        challenge: &[3; 32],
-        session_sha256: &[5; 32],
-    };
-    // The genuine signed router report still fails its signed release
-    // without a live peer; Listing keeps the carried nonce.
-    assert_eq!(
-        transferable(&wire, Binding::Listing),
-        Err(Reject::Measurement)
-    );
-    assert_eq!(transferable(&wire, qualification), Err(Reject::Measurement));
-    assert_eq!(
-        transferable(&nonce, Binding::Listing),
-        Err(Reject::Measurement)
-    );
-    assert_eq!(transferable(&nonce, qualification), Err(Reject::Challenge));
 }
 
 #[test]

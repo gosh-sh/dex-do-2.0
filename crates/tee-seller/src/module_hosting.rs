@@ -8,6 +8,7 @@ use crate::daughter_tls::{Tls, TlsExchange};
 use crate::network::{Account, SandboxMarket};
 use crate::sandbox::{self, Outcome, Rent, StorageFunding, VerifiedOrder};
 use crate::sandbox_run::{Connection, Found, Hosting, Market, Placed, Rental, Submission};
+use crate::state::EXTERNAL_EXPIRE_S;
 use crate::WalletCall;
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
@@ -297,6 +298,8 @@ pub struct ModuleHosting {
     chain: Arc<dyn OrderingChain>,
     tls: Tls,
     storage: StorageFunding,
+    /// The guest time of this run's start, in milliseconds.
+    started_ms: u64,
     sends: Mutex<BTreeMap<[u8; 32], Sends>>,
 }
 
@@ -323,6 +326,7 @@ impl ModuleHosting {
             target,
             seller,
             module,
+            started_ms: chain.now_ms(),
             chain,
             tls,
             storage,
@@ -441,6 +445,20 @@ impl ModuleHosting {
         }
     }
 
+    /// S8.2, P19: whether a call that an earlier run sent for `order` can still be executed. AVM
+    /// executes no external message in a block after its expiry, so from then on the events read
+    /// after this answer show every such call. An order created since the start has none.
+    async fn earlier_call(&self, order: &A64) -> Result<bool, String> {
+        let expiry = self.started_ms.div_ceil(1000) + EXTERNAL_EXPIRE_S;
+        if self.chain.finalized_time().await? > expiry {
+            return Ok(false);
+        }
+        let created = self.chain.events(order, None).await?;
+        Ok(!created
+            .first()
+            .is_some_and(|(event, _)| event.time.saturating_mul(1000) >= self.started_ms))
+    }
+
     /// The nonces of the proved refusals at `wallet`, of calls to `to`.
     fn refused(rows: &[(Event, Inbound)], wallet: &A64, to: &A64) -> Vec<u64> {
         rows.iter()
@@ -456,12 +474,15 @@ impl ModuleHosting {
     /// `account`, read before the events and paid through `last_paid`, must already include it.
     async fn paying(
         &self,
-        identity: &[u8; 32],
+        rental: &Rental,
         wallet: &A64,
         account: Account,
         last_paid: u64,
     ) -> Result<bool, String> {
-        let seller = &self.seller_wallet;
+        let (seller, identity) = (&self.seller_wallet, &rental.identity);
+        if self.earlier_call(&rental.order.order).await? {
+            return Ok(true);
+        }
         let failed = self
             .chain
             .events(seller, Some(sandbox::CALL_FAILED))
@@ -512,40 +533,31 @@ impl ModuleHosting {
 
     /// S8.2, S8.4: the ordering wallet holds `needed` SHELL. Pays what is missing with its storage
     /// funding, and never while an earlier payment can still arrive. The recorded balance does
-    /// not show the rent since the wallet's last storage phase, so a wallet that outlived its
-    /// reserve is paid again.
-    async fn funded(
-        &self,
-        identity: &[u8; 32],
-        wallet: &A64,
-        needed: u128,
-    ) -> Result<bool, String> {
+    /// not show the rent since the wallet's last storage phase, which its next call pays first, so
+    /// a wallet that outlived its reserve is paid again.
+    async fn funded(&self, rental: &Rental, wallet: &A64, needed: u128) -> Result<bool, String> {
         let (account, rent) = self.chain.account(wallet).await?;
         // An account without code owes no rent.
-        let (balance, unpaid_s, due, storage) = match account {
-            Account::Absent => (0, 0, 0, self.storage.attachment),
-            Account::Uninitialized { shell } => (shell, 0, 0, self.storage.attachment),
+        let (balance, owed, storage) = match account {
+            Account::Absent => (0, 0, self.storage.attachment),
+            Account::Uninitialized { shell } => (shell, 0, self.storage.attachment),
             Account::Initialized { shell } => {
                 let now = self.chain.finalized_time().await?;
                 rent.and_then(|r| {
-                    let storage = r.reserve(now, &self.storage)?;
-                    Some((shell, r.unpaid_s(now)?, r.due, storage))
+                    let owed = r.owed(now + EXTERNAL_EXPIRE_S)?;
+                    Some((shell, owed, r.reserve(now, &self.storage)?))
                 })
                 .ok_or("the storage time of the ordering wallet is unknown")?
             }
         };
         let invalid = "invalid ordering wallet funding";
-        let paid = needed.checked_add(storage).ok_or(invalid)?;
-        let held = if unpaid_s < self.storage.interval_s {
-            needed.checked_add(due).ok_or(invalid)?
-        } else {
-            paid
-        };
+        let held = needed.checked_add(owed).ok_or(invalid)?;
+        let paid = needed.checked_add(storage).ok_or(invalid)?.max(held);
         if balance >= held {
             return Ok(true);
         }
         let last_paid = rent.map_or(0, |rent| rent.last_paid.into());
-        if self.paying(identity, wallet, account, last_paid).await? {
+        if self.paying(rental, wallet, account, last_paid).await? {
             return Ok(false);
         }
         let sent = self
@@ -558,7 +570,7 @@ impl ModuleHosting {
             })
             .await;
         if sent.outcome != Outcome::Refused {
-            self.sends().entry(*identity).or_default().funding = Some(sent);
+            self.sends().entry(rental.identity).or_default().funding = Some(sent);
         }
         Ok(false)
     }
@@ -658,7 +670,7 @@ impl ModuleHosting {
         let needed = needed
             .checked_add(purchase.price)
             .ok_or("invalid module price")?;
-        if !self.funded(&rental.identity, &wallet, needed).await? {
+        if !self.funded(rental, &wallet, needed).await? {
             return Err("the ordering wallet waits for its funding".into());
         }
         if !initialized {
@@ -701,6 +713,7 @@ impl Hosting for ModuleHosting {
             });
         }
         // No R2 yet: a call of the dedicated wallet to the order contract can still be one.
+        let earlier = self.earlier_call(&rental.order.order).await?;
         let calls = self.chain.events(&wallet, None).await?;
         let refused = Self::refused(&calls, &wallet, &self.order_contract);
         let sent = calls.iter().any(|(event, _)| {
@@ -717,11 +730,15 @@ impl Hosting for ModuleHosting {
             Some(call) => self.unresolved(&call, &refused).await,
             None => false,
         };
-        Ok(if sent || unresolved {
-            Found::Attempt
-        } else {
-            Found::None
-        })
+        if sent || unresolved {
+            return Ok(Found::Attempt);
+        }
+        // Only an initialized wallet sent an R2.
+        let initialized = |(event, _): &(Event, Inbound)| event.event_name == dc::ACCOUNT_INIT;
+        if earlier && calls.iter().any(initialized) {
+            return Ok(Found::Unresolved);
+        }
+        Ok(Found::None)
     }
 
     async fn provision(&self, rental: &Rental) -> Outcome {
@@ -791,10 +808,7 @@ impl Hosting for ModuleHosting {
                 return Ok(false);
             }
         }
-        if self
-            .funded(&rental.identity, &wallet, self.call_cost())
-            .await?
-        {
+        if self.funded(rental, &wallet, self.call_cost()).await? {
             let call = WalletCall {
                 to: self.order_contract,
                 method: "miner.order.delete_machine".into(),

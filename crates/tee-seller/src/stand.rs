@@ -241,6 +241,31 @@ impl StandChain {
         }
     }
 
+    /// GOSH Sandbox S8.4: the storage rent state of `account` in the stand's committed state.
+    async fn rent(&self, account: &[u8; 64]) -> Result<Option<crate::sandbox::Rent>, String> {
+        let state = self.command("inspect", vec![]).await?;
+        let accounts = state["accounts"].as_array();
+        let account = address(account);
+        let accounts = accounts.ok_or("invalid stand accounts")?;
+        let Some(info) = accounts.iter().find(|a| a["address"] == account) else {
+            return Ok(None);
+        };
+        let number = |value: &Value| value.as_u64().and_then(|n| n.try_into().ok());
+        let due = info["storage_due_payment"].as_str();
+        let unpaid = info["storage_unpaid_tx_count"].as_u64();
+        let limit = &state["local_config"]["storage_unpaid_tx_freeze_threshold"];
+        Ok(Some(crate::sandbox::Rent {
+            last_paid: number(&info["storage_last_paid"]).ok_or("invalid stand account time")?,
+            due: due
+                .and_then(|due| due.parse().ok())
+                .ok_or("invalid stand account debt")?,
+            bytes: number(&info["canonical_byte_length"]).ok_or("invalid stand account size")?,
+            frozen: unpaid
+                .zip(limit.as_u64())
+                .is_some_and(|(unpaid, limit)| unpaid >= limit),
+        }))
+    }
+
     async fn account_data(&self, account: [u8; 64]) -> Result<Option<Vec<u8>>, String> {
         let Some(reply) = self.inspect_account(&account).await? else {
             return Ok(None);
@@ -517,6 +542,9 @@ impl Chain for StandChain {
     async fn stream_balance(&self, stream: [u8; 64]) -> Option<u128> {
         self.account_balance(&stream).await
     }
+    async fn frozen(&self, account: [u8; 64]) -> Option<bool> {
+        Some(self.rent(&account).await.ok()??.frozen)
+    }
 
     async fn idle_boost_eligible(&self, endpoint: [u8; 32], from: u64, through: u64) -> bool {
         let Some(root) = self
@@ -677,25 +705,19 @@ impl StandProofs {
         Ok(self.stand.inspect().await?.0)
     }
 
+    /// GOSH Sandbox §2, step 3: the SHELL balance and the storage rent state of `account` in the
+    /// stand's committed state.
+    pub async fn funds(
+        &self,
+        account: &[u8; 64],
+    ) -> Result<Option<(u128, crate::sandbox::Rent)>, String> {
+        let balance = self.stand.account_balance(account).await;
+        Ok(balance.zip(self.rent(account).await?))
+    }
+
     /// GOSH Sandbox S8.4: the storage rent state of `account` in the stand's committed state.
     pub async fn rent(&self, account: &[u8; 64]) -> Result<Option<crate::sandbox::Rent>, String> {
-        let state = self.stand.command("inspect", vec![]).await?;
-        let accounts = state["accounts"].as_array();
-        let account = address(account);
-        let accounts = accounts.ok_or("invalid stand accounts")?;
-        let Some(info) = accounts.iter().find(|a| a["address"] == account) else {
-            return Ok(None);
-        };
-        let last_paid = info["storage_last_paid"].as_u64();
-        let due = info["storage_due_payment"].as_str();
-        Ok(Some(crate::sandbox::Rent {
-            last_paid: last_paid
-                .and_then(|time| time.try_into().ok())
-                .ok_or("invalid stand account time")?,
-            due: due
-                .and_then(|due| due.parse().ok())
-                .ok_or("invalid stand account debt")?,
-        }))
+        self.stand.rent(account).await
     }
 
     /// M C2, S1: the successful Stream Init emitted its first funding in the same execution.
@@ -978,8 +1000,29 @@ impl crate::sandbox_run::Market for StandSandboxMarket {
     async fn send(&self, call: WalletCall) -> crate::sandbox_run::Submission {
         self.runtime.sandbox_send(call).await
     }
+    /// The stand's answer holds all events of the run.
+    async fn executed(
+        &self,
+        wallet: &[u8; 64],
+        nonce: u64,
+        _from: u64,
+    ) -> Result<Option<bool>, String> {
+        let reply = self.proofs.stand.command("events", vec![]).await?;
+        let executed: Vec<_> = wallet_nonces(&reply, wallet)?.into_values().collect();
+        let own = executed.contains(&nonce);
+        Ok((own || executed.iter().any(|later| *later > nonce)).then_some(own))
+    }
     async fn rent(&self, account: &[u8; 64]) -> Result<Option<crate::sandbox::Rent>, String> {
         self.proofs.rent(account).await
+    }
+    async fn funds(
+        &self,
+        order: &[u8; 64],
+    ) -> Result<Option<(u128, crate::sandbox::Rent)>, String> {
+        self.proofs.funds(order).await
+    }
+    async fn newest_block_time(&self) -> Result<u64, String> {
+        self.proofs.newest_block_time().await
     }
     async fn sign(&self, request: Vec<u8>) -> Option<Vec<u8>> {
         let response = self
@@ -1656,6 +1699,7 @@ mod tests {
             ("tee.challenge", "caller", bytes(), hexes.clone()),
             ("tee.challenge", "nonce", bytes(), hexes.clone()),
             ("tee.challenge", "expires_at", number(), json!(7)),
+            ("tee.verifier.times", "challenge_s", number(), json!(7)),
             ("tee.verified", "miner_pubkey", bytes(), hexes.clone()),
             ("tee.verified", "hw_identity", data("{}"), json!("{}")),
             ("tee.machine", "hw_identity", bytes(), hexes.clone()),
