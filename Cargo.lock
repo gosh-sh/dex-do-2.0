@@ -1531,6 +1531,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "clients"
+version = "1.0.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "serde_json",
+ "tee-buyer",
+ "tokio",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5606,6 +5617,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "chrono",
  "ed25519-dalek",
  "hex",
  "hpke",
@@ -5765,6 +5777,7 @@ dependencies = [
  "blake3",
  "bytes",
  "chacha20poly1305",
+ "chrono",
  "der 0.7.10",
  "dstack-sdk",
  "ed25519-dalek",

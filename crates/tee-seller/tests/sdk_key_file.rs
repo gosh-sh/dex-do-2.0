@@ -307,6 +307,60 @@ async fn removes_the_file_and_ends_the_sdk_when_the_caller_panics() {
     assert_killed(&disk, pid).await;
 }
 
+/// A program that is killed during a call leaves its key file, which goes once nothing holds it. The
+/// file of a running call stays, and so does an empty one, whose call has not locked it yet.
+#[tokio::test]
+async fn removes_the_file_of_a_killed_program_only() {
+    use tee_seller::sdk_key_file::remove_left;
+    let (memory, disk) = (Dir::memory(), Dir::disk());
+    let mut program = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "killed_probe"])
+        .env("TEE_SDK_KEY_FILE_KILLED_PROBE", &memory.0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let written = |path: &PathBuf| fs::metadata(path).unwrap().len() == 64;
+    while !memory.key_files().iter().any(written) {
+        assert!(program.try_wait().unwrap().is_none(), "the program ended");
+        tokio::task::yield_now().await;
+    }
+    let killed = memory.key_files();
+    remove_left(&memory.0);
+    assert_eq!(memory.key_files(), killed);
+    program.kill().unwrap();
+    program.wait().unwrap();
+    assert_eq!(memory.key_files(), killed);
+
+    let command = blocking_sdk(&disk);
+    let path = memory.0.clone();
+    let call =
+        tokio::spawn(async move { tee_seller::sdk_key_file::run(command, &SEED, &path).await });
+    started(&disk, &call).await;
+    let new = memory.0.join(format!("key-{}", "0".repeat(32)));
+    fs::write(&new, "").unwrap();
+    let other = memory.0.join("key-of-another-program");
+    fs::write(&other, SEED_HEX).unwrap();
+    remove_left(&memory.0);
+    let left = memory.key_files();
+    assert_eq!(left.len(), 3, "{left:?}");
+    assert!(left.contains(&new) && left.contains(&other) && !left.contains(&killed[0]));
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+}
+
+/// Run alone by `removes_the_file_of_a_killed_program_only`, which kills it during its call; it ends
+/// with that test too. In any other run it returns at once.
+#[tokio::test]
+async fn killed_probe() {
+    let Some(memory) = std::env::var_os("TEE_SDK_KEY_FILE_KILLED_PROBE") else {
+        return;
+    };
+    let call = tee_seller::sdk_key_file::start(Command::new("true"), &SEED, Path::new(&memory));
+    let _call = call.unwrap();
+    io::stdin().read_to_end(&mut Vec::new()).unwrap();
+}
+
 #[test]
 fn keeps_the_key_out_of_the_logs() {
     let probe = std::process::Command::new(std::env::current_exe().unwrap())

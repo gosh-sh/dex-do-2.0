@@ -752,18 +752,34 @@ impl NetworkChain {
         Ok(last < nonce && account.time_ms / 1000 > crate::state::expire_at(nonce))
     }
 
-    /// W1: whether the wallet `wallet` holds the `value` that its call takes. A wallet that does not
-    /// would spend the message and send nothing, so no event would answer it; `send_error` then
-    /// names both amounts. An unknown balance refuses nothing.
-    pub async fn can_pay(&self, wallet: &[u8; 64], value: u128) -> bool {
-        let Ok(Account::Initialized { shell }) = self.account(wallet).await else {
-            return true;
+    /// W1, W5: what a call with `value` at the ingress `nonce` takes from the wallet that
+    /// `account_rent` read, and its smaller balance, which `send_error` then names too; none for a
+    /// wallet that can pay it. The wallet pays its storage rent, here up to the last second at which
+    /// the call can run (P19), the FUEL reserve and the delivery of the external message, and then
+    /// the value with the reserve, the callback and the delivery of its own message (AVM SDK
+    /// `fuel-and-fees.md`). A wallet that cannot pay would spend the external message and send
+    /// nothing, so no event would answer it.
+    pub fn shortfall(
+        &self,
+        (account, rent): (Account, Option<Rent>),
+        value: u128,
+        nonce: u64,
+    ) -> Option<(u128, u128)> {
+        let Account::Initialized { shell } = account else {
+            return None;
         };
-        if shell < value {
-            let text = format!("the wallet holds {shell} SHELL base units, the call takes {value}");
-            *self.send_error.lock().unwrap() = Some(text);
+        let rent = rent.and_then(|rent| rent.owed(crate::state::expire_at(nonce)));
+        let fees = avm_config::network_execution_config([0; 32]).economics;
+        let message = u128::from(self.fuel_fee_shells()) + fees.cross_dapp_message_fee_shells;
+        let needed = value
+            .saturating_add(2 * message + fees.callback_fuel_fee_shells)
+            .saturating_add(rent.unwrap_or(0));
+        if shell >= needed {
+            return None;
         }
-        shell >= value
+        let text = format!("the wallet holds {shell} SHELL base units, the call takes {needed}");
+        *self.send_error.lock().unwrap() = Some(text);
+        Some((needed, shell))
     }
 
     /// V12, X12: the proved answers of the Nitro verifier contract `nitro` to the orders of

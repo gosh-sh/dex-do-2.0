@@ -138,18 +138,17 @@ impl NetworkWallet {
     ) -> Option<u64> {
         let fuel = u128::from(self.chain.fuel_fee_shells());
         let body = tee_seller::send_body(&to, tee_seller::method_id(method), value, fuel, &fields);
-        // W5, G11: the wallet's own message takes the value, its FUEL and the callback fee.
-        let whole = value.saturating_add(fuel + tee_market_api::CALLBACK_FEE);
         // W1, P13: one nonce order, `max(clock_ms, previous_nonce + 1)` over the buyer's clock,
         // which a chain read right before each nonce sets; nothing is sent before it is set.
         let mut last = self.nonce.lock().await;
-        let pays = self.chain.can_pay(&self.address, whole);
-        let (pays, newest) = tokio::join!(pays, self.chain.newest_block_time());
+        let funds = self.chain.account_rent(&self.address);
+        let (funds, newest) = tokio::join!(funds, self.chain.newest_block_time());
         self.clock.read(newest.ok()?.checked_mul(1000)?);
-        if !pays {
+        let nonce = wallet_nonce(*last, self.clock.now_ms()?).ok()?;
+        // W1, G11: a call that the wallet cannot pay is not sent; an unknown balance refuses nothing.
+        if funds.is_ok_and(|funds| self.chain.shortfall(funds, value, nonce).is_some()) {
             return None;
         }
-        let nonce = wallet_nonce(*last, self.clock.now_ms()?).ok()?;
         let key = self.key.lock().unwrap().clone()?;
         if !allocated(nonce) {
             return None;
@@ -272,6 +271,10 @@ impl Wallet for NetworkWallet {
             Account::Initialized { shell } => Some(shell),
             _ => None,
         }
+    }
+    async fn shortfall(&self, value: u128) -> Option<(u128, u128)> {
+        let funds = self.chain.account_rent(&self.address).await.ok()?;
+        self.chain.shortfall(funds, value, self.clock.now_ms()?)
     }
     async fn events(&self) -> (Vec<Event>, u64) {
         if let Some(view) = self.event_view().await {

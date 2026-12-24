@@ -57,6 +57,7 @@ pub mod network;
 pub mod sdk;
 #[cfg(test)]
 mod sdk_tests;
+mod usage;
 
 /// T §10.11: the HPKE info of a deal's handover.
 pub fn handover_info(stream: &[u8; 64]) -> Vec<u8> {
@@ -768,45 +769,58 @@ impl Kept {
     }
     /// The deals on the disk, as a restart reads them.
     pub fn read(disk: &Path) -> Vec<Self> {
-        let files = fs::read_dir(disk).unwrap().map(|file| file.unwrap());
-        files
-            .filter(|file| file.path().extension().is_none())
-            .map(|file| {
-                let kept: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
-                let box_secret =
-                    <X25519HkdfSha256 as Kem>::PrivateKey::from_bytes(&field(&kept, "box"))
-                        .unwrap();
-                Self {
-                    keys: Keys {
-                        sign: SigningKey::from_bytes(&field(&kept, "sign").try_into().unwrap()),
-                        box_public: X25519HkdfSha256::sk_to_pk(&box_secret).to_bytes().into(),
-                        box_secret,
-                    },
-                    session: kept["session"].as_str().unwrap().into(),
-                    model: kept["model"].as_str().unwrap().into(),
-                    stream: field(&kept, "stream").try_into().ok(),
-                    next: kept["next"].as_u64().unwrap(),
-                    exposure: kept["exposure"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|entry| {
-                            (
-                                entry[0].as_u64().unwrap(),
-                                entry[1].as_str().unwrap().parse().unwrap(),
-                            )
-                        })
-                        .collect(),
-                    purchase: kept["purchase"]
-                        .as_array()
-                        .map(|mode| (mode[0] == true, mode[1] == true)),
-                    topped: kept["topped"].as_array().map(|topped| {
-                        let fundings = topped[0].as_str().unwrap().parse().unwrap();
-                        (fundings, topped[1].as_u64())
-                    }),
-                }
-            })
-            .collect()
+        Self::read_beside(disk).unwrap()
+    }
+
+    /// `read` beside the client that deletes a deal when it ends.
+    fn read_beside(disk: &Path) -> io::Result<Vec<Self>> {
+        let mut all = Vec::new();
+        for file in fs::read_dir(disk)? {
+            let path = file?.path();
+            if path.extension().is_some() {
+                continue;
+            }
+            match fs::read(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                kept => all.push(Self::parse(&kept?)),
+            }
+        }
+        Ok(all)
+    }
+
+    fn parse(kept: &[u8]) -> Self {
+        let kept: Value = serde_json::from_slice(kept).unwrap();
+        let box_secret =
+            <X25519HkdfSha256 as Kem>::PrivateKey::from_bytes(&field(&kept, "box")).unwrap();
+        Self {
+            keys: Keys {
+                sign: SigningKey::from_bytes(&field(&kept, "sign").try_into().unwrap()),
+                box_public: X25519HkdfSha256::sk_to_pk(&box_secret).to_bytes().into(),
+                box_secret,
+            },
+            session: kept["session"].as_str().unwrap().into(),
+            model: kept["model"].as_str().unwrap().into(),
+            stream: field(&kept, "stream").try_into().ok(),
+            next: kept["next"].as_u64().unwrap(),
+            exposure: kept["exposure"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|entry| {
+                    (
+                        entry[0].as_u64().unwrap(),
+                        entry[1].as_str().unwrap().parse().unwrap(),
+                    )
+                })
+                .collect(),
+            purchase: kept["purchase"]
+                .as_array()
+                .map(|mode| (mode[0] == true, mode[1] == true)),
+            topped: kept["topped"].as_array().map(|topped| {
+                let fundings = topped[0].as_str().unwrap().parse().unwrap();
+                (fundings, topped[1].as_u64())
+            }),
+        }
     }
 }
 
@@ -869,6 +883,9 @@ fn remove_abandoned_records(disk: &Path) -> io::Result<()> {
             None => hex_name(base, 64),
             Some((id, "purchase")) => hex_name(id, 64),
             Some((id, "close" | "reclaim")) => hex_name(id, 128),
+            Some((id, "record")) => id
+                .split_once('-')
+                .is_some_and(|(stream, n)| hex_name(stream, 128) && n.parse::<u64>().is_ok()),
             _ => false,
         };
         if record && hex_name(suffix, 32) && file.file_type()?.is_file() {
@@ -882,6 +899,8 @@ fn remove_abandoned_records(disk: &Path) -> io::Result<()> {
 /// authorize a successor, and only the recorded successor can be recovered as live.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PurchaseState {
+    /// An order of a session without a durable purchase: of a call (C7), or of `Client::buy` until
+    /// the Book deployed its deal.
     Implicit(PendingOrder),
     Automatic {
         protected: bool,
@@ -1276,9 +1295,10 @@ pub trait Wallet: Send + Sync {
     async fn deploy(&self);
     /// W1: one message through the buyer wallet, with its native outcome known so far (G11).
     async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Sent;
-    /// W1, C9: `send` whose native transport gives the message's nonce to `allocated` before it
-    /// dispatches the message, and dispatches nothing when `allocated` refuses it.
-    #[doc(hidden)]
+    /// W1, C9: `send` that gives the message's nonce to `allocated` before it dispatches the
+    /// message, and dispatches nothing when `allocated` refuses it. The client keeps that nonce on
+    /// its disk, so that a restart finds the outcome of an interrupted order (`not_consumed`). A
+    /// wallet around another one forwards this method, `allocates`, `not_consumed` and `shortfall`.
     async fn send_allocated(
         &self,
         to: [u8; 64],
@@ -1289,16 +1309,23 @@ pub trait Wallet: Send + Sync {
     ) -> Sent {
         self.send(to, method, fields, value).await
     }
-    /// W1: whether `send_allocated` gives every dispatched message's nonce to `allocated` before
-    /// it dispatches the message, so that a reservation without a nonce never went out. A Wallet
-    /// that does not leaves such a reservation unresolved.
-    #[doc(hidden)]
+    /// W1: whether `send_allocated` gives every dispatched message's nonce to `allocated` before it
+    /// dispatches the message, so that a reservation without a nonce never went out. Only a wallet
+    /// whose `send_allocated` does so may say true. Without it an order of `sdk::Client::buy` that
+    /// the end of the program interrupted and that opens no deal stays `Ordering` for ever.
     fn allocates(&self) -> bool {
         false
     }
     /// X1: the native SHELL balance of `account` in the authenticated Block Manager account read;
     /// none when unknown.
     async fn balance(&self, account: [u8; 64]) -> Option<u128>;
+    /// W5: what a call with `value` takes now from the buyer wallet, with the network's fees and the
+    /// wallet's storage rent, and the smaller balance that the wallet holds for it, as the
+    /// authenticated account read shows it; none for a balance that is enough or not known. The
+    /// client then gives `sdk::Error::NoFunds`, and `Failed` without it.
+    async fn shortfall(&self, _value: u128) -> Option<(u128, u128)> {
+        None
+    }
     /// Every event of the chain, once one is new since the last answer, and the time of the newest
     /// block.
     async fn events(&self) -> (Vec<Event>, u64);
@@ -1407,6 +1434,30 @@ impl View {
             move |e: &&Event| e.source == stream || e.source == book && e.data["stream"] == hex;
         self.events.iter().filter(of)
     }
+    /// `of_deal` for each of `deals`, a stream with its book, in one walk over all events.
+    pub(crate) fn of_deals(
+        &self,
+        deals: impl IntoIterator<Item = ([u8; 64], [u8; 64])>,
+    ) -> BTreeMap<[u8; 64], Vec<&Event>> {
+        let empty = |(stream, book)| (stream, (book, Vec::new()));
+        let mut of: BTreeMap<_, _> = deals.into_iter().map(empty).collect();
+        for event in &self.events {
+            let mut stream = event.source;
+            if !of.contains_key(&stream) {
+                let named = event.data["stream"].as_str().unwrap_or_default();
+                if hex::decode_to_slice(named, &mut stream).is_err() {
+                    continue;
+                }
+            }
+            if let Some((book, events)) = of.get_mut(&stream) {
+                if [stream, *book].contains(&event.source) {
+                    events.push(event);
+                }
+            }
+        }
+        let events = |(stream, (_, events))| (stream, events);
+        of.into_iter().map(events).collect()
+    }
 }
 
 /// B5: a number of a deal's `terms`.
@@ -1511,6 +1562,8 @@ pub struct Open {
     pub open: Mutex<BTreeMap<u64, u128>>,
     /// C10: the number of its fundings when its last `next` went out, and that send's nonce.
     pub topped: Mutex<Option<(u128, Option<u64>)>>,
+    /// X1: the Stream's balance at its last read in the background.
+    balance: Mutex<Option<u128>>,
     /// C6: this Stream takes no new calls.
     pub closed: AtomicBool,
     /// X6: the buyer's own connection to the seller and the qualification accepted on it.
@@ -1584,9 +1637,10 @@ impl Drop for Waiting {
                 return;
             };
             if *running {
+                // C9: an order whose keys are gone is over at the next start, so they go first.
+                kept.delete(&self.buyer.disk);
                 let sign = kept.keys.sign.verifying_key().to_bytes();
                 self.buyer.release_order(&self.key, sign);
-                kept.delete(&self.buyer.disk);
             }
             return;
         }
@@ -1638,8 +1692,8 @@ impl Drop for Waiting {
                     None => {
                         let running = buyer.running.lock().unwrap();
                         if *running {
-                            buyer.release_order(&session, sign);
                             kept.delete(&buyer.disk);
+                            buyer.release_order(&session, sign);
                         }
                         return;
                     }
@@ -1696,6 +1750,8 @@ pub struct Buyer {
     pub failures: Mutex<Vec<OfferFailure>>,
     /// C1: the requests of these failures, by stream and `n`, with the time.
     failed_requests: Mutex<BTreeMap<([u8; 64], u64), u64>>,
+    /// C8: the recorded requests whose answer can still bring its usage, by stream and `n`.
+    attempts: Mutex<BTreeSet<([u8; 64], u64)>>,
     /// The wall-clock time of each step of its calls: an order, its deal and its handover read, a
     /// request and its answer up to the first token. The market run prints them.
     pub marks: Mutex<Vec<(Instant, String)>>,
@@ -1781,6 +1837,7 @@ impl Buyer {
             deals: Mutex::default(),
             failures: Mutex::default(),
             failed_requests: Mutex::default(),
+            attempts: Mutex::default(),
             marks: Mutex::default(),
             sort: Mutex::default(),
             allow: Mutex::default(),
@@ -1804,19 +1861,32 @@ impl Buyer {
         for file in fs::read_dir(&buyer.disk).unwrap().filter_map(Result::ok) {
             let path = file.path();
             let ext = path.extension().and_then(|ext| ext.to_str());
+            if usage::recorded(&path).is_some() {
+                if let Ok(Some((book, ..))) = usage::read_record(&path) {
+                    buyer.follow_book(book);
+                }
+            }
             if ext == Some("purchase") {
                 let (key, state, avoid) = PurchaseState::read(&path);
                 buyer.follow_book(buyer.book(&key.1));
-                if let Some(state) = state {
-                    buyer.purchases.lock().unwrap().insert(key.clone(), state);
-                }
                 if !avoid.is_empty() {
                     buyer
                         .avoid
                         .lock()
                         .unwrap()
                         .insert(key.clone(), avoid.iter().map(|(_, offer)| *offer).collect());
-                    buyer.abandoned.lock().unwrap().insert(key, avoid);
+                    buyer.abandoned.lock().unwrap().insert(key.clone(), avoid);
+                }
+                if let Some(state) = state {
+                    buyer.purchases.lock().unwrap().insert(key.clone(), state);
+                    // C9: the keys of an order are written after it and deleted before it, so without
+                    // them it never went out or is over.
+                    let order = state.pending();
+                    if let Some(order) =
+                        order.filter(|order| !Kept::file_of(&buyer.disk, &order.sign).exists())
+                    {
+                        buyer.release_order(&key, order.sign);
+                    }
                 }
                 continue;
             }
@@ -2154,8 +2224,8 @@ impl Buyer {
             let Some(kept) = recovery.keys.remove(&order.sign) else {
                 continue;
             };
-            self.release_order(&key, order.sign);
             kept.delete(&self.disk);
+            self.release_order(&key, order.sign);
         }
         if !self.recovered.swap(true, Ordering::SeqCst) {
             self.order_resolved.notify_waiters();
@@ -2408,16 +2478,21 @@ impl Buyer {
 
     /// C0: one call of the application: its body and its header `x-session-id`.
     pub async fn chat(self: &Arc<Self>, body: Value, header: Option<&str>) -> Reply {
-        self.chat_as(body, header, false).await.1
+        self.chat_as(body, header, false, None, &Mutex::default())
+            .await
+            .1
     }
 
     /// C0 for the session `header` or the body's. With the reply goes the deal and the number
-    /// of the request that went out for it, if one did.
+    /// of the request that went out for it, if one did. Each request is recorded with the `id`.
+    /// `failed` gets the wallet's shortfall that ended its last order.
     pub(crate) async fn chat_as(
         self: &Arc<Self>,
         mut body: Value,
         header: Option<&str>,
         purchased: bool,
+        id: Option<&str>,
+        failed: &Mutex<Option<sdk::Error>>,
     ) -> (Option<([u8; 64], u64)>, Reply) {
         let model = body["model"].as_str().unwrap_or_default().to_owned();
         let key = (session(&body, header), model);
@@ -2444,7 +2519,7 @@ impl Buyer {
                 if purchased && mode.is_none() {
                     return (None, Reply::Nothing);
                 }
-                let (n, answer, next) = self.request(&deal, &body).await;
+                let (n, answer, next) = self.attempt(&deal, &body, id).await;
                 let fixed = mode.is_some_and(|(direct, manual)| direct || manual);
                 if !matches!(next, Some(Next::Move | Next::NewDeal)) || fixed {
                     if next == Some(Next::NewDeal) {
@@ -2567,12 +2642,10 @@ impl Buyer {
             if let Some(old) = moving.take() {
                 self.close_with_successor(old, true);
             }
-            let deal = if replacement_purchase {
-                self.order_with_purchase(&key, offer, Some((false, None)), true)
-                    .await
-            } else {
-                self.order(&key, offer).await
-            };
+            let purchase = replacement_purchase.then_some((false, None));
+            let deal = self
+                .order_with_purchase(&key, offer, purchase, replacement_purchase, failed)
+                .await;
             if let Some(deal) = deal {
                 // A close can revoke the suspended purchase while the order is in flight.
                 let installed = {
@@ -2591,7 +2664,7 @@ impl Buyer {
                     self.close_deal(deal);
                     break;
                 }
-                let (n, answer, next) = self.request(&deal, &body).await;
+                let (n, answer, next) = self.attempt(&deal, &body, id).await;
                 if next == Some(Next::Move) {
                     moving = Some(deal.clone());
                 } else if next == Some(Next::NewDeal) {
@@ -3033,23 +3106,27 @@ impl Buyer {
         // C10: the guarded funding send rechecks that this deal is still live.
         let mut money = self.money(deal, view);
         self.settle_exposure(deal, None);
-        // A manually funded deal takes only its buyer's explicit `next`.
-        let automatic = {
+        let (live, manual) = {
             let sessions = self.sessions.lock().unwrap();
             let kept = deal.kept.lock().unwrap();
-            kept.stream.is_some()
-                && kept.purchase.is_none_or(|(_, manual)| !manual)
+            let live = kept.stream.is_some()
                 && sessions
                     .get(&(kept.session.clone(), kept.model.clone()))
-                    .is_some_and(|live| Arc::ptr_eq(live, deal))
+                    .is_some_and(|live| Arc::ptr_eq(live, deal));
+            (live, kept.purchase.is_some_and(|(_, manual)| manual))
         };
-        if !automatic {
+        if !live {
             return;
         }
         // X1: no top-up without the Stream's actual balance, read after the view's events.
         let Some(balance) = self.wallet.balance(deal.deal.stream).await else {
             return;
         };
+        *deal.balance.lock().unwrap() = Some(balance);
+        // A manually funded deal takes only its buyer's explicit `next`.
+        if manual {
+            return;
+        }
         money.balance = balance;
         let Some(ahead) = view.value(self.parameters, "tuning")["deal_ahead"]
             .as_u64()
@@ -3206,6 +3283,12 @@ impl Buyer {
         sent
     }
 
+    /// W5: the error of a call with `value` that did not go out, if the wallet does not hold enough.
+    pub(crate) async fn no_funds(&self, value: u128) -> Option<sdk::Error> {
+        let (needed, balance) = self.wallet.shortfall(value).await?;
+        Some(sdk::Error::NoFunds { needed, balance })
+    }
+
     fn funding_sent(&self, deal: &Arc<Open>, fundings: u128, sent: Sent) {
         self.set_topped(deal, |topped| {
             if let Some((at, nonce)) = *topped {
@@ -3289,10 +3372,12 @@ impl Buyer {
         }
     }
 
+    /// The deal has ended: its usage (C8) goes too.
     fn clear_closing(&self, stream: [u8; 64]) {
         let mut closing = self.closing.lock().unwrap();
         closing.remove(&stream);
         let _ = fs::remove_file(Closing::file(&self.disk, stream));
+        let _ = fs::remove_file(usage::file(&self.disk, &stream));
     }
 
     async fn advance_closing(&self, stream: [u8; 64], view: &View) {
@@ -3762,6 +3847,7 @@ impl Buyer {
             kept: Mutex::new(kept),
             open: Mutex::new(exposure),
             topped: Mutex::new(topped),
+            balance: Mutex::default(),
             closed: Default::default(),
             route: Mutex::default(),
             protected_offer: Mutex::default(),
@@ -3809,18 +3895,22 @@ impl Buyer {
     /// C2: a deal with the seller of `offer` for the session `key`, once it is ready; none when the
     /// order was refused, the deploy failed or the deal failed its check.
     pub async fn order(self: &Arc<Self>, key: &Session, offer: &Offer) -> Option<Arc<Open>> {
-        self.order_funded(key, offer, None).await
+        self.order_with_purchase(key, offer, None, false, &Mutex::default())
+            .await
     }
 
     /// C2 for an explicit `purchase` of a direct selection and a manual deal money, which C9
-    /// keeps; a manual one orders exactly that money, and only once.
+    /// keeps; a manual one orders exactly that money, and only once. `failed` gets the wallet's
+    /// shortfall that ended the order.
     pub(crate) async fn order_funded(
         self: &Arc<Self>,
         key: &Session,
         offer: &Offer,
         purchase: Option<(bool, Option<u128>)>,
+        failed: &Mutex<Option<sdk::Error>>,
     ) -> Option<Arc<Open>> {
-        self.order_with_purchase(key, offer, purchase, false).await
+        self.order_with_purchase(key, offer, purchase, false, failed)
+            .await
     }
 
     async fn order_with_purchase(
@@ -3829,7 +3919,9 @@ impl Buyer {
         offer: &Offer,
         purchase: Option<(bool, Option<u128>)>,
         successor: bool,
+        failed: &Mutex<Option<sdk::Error>>,
     ) -> Option<Arc<Open>> {
+        *failed.lock().unwrap() = None;
         let manual = purchase.and_then(|(_, manual)| manual);
         let book = self.book(&key.1);
         let view = self.view.lock().unwrap().clone();
@@ -3856,8 +3948,7 @@ impl Buyer {
                 exposure: Default::default(),
                 topped: None,
             };
-            let implicit = purchase.is_none();
-            if successor || implicit {
+            {
                 let running = self.running.lock().unwrap();
                 if !*running {
                     return None;
@@ -3867,10 +3958,12 @@ impl Buyer {
                     sign: kept.keys.sign.verifying_key().to_bytes(),
                     submitted: None,
                 };
-                let state = match (implicit, purchases.get(key)) {
-                    (true, None | Some(PurchaseState::Revoked)) => PurchaseState::Implicit(pending),
+                let state = match (successor, purchases.get(key)) {
+                    (false, None | Some(PurchaseState::Revoked)) => {
+                        PurchaseState::Implicit(pending)
+                    }
                     (
-                        false,
+                        true,
                         Some(PurchaseState::Automatic {
                             protected,
                             order: None,
@@ -3881,11 +3974,9 @@ impl Buyer {
                     },
                     _ => return None,
                 };
-                kept.write(&self.disk);
                 self.save_purchase(key, Some(state))
                     .expect("cannot persist buyer purchase");
                 purchases.insert(key.clone(), state);
-            } else {
                 kept.write(&self.disk);
             }
             let mut waiting = Waiting {
@@ -3931,11 +4022,18 @@ impl Buyer {
             }
             let deployed = self.deployed(book, &kept, sent).await;
             let Some(terms) = deployed else {
-                waiting.resolved();
+                if sent == Sent::Refused {
+                    *failed.lock().unwrap() = self.no_funds(value).await;
+                }
                 kept.delete(&self.disk);
+                waiting.resolved();
                 return None;
             };
             self.mark("deployed".into());
+            // C9: from here on the recovery knows the deal of an explicit purchase by its terms.
+            if purchase.is_some() && !successor {
+                self.release_order(key, sign);
+            }
             let stream = Some(terms[..64].try_into().unwrap());
             let revoked = || successor && self.purchase_state(key) == Some(PurchaseState::Revoked);
             // C2, C9: the stream is kept only once the deal passed its check below.
@@ -4086,10 +4184,10 @@ impl Buyer {
                         waiting.resolved();
                         return None;
                     }
-                    if implicit {
-                        waiting.resolved();
-                    } else {
+                    if successor {
                         waiting.kept = None;
+                    } else {
+                        waiting.resolved();
                     }
                     return Some(deal);
                 }
@@ -4175,6 +4273,15 @@ impl Buyer {
     /// C10: the money of a deal, from its events and its own requests without a certificate on the
     /// chain.
     pub fn money(&self, deal: &Open, view: &View) -> Money {
+        self.money_of(deal, view.of_deal(deal.book, deal.deal.stream))
+    }
+
+    /// `money` from the `events` of the deal.
+    pub(crate) fn money_of<'a>(
+        &self,
+        deal: &Open,
+        events: impl IntoIterator<Item = &'a Event>,
+    ) -> Money {
         let terms = &deal.terms;
         let prices = [320, 328, 336].map(|at| number(terms, at));
         let times = [number(terms, 352), number(terms, 360)];
@@ -4182,7 +4289,7 @@ impl Buyer {
         let mut money = Money::new(prices, length, number(terms, 368), times, &self.fees);
         let mut open = deal.open.lock().unwrap();
         money.open = std::mem::take(&mut *open);
-        for event in view.of_deal(deal.book, deal.deal.stream) {
+        for event in events {
             money.event(&event.name, &event.data);
         }
         open.clone_from(&money.open);
@@ -4190,11 +4297,33 @@ impl Buyer {
     }
 
     /// C3, C4, C8, C10: the next request of the deal with the call's body; C5: the certificate of
-    /// an error goes to the chain in the background.
+    /// an error goes to the chain in the background. It runs on when its caller goes away.
     pub async fn request(
         self: &Arc<Self>,
         deal: &Arc<Open>,
         body: &Value,
+    ) -> (u64, Answer, Option<Next>) {
+        self.attempt(deal, body, None).await
+    }
+
+    /// `request`, recorded with the application's `id` before it goes out.
+    async fn attempt(
+        self: &Arc<Self>,
+        deal: &Arc<Open>,
+        body: &Value,
+        id: Option<&str>,
+    ) -> (u64, Answer, Option<Next>) {
+        let (buyer, deal, body) = (self.clone(), deal.clone(), body.clone());
+        let id = id.map(str::to_owned);
+        let request = tokio::spawn(async move { buyer.send_request(&deal, &body, id).await });
+        request.await.expect("the request ran to its end")
+    }
+
+    async fn send_request(
+        self: &Arc<Self>,
+        deal: &Arc<Open>,
+        body: &Value,
+        id: Option<String>,
     ) -> (u64, Answer, Option<Next>) {
         // X6.2, GOSH Sandbox §5: without its qualification or custody the deal takes no new
         // work; the call moves to another qualified route.
@@ -4226,7 +4355,7 @@ impl Buyer {
         else {
             return (0, Answer::Nothing, None);
         };
-        let n = {
+        let (n, attempt) = {
             let running = self.running.lock().unwrap();
             if !*running {
                 return (0, Answer::Nothing, None);
@@ -4242,7 +4371,7 @@ impl Buyer {
                 return (0, Answer::Nothing, None);
             };
             open.insert(n, cost);
-            n
+            (n, id.map(|id| self.record_attempt(deal, n, &id)))
         };
         let at = deal.at.lock().unwrap().clone();
         self.mark(format!("request {n}"));
@@ -4352,7 +4481,9 @@ impl Buyer {
         }
         let answer = match answer {
             Answer::Tokens(read, rest) => {
-                Answer::Tokens(read, self.watched(deal.clone(), n, ended, rest))
+                let request = (self.clone(), deal.clone(), n);
+                let rest = usage::Watched::answer(request, attempt, ended, required, &read, rest);
+                Answer::Tokens(read, rest)
             }
             answer => answer,
         };
@@ -4368,28 +4499,6 @@ impl Buyer {
             first.insert(now);
             failures.push((deal.book, deal.offer(), now));
         }
-    }
-
-    /// §2, C1: the rest of an answer; its break after the first token is a failure, unless the
-    /// buyer's own view `ended` it.
-    fn watched(
-        self: &Arc<Self>,
-        deal: Arc<Open>,
-        n: u64,
-        ended: Arc<AtomicBool>,
-        rest: reqwest::Response,
-    ) -> reqwest::Response {
-        let buyer = self.clone();
-        let rest = http::Response::from(rest).map(|body| {
-            let body = http_body_util::BodyExt::map_err(body, move |error| {
-                if !ended.load(Ordering::SeqCst) {
-                    buyer.saw_failure(&deal, n);
-                }
-                error
-            });
-            reqwest::Body::wrap_stream(http_body_util::BodyDataStream::new(body))
-        });
-        rest.into()
     }
 
     fn settle_exposure(&self, deal: &Arc<Open>, terminal: Option<u64>) {
@@ -4811,8 +4920,17 @@ pub fn collect(stream: &[u8]) -> Value {
                 }
             }
             for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                // The format numbers each call. Google leaves the number out and sends each call
+                // whole, so there a call that names its function is another one.
+                let index = call["index"].as_u64().unwrap_or_else(|| {
+                    let last = calls.last_key_value().map(|(index, _)| *index);
+                    let named = call["function"]["name"]
+                        .as_str()
+                        .is_some_and(|n| !n.is_empty());
+                    last.map_or(0, |last| last.saturating_add(named.into()))
+                });
                 let kept = calls
-                    .entry(call["index"].as_u64().unwrap_or(0))
+                    .entry(index)
                     .or_insert_with(|| json!({"function":{"name":"","arguments":""}}));
                 for name in ["id", "type"] {
                     if !call[name].is_null() {
@@ -5102,6 +5220,39 @@ mod collect_tests {
                 .collect();
             assert_eq!(read, [&json!("aA"), &json!("bB")]);
         }
+    }
+
+    /// C0: Google sends each call whole and without `index`: in one chunk, in several, also with one
+    /// `id` for all. Each stays its own call. An unnamed part continues the last call.
+    #[test]
+    fn c0_calls_without_an_index_stay_apart() {
+        let call = |id: &str, name: &str| {
+            json!({"id":id,"type":"function",
+                "function":{"name":name,"arguments":format!("{{\"of\":\"{name}\"}}")}})
+        };
+        let collected = |deltas: &[&Value]| {
+            let event = |calls: &Value| {
+                let choice = json!({"index":0,"delta":{"tool_calls":calls}});
+                format!("data: {}\n\n", json!({"choices":[choice]}))
+            };
+            let stream: String = deltas.iter().copied().map(event).collect();
+            collect(stream.as_bytes())["choices"][0]["message"]["tool_calls"].clone()
+        };
+        let whole = json!([call("1", "a"), call("2", "b")]);
+        assert_eq!(collected(&[&whole]), whole);
+        assert_eq!(
+            collected(&[&json!([call("1", "a")]), &json!([call("2", "b")])]),
+            whole
+        );
+        let same = json!([call("", "a"), call("", "a")]);
+        assert_eq!(collected(&[&same]), same);
+
+        let part = |text: &str| json!({"function":{"arguments":text}});
+        let mut opened = part("{");
+        opened["function"]["name"] = json!("a");
+        let parts = [json!([opened, part("}")]), json!([part(" ")])];
+        let one = json!([{"function":{"name":"a","arguments":"{} "}}]);
+        assert_eq!(collected(&[&parts[0], &parts[1]]), one);
     }
 }
 

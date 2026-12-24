@@ -62,7 +62,7 @@ from pathlib import Path
 import hashlib, sys
 root = Path(sys.argv[1])
 paths = [root / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'deploy/Dockerfile', 'deploy/Dockerfile.dockerignore', 'deploy/profiles.json', 'deploy/build.sh', 'deploy/builder.json', 'deploy/image_metadata.py')]
-for directory in ('crates', 'contracts/common', 'contracts/mining_root', 'vendor/reqwest', 'vendor/sev-8.0.0', 'vendor/dcap-qvl-0.7.0', 'vendor/der-0.7.10', 'tests/provider-fixture'):
+for directory in ('crates', 'clients', 'contracts/common', 'contracts/mining_root', 'vendor/reqwest', 'vendor/sev-8.0.0', 'vendor/dcap-qvl-0.7.0', 'vendor/der-0.7.10', 'tests/provider-fixture'):
     paths.extend(path for path in (root / directory).rglob('*') if path.is_file())
 hasher = hashlib.sha256()
 for path in sorted(paths):

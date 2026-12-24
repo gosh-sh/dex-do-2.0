@@ -3,7 +3,10 @@
 
 use crate::{
     digest,
-    sdk::{Client, Error, Funding, OfferInfo, Request, Selection, Setup},
+    sdk::{
+        Client, Config, Error, Funding, OfferInfo, RecordedUsage, Request, Selection, SessionState,
+        Setup,
+    },
     Event, Kept, Keys, Offer, Sent, View, Wallet,
 };
 use ed25519_dalek::{Signer, SigningKey};
@@ -11,7 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering::SeqCst, Arc, Mutex},
 };
 use tee_market_api::{economics, BOOK_FEE};
 use tee_seller::{k1, Fees};
@@ -191,6 +194,10 @@ struct Recorder {
     account_started: Notify,
     release_account: Notify,
     event_reads: std::sync::atomic::AtomicUsize,
+    /// Each send fails before it gets a nonce.
+    refuses: std::sync::atomic::AtomicBool,
+    /// The balance of the buyer wallet, if a read of it shows one.
+    wallet: Mutex<Option<u128>>,
 }
 
 impl Recorder {
@@ -226,6 +233,9 @@ impl Recorder {
         value: u128,
         allocated: &mut (dyn FnMut(u64) -> bool + Send),
     ) -> Sent {
+        if self.refuses.load(SeqCst) {
+            return Sent::Refused;
+        }
         if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
             self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::future::pending::<()>().await;
@@ -250,6 +260,10 @@ impl Recorder {
 #[async_trait::async_trait]
 impl Wallet for Recorder {
     async fn deploy(&self) {}
+    async fn shortfall(&self, value: u128) -> Option<(u128, u128)> {
+        let balance = (*self.wallet.lock().unwrap())?;
+        (balance < value).then_some((value, balance))
+    }
     async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Sent {
         self.submit(to, method, fields, value, &mut |_| true).await
     }
@@ -1063,7 +1077,9 @@ async fn sdk_a_closed_automatic_purchase_is_not_reopened() {
     let calling = tokio::spawn(async move {
         let body = json!({"model": MODEL, "messages": []});
         matches!(
-            buyer.chat_as(body, Some("aa08"), true).await,
+            buyer
+                .chat_as(body, Some("aa08"), true, None, &Default::default())
+                .await,
             (None, crate::Reply::Nothing)
         )
     });
@@ -1288,7 +1304,7 @@ async fn sdk_a_manual_amount_beyond_u128_is_refused_before_any_send() {
         let key = ("dm10".to_owned(), MODEL.to_owned());
         let ordered = client
             .buyer()
-            .order_funded(&key, &dear, Some((true, Some(amount))))
+            .order_funded(&key, &dear, Some((true, Some(amount))), &Default::default())
             .await;
         assert!(ordered.is_none());
     }
@@ -1903,10 +1919,12 @@ async fn startup_removes_only_abandoned_buyer_record_temporaries() {
         format!("{short}.purchase.{nonce}.new"),
         format!("{long}.close.{nonce}.new"),
         format!("{long}.reclaim.{nonce}.new"),
+        format!("{long}-7.record.{nonce}.new"),
     ];
     let unrelated = [
         format!("notes.{nonce}.new"),
         format!("{short}.notes.{nonce}.new"),
+        format!("{long}-x.record.{nonce}.new"),
     ];
     for file in abandoned.iter().chain(&unrelated) {
         std::fs::write(disk.path().join(file), b"temporary").unwrap();
@@ -2347,6 +2365,362 @@ fn snapshot_state(from: &Path, to: &Path) {
         let file = file.unwrap();
         std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
     }
+}
+
+/// The disk of a process that ends inside `buy`: once its order went out, or before it has a nonce.
+async fn crashed_buy(chain: &Arc<Recorder>, disk: &Path, sent: bool) {
+    let running = tempfile::tempdir().unwrap();
+    let client = client(chain, running.path()).await;
+    let direct = Selection::Direct(Box::new(info(&client, 2).await));
+    chain.hold.store(!sent, SeqCst);
+    let mut buy = Box::pin(client.buy(MODEL, direct, Funding::Auto));
+    let out = || !orders(chain).is_empty() || chain.held.load(SeqCst) > 0;
+    within(async {
+        while !out() {
+            assert!(poll_once(buy.as_mut()).await.is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let states: Vec<_> = client.sessions().unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].1, SessionState::Ordering);
+    snapshot_state(running.path(), disk);
+    chain.hold.store(false, SeqCst);
+}
+
+/// Waits until the session `id` has the `state`.
+async fn until(client: &Client, id: &str, state: SessionState) {
+    let mut now = client.session_state(id, MODEL).unwrap();
+    let reached = async {
+        while now != state {
+            tokio::task::yield_now().await;
+            now = client.session_state(id, MODEL).unwrap();
+        }
+    };
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(10), reached).await;
+    assert!(reached.is_ok(), "{now:?} instead of {state:?}");
+}
+
+/// C6, C9, G11, W1: after a crash inside `buy` the state of its session tells when another purchase
+/// is safe: neither before the chain is read nor while the order can still open a deal. An order
+/// that never went out or never ran has ended, and the deal of one that ran is closing until its
+/// end.
+#[tokio::test]
+async fn c9_the_state_of_a_session_tells_when_another_purchase_is_safe() {
+    for case in ["no keys", "no nonce", "never ran", "opened"] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, dear) = chain();
+        let sent = matches!(case, "never ran" | "opened");
+        crashed_buy(&chain, disk.path(), sent).await;
+        let kept = Kept::read(disk.path()).remove(0);
+        if case == "no keys" {
+            // The process ended between the two records of its order.
+            kept.delete(disk.path());
+        }
+        chain.initial_empty.store(true, SeqCst);
+        let client = client(&chain, disk.path()).await;
+        let sessions = client.sessions().unwrap();
+        if case == "no keys" {
+            assert!(sessions.is_empty());
+            assert_eq!(std::fs::read_dir(disk.path()).unwrap().count(), 0);
+            continue;
+        }
+        assert_eq!(sessions.len(), 1, "{case}");
+        let (session, state) = &sessions[0];
+        let id = session.id();
+        assert_eq!((id, session.model()), (kept.session.as_str(), MODEL));
+        assert_eq!(*state, SessionState::Unread, "{case}");
+        if sent {
+            until(&client, id, SessionState::Ordering).await;
+            for _ in 0..5 {
+                client.buyer().read().await;
+                tokio::task::yield_now().await;
+            }
+            let state = client.session_state(id, MODEL).unwrap();
+            assert_eq!(state, SessionState::Ordering, "{case}");
+        }
+        if case == "never ran" {
+            chain.unconsumed.lock().unwrap().insert(1);
+        }
+        if case == "opened" {
+            let s1 = original_terms(&kept.keys, &dear);
+            let (book, package) = (tee_market_api::Address(book()), [0x31; 32]);
+            let stream = tee_market_api::k1::stream(&book, &package, 1, &s1).0;
+            publish_deployment(&chain, &crate::compact_terms(stream, 1, &s1).unwrap());
+            let closing = |ends_at| SessionState::Closing {
+                stream,
+                prices: dear.prices,
+                ends_at,
+            };
+            until(&client, id, closing(None)).await;
+            assert_eq!(within(chain.sent(2)).await[1].1, "stream.close");
+            chain.push(stream, "tee.stream.closing", json!({"ends_at":NOW + 1200}));
+            until(&client, id, closing(Some(NOW + 1200))).await;
+            let ended = json!({"stream":hex::encode(stream)});
+            chain.push(self::book(), "tee.stream.ended", ended);
+        }
+        until(&client, id, SessionState::Ended).await;
+        assert!(client.sessions().unwrap().is_empty(), "{case}");
+        assert!(Kept::read(disk.path()).is_empty(), "{case}");
+        assert_eq!(orders(&chain).len(), usize::from(sent), "{case}");
+    }
+}
+
+/// C9: an order without a deal loses its keys before the record that names it, so a process that ends
+/// between the two leaves nothing that stays `Ordering`. Here that record cannot be changed, which
+/// ends the process's work there.
+#[tokio::test]
+async fn c9_an_order_without_a_deal_loses_its_keys_before_its_record() {
+    for case in ["refused", "refused after a cancel", "no nonce", "restarted"] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, _) = chain();
+        if case == "restarted" {
+            crashed_buy(&chain, disk.path(), true).await;
+        }
+        let running = Arc::new(client(&chain, disk.path()).await);
+        chain.hold.store(case == "no nonce", SeqCst);
+        let direct = Selection::Direct(Box::new(info(&running, 2).await));
+        let buy = tokio::spawn({
+            let running = running.clone();
+            async move {
+                match case {
+                    "restarted" => std::future::pending().await,
+                    _ => running.buy(MODEL, direct, Funding::Auto).await,
+                }
+            }
+        });
+        within(async {
+            while orders(&chain).is_empty() && chain.held.load(SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        if case == "refused after a cancel" {
+            buy.abort();
+            while !buy.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+        let files = std::fs::read_dir(disk.path()).unwrap();
+        let mut files = files.map(|file| file.unwrap().path());
+        let record = files.find(|path| path.extension().is_some_and(|e| e == "purchase"));
+        let record = record.unwrap();
+        let named = std::fs::read(&record).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        match case {
+            "no nonce" => buy.abort(),
+            "restarted" => assert!(chain.unconsumed.lock().unwrap().insert(1)),
+            _ => {
+                let to = hex::encode(book());
+                chain.push(
+                    WALLET,
+                    "tee.call.failed",
+                    json!({"nonce":1,"to":to,"status":5}),
+                );
+            }
+        }
+        within(async {
+            while !Kept::read(disk.path()).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::write(&record, named).unwrap();
+        let next = tempfile::tempdir().unwrap();
+        snapshot_state(disk.path(), next.path());
+        // The work of the ended process: it holds poisoned locks.
+        std::mem::forget(running);
+        chain.hold.store(false, SeqCst);
+        let client = client(&chain, next.path()).await;
+        assert!(client.sessions().unwrap().is_empty(), "{case}");
+        assert_eq!(client.buyer().purchases.lock().unwrap().len(), 0, "{case}");
+    }
+}
+
+/// X1, G8: an open session shows its deal, its prices and, by the last balance read, the money that
+/// no request without an outcome needs, also a manually funded one, which still gets no top-up.
+#[tokio::test]
+async fn c10_the_state_of_an_open_session_has_its_free_money() {
+    for purchase in [None, AA, DM] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, dear) = chain();
+        let client = client(&chain, disk.path()).await;
+        deal(&client, &chain, disk.path(), "open", purchase, &dear);
+        let open = |free| SessionState::Open {
+            stream: STREAM,
+            prices: dear.prices,
+            free,
+        };
+        let handle = client.session("open", MODEL).unwrap();
+        assert_eq!(client.sessions().unwrap(), [(handle, open(None))]);
+        let free = 1 << 64;
+        *chain.balance.lock().unwrap() = Some(economics::invoice_keep() + free);
+        until(&client, "open", open(Some(free))).await;
+        let deal = client.buyer().deal("open", MODEL).unwrap();
+        let (n, _, _) = client.buyer().request(&deal, &json!({"model":MODEL})).await;
+        assert_eq!(n, 1);
+        let cost = deal.open.lock().unwrap()[&1];
+        assert!(cost > 0);
+        let state = client.session_state("open", MODEL).unwrap();
+        assert_eq!(state, open(Some(free - cost)));
+        *chain.balance.lock().unwrap() = Some(0);
+        if purchase == DM {
+            until(&client, "open", open(Some(0))).await;
+            assert!(chain.sends().is_empty());
+        }
+        assert_eq!(
+            client.session_state("other", MODEL).unwrap(),
+            SessionState::Ended
+        );
+    }
+}
+
+/// C9, C11: the client reads the Book of a record also when the deal has ended before its start, so
+/// it knows what the deal paid for the request.
+#[tokio::test]
+async fn c9_a_record_brings_the_book_of_an_ended_deal() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let running = client(&chain, disk.path()).await;
+    deal(&running, &chain, disk.path(), "dm", DM, &dear);
+    let session = running.session("dm", MODEL).unwrap();
+    let body = json!({"model":MODEL,"messages":[]});
+    let call = running.chat_with_id("own", body, Some(&session)).await;
+    let request = Request {
+        stream: STREAM,
+        n: 1,
+    };
+    assert_eq!(call.err(), Some(Error::NoAnswer(Some(request))));
+    let stream = hex::encode(STREAM);
+    let closed = json!({"stream":stream,"n":1,"status":1,"code":200,"input":9,"cached":2,"output":4,
+        "amount":"7","commission":"1"});
+    chain.push(book(), "tee.request.closed", closed);
+    chain.push(book(), "tee.stream.ended", json!({ "stream": stream }));
+    within(async {
+        while !Kept::read(disk.path()).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    running.shutdown();
+    let events = chain.events.lock().unwrap().clone();
+    let chain = Arc::new(Recorder {
+        scoped: true,
+        events: Mutex::new(events),
+        ..Recorder::default()
+    });
+    let client = client(&chain, disk.path()).await;
+    let record = client.records().unwrap().remove(0);
+    assert_eq!((record.id.as_str(), record.request), ("own", request));
+    assert_eq!(record.usage, RecordedUsage::Lost);
+    assert_eq!((record.certified, record.paid), (Some([9, 2, 4]), Some(8)));
+}
+
+/// C11: one walk over the view gives each deal the events of its Stream and those that its Book names it
+/// in, as a walk for this deal alone does, and none of another account that names it.
+#[test]
+fn c11_one_walk_gives_each_deal_its_own_events() {
+    let deals = [(STREAM, book()), ([0x25; 64], [0x26; 64])];
+    let mut view = View::default();
+    for source in [STREAM, [0x25; 64], book(), [0x26; 64], WALLET] {
+        for named in [Some(STREAM), Some([0x25; 64]), Some([7; 64]), None] {
+            view.events.push(Event {
+                id: vec![view.events.len() as u8],
+                source,
+                name: "tee.request.closed".into(),
+                data: json!({"stream":named.map(hex::encode)}),
+                block_time: NOW,
+            });
+        }
+    }
+    let all = view.of_deals(deals);
+    for (stream, book) in deals {
+        let own = view.of_deal(book, stream).map(|event| &event.id);
+        let walked = all[&stream].iter().map(|event| &event.id);
+        assert_eq!(walked.count(), 5);
+        assert!(all[&stream].iter().map(|event| &event.id).eq(own));
+    }
+}
+
+/// Two threads of one application take over the same records: one that is acknowledged after the other
+/// thread has listed it still had its usage there, and never comes back as `Lost`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c9_an_acknowledged_record_does_not_come_back_without_its_usage() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, _) = chain();
+    let client = Arc::new(client(&chain, disk.path()).await);
+    let of = |n| Request { stream: STREAM, n };
+    for _ in 0..20 {
+        for n in 1..=200 {
+            let record = json!({"id":"own","book":hex::encode(book())});
+            let path = format!("{}-{n}.record", hex::encode(STREAM));
+            let kept = format!("{record}\n[{n},{{\"prompt_tokens\":9}}]");
+            std::fs::write(disk.path().join(path), kept).unwrap();
+        }
+        let other = std::thread::spawn({
+            let client = client.clone();
+            move || (1..=200).for_each(|n| client.acknowledge(&of(n)).unwrap())
+        });
+        while !other.is_finished() {
+            for record in client.records().unwrap() {
+                let usage = &record.usage;
+                assert!(matches!(usage, RecordedUsage::Kept(_)), "{record:?}");
+            }
+        }
+        other.join().unwrap();
+        assert!(client.records().unwrap().is_empty());
+    }
+}
+
+/// W5: an order and a funding that the wallet does not hold enough for say so with both amounts, also
+/// the order of a call; a send that fails for another reason does not. Nothing went out, so the next
+/// try is free.
+#[tokio::test]
+async fn w5_a_wallet_without_enough_money_is_another_error_than_a_failed_send() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let client = Arc::new(client(&chain, disk.path()).await);
+    let selected = info(&client, 2).await;
+    let money = minimum(&dear);
+    let buy = || {
+        let direct = Selection::Direct(Box::new(selected.clone()));
+        client.buy(MODEL, direct, Funding::Manual(money))
+    };
+    let call = || client.chat(json!({"model":MODEL,"messages":[]}), None);
+    deal(&client, &chain, disk.path(), "dm", DM, &dear);
+    let session = client.session("dm", MODEL).unwrap();
+    chain.refuses.store(true, SeqCst);
+    for wallet in [None, Some(u128::MAX)] {
+        *chain.wallet.lock().unwrap() = wallet;
+        assert_eq!(buy().await, Err(Error::Failed));
+        assert_eq!(client.fund(&session, 5).await, Err(Error::Failed));
+        assert_eq!(call().await.err(), Some(Error::NoAnswer(None)));
+    }
+    *chain.wallet.lock().unwrap() = Some(3);
+    let short = |value| Error::NoFunds {
+        needed: value + BOOK_FEE,
+        balance: 3,
+    };
+    assert_eq!(buy().await, Err(short(money)));
+    assert_eq!(client.fund(&session, 5).await, Err(short(5)));
+    let error = call().await.err();
+    assert!(
+        matches!(error, Some(Error::NoFunds { balance: 3, .. })),
+        "{error:?}"
+    );
+    assert!(chain.sends().is_empty());
+    assert_eq!(Kept::read(disk.path()).len(), 1);
+
+    chain.refuses.store(false, SeqCst);
+    let funding = {
+        let (client, session) = (client.clone(), session.clone());
+        tokio::spawn(async move { client.fund(&session, 5).await })
+    };
+    assert_eq!(within(chain.sent(1)).await[0].3, 5 + BOOK_FEE);
+    funding.abort();
 }
 
 #[tokio::test]
@@ -3470,4 +3844,29 @@ async fn expired_replacement() {
     assert_eq!(info(&running, 1).await.slots, 3);
     store(&chain, &backed_offer(NOW, NOW + 300));
     assert_eq!(info(&running, 1).await.slots, 6);
+}
+
+/// C8: a second program on the state of a running one is refused before it reads a deal. A start removes
+/// the wallet key that a killed program left in its key directory.
+#[tokio::test]
+async fn a_second_start_on_one_state_is_refused() {
+    let state = tempfile::tempdir().unwrap();
+    let config = Config {
+        network_dir: state.path().join("no network"),
+        wallet_key: "key".into(),
+        state: state.path().into(),
+        key_dir: state.path().into(),
+    };
+    let running = std::fs::File::create(state.path().join("running.lock")).unwrap();
+    running.lock().unwrap();
+    let left = state.path().join(format!("key-{}", "0f".repeat(16)));
+    std::fs::write(&left, "a key").unwrap();
+    let refused = Client::open(&config, &[], true).await.err().unwrap();
+    let text = "another running program uses the state";
+    assert!(refused.starts_with(text), "{refused}");
+    drop(running);
+    // The state is free again: the start goes on to the missing network.
+    let failed = Client::open(&config, &[], true).await.err().unwrap();
+    assert!(!failed.starts_with(text), "{failed}");
+    assert!(!left.exists());
 }

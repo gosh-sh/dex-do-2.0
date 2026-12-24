@@ -7,6 +7,7 @@ ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ ./crates/
+COPY clients/ ./clients/
 COPY contracts/common/ ./contracts/common/
 COPY contracts/mining_root/ ./contracts/mining_root/
 COPY vendor/reqwest/ ./vendor/reqwest/

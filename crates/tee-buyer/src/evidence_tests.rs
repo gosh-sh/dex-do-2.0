@@ -819,6 +819,19 @@ async fn reading_from(
     (disk, buyer, open, spki)
 }
 
+/// As `reading_from`, with a live qualification of the deal and no earlier package.
+async fn qualified(at: (String, [u8; 32])) -> (tempfile::TempDir, Arc<Buyer>, Arc<crate::Open>) {
+    let (disk, buyer, open, spki) = reading_from(at).await;
+    buyer.protected.packages.lock().unwrap().clear();
+    let at = open.at.lock().unwrap().clone();
+    let channel = Channel::connect(&at, spki).await.unwrap();
+    let q = qualification(channel.binding(&STREAM).unwrap());
+    *open.route.lock().unwrap() = Some((channel, accepted_with(q, b"evidence")));
+    let offer = original_offer(&admitted_fixture(), spki, b"evidence".to_vec());
+    *open.protected_offer.lock().unwrap() = Some(offer);
+    (disk, buyer, open)
+}
+
 /// GOSH Sandbox §5, X6.2: with `receipt_required`, a deal without its qualification, or whose
 /// package was found incomplete, takes no new request: the call moves without a request number.
 #[tokio::test]
@@ -1004,13 +1017,7 @@ async fn c1_a_request_that_the_buyers_own_view_ends_is_no_failure_of_the_seller(
             (event.clone(), None)
         })
         .await;
-        let (_disk, buyer, open, spki) = reading_from(at).await;
-        let at = open.at.lock().unwrap().clone();
-        let channel = Channel::connect(&at, spki).await.unwrap();
-        let q = qualification(channel.binding(&STREAM).unwrap());
-        *open.route.lock().unwrap() = Some((channel, accepted_with(q, b"evidence")));
-        let offer = original_offer(&admitted_fixture(), spki, b"evidence".to_vec());
-        *open.protected_offer.lock().unwrap() = Some(offer);
+        let (_disk, buyer, open) = qualified(at).await;
         let case = format!("{current:?}");
         let answered = current.iter().all(|current| *current);
         evidence::CURRENT.with(|c| *c.borrow_mut() = current.into());
@@ -1030,5 +1037,35 @@ async fn c1_a_request_that_the_buyers_own_view_ends_is_no_failure_of_the_seller(
             buyer.saw_failure(&open, n);
         }
         assert_eq!(buyer.failures.lock().unwrap().len(), 1, "{case}");
+    }
+}
+
+/// C8, X6: a protected answer that its caller read to its end has its usage. One whose caller went
+/// away is not read on: its connection carries one answer at a time, and its package has the usage.
+#[tokio::test]
+async fn c8_a_protected_answer_has_its_usage_when_its_caller_read_it() {
+    let token = json!({"id":"x","choices":[{"index":0,"delta":{"content":"a"}}]});
+    let event = format!("data: {token}\n\ndata: {{\"usage\":{{\"prompt_tokens\":9}}}}\n\n");
+    for reads in [true, false] {
+        let event = event.clone().into_bytes();
+        let seller = seller_with(move |_, _, _, _| (event.clone(), None)).await;
+        let (_disk, buyer, open) = qualified(seller).await;
+        evidence::CURRENT.with(|c| *c.borrow_mut() = vec![true; 3].into());
+        let body = json!({"model": MODEL, "messages": []});
+        let (n, answer, _) = buyer.request(&open, &body).await;
+        let Answer::Tokens(_, rest) = answer else {
+            panic!("no answer")
+        };
+        if reads {
+            rest.bytes().await.unwrap();
+        } else {
+            drop(rest);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let request = Request { stream: STREAM, n };
+        let usage = buyer.usage(&request).unwrap();
+        let usage = usage.map(|usage| usage.reported);
+        let read = reads.then(|| r#"{"prompt_tokens":9}"#.to_owned());
+        assert_eq!(usage, read);
     }
 }

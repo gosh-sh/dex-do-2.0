@@ -26,6 +26,7 @@ num-bigint = "0.4.6"
 rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tee-miner-provider-api = { path = "../tee-miner-provider-api" }
@@ -41,8 +42,9 @@ zeroize.workspace = true
 test-access = []
 
 [dev-dependencies]
+# The local time in the example `buy_on_network`.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 hyper = { version = "1", features = ["server"] }
 rcgen = "0.13"
-serde.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "signal"] }

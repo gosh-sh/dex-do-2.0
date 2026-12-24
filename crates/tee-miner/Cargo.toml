@@ -83,6 +83,8 @@ sandbox-hosting-double = { path = "../sandbox-hosting-double" }
 # M K4, GOSH Sandbox S3: the daughter's own refusal of new work after a verifier upgrade.
 sandbox-supervisor = { path = "../sandbox-supervisor" }
 blake3 = "1"
+# The local time in the buyer example that the tests include.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tee-event-proof = { path = "../tee-event-proof" }
 tee-miner-provider-fixture = { path = "../../tests/provider-fixture" }
 tee-miner-provider-openrouter = { path = "../tee-miner-provider-openrouter" }

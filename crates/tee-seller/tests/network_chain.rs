@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tee_event_proof::{Event, Inbound};
 use tee_seller::{
     daughter_chain, k1, method_id,
-    network::{BookArtifacts, EventProof, NetworkChain, Settings, Start},
+    network::{Account, BookArtifacts, EventProof, NetworkChain, Settings, Start},
     sandbox, Chain, SendError, WalletCall,
 };
 use tokio::{net::TcpListener, time::Instant};
@@ -1155,21 +1155,45 @@ async fn p19_a_finalized_state_past_the_end_proves_that_a_call_never_ran() {
     }
 }
 
-/// W1: the network answers a call that the wallet cannot pay with no event, so the shortage is known
-/// before the call, with both amounts. An unknown balance refuses nothing.
+/// W1, W5: the network answers a call that the wallet cannot pay with no event, so the shortage is
+/// known before the call, with both amounts. The table is what the wallet contract on the AVM SDK's
+/// local stand needs beside the value, that time after its last transaction and with the FUEL
+/// reserve of these settings: with one unit less the call ends with `VM_INSUFFICIENT_BALANCE`.
 #[tokio::test]
 async fn w1_a_wallet_that_cannot_pay_a_call_says_so_before_it() {
-    let fake = Fake {
-        accounts: BTreeMap::from([(account(&wallet()), funded_payload(wallet(), 10))]),
-        ..Fake::default()
+    let link = link(Fake::default(), |settings| {
+        settings.max_message_execution_fuel = 1_031_871_955;
+        settings.fuel_per_shell = 1_000_000;
+    })
+    .await;
+    let paid = 1_800_000_000;
+    let rent = |due| sandbox::Rent {
+        last_paid: paid,
+        due,
+        bytes: 557,
+        frozen: false,
     };
-    let link = link(fake, |_| {}).await;
-    assert!(link.chain.can_pay(&wallet(), 10).await);
-    assert!(link.chain.can_pay(&OTHER_WALLET, 11).await);
-    assert_eq!(link.chain.send_error(), None);
-    assert!(!link.chain.can_pay(&wallet(), 11).await);
-    let text = "the wallet holds 10 SHELL base units, the call takes 11";
+    for (idle, beside) in [(1, 2_624), (3_600, 2_007_267), (86_400, 48_126_867)] {
+        // The call can run until 300 s after its nonce (P19).
+        let nonce = (u64::from(paid) + idle - 300) * 1_000;
+        let lacks = |shell, rent| {
+            let account = Account::Initialized { shell };
+            link.chain.shortfall((account, rent), 5, nonce)
+        };
+        let needed = 5 + beside;
+        for (needed, rent) in [
+            (needed, Some(rent(0))),
+            (needed + 7, Some(rent(7))),
+            // The node states no rent.
+            (2_072, None),
+        ] {
+            assert_eq!(lacks(needed, rent), None, "{idle}");
+            assert_eq!(lacks(needed - 1, rent), Some((needed, needed - 1)));
+        }
+    }
+    let text = "the wallet holds 2071 SHELL base units, the call takes 2072";
     assert_eq!(link.chain.send_error().as_deref(), Some(text));
+    assert_eq!(link.chain.shortfall((Account::Absent, None), 5, 1), None);
 }
 
 /// W1, P19: the requests of that read depend on its start alone, not on the wallet's calls before

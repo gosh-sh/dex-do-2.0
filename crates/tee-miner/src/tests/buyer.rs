@@ -16,6 +16,11 @@ use tee_seller::{k1, method_id, Event, Fees};
 #[path = "../../../tee-buyer/examples/buy_on_network.rs"]
 mod buy_on_network;
 
+/// The local chat APIs, whose router the tests below call.
+#[allow(dead_code)]
+#[path = "../../../../clients/main.rs"]
+mod chat_api;
+
 /// P14: an answer of the seller program itself, which carries no certificate.
 pub(super) async fn own_answer(response: reqwest::Response, status: u16, code: &str) {
     let body = assert_error(response, status, code).await;
@@ -2522,11 +2527,8 @@ async fn seller_program(disk: &Path, answers: Vec<Option<String>>) -> (String, [
     seller_program_at(("127.0.0.1", 0), disk, answers).await
 }
 
-async fn seller_program_at(
-    address: (&str, u16),
-    disk: &Path,
-    answers: Vec<Option<String>>,
-) -> (String, [u8; 32], Requests) {
+/// A seller program's TLS with a key of its own, and that key's hash.
+fn seller_tls() -> (TlsAcceptor, [u8; 32]) {
     let identity = rcgen::generate_simple_self_signed(vec!["seller".into()]).unwrap();
     let spki = Sha256::digest(identity.key_pair.public_key_der()).into();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -2539,7 +2541,15 @@ async fn seller_program_at(
             PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der()).into(),
         )
         .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    (TlsAcceptor::from(Arc::new(config)), spki)
+}
+
+async fn seller_program_at(
+    address: (&str, u16),
+    disk: &Path,
+    answers: Vec<Option<String>>,
+) -> (String, [u8; 32], Requests) {
+    let (acceptor, spki) = seller_tls();
     let listener = TcpListener::bind(address).await.unwrap();
     let at = listener.local_addr().unwrap().to_string();
     let (requests, received) = tokio::sync::mpsc::unbounded_channel();
@@ -2565,6 +2575,9 @@ async fn seller_program_at(
     (at, spki, received)
 }
 
+/// The application's own ID of a call in these tests, which no request has.
+const OWN_ID: &str = "own-id-4711";
+
 /// C3: the `Tee-Request` number and the JSON body of an HTTP/1.1 request.
 async fn read_request(tls: &mut (impl tokio::io::AsyncRead + Unpin)) -> (u64, Value) {
     let mut read = Vec::new();
@@ -2583,6 +2596,8 @@ async fn read_request(tls: &mut (impl tokio::io::AsyncRead + Unpin)) -> (u64, Va
         };
         let length = header("content-length:").unwrap_or(0) as usize;
         if read.len() >= end + 4 + length {
+            let own_id = OWN_ID.as_bytes();
+            assert!(!read.windows(own_id.len()).any(|part| part == own_id));
             let body = serde_json::from_slice(&read[end + 4..end + 4 + length]).unwrap();
             return (header("tee-request:").unwrap(), body);
         }
@@ -3082,13 +3097,29 @@ async fn p19_a_restarted_wallet_reads_from_the_chain_that_its_call_never_ran() {
     }
 }
 
-/// W1, G11: a call that the wallet cannot pay takes no nonce, so no message is spent and its caller
-/// gets the refusal at once.
+/// W1, W5, G11: a call that the wallet cannot pay takes no nonce, so no message is spent and its
+/// caller gets the refusal at once, also when only the storage rent since the wallet's last
+/// transaction is missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w1_a_call_beyond_the_wallets_balance_takes_no_nonce() {
-    // The value 5, the FUEL reserve 1 and the callback fee 1.
-    for (shell, allocated) in [(6, false), (7, true)] {
-        let read = wallet_read(shell, 0, NOW);
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    // The value 5, the FUEL reserve 1 and the delivery fee 1 of both messages and the callback fee 1.
+    const TAKES: u128 = 10;
+    // The rent of 557 bytes in a day and until the message ends (P19), a few seconds after `NOW`.
+    let (day, rent) = (86_400, |seconds: u128| 557 * seconds);
+    for (shell, idle, allocated) in [
+        (TAKES - 1, None, false),
+        (TAKES, None, true),
+        (TAKES + rent(86_400 + 300) - 1, Some(day), false),
+        (TAKES + rent(86_400 + 400), Some(day), true),
+    ] {
+        let mut read = wallet_read(shell, 0, NOW);
+        if let Some(idle) = idle {
+            let mut boc = STANDARD.decode(read["boc"].as_str().unwrap()).unwrap();
+            boc[68..72].copy_from_slice(&557u32.to_le_bytes());
+            boc[72..76].copy_from_slice(&(NOW as u32 - idle).to_le_bytes());
+            read["boc"] = json!(STANDARD.encode(boc));
+        }
         let wallet = linked(fixture_book(), Vec::new(), Some(read), NOW).await;
         let mut nonces = Vec::new();
         let mut allocate = |nonce| {
@@ -3098,6 +3129,15 @@ async fn w1_a_call_beyond_the_wallets_balance_takes_no_nonce() {
         let sent = wallet.send_allocated([9; 64], "market.order", vec![1], 5, &mut allocate);
         assert_eq!(sent.await, Sent::Refused);
         assert_eq!(nonces.len() == 1, allocated, "{shell}");
+        let short = wallet.shortfall(5).await;
+        assert_eq!(short.is_none(), allocated, "{shell}");
+        if let Some((needed, balance)) = short {
+            assert_eq!(balance, shell);
+            assert!(
+                needed > shell && (needed - TAKES).is_multiple_of(557),
+                "{needed}"
+            );
+        }
     }
 }
 
@@ -4605,21 +4645,7 @@ impl Program {
     /// A start of the program, with a new block for its first read.
     async fn client(&self, now: u64) -> tee_buyer::sdk::Client {
         self.chain.time(now);
-        let setup = tee_buyer::sdk::Setup {
-            address: WALLET,
-            parameters: PARAMS,
-            packages: k1::PackageIds::Legacy([7; 320]),
-            gosh: [8; 32],
-            fees: Fees {
-                rent_per_day: 86_400,
-                payout: 3,
-                invoice_report: 0,
-                work: 4,
-                deploy: 11,
-            },
-            disk: self.disk.path().into(),
-        };
-        tee_buyer::sdk::Client::start(self.chain.clone(), setup).await
+        sdk_client(&self.chain, self.disk.path()).await
     }
 
     fn chat(&self) -> buy_on_network::Chat {
@@ -4635,13 +4661,22 @@ impl Program {
         buy_on_network::deals(self.disk.path(), "canonical", &self.book).unwrap()
     }
 
-    /// The Book deploys the Stream of the one deal that the program ordered; its terms.
+    /// The Book deploys the Stream of the first deal that the program ordered; its terms.
     async fn deploys(&self) -> (Vec<u8>, u128) {
-        let (_, fields, value) = self.chain.sent("market.order", 1).await.remove(0);
+        self.deploys_order(1).await
+    }
+
+    /// `deploys` of the order number `nth`.
+    async fn deploys_order(&self, nth: usize) -> (Vec<u8>, u128) {
+        let (_, fields, value) = self.chain.sent("market.order", nth).await.remove(nth - 1);
         let money = value - BOOK_FEE;
         let mut compact = terms(0x71, &fields, money, self.tls);
         let hash = Sha256::digest("canonical");
-        let s1 = ReclaimArgs::from_bytes(&reclaim(&compact, &hash, BENCH, BACKING)).unwrap();
+        let provider = [BENCH, OTHER]
+            .into_iter()
+            .find(|provider| fields[68..100] == digest(provider))
+            .unwrap();
+        let s1 = ReclaimArgs::from_bytes(&reclaim(&compact, &hash, provider, BACKING)).unwrap();
         let (package, address) = ([0x73; 32], tee_market_api::Address(self.book));
         let stream = tee_market_api::k1::stream(&address, &package, s1.counter, &s1.terms).0;
         compact[..64].copy_from_slice(&stream);
@@ -4653,10 +4688,18 @@ impl Program {
         (compact, money)
     }
 
-    /// The chain opens the one deal that the program ordered; its Stream and its money.
+    /// The chain opens the first deal that the program ordered; its Stream and its money.
     async fn opens(&self) -> ([u8; 64], u128) {
-        let (compact, money) = self.deploys().await;
-        let kept = Kept::read(self.disk.path()).pop().unwrap();
+        self.opens_order(1).await
+    }
+
+    /// `opens` of the order number `nth`.
+    async fn opens_order(&self, nth: usize) -> ([u8; 64], u128) {
+        let (compact, money) = self.deploys_order(nth).await;
+        let mut kept = Kept::read(self.disk.path()).into_iter();
+        let kept = kept
+            .find(|kept| compact[192..224] == kept.keys.sign.verifying_key().to_bytes())
+            .unwrap();
         let stream: [u8; 64] = compact[..64].try_into().unwrap();
         let funded = json!({"amount":money.to_string()});
         self.chain.push(stream, "tee.stream.funded", funded);
@@ -4688,12 +4731,20 @@ impl Program {
         (stream, paid)
     }
 
-    /// The last line of `close` for the deal that `ends`.
-    fn cost(stream: &str, money: u128) -> String {
+    /// What `close` prints last for the deal that `ends`, whose requests cost `requests`.
+    fn cost(stream: &str, money: u128, requests: u128) -> String {
+        let [money, back, spent, own] = [money, 5, money - 5, money - 5 - requests];
+        let [money, back, spent, own] = [money, back, spent, own].map(sdk::shell);
         format!(
-            "deal {stream}: {money} SHELL base units went in, 5 came back, {} were spent; its \
-             payments also cost 10000000 for the Book and the network's fees",
-            money - 5
+            "deal {} has ended\n  \
+             went into the deal: {money}\n  \
+             came back: {back}\n  \
+             spent: {spent}\n    \
+             for the requests with their commission: {}\n    \
+             for the deal's own costs on the network: {own}\n  \
+             paid to the Book besides: 0.01 SHELL (10000000 units)",
+            &stream[64..72],
+            sdk::shell(requests)
         )
     }
 }
@@ -4728,8 +4779,10 @@ async fn c7_c9_the_ready_program_keeps_one_deal_over_prompts_and_starts() {
     let mut first = program.chat();
     let mut out = Vec::new();
     let (asked, (stream, money)) = tokio::join!(first.ask(&client, "a", &mut out), program.opens());
-    let deal = format!("deal {}, request", hex::encode(stream));
-    assert!(asked.unwrap().starts_with(&format!("{deal} 1: ")));
+    let deal = format!("deal {}, request", hex::encode(&stream[32..36]));
+    let used = "tokens: input 1 (cached not reported, cache writes not reported), output 1, \
+                finish_reason stop";
+    assert_eq!(asked.unwrap(), format!("{deal} 1: {used}"));
     let asked = first.ask(&client, "b", &mut out).await.unwrap();
     assert!(asked.starts_with(&format!("{deal} 2: ")), "{asked}");
     assert_eq!(out, b"one\ntwo\n");
@@ -4775,11 +4828,34 @@ async fn c7_c9_the_ready_program_keeps_one_deal_over_prompts_and_starts() {
     let told = tokio::time::timeout(Duration::from_secs(20), closed).await;
     let told = told.expect("the deal ended");
     let expected = format!(
-        "n 1, status 1, code 200, input 5, cached 0, output 7, amount 9, commission 1, in SHELL \
-         base units\n{}",
-        Program::cost(&hex, money)
+        "request 1: answered (HTTP 200), 5 input tokens (0 cached), 7 output tokens, cost \
+         0.000000009 SHELL (9 units) and 0.000000001 SHELL (1 units) commission\n{}",
+        Program::cost(&hex, money, 10)
     );
     assert_eq!(told, (hex, expected));
+}
+
+/// C6: the record of a closing deal has no Stream, as that of an order without an outcome. `close`
+/// tells that it closes the deal, and waits for no order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6_the_ready_program_waits_for_no_order_while_it_closes_a_deal() {
+    let token = json!({"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]});
+    let answer = http("200 OK", &format!("data: {token}\n\n"));
+    let (program, _requests) = Program::new(9, vec![Some(answer)]).await;
+    let client = program.client(NOW).await;
+    let (mut chat, mut out) = (program.chat(), Vec::new());
+    let (asked, (stream, _)) = tokio::join!(chat.ask(&client, "a", &mut out), program.opens());
+    asked.unwrap();
+    let session = client.session("buy_on_network", "canonical").unwrap();
+    client.close(&session).unwrap();
+    let deal = hex::encode(stream);
+    let open = program.open();
+    let streams: BTreeSet<_> = open.values().cloned().collect();
+    assert_eq!(streams, BTreeSet::from([None, Some(deal.clone())]));
+    assert_eq!(
+        buy_on_network::waits(&client.view(), &program.book, &open),
+        [format!("closing deal {}", &deal[64..72])]
+    );
 }
 
 /// C2, C9: a program that ends after its order went out and before the deal leaves an order whose
@@ -4796,9 +4872,12 @@ async fn c9_the_ready_program_closes_the_deal_of_an_interrupted_order() {
         asked = first.ask(&client, "a", &mut out) => panic!("{asked:?}"),
         _ = program.chain.sent("market.order", 1) => {}
     }
+    let view = client.view();
     client.shutdown();
     let open: Vec<_> = program.open().into_values().collect();
     assert_eq!(open, [None], "the order has no outcome yet");
+    let told = buy_on_network::waits(&view, &program.book, &program.open());
+    assert!(told[0].starts_with("waiting for the outcome of an order; "));
 
     let client = program.client(NOW + 1).await;
     let ended = async {
@@ -4826,17 +4905,20 @@ async fn c9_the_ready_program_closes_the_deal_of_an_interrupted_order() {
     last.await.expect_err("the news never end");
     drop(tell);
     assert_eq!(closed, hex::encode(stream));
-    assert_eq!(told, Program::cost(&closed, money));
+    assert_eq!(told, Program::cost(&closed, money, 0));
     let mut news = news.into_inner().unwrap();
     let trouble = news
         .iter()
         .position(|line| line == "the network: no node")
         .expect("the trouble was told");
     news.remove(trouble);
-    let went = format!("deal {closed}: {money} SHELL base units went in; this also cost 10000000");
-    assert!(news[0].starts_with(&went), "{news:?}");
-    let back = format!("deal {closed}: ended, 5 SHELL base units came back");
-    assert_eq!(news[1..], [back]);
+    // Each amount in SHELL and in units, the deal by its short name.
+    let (short, money) = (&closed[64..72], sdk::shell(money));
+    let told = [
+        format!("deal {short}: {money} went in; this also cost 0.01 SHELL (10000000 units) for the Book and the network's fees"),
+        format!("deal {short}: ended, 0.000000005 SHELL (5 units) came back"),
+    ];
+    assert_eq!(news, told);
 }
 
 /// C9: the news of a start are what happens after it. A deal of another Book, which the client reads
@@ -4874,8 +4956,8 @@ async fn c9_the_news_leave_out_an_old_payment_that_is_read_late() {
     news.await.expect_err("the news never end");
     let told = told.into_inner().unwrap();
     let new = format!(
-        "deal {}: 7 SHELL base units went in",
-        hex::encode(stream(0x53))
+        "deal {}: 0.000000007 SHELL (7 units) went in",
+        hex::encode(&stream(0x53)[32..36])
     );
     assert!(told.len() == 1 && told[0].starts_with(&new), "{told:?}");
 }
@@ -4926,7 +5008,8 @@ async fn c6_the_ready_program_waits_for_the_money_of_a_deal_that_did_not_start()
     assert_eq!(open, [Some(of.clone())], "the claim is open");
     chain.push(book, "tee.stream.reclaimed", json!({"stream":of}));
     let told = tokio::time::timeout(Duration::from_secs(20), closed).await;
-    let back = format!("deal {of} did not start; its money is back in the wallet");
+    let short = &of[64..72];
+    let back = format!("deal {short} did not start; its money is back in the wallet");
     assert_eq!(told.expect("the money is back"), (of.clone(), back));
 
     let refused = json!({"book":hex::encode(book),"sent":[1],"refusal":1001});
@@ -4946,4 +5029,1532 @@ fn g11_a_failed_prompt_of_the_ready_program_names_the_networks_error() {
     assert_eq!(failed(None), error);
     let named = format!("{error}; the network took no message of the wallet: AccountKeyNotAllowed");
     assert_eq!(failed(Some("AccountKeyNotAllowed")), named);
+}
+
+/// The SDK client with the open deal 0x24 of `session`, whose requests go to a seller program with
+/// `answers`.
+async fn local_client(
+    disk: &Path,
+    session: String,
+    answers: Vec<Option<String>>,
+) -> (Arc<Double>, Arc<tee_buyer::sdk::Client>, Requests) {
+    let (at, tls, requests) = seller_program(disk, answers).await;
+    let (chain, client) = local_client_of(disk, session, at, tls).await;
+    (chain, client, requests)
+}
+
+/// The SDK's client of the buyer wallet with its state on `disk`.
+async fn sdk_client(chain: &Arc<Double>, disk: &Path) -> tee_buyer::sdk::Client {
+    let setup = tee_buyer::sdk::Setup {
+        address: WALLET,
+        parameters: PARAMS,
+        packages: k1::PackageIds::Legacy([7; 320]),
+        gosh: [8; 32],
+        fees: Fees {
+            rent_per_day: 86_400,
+            payout: 3,
+            invoice_report: 0,
+            work: 4,
+            deploy: 11,
+        },
+        disk: disk.into(),
+    };
+    tee_buyer::sdk::Client::start(chain.clone(), setup).await
+}
+
+/// The same client, whose seller program is `at` with the TLS hash `tls`.
+async fn local_client_of(
+    disk: &Path,
+    session: String,
+    at: String,
+    tls: [u8; 32],
+) -> (Arc<Double>, Arc<tee_buyer::sdk::Client>) {
+    let (chain, book, offer) = chain();
+    let kept = Kept {
+        keys: Keys::fresh(),
+        model: "canonical".into(),
+        session: session.clone(),
+        stream: Some(stream(0x24)),
+        next: 1,
+        purchase: None,
+        exposure: Default::default(),
+        topped: None,
+    };
+    kept.write(disk);
+    let value = 8 * COST + NETWORK;
+    let terms = terms(0x24, &order(&offer, &kept.keys), value, tls);
+    chain.push(book, "tee.stream.deployed", deployed(&terms));
+    let funded = json!({"amount":(value - 11).to_string()});
+    chain.push(stream(0x24), "tee.stream.funded", funded);
+    hand_over(&chain, &kept.keys, stream(0x24));
+    let client = sdk_client(&chain, disk).await;
+    let deal = client.buyer().deal(&session, "canonical").unwrap();
+    *deal.at.lock().unwrap() = at;
+    (chain, Arc::new(client))
+}
+
+/// A seller program with one answer: its `first` part once the request came, and `rest` when the
+/// test lets it go on, unless the client closed the connection before.
+struct Held {
+    at: String,
+    tls: [u8; 32],
+    came: tokio::sync::oneshot::Receiver<()>,
+    closed: tokio::sync::oneshot::Receiver<()>,
+    go_on: tokio::sync::oneshot::Sender<()>,
+}
+
+async fn held_seller(first: String, rest: String) -> Held {
+    let (acceptor, spki) = seller_tls();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let (send_came, came) = tokio::sync::oneshot::channel();
+    let (send_closed, closed) = tokio::sync::oneshot::channel();
+    let (go_on, going) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        read_request(&mut tls).await;
+        tls.write_all(first.as_bytes()).await.unwrap();
+        send_came.send(()).unwrap();
+        let mut byte = [0];
+        tokio::select! {
+            _ = tls.read(&mut byte) => send_closed.send(()).unwrap(),
+            going = going => {
+                going.unwrap();
+                tls.write_all(rest.as_bytes()).await.unwrap();
+                tls.shutdown().await.unwrap();
+                std::future::pending::<()>().await;
+            }
+        }
+    });
+    Held {
+        at,
+        tls: spki,
+        came,
+        closed,
+        go_on,
+    }
+}
+
+/// C8, G7: the deal pays for an admitted answer also when its caller goes away: before the first
+/// token, in the stream, or while a plain call collects the answer. The client reads it to its end
+/// and has its usage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c8_an_answer_whose_caller_went_away_is_read_to_its_end() {
+    let event = |event: Value| format!("data: {event}\n\n");
+    let token = event(json!({"id":"x","choices":[{"index":0,"delta":{"content":"a"}}]}));
+    let end = event(json!({"id":"x","choices":[],"usage":{"prompt_tokens":9}}));
+    let (head, end) = (http("200 OK", ""), format!("{end}data: [DONE]\n\n"));
+    let mut closed = Vec::new();
+    for (case, first, rest, stream) in [
+        (
+            "before the first token",
+            head.clone(),
+            format!("{token}{end}"),
+            true,
+        ),
+        ("in the stream", format!("{head}{token}"), end.clone(), true),
+        (
+            "in the stream, on a thread outside of the runtime",
+            format!("{head}{token}"),
+            end.clone(),
+            true,
+        ),
+        (
+            "in a collected answer",
+            format!("{head}{token}"),
+            end.clone(),
+            false,
+        ),
+    ] {
+        let disk = tempfile::tempdir().unwrap();
+        let held = held_seller(first, rest).await;
+        let (_chain, client) = local_client_of(disk.path(), "s".into(), held.at, held.tls).await;
+        let body = json!({"model":"canonical","session_id":"s","stream":stream,"messages":[]});
+        let call = {
+            let client = client.clone();
+            tokio::spawn(async move { client.chat(body, None).await })
+        };
+        held.came.await.unwrap();
+        if case.starts_with("in the stream") {
+            let Ok((_, sdk::Answer::Stream(mut answer))) = call.await.unwrap() else {
+                panic!("no stream")
+            };
+            assert_eq!(answer.chunk().await.unwrap().unwrap(), token.as_bytes());
+            if case == "in the stream" {
+                drop(answer);
+            } else {
+                std::thread::spawn(|| drop(answer)).join().expect(case);
+            }
+        } else {
+            // The client has read the first part.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            call.abort();
+            assert!(call.await.is_err(), "the call was cut off");
+        }
+        let gone = tokio::time::timeout(Duration::from_millis(200), held.closed).await;
+        if gone.is_ok() {
+            closed.push(case);
+            continue;
+        }
+        held.go_on.send(()).unwrap();
+        let request = sdk::Request {
+            stream: self::stream(0x24),
+            n: 1,
+        };
+        let usage = usage_of(&client, request).await;
+        assert_eq!(usage.reported, r#"{"prompt_tokens":9}"#, "{case}");
+        assert!(client.buyer().failures.lock().unwrap().is_empty(), "{case}");
+    }
+    let none: Vec<&str> = Vec::new();
+    assert_eq!(
+        closed, none,
+        "the client closed an answer that its deal pays for"
+    );
+}
+
+/// The usage of `request` once the client has it.
+async fn usage_of(client: &sdk::Client, request: sdk::Request) -> sdk::Usage {
+    let usage = async {
+        loop {
+            if let Some(usage) = client.usage(&request).unwrap() {
+                return usage;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let usage = tokio::time::timeout(Duration::from_secs(20), usage).await;
+    usage.expect("the usage of an answer at its end")
+}
+
+/// C8, C9: the usage of each finished request is the provider's object, byte for byte, by the deal and
+/// the number of the request, also after a restart, and until the deal ends. Zero is another report
+/// than none; an answer that broke off or had no usage has none. The news tell the request whose
+/// certified tokens are others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c8_c9_the_usage_of_a_request_is_kept_until_its_deal_ends() {
+    let token = json!({"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]});
+    let usages = [
+        r#"{"prompt_tokens": 12, "completion_tokens":7,"cost":1.50,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":5}}"#,
+        r#"{"completion_tokens":4,"prompt_tokens":9,"prompt_tokens_details":null}"#,
+        r#"{"prompt_tokens":9,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":2}}"#,
+    ];
+    let answer = |usage: &str| format!("data: {token}\n\ndata: {{\"usage\":{usage}}}\n\n");
+    let mut answers: Vec<_> = usages
+        .iter()
+        .map(|usage| http("200 OK", &answer(usage)))
+        .collect();
+    let cut = answer(usages[0]);
+    answers.push(format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: 9999\r\n\r\n{cut}"
+    ));
+    answers.push(http("200 OK", &format!("data: {token}\n\n")));
+    answers.push(http("402 Payment Required", &own("not_covered")));
+    let answers = answers.into_iter().map(Some).collect();
+    let (program, _requests) = Program::new(6, answers).await;
+    let client = program.client(NOW).await;
+    let body = json!({"model":"canonical","session_id":"s","messages":[]});
+    let (first, (stream, _)) = tokio::join!(client.chat(body.clone(), None), program.opens());
+    let request = |n| sdk::Request { stream, n };
+    assert_eq!(first.map(|(request, _)| request), Ok(request(1)));
+    let file = program
+        .disk
+        .path()
+        .join(hex::encode(stream))
+        .with_extension("usage");
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // A line that a full disk cut spoils no other one.
+    let mut cut = fs::read(&file).unwrap();
+    cut.extend(b"\n[7,{\"prompt_tok");
+    fs::write(&file, cut).unwrap();
+    for n in 2..=6 {
+        let sent = match client.chat(body.clone(), None).await {
+            Ok((sent, _)) | Err(sdk::Error::NoAnswer(Some(sent))) => sent,
+            Err(error) => panic!("{error:?}"),
+        };
+        assert_eq!(sent, request(n));
+    }
+    let numbers = |usage: &sdk::Usage| [usage.input, usage.cached, usage.cache_write, usage.output];
+    let kept = |client: &sdk::Client, certified: [Option<[u64; 3]>; 3]| {
+        for (n, usage) in (1..).zip(usages) {
+            let kept = client.usage(&request(n)).unwrap().unwrap();
+            assert_eq!(kept.reported, usage);
+            assert_eq!(kept.certified, certified[n as usize - 1]);
+            let expected = [
+                [Some(12), Some(0), Some(5), Some(7)],
+                [Some(9), None, None, Some(4)],
+                [Some(9), Some(2), None, Some(4)],
+            ];
+            assert_eq!(numbers(&kept), expected[n as usize - 1]);
+        }
+        for n in [4, 5, 6, 7] {
+            assert_eq!(client.usage(&request(n)).unwrap(), None, "request {n}");
+        }
+        let other = sdk::Request {
+            stream: self::stream(0x24),
+            n: 1,
+        };
+        assert_eq!(client.usage(&other).unwrap(), None);
+    };
+    kept(&client, [None; 3]);
+
+    client.shutdown();
+    let client = program.client(NOW + 1).await;
+    kept(&client, [None; 3]);
+    let told = std::sync::Mutex::new(Vec::new());
+    let mut news = Box::pin(client.news(
+        || None,
+        Duration::from_millis(1),
+        |line| told.lock().unwrap().push(line),
+    ));
+    let certified = [[12, 0, 7], [9, 0, 4], [9, 0, 4]];
+    let of = hex::encode(stream);
+    for (n, [input, cached, output]) in (1..).zip(certified) {
+        let closed = json!({"stream":of,"n":n,"status":1,"code":200,"input":input,"cached":cached,
+            "output":output,"amount":"0"});
+        program
+            .chain
+            .push(program.book, "tee.request.closed", closed);
+    }
+    let wait = tokio::time::timeout(Duration::from_millis(300), &mut news);
+    wait.await.expect_err("the news never end");
+    kept(&client, certified.map(Some));
+    let expected = format!(
+        "deal {}, request 3: the seller's TEE signed other tokens than the provider reported; \
+         signed: input 9 (cached 0), output 4; reported tokens: input 9 (cached 2, cache writes \
+         not reported), output 4",
+        &of[64..72]
+    );
+    assert_eq!(*told.lock().unwrap(), [expected]);
+    drop(news);
+
+    let session = client.session("s", "canonical").unwrap();
+    client.close(&session).unwrap();
+    assert!(
+        client.usage(&request(1)).unwrap().is_some(),
+        "the deal is open"
+    );
+    program.ends(stream).await;
+    let gone = async {
+        while client.usage(&request(1)).unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let gone = tokio::time::timeout(Duration::from_secs(20), gone).await;
+    gone.expect("the usage goes with its deal");
+    assert!(!file.exists());
+}
+
+/// Waits until the client's record of `request` has what its deal paid.
+async fn paid_record(client: &sdk::Client, request: sdk::Request) -> sdk::Record {
+    let paid = async {
+        loop {
+            let mut records = client.records().unwrap().into_iter();
+            let record = records.find(|record| record.request == request).unwrap();
+            if record.paid.is_some() {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let paid = tokio::time::timeout(Duration::from_secs(20), paid).await;
+    paid.expect("the chain has the outcome of the request")
+}
+
+/// C8, C9: a process that ends right after it sent a request, in the middle of the answer, or after
+/// its last event and before the usage is on the disk leaves the record of the request. The next
+/// start lists it as lost, not as pending, with what the chain has of it, until it is acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c8_c9_a_process_that_ends_in_a_request_leaves_its_record() {
+    let event = |event: Value| format!("data: {event}\n\n");
+    let token = event(json!({"id":"x","choices":[{"index":0,"delta":{"content":"a"}}]}));
+    let end = event(json!({"id":"x","choices":[],"usage":{"prompt_tokens":9}}));
+    let whole = format!("{token}{end}data: [DONE]\n\n");
+    let request = sdk::Request {
+        stream: self::stream(0x24),
+        n: 1,
+    };
+    for read in [None, Some(token), Some(whole)] {
+        let running = tempfile::tempdir().unwrap();
+        let first = read.as_ref().map(|read| http("200 OK", read));
+        let mut held = held_seller(first.unwrap_or_default(), String::new()).await;
+        let (at, tls) = (std::mem::take(&mut held.at), held.tls);
+        let (chain, client) = local_client_of(running.path(), "s".into(), at, tls).await;
+        let body = json!({"model":"canonical","session_id":"s","stream":true,"messages":[]});
+        let mut call = {
+            let client = client.clone();
+            tokio::spawn(async move { client.chat_with_id(OWN_ID, body, None).await })
+        };
+        held.came.await.unwrap();
+        let mut answer = None;
+        if let Some(expected) = &read {
+            let Ok((sent, sdk::Answer::Stream(mut stream))) = (&mut call).await.unwrap() else {
+                panic!("no stream")
+            };
+            assert_eq!(sent, request);
+            let mut read = Vec::new();
+            while read.len() < expected.len() {
+                read.extend(stream.chunk().await.unwrap().unwrap());
+            }
+            assert_eq!(read, expected.as_bytes());
+            answer = Some(stream);
+        }
+        let record = |usage, certified, paid| sdk::Record {
+            id: OWN_ID.into(),
+            request,
+            usage,
+            certified,
+            paid,
+        };
+        let (pending, lost) = (sdk::RecordedUsage::Pending, sdk::RecordedUsage::Lost);
+        assert_eq!(client.records().unwrap(), [record(pending, None, None)]);
+        // The disk as a process leaves it that ends here.
+        let disk = tempfile::tempdir().unwrap();
+        for file in fs::read_dir(running.path()).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), disk.path().join(file.file_name())).unwrap();
+        }
+        // The next process has its own reader of the same chain.
+        let events = chain.state.lock().unwrap().0.clone();
+        let chain = Arc::new(Double::default());
+        chain.state.lock().unwrap().0 = events;
+        chain.time(NOW + 1);
+        let client = sdk_client(&chain, disk.path()).await;
+        let unpaid = record(lost.clone(), None, None);
+        assert_eq!(client.records().unwrap(), [unpaid]);
+        let closed = json!({"stream":hex::encode(request.stream),"n":1,"status":1,"code":200,
+            "input":9,"cached":2,"output":4,"amount":"7","commission":"1"});
+        chain.push(fixture_book(), "tee.request.closed", closed);
+        let paid = record(lost, Some([9, 2, 4]), Some(8));
+        assert_eq!(paid_record(&client, request).await, paid);
+        assert_eq!(client.usage(&request).unwrap(), None);
+        for _ in 0..2 {
+            client.acknowledge(&request).unwrap();
+            assert!(client.records().unwrap().is_empty());
+        }
+        call.abort();
+        drop(answer);
+    }
+}
+
+/// C4, C8, C9: each attempt of a call has its record with the application's ID, also the one at another
+/// seller and that of a call that is cancelled without an answer; a restart reads them all back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c4_c8_c9_every_attempt_of_a_call_has_a_record_with_its_id() {
+    let token = json!({"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]});
+    let usage = r#"{"prompt_tokens":9,"completion_tokens":4}"#;
+    let answer = format!("data: {token}\n\ndata: {{\"usage\":{usage}}}\n\n");
+    let answers = vec![
+        Some(http("503 Service Unavailable", &own("not_ready"))),
+        Some(http("200 OK", &answer)),
+        None,
+    ];
+    let (program, mut requests) = Program::new(7, answers).await;
+    let mut other = offer_for(&program.book, 1, OTHER, 2_000_000, 4096);
+    other.tls_spki_sha256 = program.tls;
+    other.offer_sig = sign(&program.miner, &v3_preimage(&program.book, &other));
+    let chain = &program.chain;
+    chain.push(program.book, "tee.offer.stored", stored(&other));
+    let client = Arc::new(program.client(NOW).await);
+    let body = json!({"model":"canonical","session_id":"s","messages":[]});
+    let (answered, (first, _), (second, _)) = tokio::join!(
+        client.chat_with_id(OWN_ID, body.clone(), None),
+        program.opens_order(1),
+        program.opens_order(2),
+    );
+    let request = |stream, n| sdk::Request { stream, n };
+    assert_eq!(answered.map(|(request, _)| request), Ok(request(second, 1)));
+
+    let cancelled = format!("{OWN_ID}, cancelled");
+    let call = {
+        let (client, id) = (client.clone(), cancelled.clone());
+        tokio::spawn(async move { client.chat_with_id(&id, body, None).await })
+    };
+    for _ in 0..3 {
+        requests.recv().await.unwrap();
+    }
+    call.abort();
+    assert!(call.await.is_err(), "the call was cut off");
+    let read = |client: &sdk::Client| -> BTreeMap<_, _> {
+        let records = client.records().unwrap().into_iter();
+        let of = |record: sdk::Record| {
+            let usage = match record.usage {
+                sdk::RecordedUsage::Kept(usage) => Ok(usage.reported),
+                none => Err(none),
+            };
+            (
+                (record.request.stream, record.request.n),
+                (record.id, usage),
+            )
+        };
+        records.map(of).collect()
+    };
+    let (pending, lost) = (sdk::RecordedUsage::Pending, sdk::RecordedUsage::Lost);
+    let mut expected = BTreeMap::from([
+        ((first, 1), (OWN_ID.to_owned(), Err(lost.clone()))),
+        ((second, 1), (OWN_ID.to_owned(), Ok(usage.to_owned()))),
+        ((second, 2), (cancelled.clone(), Err(pending))),
+    ]);
+    assert_eq!(read(&client), expected);
+    drop(client);
+    let client = program.client(NOW + 1).await;
+    expected.insert((second, 2), (cancelled, Err(lost)));
+    assert_eq!(read(&client), expected);
+}
+
+/// C8, C9, S5: the usage of a request with the application's ID outlives its deal, also one that
+/// ended while the program was down, until the application acknowledges it. The usage of a request
+/// without an ID goes with the deal. The deal paid nothing for a request that it never billed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c8_c9_a_recorded_usage_outlives_its_deal_until_it_is_acknowledged() {
+    let token = json!({"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]});
+    let usage = r#"{"prompt_tokens":9,"completion_tokens":4}"#;
+    let answer = format!("data: {token}\n\ndata: {{\"usage\":{usage}}}\n\n");
+    let whole = Some(http("200 OK", &answer));
+    let cut = format!("HTTP/1.1 200 OK\r\ncontent-length: 9999\r\n\r\n{answer}");
+    let (program, _requests) = Program::new(8, vec![whole.clone(), whole, Some(cut)]).await;
+    let client = program.client(NOW).await;
+    let body = json!({"model":"canonical","session_id":"s","messages":[]});
+    let longest = format!("{OWN_ID}\n\"{}", "x".repeat(sdk::MAX_ID - OWN_ID.len() - 2));
+    for id in ["", &format!("{longest}x")] {
+        let refused = client.chat_with_id(id, body.clone(), None).await;
+        assert_eq!(refused.err(), Some(sdk::Error::Invalid));
+    }
+    let call = client.chat_with_id(OWN_ID, body.clone(), None);
+    let (first, (stream, _)) = tokio::join!(call, program.opens());
+    let request = |n| sdk::Request { stream, n };
+    assert_eq!(first.map(|(request, _)| request), Ok(request(1)));
+    let second = client.chat(body.clone(), None).await;
+    assert_eq!(second.map(|(request, _)| request), Ok(request(2)));
+    let third = client.chat_with_id(&longest, body, None).await;
+    assert_eq!(third.err(), Some(sdk::Error::NoAnswer(Some(request(3)))));
+    for n in [1, 2] {
+        let kept = client.usage(&request(n)).unwrap().unwrap();
+        assert_eq!((kept.reported.as_str(), kept.certified), (usage, None));
+    }
+
+    client.shutdown();
+    let of = hex::encode(stream);
+    let closed = json!({"stream":of,"n":1,"status":1,"code":200,"input":9,"cached":0,"output":4,
+        "amount":"7","commission":"1"});
+    let (chain, book) = (&program.chain, program.book);
+    chain.push(book, "tee.request.closed", closed);
+    let ended = json!({"stream":of,"seller_wallet":hex::encode([1; 64]),"handover":1});
+    chain.push(book, "tee.stream.ended", ended);
+    let client = program.client(NOW + 1).await;
+    let kept = paid_record(&client, request(1)).await;
+    assert_eq!(
+        (kept.id.as_str(), kept.certified),
+        (OWN_ID, Some([9, 0, 4]))
+    );
+    assert_eq!(kept.paid, Some(8));
+    let of_first = client.usage(&request(1)).unwrap().unwrap();
+    assert_eq!(
+        (of_first.input, of_first.certified),
+        (Some(9), kept.certified)
+    );
+    assert_eq!(kept.usage, sdk::RecordedUsage::Kept(of_first));
+    let lost = sdk::Record {
+        id: longest,
+        request: request(3),
+        usage: sdk::RecordedUsage::Lost,
+        certified: None,
+        paid: Some(0),
+    };
+    assert_eq!(client.records().unwrap(), [kept, lost.clone()]);
+    assert!(Kept::read(program.disk.path()).is_empty(), "the deal ended");
+    assert_eq!(client.usage(&request(2)).unwrap(), None);
+
+    client.acknowledge(&request(1)).unwrap();
+    client.shutdown();
+    let client = program.client(NOW + 2).await;
+    assert_eq!(client.records().unwrap(), [lost]);
+    client.acknowledge(&request(1)).unwrap();
+    client.acknowledge(&request(3)).unwrap();
+    assert_eq!(fs::read_dir(program.disk.path()).unwrap().count(), 0);
+}
+
+/// The status and the body of a POST of `body` to `path` with these headers.
+async fn post_local(
+    app: &axum::Router,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &Value,
+) -> (u16, String) {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::post(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let answer = app.clone().oneshot(request).await.unwrap();
+    let status = answer.status().as_u16();
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+    (status, String::from_utf8(body.unwrap().into()).unwrap())
+}
+
+const LOCAL: (&str, &str) = ("host", "127.0.0.1:8080");
+
+/// No web page reaches a local API: a foreign `Host` and any `Origin` are refused.
+async fn only_local(app: &axum::Router, path: &str, body: &Value) {
+    for headers in [
+        &[("host", "evil.example")][..],
+        &[("host", "127.0.0.1.evil.example:8080")],
+        &[],
+        &[LOCAL, ("origin", "https://evil.example")],
+        &[LOCAL, ("origin", "null")],
+    ] {
+        assert_eq!(
+            post_local(app, path, headers, body).await.0,
+            403,
+            "{headers:?}"
+        );
+    }
+    assert_eq!(post_local(app, "/v1/other", &[LOCAL], body).await.0, 404);
+}
+
+/// C0, C7: the Chat Completions API of `clients/openai.rs`: a stream passes unchanged, a plain call
+/// gets one JSON answer, and the calls of one conversation or of one `x-session-id` are the
+/// requests of one deal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c0_c7_the_local_chat_completions_api() {
+    let disk = tempfile::tempdir().unwrap();
+    let mut body = json!({"model":"canonical","stream":true,"messages":[
+        {"role":"system","content":"s"}, {"role":"user","content":"a"}]});
+    let session = tee_buyer::session(&body, None);
+    let sse = |text: &str| {
+        let token = json!({"id":"x","choices":[{"index":0,"delta":{"content":text},
+            "finish_reason":"stop"}]});
+        format!("data: {token}\n\ndata: [DONE]\n\n")
+    };
+    let answers = ["one", "two", "three"].map(|text| Some(http("200 OK", &sse(text))));
+    let (chain, client, mut requests) =
+        local_client(disk.path(), session.clone(), answers.into()).await;
+    let app = chat_api::app(client, &["canonical".into()]);
+    let path = "/v1/chat/completions";
+    only_local(&app, path, &body).await;
+    assert_eq!(
+        post_local(&app, path, &[LOCAL], &body).await,
+        (200, sse("one"))
+    );
+    assert_eq!(requests.recv().await.unwrap().1, body);
+
+    body["stream"] = json!(false);
+    let messages = body["messages"].as_array_mut().unwrap();
+    messages.push(json!({"role":"assistant","content":"one"}));
+    messages.push(json!({"role":"user","content":"b"}));
+    let (status, answer) = post_local(&app, path, &[("host", "localhost")], &body).await;
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(
+        (status, &answer["choices"][0]["message"]["content"]),
+        (200, &json!("two"))
+    );
+
+    body["messages"] = json!([{"role":"user","content":"another start"}]);
+    let named = [LOCAL, ("x-session-id", &session[..])];
+    assert_eq!(post_local(&app, path, &named, &body).await.0, 200);
+    let numbers = [
+        requests.recv().await.unwrap().0,
+        requests.recv().await.unwrap().0,
+    ];
+    assert_eq!(numbers, [2, 3], "the requests of one deal");
+    assert!(chain
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|sent| sent.0 != "market.order"));
+}
+
+/// C0, C7: the Messages API of `clients/anthropic.rs`: a streamed tool call and a plain answer with
+/// its result are requests 1 and 2 of one deal, also when a cache mark moves between them; an error
+/// has the form of that API, and what cannot be translated is refused before anything is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c0_c7_the_local_messages_api() {
+    let disk = tempfile::tempdir().unwrap();
+    let marked = |text: &str| {
+        json!([{"type":"text","text":text,
+        "cache_control":{"type":"ephemeral"}}])
+    };
+    let mut body = json!({"model":"canonical","max_tokens":64,"stream":true,
+        "system":marked("s"),"thinking":{"type":"adaptive"},"stop_sequences":["x"],
+        "tools":[{"name":"weather","description":"d","input_schema":{"type":"object"}}],
+        "tool_choice":{"type":"any"},
+        "messages":[{"role":"user","content":marked("a")},{"role":"system","content":"m"}]});
+    let first = json!({"model":"canonical","messages":[
+        {"role":"system","content":"s"},{"role":"user","content":"a"}]});
+    let chunk = |choice: Value| format!("data: {}\n\n", json!({"id":"x","choices":[choice]}));
+    let call = |call: Value| chunk(json!({"index":0,"delta":{"tool_calls":[call]}}));
+    let tool = [
+        chunk(json!({"index":0,"delta":{"content":"Let "}})),
+        chunk(json!({"index":0,"delta":{"content":"me"}})),
+        call(json!({"index":0,"id":"c1","type":"function",
+            "function":{"name":"weather","arguments":"{\"at\":"}})),
+        call(json!({"index":0,"function":{"arguments":"\"Oslo\"}"}})),
+        chunk(json!({"index":0,"delta":{},"finish_reason":"tool_calls"})),
+        format!(
+            "data: {}\n\n",
+            json!({"id":"x","choices":[],"usage":{"prompt_tokens":9,
+            "completion_tokens":4,"prompt_tokens_details":{"cached_tokens":2}}})
+        ),
+        "data: [DONE]\n\n".into(),
+    ];
+    let plain = chunk(json!({"index":0,"delta":{"content":"Sunny"},"finish_reason":"stop"}));
+    let answers = vec![
+        Some(http("200 OK", &tool.concat())),
+        Some(http("200 OK", &plain)),
+        Some(http("402 Payment Required", &own("not_covered"))),
+    ];
+    let session = tee_buyer::session(&first, None);
+    let (chain, client, mut requests) = local_client(disk.path(), session, answers).await;
+    let app = chat_api::app(client, &[]);
+    let path = "/v1/messages?beta=true";
+    only_local(&app, path, &body).await;
+
+    let (status, stream) = post_local(&app, path, &[LOCAL], &body).await;
+    assert_eq!(status, 200, "{stream}");
+    let mut events = message_events(&stream);
+    let mut texts = String::new();
+    events.retain(|event| {
+        let text = event["delta"]["text"].as_str();
+        texts += text.unwrap_or_default();
+        text.is_none()
+    });
+    assert_eq!(texts, "Let me");
+    assert_eq!(events[0]["type"], "message_start");
+    assert_eq!(events[0]["message"]["model"], "canonical");
+    let usage = json!({"input_tokens":7,"cache_creation_input_tokens":null,
+        "cache_read_input_tokens":2,"output_tokens":4});
+    assert_eq!(
+        events[1..],
+        [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":
+                {"type":"tool_use","id":"c1","name":"weather","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":
+                {"type":"input_json_delta","partial_json":"{\"at\":\"Oslo\"}"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},
+                "usage":usage}),
+            json!({"type":"message_stop"}),
+        ]
+    );
+    let (n, sent, _) = requests.recv().await.unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        sent,
+        json!({"model":"canonical","max_tokens":64,"stream":true,"stop":["x"],
+            "tools":[{"type":"function","function":
+                {"name":"weather","description":"d","parameters":{"type":"object"}}}],
+            "tool_choice":"required",
+            "messages":[{"role":"system","content":"s"},{"role":"user","content":"a"},
+                {"role":"user","content":"<system-reminder>\nm\n</system-reminder>"}]})
+    );
+
+    body["stream"] = json!(false);
+    body["messages"] = json!([{"role":"user","content":"a"},
+        {"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"},
+            {"type":"text","text":"Let me"},
+            {"type":"tool_use","id":"c1","name":"weather","input":{"at":"Oslo"}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":marked("+3")},
+            {"type":"text","text":"b"}]}]);
+    let (status, answer) = post_local(&app, path, &[LOCAL], &body).await;
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!((status, &answer["stop_reason"]), (200, &json!("end_turn")));
+    assert_eq!(answer["content"], json!([{"type":"text","text":"Sunny"}]));
+    let (n, sent, _) = requests.recv().await.unwrap();
+    assert_eq!(n, 2, "the next request of the same deal");
+    assert_eq!(
+        sent["messages"].as_array().unwrap()[2..],
+        [
+            json!({"role":"assistant","content":"Let me","tool_calls":[{"id":"c1",
+                "type":"function","function":{"name":"weather","arguments":"{\"at\":\"Oslo\"}"}}]}),
+            json!({"role":"tool","tool_call_id":"c1","content":"+3"}),
+            json!({"role":"user","content":"b"}),
+        ]
+    );
+
+    let (status, answer) = post_local(&app, path, &[LOCAL], &body).await;
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    let billing = json!({"type":"error",
+        "error":{"type":"billing_error","message":"not_covered"}});
+    assert_eq!((status, answer), (402, billing));
+    let _ = requests.recv().await.unwrap();
+
+    body["messages"] = json!([{"role":"user","content":[{"type":"image","source":{}}]}]);
+    let (status, answer) = post_local(&app, path, &[LOCAL], &body).await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(answer.contains("invalid_request_error"));
+    assert!(requests.try_recv().is_err());
+    assert!(chain
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|sent| sent.0 != "market.order"));
+}
+
+/// The events of a Messages stream without its pings.
+fn message_events(stream: &str) -> Vec<Value> {
+    let mut events = Vec::new();
+    for event in stream.split_terminator("\n\n") {
+        let (kind, data) = event.split_once('\n').unwrap();
+        let data: Value = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(kind, format!("event: {}", data["type"].as_str().unwrap()));
+        if data["type"] != "ping" {
+            events.push(data);
+        }
+    }
+    events
+}
+
+/// A conversation with tools, as a coding client keeps it: it puts together the answers with the same
+/// id. Each request to the seller begins with the one before it, whose text the provider has in its
+/// cache. A call with the reason `stop` is a call; one that the token limit or a filter cut is left
+/// out, and the client learns why. One with invalid JSON is no error: the client tells the model. A
+/// later system message stays at its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_messages_conversation_keeps_its_order() {
+    let disk = tempfile::tempdir().unwrap();
+    let chunk = |delta: Value, finish: Value| {
+        let choice = json!({"index":0,"delta":delta,"finish_reason":finish});
+        format!("data: {}\n\n", json!({"id":"x","choices":[choice]}))
+    };
+    let steps = [
+        ("{\"n\":1}", "tool_calls", "tool_use"),
+        ("{\"n\":2}", "stop", "tool_use"),
+        ("{\"text\":\"a long te", "length", "max_tokens"),
+        ("{\"text\":\"a long te", "content_filter", "refusal"),
+        ("{\"text\":\"a long te", "stop", "tool_use"),
+        ("", "length", "max_tokens"),
+        ("{\"n\":5}", "tool_calls", "tool_use"),
+    ];
+    let answers = (1..).zip(&steps).map(|(step, (arguments, finish, _))| {
+        let call = json!({"index":0,"id":format!("c{step}"),"type":"function",
+            "function":{"name":"run","arguments":arguments}});
+        let text = chunk(json!({"content":format!("Step {step}")}), Value::Null);
+        let call = chunk(json!({"tool_calls":[call]}), json!(finish));
+        Some(http("200 OK", &(text + &call)))
+    });
+    let answers = answers.collect();
+    let (_chain, client, mut requests) = local_client(disk.path(), "cc-1".into(), answers).await;
+    let app = chat_api::app(client, &[]);
+    let named = [LOCAL, ("x-claude-code-session-id", "cc-1")];
+    let mut history: Vec<(Value, Vec<Value>, Vec<Value>)> = Vec::new();
+    let mut before: Vec<Value> = Vec::new();
+    for (step, (arguments, _, reason)) in (1..).zip(&steps) {
+        let mut messages = vec![
+            json!({"role":"user","content":"go"}),
+            json!({"role":"system","content":"today"}),
+        ];
+        for (_, content, results) in &history {
+            messages.push(json!({"role":"assistant","content":content}));
+            messages.push(json!({"role":"user","content":results}));
+        }
+        let body = json!({"model":"canonical","max_tokens":9,"stream":true,"system":"s",
+            "tools":[{"name":"run","input_schema":{"type":"object"}}],"messages":messages});
+        let (status, stream) = post_local(&app, "/v1/messages", &named, &body).await;
+        assert_eq!(status, 200, "{stream}");
+
+        let events = message_events(&stream);
+        let end = &events[events.len() - 2];
+        assert_eq!(end["delta"]["stop_reason"], *reason, "{stream}");
+        let mut content = vec![json!({"type":"text","text":format!("Step {step}")})];
+        let mut results = vec![json!({"type":"text","text":"go on"})];
+        let mut called = events.iter().map(|event| event["content_block"].clone());
+        if let Some(mut call) = called.find(|block| block["type"] == "tool_use") {
+            let input = events
+                .iter()
+                .find_map(|event| event["delta"]["partial_json"].as_str());
+            call["input"] = serde_json::from_str(input.unwrap()).unwrap();
+            let given = serde_json::from_str(arguments);
+            let given = given.unwrap_or_else(|_| json!({"INVALID_JSON":arguments}));
+            assert_eq!(call["input"], given);
+            let id = call["id"].clone();
+            results = vec![json!({"type":"tool_result","tool_use_id":id,"content":"done"})];
+            content.push(call);
+        }
+        assert_eq!(content.len() == 2, *reason == "tool_use");
+        let id = events[0]["message"]["id"].clone();
+        match history.iter_mut().find(|(known, ..)| *known == id) {
+            Some((_, answer, answered)) => {
+                answer.extend(content);
+                answered.extend(results);
+            }
+            None => history.push((id, content, results)),
+        }
+
+        let (_, sent, _) = requests.recv().await.unwrap();
+        let tool = json!({"type":"function",
+            "function":{"name":"run","parameters":{"type":"object"}}});
+        assert_eq!(sent["tools"], json!([tool]));
+        let sent = sent["messages"].as_array().unwrap();
+        assert!(sent.starts_with(&before), "{sent:?} after {before:?}");
+        before = sent.clone();
+    }
+    assert_eq!(
+        before[..3],
+        [
+            json!({"role":"system","content":"s"}),
+            json!({"role":"user","content":"go"}),
+            json!({"role":"user","content":"<system-reminder>\ntoday\n</system-reminder>"}),
+        ]
+    );
+    assert_eq!(before.len(), 3 + 2 * 6);
+}
+
+/// The Messages API has a null for tokens that the provider did not report, but only for the input and
+/// only in a stream; else they are 0. An error that a seller sent with the status 200 is an error in
+/// both translated APIs, with the provider's own words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_local_apis_tell_what_is_missing() {
+    let disk = tempfile::tempdir().unwrap();
+    let token = json!({"id":"x","choices":[{"index":0,"delta":{"content":"a"},
+        "finish_reason":"stop"}]});
+    let mut answers = vec![Some(http("200 OK", &format!("data: {token}\n\n"))); 2];
+    // The answer of the provider, whole or as a text.
+    for raw in [own("no tools"), "no tools".into()] {
+        let metadata = json!({ "raw": raw });
+        let error = json!({"error":{"message":"overloaded","metadata":metadata}});
+        let error = http("200 OK", &format!("data: {error}\n\n"));
+        answers.extend(vec![Some(error); 2]);
+    }
+    let (_chain, client, _requests) = local_client(disk.path(), "s".into(), answers).await;
+    let app = chat_api::app(client, &[]);
+    let named = [LOCAL, ("x-session-id", "s")];
+    let messages = json!({"model":"canonical","max_tokens":9,
+        "messages":[{"role":"user","content":"a"}]});
+    let with_stream = |body: &Value, stream: bool| {
+        let mut body = body.clone();
+        body["stream"] = json!(stream);
+        body
+    };
+    let usage = |input: Value| {
+        json!({"input_tokens":input,"cache_read_input_tokens":null,
+            "cache_creation_input_tokens":null,"output_tokens":0})
+    };
+    let body = with_stream(&messages, true);
+    let (_, stream) = post_local(&app, "/v1/messages", &named, &body).await;
+    let events = message_events(&stream);
+    assert_eq!(events[events.len() - 2]["usage"], usage(Value::Null));
+    let body = with_stream(&messages, false);
+    let (_, answer) = post_local(&app, "/v1/messages", &named, &body).await;
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["usage"], usage(json!(0)));
+
+    let responses = json!({"model":"canonical","input":"a"});
+    for (path, body) in [("/v1/messages", messages), ("/v1/responses", responses)] {
+        for stream in [true, false] {
+            let body = with_stream(&body, stream);
+            let (status, answer) = post_local(&app, path, &named, &body).await;
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            let message = &answer["error"]["message"];
+            let words = json!("overloaded: no tools");
+            assert_eq!((status, message), (502, &words), "{path}");
+        }
+    }
+}
+
+/// The Messages API over a client with the open deal of `session`, which answers `count` times.
+async fn local_messages(
+    disk: &Path,
+    session: String,
+    count: usize,
+) -> (Arc<Double>, axum::Router, Requests) {
+    let end = json!({"id":"x","choices":[{"index":0,"delta":{"content":"ok"},
+        "finish_reason":"stop"}]});
+    let answers = vec![Some(http("200 OK", &format!("data: {end}\n\n"))); count];
+    let (chain, client, requests) = local_client(disk, session, answers).await;
+    (chain, chat_api::app(client, &[]), requests)
+}
+
+/// C7: the calls of one named coding session are the requests of one deal, whatever their first
+/// messages are: its header names the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c7_a_named_coding_session_is_one_deal() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, app, mut requests) = local_messages(disk.path(), "cc-1".into(), 2).await;
+    for (n, first) in [(1, "a title"), (2, "the conversation")] {
+        let body = json!({"model":"canonical","max_tokens":9,"system":first,
+            "messages":[{"role":"user","content":first}]});
+        let named = [LOCAL, ("x-claude-code-session-id", "cc-1")];
+        let (status, answer) = post_local(&app, "/v1/messages", &named, &body).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(requests.recv().await.unwrap().0, n);
+    }
+    let sent = chain.sent.lock().unwrap();
+    assert!(sent.iter().all(|sent| sent.0 != "market.order"));
+}
+
+/// C7: a cache mark on the system text, a message or a tool changes no session key and reaches no
+/// seller, so a client without a session header stays in its deal when the marks move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c7_a_moved_cache_mark_opens_no_deal() {
+    let disk = tempfile::tempdir().unwrap();
+    let first = json!({"messages":[{"role":"system","content":"s"},{"role":"user","content":"a"}]});
+    let session = tee_buyer::session(&first, None);
+    let (chain, app, mut requests) = local_messages(disk.path(), session, 2).await;
+    let mark = json!({"type":"ephemeral"});
+    let marked = |text: &str| json!([{"type":"text","text":text,"cache_control":mark}]);
+    let tool = json!({"name":"t","input_schema":{"type":"object"}});
+    let mut body = json!({"model":"canonical","max_tokens":9,"system":marked("s"),"tools":[tool],
+        "messages":[{"role":"user","content":marked("a")}]});
+    body["tools"][0]["cache_control"] = mark.clone();
+    let plain = json!({"model":"canonical","max_tokens":9,"system":"s","tools":[tool],
+        "messages":[{"role":"user","content":[{"type":"text","text":"a"}]}]});
+    for (n, body) in [(1, body), (2, plain)] {
+        let (status, answer) = post_local(&app, "/v1/messages", &[LOCAL], &body).await;
+        assert_eq!(status, 200, "{answer}");
+        let (number, sent, _) = requests.recv().await.unwrap();
+        assert_eq!(number, n);
+        assert!(!sent.to_string().contains("cache_control"), "{sent}");
+    }
+    let sent = chain.sent.lock().unwrap();
+    assert!(sent.iter().all(|sent| sent.0 != "market.order"));
+}
+
+/// The tool search of a client: its placeholder tool goes to no seller, a tool that it loaded is an
+/// ordinary tool, and the reference to it in a result is text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_local_messages_api_takes_tool_search() {
+    let disk = tempfile::tempdir().unwrap();
+    let (_, app, mut requests) = local_messages(disk.path(), "cc-1".into(), 1).await;
+    let body = json!({"model":"canonical","max_tokens":9,"tools":[
+        {"name":"WebFetch","description":"d","input_schema":{"type":"object"},"defer_loading":true},
+        {"name":"DeferredToolPlaceholder","input_schema":{"type":"object"},"defer_loading":true}],
+        "messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1",
+            "content":[{"type":"tool_reference","tool_name":"WebFetch"}]}]}]});
+    let named = [LOCAL, ("x-session-id", "cc-1")];
+    let (status, answer) = post_local(&app, "/v1/messages", &named, &body).await;
+    assert_eq!(status, 200, "{answer}");
+    let (_, sent, _) = requests.recv().await.unwrap();
+    assert_eq!(
+        sent["tools"],
+        json!([{"type":"function","function":{"name":"WebFetch","description":"d",
+            "parameters":{"type":"object"}}}])
+    );
+    assert_eq!(
+        sent["messages"],
+        json!([{"role":"tool","tool_call_id":"c1","content":"found the tool \"WebFetch\""}])
+    );
+}
+
+/// The events of a Responses stream, each with its kind twice and the next number, without those that
+/// only repeat the state.
+fn response_events(stream: &str) -> Vec<(String, Value)> {
+    let mut events = Vec::new();
+    for (number, event) in stream.split_terminator("\n\n").enumerate() {
+        let (kind, data) = event.split_once('\n').unwrap();
+        let mut data: Value = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+        let data = data.as_object_mut().unwrap();
+        let of = data.remove("type").unwrap();
+        assert_eq!(kind, format!("event: {}", of.as_str().unwrap()));
+        assert_eq!(data.remove("sequence_number"), Some(json!(number)));
+        if of != "response.in_progress" {
+            events.push((of.as_str().unwrap().into(), json!(data)));
+        }
+    }
+    events
+}
+
+/// C0, C7: the Responses API of `clients/responses.rs`, called as a coding tool does: a streamed text
+/// with two tool calls, one of a namespace, and a plain answer with their results are requests 1 and 2
+/// of the deal that the header `session-id` names. An error passes unchanged. What needs a stored
+/// response or has no translation is refused before anything is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c0_c7_the_local_responses_api() {
+    let disk = tempfile::tempdir().unwrap();
+    let text = |role: &str, text: &str| {
+        let kind = if role == "assistant" {
+            "output_text"
+        } else {
+            "input_text"
+        };
+        json!({"type":"message","role":role,"content":[{"type":kind,"text":text}]})
+    };
+    let schema = json!({"type":"object","properties":{"cmd":{"type":"string"}}});
+    let function = |name: &str| json!({"type":"function","name":name,"description":"d","strict":false,"parameters":schema});
+    let mut body = json!({"model":"canonical","stream":true,"store":false,
+        "instructions":"base","reasoning":{"summary":"auto"},"prompt_cache_key":"k",
+        "include":["reasoning.encrypted_content"],"tool_choice":"auto","parallel_tool_calls":true,
+        "tools":[function("exec_command"),{"type":"namespace","name":"mcp__maps","description":"m",
+            "tools":[function("find")]}],
+        "input":[text("developer","rules"),text("user","a")]});
+    let chunk = |choice: Value| format!("data: {}\n\n", json!({"id":"x","choices":[choice]}));
+    let call = |index: u8, id: &str, name: &str| {
+        chunk(
+            json!({"index":0,"delta":{"tool_calls":[{"index":index,"id":id,"type":"function",
+            "function":{"name":name,"arguments":"{\"cmd\":\"ls\"}"}}]}}),
+        )
+    };
+    let tokens = json!({"prompt_tokens":9,"completion_tokens":4,
+        "prompt_tokens_details":{"cached_tokens":2,"cache_write_tokens":3},
+        "completion_tokens_details":{"reasoning_tokens":1}});
+    let end = format!(
+        "data: {}\n\n",
+        json!({"id":"x","choices":[],"usage":tokens})
+    );
+    let first = [
+        chunk(json!({"index":0,"delta":{"reasoning":"hm"}})),
+        chunk(json!({"index":0,"delta":{"content":"Let me"}})),
+        call(0, "c1", "exec_command"),
+        call(1, "c2", "mcp__maps__find"),
+        chunk(json!({"index":0,"delta":{},"finish_reason":"tool_calls"})),
+        end.clone(),
+        "data: [DONE]\n\n".into(),
+    ];
+    let plain = chunk(json!({"index":0,"delta":{"content":"done"},"finish_reason":"stop"})) + &end;
+    let answers = vec![
+        Some(http("200 OK", &first.concat())),
+        Some(http("200 OK", &plain)),
+        Some(http("402 Payment Required", &own("not_covered"))),
+    ];
+    let (chain, client, mut requests) = local_client(disk.path(), "cx-1".into(), answers).await;
+    let app = chat_api::app(client, &[]);
+    let path = "/v1/responses";
+    only_local(&app, path, &body).await;
+    let named = [LOCAL, ("session-id", "cx-1")];
+
+    let (status, stream) = post_local(&app, path, &named, &body).await;
+    assert_eq!(status, 200, "{stream}");
+    let mut events = response_events(&stream);
+    let (kind, last) = events.pop().unwrap();
+    assert_eq!(kind, "response.completed");
+    let (kind, start) = events.remove(0);
+    assert_eq!(kind, "response.created");
+    let mut done = last["response"].clone();
+    let id = done["id"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("resp_")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        id,
+        format!("{}_1", hex::encode(&self::stream(0x24)[32..36]))
+    );
+    let item = |kind: &str, name: Value, call_id: &str, index: u8| {
+        let mut item = json!({"type":"function_call","id":format!("fc_{id}_{index}"),
+            "call_id":call_id,"name":name,"arguments":"{\"cmd\":\"ls\"}","status":"completed"});
+        if !kind.is_empty() {
+            item["namespace"] = json!(kind);
+        }
+        item
+    };
+    let part = |text: &str| json!({"type":"output_text","text":text,"annotations":[]});
+    let message = |status: &str, content: Value| {
+        json!({"type":"message","id":format!("msg_{id}"),"role":"assistant","status":status,
+            "content":content})
+    };
+    let output = [
+        message("completed", json!([part("Let me")])),
+        item("", json!("exec_command"), "c1", 0),
+        item("mcp__maps", json!("find"), "c2", 1),
+    ];
+    let of_text = json!({"item_id":format!("msg_{id}"),"output_index":0,"content_index":0});
+    let in_text = |field: &str, value: Value| {
+        let mut data = of_text.clone();
+        data[field] = value;
+        data
+    };
+    let mut expected = vec![
+        (
+            "output_item.added",
+            json!({"output_index":0,"item":message("in_progress", json!([]))}),
+        ),
+        ("content_part.added", in_text("part", part(""))),
+        ("output_text.delta", in_text("delta", json!("Let me"))),
+        ("output_text.done", in_text("text", json!("Let me"))),
+        ("content_part.done", in_text("part", part("Let me"))),
+        (
+            "output_item.done",
+            json!({"output_index":0,"item":output[0]}),
+        ),
+    ];
+    for (index, item) in (1..).zip(&output[1..]) {
+        let mut opened = item.clone();
+        opened["arguments"] = json!("");
+        opened["status"] = json!("in_progress");
+        let (id, arguments) = (&item["id"], &item["arguments"]);
+        expected.extend([
+            (
+                "output_item.added",
+                json!({"output_index":index,"item":opened}),
+            ),
+            (
+                "function_call_arguments.delta",
+                json!({"item_id":id,"output_index":index,"delta":arguments}),
+            ),
+            (
+                "function_call_arguments.done",
+                json!({"item_id":id,"output_index":index,"arguments":arguments}),
+            ),
+            (
+                "output_item.done",
+                json!({"output_index":index,"item":item}),
+            ),
+        ]);
+    }
+    let expected = expected.into_iter();
+    let expected: Vec<_> = expected
+        .map(|(kind, data)| (format!("response.{kind}"), data))
+        .collect();
+    assert_eq!(events, expected);
+    let usage = json!({"input_tokens":9,"output_tokens":4,"total_tokens":13,
+        "input_tokens_details":{"cached_tokens":2,"cache_write_tokens":3},
+        "output_tokens_details":{"reasoning_tokens":1}});
+    assert_eq!(done["output"], json!(output));
+    assert_eq!(done["usage"], usage);
+    // The first event has the same response, still without its answer.
+    for (field, value) in [
+        ("status", json!("in_progress")),
+        ("output", json!([])),
+        ("usage", Value::Null),
+    ] {
+        done[field] = value;
+    }
+    assert_eq!(start["response"], done);
+
+    let (n, sent, _) = requests.recv().await.unwrap();
+    assert_eq!(n, 1);
+    let chat = |name: &str| {
+        json!({"type":"function","function":{"name":name,"description":"d","strict":false,
+            "parameters":schema}})
+    };
+    assert_eq!(
+        sent,
+        json!({"model":"canonical","stream":true,"tool_choice":"auto",
+            "tools":[chat("exec_command"),chat("mcp__maps__find")],
+            "messages":[{"role":"system","content":"base\n\nrules"},{"role":"user","content":"a"}]})
+    );
+
+    let again = body["input"].as_array_mut().unwrap();
+    again.push(json!({"type":"reasoning","summary":[],"encrypted_content":null}));
+    again.extend(output);
+    again.push(json!({"type":"function_call_output","call_id":"c1","output":"files"}));
+    again.push(json!({"type":"function_call_output","call_id":"c2",
+        "output":[{"type":"input_text","text":"Oslo"}]}));
+    again.push(text("developer", "late"));
+    for (field, value) in [
+        ("stream", json!(false)),
+        ("max_output_tokens", json!(64)),
+        ("reasoning", json!({"effort":"high"})),
+        ("parallel_tool_calls", json!(false)),
+        (
+            "tool_choice",
+            json!({"type":"function","name":"find","namespace":"mcp__maps"}),
+        ),
+        (
+            "text",
+            json!({"format":{"type":"json_schema","name":"n","strict":true,"schema":schema}}),
+        ),
+    ] {
+        body[field] = value;
+    }
+    let (status, answer) = post_local(&app, path, &named, &body).await;
+    let mut answer: Value = serde_json::from_str(&answer).unwrap();
+    assert!(answer["created_at"].as_u64().unwrap() > 1_700_000_000);
+    answer["created_at"].take();
+    let id = id.replace("_1", "_2");
+    let expected = json!({"id":format!("resp_{id}"),"object":"response","created_at":null,
+        "status":"completed","model":"canonical","error":null,"incomplete_details":null,
+        "previous_response_id":null,"store":false,"usage":usage,
+        "output":[{"type":"message","id":format!("msg_{id}"),"role":"assistant",
+            "status":"completed","content":[part("done")]}]});
+    assert_eq!((status, answer), (200, expected));
+    let (n, sent, _) = requests.recv().await.unwrap();
+    assert_eq!(n, 2, "the next request of the same deal");
+    let of = |id: &str, name: &str| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{\"cmd\":\"ls\"}"}});
+    assert_eq!(
+        sent["messages"].as_array().unwrap()[2..],
+        [
+            json!({"role":"assistant","content":"Let me",
+                "tool_calls":[of("c1", "exec_command"), of("c2", "mcp__maps__find")]}),
+            json!({"role":"tool","tool_call_id":"c1","content":"files"}),
+            json!({"role":"tool","tool_call_id":"c2","content":"Oslo"}),
+            json!({"role":"user","content":"<system-reminder>\nlate\n</system-reminder>"}),
+        ]
+    );
+    let choice = json!({"type":"function","function":{"name":"mcp__maps__find"}});
+    let format = json!({"type":"json_schema",
+        "json_schema":{"name":"n","strict":true,"schema":schema}});
+    // The SDK asks each seller for a stream.
+    for (field, value) in [
+        ("stream", json!(true)),
+        ("max_tokens", json!(64)),
+        ("reasoning_effort", json!("high")),
+        ("parallel_tool_calls", json!(false)),
+        ("tool_choice", choice),
+        ("response_format", format),
+    ] {
+        assert_eq!(sent[field], value, "{field}");
+    }
+
+    let (status, answer) = post_local(&app, path, &named, &body).await;
+    assert_eq!((status, answer), (402, own("not_covered")));
+    let _ = requests.recv().await.unwrap();
+
+    let image = json!([{"role":"user","content":[{"type":"input_image","image_url":"data:"}]}]);
+    for (field, value, reason) in [
+        ("store", json!(true), "store"),
+        ("background", json!(true), "background"),
+        (
+            "previous_response_id",
+            json!("resp_1"),
+            "previous_response_id",
+        ),
+        ("tools", json!([{"type":"web_search"}]), "web_search"),
+        (
+            "tools",
+            json!([{"type":"custom","name":"apply_patch"}]),
+            "custom",
+        ),
+        ("input", image, "input_image"),
+        (
+            "input",
+            json!([{"type":"web_search_call"}]),
+            "web_search_call",
+        ),
+        ("input", Value::Null, "invalid content"),
+    ] {
+        let mut body = body.clone();
+        body[field] = value;
+        let (status, answer) = post_local(&app, path, &named, &body).await;
+        assert_eq!(status, 400, "{answer}");
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+    }
+    assert!(requests.try_recv().is_err());
+    let sent = chain.sent.lock().unwrap();
+    assert!(sent.iter().all(|sent| sent.0 != "market.order"));
+}
+
+/// A model that calls a tool without parameters can write no arguments or `null`. Both translated APIs
+/// give an empty object then, which a coding tool runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_call_without_arguments_has_an_empty_object() {
+    let disk = tempfile::tempdir().unwrap();
+    let written = ["", " ", "null", "{}"];
+    let answers = written.iter().map(|arguments| {
+        let call = json!({"index":0,"id":"c1","type":"function",
+            "function":{"name":"run","arguments":arguments}});
+        let choice = json!({"index":0,"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"});
+        let answer = json!({"id":"x","choices":[choice]});
+        Some(http("200 OK", &format!("data: {answer}\n\n")))
+    });
+    let answers = answers.clone().chain(answers).collect();
+    let (_chain, client, _requests) = local_client(disk.path(), "s".into(), answers).await;
+    let app = chat_api::app(client, &[]);
+    let named = [LOCAL, ("x-session-id", "s")];
+    let messages = json!({"model":"canonical","max_tokens":9,
+        "messages":[{"role":"user","content":"a"}]});
+    let responses = json!({"model":"canonical","input":"a"});
+    for (path, body) in [("/v1/messages", messages), ("/v1/responses", responses)] {
+        for arguments in written {
+            let (status, answer) = post_local(&app, path, &named, &body).await;
+            assert_eq!(status, 200, "{answer}");
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            let given = match path {
+                "/v1/messages" => answer["content"][0]["input"].to_string(),
+                _ => answer["output"][0]["arguments"].as_str().unwrap().into(),
+            };
+            assert_eq!(given, "{}", "{path} {arguments:?}");
+        }
+    }
+}
+
+/// A Responses stream that the token limit or a filter cut is `incomplete` and has no tool call that
+/// was cut, which a coding tool would run; one without a whole answer is `failed` with its reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_responses_stream_tells_how_it_ended() {
+    let disk = tempfile::tempdir().unwrap();
+    let token = |finish: Value| {
+        let choice = json!({"index":0,"delta":{"content":"a"},"finish_reason":finish});
+        format!("data: {}\n\n", json!({"id":"x","choices":[choice]}))
+    };
+    let open = token(Value::Null);
+    let call = json!({"index":0,"id":"c1","type":"function",
+        "function":{"name":"run","arguments":"{\"text\":\"a long te"}});
+    let cut = |finish: &str| {
+        let choice = json!({"index":0,"delta":{"tool_calls":[call]},"finish_reason":finish});
+        let cut = json!({"id":"x","choices":[choice]});
+        http("200 OK", &format!("{open}data: {cut}\n\n"))
+    };
+    let answers = vec![
+        http("200 OK", &token(json!("length"))),
+        cut("length"),
+        cut("content_filter"),
+        http("200 OK", &format!("{open}data: {}\n\n", own("overloaded"))),
+        format!("HTTP/1.1 200 OK\r\ncontent-length: 9999\r\n\r\n{open}"),
+    ];
+    let answers = answers.into_iter().map(Some).collect();
+    let (_chain, client, _requests) = local_client(disk.path(), "cx-1".into(), answers).await;
+    let app = chat_api::app(client, &[]);
+    let body = json!({"model":"canonical","stream":true,"input":"a","session_id":"cx-1"});
+    let limit = json!({"reason":"max_output_tokens"});
+    let filter = json!({"reason":"content_filter"});
+    let failed = |reason: &str| json!({"code":"server_error","message":reason});
+    for (status, field, value) in [
+        ("incomplete", "incomplete_details", limit.clone()),
+        ("incomplete", "incomplete_details", limit),
+        ("incomplete", "incomplete_details", filter),
+        ("failed", "error", failed("overloaded")),
+        ("failed", "error", failed("the answer broke off")),
+    ] {
+        let (_, stream) = post_local(&app, "/v1/responses", &[LOCAL], &body).await;
+        assert!(!stream.contains("function_call"), "{stream}");
+        let (kind, last) = response_events(&stream).pop().unwrap();
+        assert_eq!(kind, format!("response.{status}"));
+        assert_eq!(last["response"]["status"], status);
+        assert_eq!(last["response"][field], value);
+        assert_eq!(last["response"]["usage"], Value::Null);
+    }
+}
+
+/// The tokens read from a cache and those written to it are parts of the input. The Messages API counts
+/// them beside its input, so its three numbers are the whole input, whatever was reported. What was not
+/// reported is null, not 0. The Responses API has its details only with a number of read tokens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_local_apis_count_each_input_token_once() {
+    let disk = tempfile::tempdir().unwrap();
+    let token = json!({"id":"x","choices":[{"index":0,"delta":{"content":"a"}}]});
+    let cases = [
+        (
+            json!({"cached_tokens":2,"cache_write_tokens":3}),
+            json!([4, 2, 3]),
+            json!({"cached_tokens":2,"cache_write_tokens":3}),
+        ),
+        (
+            json!({"cached_tokens":0,"cache_write_tokens":0}),
+            json!([9, 0, 0]),
+            json!({"cached_tokens":0,"cache_write_tokens":0}),
+        ),
+        (
+            json!({"cached_tokens":2}),
+            json!([7, 2, null]),
+            json!({"cached_tokens":2}),
+        ),
+        (
+            json!({"cache_write_tokens":3}),
+            json!([6, null, 3]),
+            Value::Null,
+        ),
+        (Value::Null, json!([9, null, null]), Value::Null),
+        // More than the input: the parts cannot be right.
+        (
+            json!({"cached_tokens":8,"cache_write_tokens":3}),
+            json!([9, null, null]),
+            json!({"cached_tokens":8,"cache_write_tokens":3}),
+        ),
+    ];
+    let mut answers = Vec::new();
+    for (details, ..) in &cases {
+        let usage =
+            json!({"prompt_tokens":9,"completion_tokens":4,"prompt_tokens_details":details});
+        let end = json!({"id":"x","choices":[],"usage":usage});
+        let answer = http("200 OK", &format!("data: {token}\n\ndata: {end}\n\n"));
+        answers.extend([Some(answer.clone()), Some(answer)]);
+    }
+    let (_chain, client, _requests) = local_client(disk.path(), "s".into(), answers).await;
+    let app = chat_api::app(client, &[]);
+    let named = [LOCAL, ("x-session-id", "s")];
+    for (_, messages, responses) in cases {
+        let body = json!({"model":"canonical","max_tokens":9,
+            "messages":[{"role":"user","content":"a"}]});
+        let (_, answer) = post_local(&app, "/v1/messages", &named, &body).await;
+        let usage = &serde_json::from_str::<Value>(&answer).unwrap()["usage"];
+        let counts = [
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ];
+        assert_eq!(json!(counts.map(|count| usage[count].clone())), messages);
+        assert_eq!(usage["output_tokens"], 4);
+
+        let body = json!({"model":"canonical","input":"a"});
+        let (_, answer) = post_local(&app, "/v1/responses", &named, &body).await;
+        let usage = &serde_json::from_str::<Value>(&answer).unwrap()["usage"];
+        assert_eq!(
+            *usage,
+            json!({"input_tokens":9,"output_tokens":4,"total_tokens":13,
+            "input_tokens_details":responses,"output_tokens_details":null})
+        );
+    }
+}
+
+/// C6, S5: `close` tells until when it waits, once a minute; the amounts and times are in words.
+#[test]
+fn c6_the_ready_program_tells_how_long_a_close_takes() {
+    use buy_on_network::{clock, waiting};
+    use sdk::shell;
+    assert_eq!(shell(0), "0 SHELL (0 units)");
+    assert_eq!(shell(7_546_525), "0.007546525 SHELL (7546525 units)");
+    assert_eq!(shell(20_000_000_000), "20 SHELL (20000000000 units)");
+    let local = clock(NOW + 1200);
+    assert_eq!((local.len(), clock(u64::MAX)), (19, u64::MAX.to_string()));
+
+    let deal = hex::encode([[0x51; 32], [0x52; 32]].concat());
+    let mut view = View {
+        events: Vec::new(),
+        now: NOW,
+    };
+    assert_eq!(waiting(&view, Some(&deal), false), "closing deal 52525252");
+    view.events.push(Event {
+        id: vec![1],
+        source: hex::decode(&deal).unwrap().try_into().unwrap(),
+        name: "tee.stream.closing".into(),
+        data: json!({"ends_at":NOW + 1200,"reason":0}),
+        block_time: NOW,
+    });
+    let mut lines = BTreeSet::new();
+    for now in NOW..=NOW + 1200 {
+        view.now = now;
+        lines.insert(waiting(&view, Some(&deal), false));
+    }
+    let line = |left| {
+        format!(
+            "deal 52525252 closes at {local}; until then its seller can send its last bills, \
+             minutes left: {left}"
+        )
+    };
+    assert_eq!(lines, (0..=20).map(line).collect());
+    view.now = NOW + 1201;
+    let ending = "deal 52525252: its closing time has passed, waiting for its end";
+    assert_eq!(waiting(&view, Some(&deal), false), ending);
+}
+
+/// W1: the network's fees of the wallet's messages, of the balances of a real close. They are not
+/// told when another payment moved money, or before all that came back is in the balance.
+#[test]
+fn w1_the_ready_program_tells_the_fees_of_the_wallets_messages() {
+    let event = |name: &str, field: &str, amount: &str, block_time| Event {
+        id: Vec::new(),
+        source: WALLET,
+        name: name.into(),
+        data: json!({field:amount}),
+        block_time,
+    };
+    let events = vec![
+        event("tee.deal.ended", "refunded", "7", NOW),
+        event("tee.deal.ended", "refunded", "6498063", NOW + 1),
+    ];
+    let mut view = View {
+        events,
+        now: NOW + 1,
+    };
+    let fees = |view: &View, since, after| {
+        buy_on_network::message_fees(view, since, [4_982_204_561, after])
+    };
+    assert_eq!(fees(&view, NOW, 4_988_021_681), Some(680_943));
+    assert_eq!(fees(&view, NOW, 4_988_021_681 - 6_498_063), None);
+    assert_eq!(fees(&view, NOW + 1, 4_982_204_000), None);
+    assert_eq!(fees(&view, 0, 4_988_021_681), None, "no view before");
+    view.events
+        .push(event("tee.stream.funded", "amount", "1", NOW + 1));
+    assert_eq!(fees(&view, NOW, 4_988_021_681), None);
 }

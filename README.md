@@ -11,6 +11,7 @@ their live status and the steps to get test SHELL, create a wallet and deploy a 
 
 - `crates/`: the miner, its init, the provider plugins, the verifier and its AVM adapter, the
   deployment module, the seller and buyer programs and the sandbox components.
+- `clients/`: the local chat APIs over the buyer SDK, for programs that you already use.
 - `contracts/`: the market contracts and the verifier contract, each its own Cargo package.
 - `deploy/`: the release build inputs of the miner images.
 - `vendor/`: patched third-party crates under their own licenses.

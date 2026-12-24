@@ -18,7 +18,7 @@ Everything on Shellnet is a test and its SHELL is free.
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-24 15:39 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-20 10:10 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -128,8 +128,12 @@ the one that does, and the tools below follow it.
 
 ### Install the tools
 
-You need Linux x86-64, Python 3.11 or later, `curl`, `jq`, `openssl` and [rustup](https://rustup.rs). Use AVM SDK
-0.7.5 or later: earlier versions cannot send to the HTTPS nodes.
+You need Linux x86-64, Python 3.11 or later, a C compiler, `curl`, `jq`, `openssl` and [rustup](https://rustup.rs). Use
+AVM SDK 0.7.5 or later: earlier versions cannot send to the HTTPS nodes.
+
+The seller, rental and buyer programs build the C code of `ring`, `blake3` and `zstd-sys`; on Debian and Ubuntu
+`sudo apt install build-essential` installs the compiler. The first build of one of these programs takes about 5 minutes
+on 4 cores.
 
 ```sh
 git clone https://github.com/gosh-sh/dex-do-2.0.git
@@ -204,7 +208,8 @@ avm-local-stand network-call --endpoint https://shellnet-3.testbk.ackinacki.org 
 ## Buy inference
 
 [Install the tools](#install-the-tools) and [create a wallet](#create-a-wallet). Then, in the same terminal and in the
-repository root, build the [buyer program](../crates/tee-buyer/README.md#the-ready-program) and write its settings:
+repository root, build the [buyer program](../crates/tee-buyer/README.md#the-ready-program) and write its settings. The
+first build takes about 5 minutes on 4 cores:
 
 ```sh
 cargo build --locked --release -p tee-buyer --example buy_on_network
@@ -230,8 +235,9 @@ MODEL=z-ai/glm-5.3
 ```
 
 All prompts, also those after a restart, use one deal, which stays open until it was unused for a while or you close it.
-`chat` tells what your wallet puts into the deal, `close` what came back and what was spent. In a new terminal, set
-`AVM_SDK` again.
+`chat` tells what your wallet puts into the deal, `close` what came back and what was spent. `close` takes about 20
+minutes and prints how long it still waits. For your other programs, [`chat-api`](../clients/README.md) offers chat APIs
+on this computer with the same `buyer.json`. In a new terminal, set `AVM_SDK` again.
 
 [`network`](network) holds the settings of the test market for programs: `network.json`, and the ACAB of the wallet and
 the WASM module, ACAB and descriptor of the book that run on Shellnet. A test compares them with

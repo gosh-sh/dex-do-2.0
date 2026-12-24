@@ -13,52 +13,30 @@
 //! seller when it has to; the program tells each payment into a deal and what comes back. The end of
 //! the input or Ctrl-C leaves the deal open; an unused deal closes by itself after its idle time. A
 //! stop while the program buys a deal can leave an order behind, whose deal the next start closes.
-//! `close` closes the deal at once, waits until it and such an order have ended and the money of a
-//! deal that did not start is back, and prints what went in, what came back and what each request
-//! cost.
+//! `close` closes the deal at once, tells until when it waits, and waits until it and such an order
+//! have ended and the money of a deal that did not start is back. Then it prints what went in, what
+//! came back, and what each request, the deal itself and the wallet's messages cost.
 //!
 //! A start remembers its own conversation. Each byte of the messages counts as one token, and the
 //! oldest prompts with their answers are dropped while the messages and `MAX_TOKENS` exceed the
 //! smallest context of the offers listed at the start. A failed request is reported and never sent
 //! again; its prompt leaves the conversation.
-use ed25519_dalek::SigningKey;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
-use serde::Deserialize;
 use serde_json::{json, Value};
 use tee_buyer::{
-    events,
-    network::NetworkWallet,
-    sdk::{Answer, Client, Error, Offers, Setup, Stream},
+    events, opened_terms,
+    sdk::{shell, short, Answer, Client, Config, Error, Offers, Opened, Stream},
+    View,
 };
 use tee_market_api::BOOK_FEE;
-use tee_seller::{
-    k1,
-    network::{read_key, NetworkChain, Start},
-};
-use zeroize::Zeroizing;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Inputs {
-    /// The network directory: `network.json` with the contract files that the client reads. The AVM
-    /// SDK's command and profile are in it too, or in the SDK's bundle that the variable `AVM_SDK`
-    /// names.
-    network_dir: PathBuf,
-    /// The file of the buyer wallet's key. The wallet is deployed and holds SHELL.
-    wallet_key: PathBuf,
-    state: PathBuf,
-    /// A directory on a memory-only filesystem, such as one under `/dev/shm`: the AVM SDK reads the
-    /// wallet key from a file there during each call, and the client refuses a disk.
-    key_dir: PathBuf,
-}
+use tee_seller::{k1, network::NetworkChain, Event};
 
 const USAGE: &str =
     "usage: buy_on_network CONFIG offers MODEL | chat MODEL MAX_TOKENS [TEXT] | close MODEL";
@@ -67,28 +45,24 @@ const USAGE: &str =
 const UNCONFIRMED: &str =
     "an order that the network does not confirm is given up 5 minutes after it was sent";
 
-/// What the Book reports of each request.
-const REQUEST: [&str; 8] = [
-    "n",
-    "status",
-    "code",
-    "input",
-    "cached",
-    "output",
-    "amount",
-    "commission",
-];
-
 /// The extension of the record of a claim.
 const CLAIM: &str = "reclaim";
 
 /// The session of every call: with the same `state` it is the same open deal, also after a restart.
 const SESSION: &str = "buy_on_network";
 
-fn read(path: &PathBuf) -> Result<Zeroizing<Vec<u8>>, String> {
-    fs::read(path)
-        .map(Zeroizing::new)
-        .map_err(|error| format!("{}: {error}", path.display()))
+fn balance(units: Option<u128>) -> String {
+    units.map_or("unknown".into(), shell)
+}
+
+/// A time of the chain on the local clock.
+pub fn clock(unix: u64) -> String {
+    let time = i64::try_from(unix).ok();
+    let time = time.and_then(|unix| chrono::DateTime::from_timestamp(unix, 0));
+    time.map_or(unix.to_string(), |time| {
+        let time = time.with_timezone(&chrono::Local);
+        time.format("%Y-%m-%d %H:%M:%S").to_string()
+    })
 }
 
 /// The `error` of a prompt with its reason, if the network took no message of the wallet.
@@ -174,14 +148,14 @@ impl Chat {
             Error::NoAnswer(None) => "no seller could be used and no request went out".into(),
             Error::NoAnswer(Some(request)) => format!(
                 "deal {}, request {}: no answer; its outcome is unknown",
-                hex::encode(request.stream),
+                short(&hex::encode(request.stream)),
                 request.n
             ),
             error => format!("no answer: {error:?}"),
         })?;
         let name = format!(
             "deal {}, request {}",
-            hex::encode(request.stream),
+            short(&hex::encode(request.stream)),
             request.n
         );
         let mut stream = match answer {
@@ -190,18 +164,28 @@ impl Chat {
         };
         let written = write_answer(&mut stream, out).await;
         writeln!(out).map_err(|error| error.to_string())?;
-        let (answer, end) = written.map_err(|error| format!("{name}: {error}"))?;
-        Ok((answer, format!("{name}: {end}")))
+        let (answer, finish) = written.map_err(|error| format!("{name}: {error}"))?;
+        let used = match client.usage(&request) {
+            Ok(Some(usage)) => usage.to_string(),
+            Ok(None) => "the provider reported no tokens".into(),
+            Err(error) => error.to_string(),
+        };
+        Ok((answer, format!("{name}: {used}, finish_reason {finish}")))
     }
 }
 
-/// Writes the text of `stream` as it arrives; returns the text, and why it ended with its usage.
+/// The certified tokens of a request.
+fn tokens([input, cached, output]: [u128; 3]) -> String {
+    format!("{input} input tokens ({cached} cached), {output} output tokens")
+}
+
+/// Writes the text of `stream` as it arrives; returns the text and why it ended.
 async fn write_answer(
     stream: &mut Stream,
     out: &mut impl Write,
 ) -> Result<(String, String), String> {
     let (mut lines, mut answer) = (Vec::new(), String::new());
-    let (mut finish, mut usage) = (Value::Null, Value::Null);
+    let mut finish = "unknown".to_owned();
     while let Some(chunk) = stream
         .chunk()
         .await
@@ -223,18 +207,13 @@ async fn write_answer(
                     .and_then(|()| out.flush())
                     .map_err(|error| error.to_string())?;
             }
-            for (seen, value) in [
-                (&mut finish, &choice["finish_reason"]),
-                (&mut usage, &event["usage"]),
-            ] {
-                if !value.is_null() {
-                    *seen = value.clone();
-                }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                finish = reason.into();
             }
         }
         lines.drain(..=end);
     }
-    Ok((answer, format!("finish_reason {finish}, usage {usage}")))
+    Ok((answer, finish))
 }
 
 /// The records of what the wallet still has in the session of `model`: a deal with its Stream, an
@@ -283,9 +262,55 @@ pub fn open_deals(
     Ok(open)
 }
 
+/// What `close` waits for: the outcome of an order without a `stream` yet, the money of a deal that
+/// did not start, or the end of a deal, S5: its closing time, and then the execution that ends it.
+pub fn waiting(view: &View, stream: Option<&str>, claim: bool) -> String {
+    let Some(stream) = stream else {
+        return format!("waiting for the outcome of an order; {UNCONFIRMED}");
+    };
+    let deal = short(stream);
+    if claim {
+        return format!("deal {deal} did not start: waiting until its money is back");
+    }
+    let of = |event: &&Event| hex::encode(event.source) == stream;
+    let mut events = view.events.iter().filter(of);
+    let closing = events.find(|event| event.name == "tee.stream.closing");
+    match closing.and_then(|event| event.data["ends_at"].as_u64()) {
+        None => format!("closing deal {deal}"),
+        Some(end) if view.now > end => {
+            format!("deal {deal}: its closing time has passed, waiting for its end")
+        }
+        Some(end) => format!(
+            "deal {deal} closes at {}; until then its seller can send its last bills, minutes left: {}",
+            clock(end),
+            (end - view.now).div_ceil(60)
+        ),
+    }
+}
+
+/// What `close` waits for of all that is `open`. The record of an order without a `stream` stays until
+/// its deal has ended, so it is not told once `book` has opened a deal with its key.
+pub fn waits(view: &View, book: &[u8; 64], open: &Deals) -> Vec<String> {
+    let events = view.events.iter().filter(|event| event.source == *book);
+    let opened = events.filter_map(|event| opened_terms(*book, event));
+    let opened: BTreeSet<_> = opened.map(|terms| hex::encode(&terms[192..224])).collect();
+    let resolved = |path: &Path| {
+        let key = path.file_name().unwrap_or_default().to_str();
+        key.is_some_and(|key| opened.contains(key))
+    };
+    let open = open
+        .iter()
+        .filter(|(path, stream)| stream.is_some() || !resolved(path));
+    let lines = open.map(|(path, stream)| {
+        let claim = path.extension().is_some_and(|name| name == CLAIM);
+        waiting(view, stream.as_deref(), claim)
+    });
+    lines.collect()
+}
+
 /// Closes the session of `model` and waits until all that is `open` has ended, also an order without
 /// an outcome yet, the deal that it opens and the claim of the money of a deal that did not start;
-/// returns the Streams of the ended deals.
+/// tells each minute what it waits for; returns the Streams of the ended deals.
 pub async fn close(
     client: &Client,
     state: &Path,
@@ -294,23 +319,14 @@ pub async fn close(
     mut open: Deals,
     block: Duration,
 ) -> Result<BTreeSet<String>, String> {
-    let (mut streams, mut ordered) = (BTreeSet::new(), false);
+    let (mut streams, mut told) = (BTreeSet::new(), BTreeSet::new());
     while !open.is_empty() {
-        for (path, stream) in &open {
-            let Some(stream) = stream else { continue };
-            if !streams.insert(stream.clone()) {
-                continue;
+        let view = client.view();
+        streams.extend(open.values().flatten().cloned());
+        for line in waits(&view, book, &open) {
+            if told.insert(line.clone()) {
+                println!("{line}");
             }
-            match path.extension().is_some_and(|name| name == CLAIM) {
-                true => println!("deal {stream} did not start: waiting until its money is back"),
-                false => {
-                    println!("closing deal {stream}: waiting until its closing time has passed")
-                }
-            }
-        }
-        if streams.is_empty() && !ordered {
-            ordered = true;
-            println!("waiting for the outcome of an order; {UNCONFIRMED}");
         }
         // The client gives the session once it has read the chain; a deal can also be closing already.
         if let Some(session) = client.session(SESSION, model) {
@@ -352,19 +368,47 @@ fn prompts(text: Option<String>) -> tokio::sync::mpsc::UnboundedReceiver<String>
 
 fn show(listed: &Offers) {
     for offer in &listed.offers {
+        let [input, cached, output] = offer.prices.map(|price| shell(price.into()));
         println!(
-            "{}: prices {:?}, context {}, slots {}, expires {}, seller {}",
+            "{}\n  prices of 1000000 tokens: input {input}, cached input {cached}, output {output}\n  \
+             context {} tokens, free deals {}, valid until {}, seller {}",
             offer.provider,
-            offer.prices,
             offer.context_length,
             offer.slots,
-            offer.expires_at,
+            clock(offer.expires_at),
             hex::encode(&offer.seller_wallet[32..])
         );
     }
 }
 
-/// What an ended deal cost: each request, and the money that went in, came back and was spent.
+/// T 12.3: the outcome of a request.
+fn outcome(status: u128) -> &'static str {
+    match status {
+        1 => "answered",
+        3 => "refused, the seller was busy",
+        4 => "refused before the answer",
+        5 => "broken off in the answer",
+        6 => "answered with an unreadable tool call",
+        _ => "of an unknown outcome",
+    }
+}
+
+/// The network's fees of the wallet's messages between its balances `before`, read right after the
+/// block time `since`, and `after`: what the money that came back does not explain. None when a deal
+/// got money meanwhile, or when `after` does not hold all that came back yet.
+pub fn message_fees(view: &View, since: u64, [before, after]: [u128; 2]) -> Option<u128> {
+    let new = |name| {
+        let new = move |e: &&Event| since > 0 && e.block_time > since && e.name == name;
+        view.events.iter().filter(new)
+    };
+    let back = new("tee.deal.ended").map(|event| field(&event.data, "refunded").parse().ok());
+    let back: Vec<u128> = back.collect::<Option<_>>()?;
+    let fees = (before + back.iter().sum::<u128>()).checked_sub(after)?;
+    (new("tee.stream.funded").next().is_none() && fees < *back.iter().min()?).then_some(fees)
+}
+
+/// What an ended deal cost: each request, the money that went in, came back and was spent, and what
+/// it was spent for.
 pub async fn paid(
     client: &Client,
     (wallet, book): ([u8; 64], [u8; 64]),
@@ -375,6 +419,7 @@ pub async fn paid(
     if hex::decode_to_slice(stream, &mut account).is_err() {
         return format!("deal {stream}: an invalid record");
     }
+    let deal = short(stream);
     let mut told = false;
     let (view, back) = loop {
         let view = client.view();
@@ -385,12 +430,12 @@ pub async fn paid(
         }
         let mut events = view.of_deal(book, account);
         if events.any(|event| event.name == "tee.stream.reclaimed") {
-            return format!("deal {stream} did not start; its money is back in the wallet");
+            return format!("deal {deal} did not start; its money is back in the wallet");
         }
         // `close` has waited for the claim.
         let mut events = view.of_deal(book, account);
         if events.any(|event| event.name == "tee.stream.failed") {
-            return format!("deal {stream} did not start; the Book refused the claim of its money");
+            return format!("deal {deal} did not start; the Book refused the claim of its money");
         }
         if !told {
             told = true;
@@ -398,25 +443,44 @@ pub async fn paid(
         }
         tokio::time::sleep(block).await;
     };
-    let (mut costs, mut money, mut fees) = (String::new(), 0u128, 0);
+    let (mut told, mut money, mut fees, mut requests) = (String::new(), 0u128, 0, 0u128);
     for event in view.of_deal(book, account) {
+        let number = |name: &str| field(&event.data, name).parse::<u128>().unwrap_or(0);
         if event.name == "tee.stream.funded" {
-            money += field(&event.data, "amount").parse().unwrap_or(0);
+            money += number("amount");
             fees += BOOK_FEE;
         }
         if event.name == "tee.request.closed" {
-            for name in REQUEST {
-                costs += &format!("{name} {}, ", field(&event.data, name));
-            }
-            costs += "in SHELL base units\n";
+            let (amount, commission) = (number("amount"), number("commission"));
+            requests += amount + commission;
+            told += &format!(
+                "request {}: {} (HTTP {}), {}, cost {} and {} commission\n",
+                number("n"),
+                outcome(number("status")),
+                number("code"),
+                tokens(["input", "cached", "output"].map(number)),
+                shell(amount),
+                shell(commission)
+            );
         }
     }
-    costs
-        + &format!(
-            "deal {stream}: {money} SHELL base units went in, {back} came back, {} were spent; \
-             its payments also cost {fees} for the Book and the network's fees",
-            money.saturating_sub(back)
-        )
+    let spent = money.saturating_sub(back);
+    let rows = [
+        ("went into the deal", money),
+        ("came back", back),
+        ("spent", spent),
+        ("  for the requests with their commission", requests),
+        (
+            "  for the deal's own costs on the network",
+            spent.saturating_sub(requests),
+        ),
+        ("paid to the Book besides", fees),
+    ];
+    told += &format!("deal {deal} has ended");
+    for (name, units) in rows {
+        told += &format!("\n  {name}: {}", shell(units));
+    }
+    told
 }
 
 enum Command {
@@ -440,61 +504,23 @@ async fn main() -> Result<(), String> {
         }
         _ => return Err(USAGE.into()),
     };
-    let inputs: Inputs =
-        serde_json::from_slice(&read(&config.into())?).map_err(|error| error.to_string())?;
-    let network = &inputs.network_dir;
-    for directory in [&inputs.state, &inputs.key_dir] {
-        fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    }
-    // C8: two programs on one `state` would give the same request number twice.
-    let running = fs::File::create(inputs.state.join("running.lock"));
-    let running = running.map_err(|error| error.to_string())?;
-    if running.try_lock().is_err() {
-        let state = inputs.state.display();
-        return Err(format!("another running program uses the state {state}"));
-    }
-    let start = if network.join("avm-local-stand").exists() {
-        Start::open(network, &inputs.key_dir)?
-    } else {
-        let sdk = std::env::var_os("AVM_SDK");
-        let sdk = PathBuf::from(sdk.ok_or("set AVM_SDK to the unpacked AVM SDK bundle")?);
-        Start::with_sdk(network, &sdk, &inputs.key_dir)?
-    };
-    let (gosh, packages) = (start.settings.gosh, start.settings.packages);
-    let block = Duration::from_millis(start.settings.block_production_ms);
-    let book = k1::book(&packages, &gosh, model);
+    let config = Config::read(Path::new(config))?;
+    let network = config.network()?.settings;
+    let book = k1::book(&network.packages, &network.gosh, model);
     // What `close` waits for, before the client drops the deals that have ended meanwhile.
-    let mut open = deals(&inputs.state, model, &book)?;
-    // The first view reads the Book of the model with the wallet.
-    let chain = Arc::new(NetworkChain::new(
-        start.settings,
-        &[book],
-        &[],
-        start.proof,
-    )?);
-    let seed = read_key(&inputs.wallet_key)?;
-    let key = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-    let wallet = k1::wallet(&packages, &gosh, &key);
-    let transport = NetworkWallet::new(chain.clone(), &seed, wallet);
-    if matches!(command, Command::Offers) {
-        // Without the key nothing is sent, not even the top-up of an open deal.
-        transport.close();
-    }
-    let setup = Setup {
-        address: wallet,
-        parameters: k1::parameters(&packages, &gosh),
-        packages,
-        gosh,
-        fees: start.fees,
-        disk: inputs.state.clone(),
-    };
-    let client = Client::start(Arc::new(transport), setup).await;
+    let mut open = deals(&config.state, model, &book)?;
+    let spends = !matches!(command, Command::Offers);
+    let Opened {
+        client,
+        chain,
+        block,
+    } = Client::open(&config, std::slice::from_ref(model), spends).await?;
     // Only the chain names a deal that did not start, and the first read can fail.
     let mut seconds = 0;
     while matches!(command, Command::Close) && client.view().now == 0 {
         pause(&mut seconds, chain.view_error()).await;
     }
-    open.extend(open_deals(&client, &inputs.state, model, &book)?);
+    open.extend(open_deals(&client, &config.state, model, &book)?);
     if matches!(command, Command::Close) && open.is_empty() {
         println!("no open deal and no order of {model}");
         return Ok(());
@@ -502,15 +528,17 @@ async fn main() -> Result<(), String> {
 
     let trouble = || chain.send_error().or_else(|| chain.view_error());
     let news = client.news(trouble, block, |line| eprintln!("{line}"));
-    let before = client.wallet().await.1;
+    let since = client.view().now;
+    let (wallet, before) = client.wallet().await;
     eprintln!(
-        "wallet {}:{}, balance {before:?}",
+        "wallet {}:{}, balance {}",
         hex::encode(&wallet[..32]),
-        hex::encode(&wallet[32..])
+        hex::encode(&wallet[32..]),
+        balance(before)
     );
     if matches!(command, Command::Close) {
         let closed = async {
-            let closed = close(&client, &inputs.state, model, &book, open, block).await?;
+            let closed = close(&client, &config.state, model, &book, open, block).await?;
             if closed.is_empty() {
                 println!("the order opened no deal");
             }
@@ -518,7 +546,16 @@ async fn main() -> Result<(), String> {
                 println!("{}", paid(&client, (wallet, book), &stream, block).await);
             }
             let after = client.wallet().await.1;
-            println!("wallet balance {before:?} before the close, {after:?} after it");
+            println!("wallet balance before the close: {}", balance(before));
+            println!("wallet balance after it: {}", balance(after));
+            let balances = before.zip(after).map(|(before, after)| [before, after]);
+            let fees = balances.and_then(|both| message_fees(&client.view(), since, both));
+            if let Some(fees) = fees {
+                println!(
+                    "the network's fees of the wallet's messages in between: {}",
+                    shell(fees)
+                );
+            }
             Ok(())
         };
         return tokio::select! {
@@ -528,7 +565,11 @@ async fn main() -> Result<(), String> {
     }
 
     let listed = offers(&client, &chain, model).await;
-    eprintln!("{} offers of {model} at {}", listed.offers.len(), listed.at);
+    eprintln!(
+        "offers of {model} at {}: {}",
+        clock(listed.at),
+        listed.offers.len()
+    );
     let Command::Chat(max_tokens, text) = command else {
         show(&listed);
         return Ok(());

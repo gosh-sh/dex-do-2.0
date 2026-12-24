@@ -29,7 +29,7 @@ pub fn start(
     dir: &Path,
 ) -> io::Result<impl Future<Output = io::Result<Output>>> {
     let file = KeyFile::create(dir, seed)?;
-    command.arg("--key").arg(&file.0).kill_on_drop(true);
+    command.arg("--key").arg(&file.path).kill_on_drop(true);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = command.spawn()?;
     Ok(async move {
@@ -45,36 +45,58 @@ pub async fn run(command: Command, seed: &[u8; 32], dir: &Path) -> io::Result<Ou
     start(command, seed, dir)?.await
 }
 
-/// A key file, removed when dropped.
-struct KeyFile(PathBuf);
+/// Removes the key files in `dir` that programs left when they were killed during a call. The file of
+/// a running call is locked, or still empty.
+pub fn remove_left(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().into_string().unwrap_or_default();
+        let name = hex::decode(name.strip_prefix("key-").unwrap_or_default());
+        let written = entry
+            .metadata()
+            .is_ok_and(|file| file.is_file() && file.len() > 0);
+        if written && name.is_ok_and(|name| name.len() == 16) {
+            let file = File::open(entry.path());
+            if file.is_ok_and(|file| file.try_lock().is_ok()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// A key file, locked before the key is in it and removed when dropped.
+struct KeyFile {
+    path: PathBuf,
+    file: File,
+}
 
 impl KeyFile {
     fn create(dir: &Path, seed: &[u8; 32]) -> io::Result<Self> {
         let mut name = [0; 16];
         OsRng.fill_bytes(&mut name);
         let path = dir.join(format!("key-{}", hex::encode(name)));
-        let mut handle = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        let file = Self(path);
-        if !memory_only(&handle)? {
+        let mut key = Self { path, file };
+        if !memory_only(&key.file)? {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "the key file is not on a memory-only filesystem",
             ));
         }
+        key.file.lock()?;
         let mut text = Zeroizing::new([0; 64]);
         hex::encode_to_slice(seed, &mut text[..]).map_err(io::Error::other)?;
-        handle.write_all(&text[..])?;
-        Ok(file)
+        key.file.write_all(&text[..])?;
+        Ok(key)
     }
 }
 
 impl Drop for KeyFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
     }
 }
 

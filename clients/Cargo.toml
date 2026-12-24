@@ -1,0 +1,18 @@
+[package]
+name = "clients"
+license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Local chat APIs over the buyer SDK."
+
+[[bin]]
+name = "chat-api"
+path = "main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+futures-util.workspace = true
+serde_json.workspace = true
+tee-buyer = { path = "../crates/tee-buyer" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
