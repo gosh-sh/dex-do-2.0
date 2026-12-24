@@ -34,8 +34,18 @@ tokio = { version = "1", features = ["time", "sync", "rt"] }
 dcap-qvl = { version = "=0.7.0", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
 x509-parser = "0.16"
 sandbox-records = { path = "../sandbox-records" }
+tee-market-api = { path = "../tee-market-api" }
 
 [dev-dependencies]
 p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "test-util"] }
+# The market contracts themselves answer the mining calls of the tests.
+avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7", features = ["event-rings"] }
+common = { path = "../../contracts/common", features = ["testing"] }
+wallet = { path = "../../contracts/wallet" }
+boosts = { path = "../../contracts/boosts" }
+mining_root = { path = "../../contracts/mining_root" }
+mining-vote = { path = "../../contracts/mining-vote" }
+book = { path = "../../contracts/book" }
+mamaboard-catalog = { path = "../../contracts/mamaboard-catalog" }

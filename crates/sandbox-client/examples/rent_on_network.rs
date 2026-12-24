@@ -202,11 +202,7 @@ async fn main() -> Result<(), String> {
         features: Features::default(),
         nonce: saved.nonce,
     };
-    let start = Start::read(
-        &read(&network.join("network.json"))?,
-        network,
-        &inputs.key_dir,
-    )?;
+    let start = Start::open(network, &inputs.key_dir)?;
     let code = |name| inputs.order_code.join(name);
     let manifests = inputs.daughter_manifests.iter().map(|path| read(path));
     let roots = inputs.daughter_tls_roots.iter().map(|path| read(path));

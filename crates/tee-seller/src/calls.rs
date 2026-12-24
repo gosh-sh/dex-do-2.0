@@ -9,8 +9,6 @@ use serde_json::{Map, Value};
 use tee_market_api::Encode;
 use tee_miner_provider_api::endpoint::canonical_endpoint;
 
-/// The network's currency id of SHELL.
-const SHELL: u32 = 2;
 /// W4: the wallet itself writes its key and its registration over these bytes.
 const REGISTRATION: [u8; 113] = [0; 113];
 
@@ -166,8 +164,8 @@ impl WalletCall {
                 let reason = u8::try_from(number(&body["reason"])?);
                 vec![reason.map_err(|_| SellerError::malformed())?]
             }
-            // GOSH Sandbox §5, Extensions X12: the exact carrier or canonical body of any method
-            // that `crate::sandbox` encodes.
+            // GOSH Sandbox §5, Extensions X12, B §§3-5: the exact carrier or canonical body that
+            // `crate::sandbox` or `crate::mining` encodes.
             _ if body.get("bytes").is_some() => {
                 hex::decode(text(body, "bytes")?).map_err(|_| SellerError::malformed())?
             }
@@ -190,13 +188,20 @@ impl WalletCall {
 }
 
 /// W1: the body of the wallet's `send` of `fields` to the method `method_id` of `to` with
-/// `value` SHELL and the FUEL reserve `fuel` of the message that the wallet sends.
+/// `value` SHELL and the FUEL reserve `fuel` of the message that the wallet sends. The deposit of
+/// a Boosts migration is NACKL, and the wallet itself sets the reserve of a level purchase.
 pub fn send_body(to: &[u8; 64], method_id: u64, value: u128, fuel: u128, fields: &[u8]) -> Vec<u8> {
+    use tee_market_api::{method, NACKL_CURRENCY_ID, SHELL_CURRENCY_ID};
+    let (currency, fuel) = match method_id {
+        method::BOOSTS_MIGRATION_FUND => (NACKL_CURRENCY_ID, fuel),
+        method::BOOSTS_BUY => (SHELL_CURRENCY_ID, 0),
+        _ => (SHELL_CURRENCY_ID, fuel),
+    };
     let mut out = to.to_vec();
     out.extend(method_id.to_le_bytes());
     out.extend(u32::from(value > 0).to_le_bytes());
     if value > 0 {
-        out.extend(SHELL.to_le_bytes());
+        out.extend(currency.to_le_bytes());
         out.extend(value.to_le_bytes());
     }
     out.extend(fuel.to_le_bytes());

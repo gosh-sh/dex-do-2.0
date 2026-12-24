@@ -28,6 +28,7 @@ use tee_seller::{sandbox, Chain, Event, SendError};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+pub use crate::mining::{Levels, Migration, Mining, MiningProposal, MiningProvider};
 use sandbox_records::Record as _;
 pub use sandbox_records::{NetworkRelease, Profile, SandboxConfigure, Terms};
 pub use tee_miner_verifier::VerificationPolicy;
@@ -229,12 +230,12 @@ pub struct SellerClient {
     pub(crate) seller: Arc<Seller>,
     sandbox: Option<NetworkRelease>,
     /// The public key of the seller wallet key, the owner of its Sandbox service (§4).
-    wallet_pubkey: [u8; 32],
+    pub(crate) wallet_pubkey: [u8; 32],
     view: Arc<Mutex<View>>,
-    changed: tokio::sync::watch::Receiver<u64>,
+    pub(crate) changed: tokio::sync::watch::Receiver<u64>,
     pub(crate) wallet_nonce: Arc<crate::WalletNonce>,
-    /// One Sandbox configuration under reconciliation at a time.
-    sends: tokio::sync::Mutex<()>,
+    /// One Sandbox configuration or mining call under reconciliation at a time.
+    pub(crate) sends: tokio::sync::Mutex<()>,
     pub(crate) task: JoinHandle<()>,
 }
 
@@ -246,8 +247,8 @@ impl Drop for SellerClient {
 
 /// The client's event view: chain time and the authenticated business events this facade reads.
 #[derive(Default)]
-struct View {
-    block_ms: u64,
+pub(crate) struct View {
+    pub(crate) block_ms: u64,
     /// The error that ended the client's collateral duty.
     stopped: Option<String>,
     events: Vec<Event>,
@@ -258,6 +259,7 @@ struct View {
     request_closures: BTreeMap<([u8; 64], u64), RequestClosure>,
     offers: BTreeMap<([u8; 64], [u8; 32]), Event>,
     seen: BTreeSet<Vec<u8>>,
+    pub(crate) mining: Option<crate::mining::MiningSend>,
 }
 
 struct SandboxSubmission {
@@ -294,6 +296,9 @@ impl View {
         for event in events {
             if !self.seen.insert(event.id.clone()) {
                 continue;
+            }
+            if let Some(send) = self.mining.as_mut().filter(|_| event.source == *wallet) {
+                send.observe(event);
             }
             if let Some(address) = &service_address {
                 if event.source != *wallet || event.name != "tee.wallet.sent" {
@@ -491,7 +496,7 @@ struct AdminState {
     unresolved: Option<(u64, Map<String, Value>)>,
 }
 
-fn hex32(value: &Value) -> Option<[u8; 32]> {
+pub(crate) fn hex32(value: &Value) -> Option<[u8; 32]> {
     hex::decode(value.as_str()?).ok()?.try_into().ok()
 }
 
@@ -1007,6 +1012,21 @@ impl SellerClient {
             .collect())
     }
 
+    pub(crate) fn view(&self) -> std::sync::MutexGuard<'_, View> {
+        self.view.lock().unwrap()
+    }
+
+    /// P2: the endpoints of the current `models`.
+    pub(crate) async fn sold_endpoints(&self) -> BTreeSet<String> {
+        let state = self.admin.state.lock().await;
+        let models = state.config.get("models").and_then(Value::as_object);
+        let pairs = models.into_iter().flat_map(|models| models.values());
+        pairs
+            .filter_map(Value::as_object)
+            .flat_map(|pairs| pairs.keys().cloned())
+            .collect()
+    }
+
     /// T §9.1: the discovered (model, endpoint) pairs, their context limits and qualification.
     pub async fn models(&self) -> Result<Vec<ModelInfo>, Error> {
         let status = self.admin.status().await?;
@@ -1379,7 +1399,7 @@ fn sandbox_unresolved(nonce: u64) -> Error {
     Error::Unresolved(format!("Sandbox configuration nonce {nonce}"))
 }
 
-fn amount(data: &Value, name: &str) -> Option<u128> {
+pub(crate) fn amount(data: &Value, name: &str) -> Option<u128> {
     data[name].as_str()?.parse().ok()
 }
 

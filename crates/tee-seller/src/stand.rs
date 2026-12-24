@@ -10,12 +10,12 @@
 use crate::{
     event_log_capnp,
     event_log_capnp::event_value,
-    k1, mining_eligibility,
+    k1, mining,
     network::{field_form, Form},
     state::{decode_hex, strict_json, Terms},
     stream_opening::{ExtendedStream, S1_FIELD},
-    BookAccount, Chain, ChainUpdate, Event, Fees, Identities, Runtime, Seller, SendError,
-    SystemClock, WalletCall,
+    BookAccount, Chain, ChainUpdate, Event, Fees, Identities, NativeAccount, Runtime, Seller,
+    SendError, SystemClock, WalletCall,
 };
 use async_trait::async_trait;
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
@@ -157,6 +157,8 @@ pub struct StandChain {
     books: Option<BookCode>,
     seller_sandbox:
         std::sync::OnceLock<(Box<StandProofs>, sandbox_records::NetworkRelease, [u8; 64])>,
+    /// The traced executions that `account_events` read.
+    proofs: std::sync::OnceLock<Box<StandProofs>>,
 }
 
 /// K1, K2: what the deploy of a book names.
@@ -185,6 +187,7 @@ impl StandChain {
             version: Mutex::new(String::new()),
             books: None,
             seller_sandbox: std::sync::OnceLock::new(),
+            proofs: std::sync::OnceLock::new(),
         })
     }
 
@@ -555,9 +558,8 @@ impl Chain for StandChain {
             return false;
         };
         self.account_data(root).await.is_ok_and(|state| {
-            state.is_some_and(|state| {
-                mining_eligibility::covers_idle_interval(&state, &endpoint, from, through)
-            })
+            state
+                .is_some_and(|state| mining::covers_idle_interval(&state, &endpoint, from, through))
         })
     }
     /// W1: the wallet's `send`, signed by the stand identity with the
@@ -602,6 +604,75 @@ impl Chain for StandChain {
             Some(true) => BookAccount::Initialized,
         })
     }
+    fn market(&self) -> Option<tee_market_api::Shared> {
+        let code = self.books.as_ref()?;
+        tee_market_api::k1::shared_from_init(&code.gosh, code.packages.as_ref())
+    }
+
+    async fn native_account(&self, account: [u8; 64]) -> Result<Option<NativeAccount>, String> {
+        let Some(reply) = self.inspect_account(&account).await? else {
+            return Ok(None);
+        };
+        if !has_code(&reply) {
+            return Ok(None);
+        }
+        let invalid = || "invalid stand account".to_owned();
+        let balance = |id: u32| match reply["balances"].get(id.to_string()) {
+            Some(amount) => amount.as_str().and_then(|n| n.parse().ok()),
+            None => Some(0),
+        };
+        let data = reply["raw_state"].as_str().map(hex::decode);
+        Ok(Some(NativeAccount {
+            shell: balance(tee_market_api::SHELL_CURRENCY_ID).ok_or_else(invalid)?,
+            nackl: balance(tee_market_api::NACKL_CURRENCY_ID).ok_or_else(invalid)?,
+            data: data.and_then(Result::ok).ok_or_else(invalid)?,
+            time_ms: u64::MAX,
+        }))
+    }
+
+    /// The stand proves an event with its execution trace; its wallet's handlers map to the
+    /// caller's nonces like the wallet's `tee.wallet.sent`.
+    async fn account_events(
+        &self,
+        account: [u8; 64],
+        name: &str,
+        from: u64,
+        nonce: Option<u64>,
+    ) -> Result<Vec<Event>, String> {
+        if self.proofs.get().is_none() {
+            let _ = self
+                .proofs
+                .set(Box::new(StandProofs::new(self.endpoint.clone())?));
+        }
+        let proofs = self.proofs.get().expect("set above");
+        let reply = self.command("events", vec![]).await?;
+        let nonces = wallet_nonces(&reply, &self.wallet_address)?;
+        let mut events = Vec::new();
+        for event in decode_events(&reply, &self.wallet_address)? {
+            if event.source != account || event.name != name || event.block_time < from {
+                continue;
+            }
+            if nonce.is_some() {
+                let tx = event.id[..32].try_into().expect("a transaction hash");
+                let (_, handler) = proofs.inbound_with_handler(&tx).await?;
+                let handler = handler.map(|native| nonces.get(&native).copied().unwrap_or(native));
+                if handler != nonce {
+                    continue;
+                }
+            }
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    /// The stand numbers its blocks from 1 without a gap, so its height is their seq_no.
+    async fn block_seq_no(&self) -> Result<u64, String> {
+        let state = self.command("inspect", vec![]).await?;
+        state["height"]
+            .as_u64()
+            .ok_or("invalid stand height".into())
+    }
+
     /// X1: whether the account has code, as the stand shows it.
     async fn initialized(&self, account: [u8; 64]) -> Result<bool, String> {
         Ok(self.account_code(&account).await? == Some(true))
@@ -666,12 +737,14 @@ impl StandChain {
     /// The account at `account`: `None` when the stand has none, else whether it has code. A
     /// funded address without code is an account whose selected code id is all zeros.
     pub async fn account_code(&self, account: &[u8; 64]) -> Result<Option<bool>, String> {
-        Ok(self.inspect_account(account).await?.map(|reply| {
-            reply["selected_code_id"]
-                .as_str()
-                .is_some_and(|id| id.bytes().any(|b| b != b'0'))
-        }))
+        Ok(self.inspect_account(account).await?.as_ref().map(has_code))
     }
+}
+
+fn has_code(account: &Value) -> bool {
+    account["selected_code_id"]
+        .as_str()
+        .is_some_and(|id| id.bytes().any(|b| b != b'0'))
 }
 
 /// P19: the stand's text of a refused command, such as an unpaid wallet's.
@@ -951,10 +1024,7 @@ impl crate::sandbox_run::Market for StandSandboxMarket {
             .await?;
         Ok((rows.into_iter().map(|(event, _)| event).collect(), after))
     }
-    async fn registration(
-        &self,
-        wallet: &[u8; 64],
-    ) -> Option<[u8; sandbox_records::sbc3::REGISTRATION_LEN]> {
+    async fn registration(&self, wallet: &[u8; 64]) -> Option<crate::sandbox::Registered> {
         // Security Protocol S4: the newest proved `tee.registration` of this seller wallet.
         let rows = self
             .proofs
@@ -1004,7 +1074,7 @@ impl crate::sandbox_run::Market for StandSandboxMarket {
     async fn executed(
         &self,
         wallet: &[u8; 64],
-        nonce: u64,
+        (nonce, _): (u64, &[u8; 64]),
         _from: u64,
     ) -> Result<Option<bool>, String> {
         let reply = self.proofs.stand.command("events", vec![]).await?;
@@ -2877,6 +2947,11 @@ mod tests {
             (service, crate::sandbox::CONFIGURED)
         );
         assert_eq!(event.data["sandbox_nonce"], json!(requested));
+        // The same message shows whether the event answers a call of the wallet.
+        for (nonce, events) in [(None, 1), (Some(requested), 1), (Some(native), 0)] {
+            let read = chain.account_events(service, crate::sandbox::CONFIGURED, 0, nonce);
+            assert_eq!(read.await.unwrap().len(), events, "{nonce:?}");
+        }
         server.abort();
     }
 }

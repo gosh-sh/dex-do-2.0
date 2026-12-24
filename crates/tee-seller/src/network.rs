@@ -9,13 +9,13 @@ use crate::{
     daughter::{Appraiser, Daughter, DaughterAppraiser, Trust},
     daughter_chain as dc,
     daughter_tls::Tls,
-    k1, mining_eligibility, sandbox,
+    k1, mining, sandbox,
     sandbox::Rent,
     sdk_key_file,
     state::{decode_hex, strict_json, Terms},
     stream_opening::{ExtendedStream, S1_FIELD},
-    BookAccount, Chain, ChainUpdate, Event, Fees, Identities, Runtime, SandboxRun, Seller,
-    SendError, SystemClock, WalletCall,
+    BookAccount, Chain, ChainUpdate, Event, Fees, Identities, NativeAccount, Runtime, SandboxRun,
+    Seller, SendError, SystemClock, WalletCall,
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
@@ -121,11 +121,12 @@ const QUERY_FAILED: &str = "the Block Manager query failed";
 /// The reason of a read that needs a block which the Block Manager does not hold.
 const NO_BLOCK: &str = "the Block Manager serves no such block";
 
-/// 3.1: how many blocks of the events of one read are read at a time.
-const BLOCK_READS: usize = 32;
+/// 3.1: how many requests of one read, for the events of its accounts or for blocks, are open at a
+/// time.
+const READS: usize = 32;
 
 /// 3.1: the blocks of the events of one read whose rules need more than the event itself. They are
-/// read ahead in the order of the events, `BLOCK_READS` at a time; `None` is an answer without the
+/// read ahead in the order of the events, `READS` at a time; `None` is an answer without the
 /// block, an error a failed request.
 struct Blocks {
     next: VecDeque<String>,
@@ -171,6 +172,8 @@ pub struct NetworkChain {
     seller_events: OnceLock<SellerEvents>,
     /// Why the last read of the buyer's event view failed; none after one that succeeded.
     view_error: Mutex<Option<String>>,
+    /// Why the last `send` had no effect.
+    send_error: Mutex<Option<String>>,
 }
 
 struct SellerEvents {
@@ -283,6 +286,8 @@ struct Query {
     account: [u8; 64],
     /// A book, whose B5 deployments name its deals.
     book: bool,
+    /// The only event that is read, every one without it.
+    name: Option<&'static str>,
     after: Option<String>,
     canonical_book: bool,
     sandbox_order: Option<Arc<sandbox::VerifiedOrder>>,
@@ -295,6 +300,7 @@ impl Query {
         Self {
             account,
             book,
+            name: None,
             after: None,
             canonical_book: false,
             sandbox_order: None,
@@ -321,6 +327,8 @@ pub const ACCOUNT_INIT_FEE_SHELLS: u128 = tee_market_api::INIT_FEE;
 const NEWEST_BLOCK: &str = "{ blockchain { blocks(last: 1) { edges { node { gen_utime } } } } }";
 const NEWEST_BLOCK_HEIGHT: &str =
     "{ blockchain { blocks(last: 1) { edges { node { height gen_utime } } } } }";
+const NEWEST_BLOCK_SEQ_NO: &str =
+    "{ blockchain { blocks(last: 1) { edges { node { seq_no } } } } }";
 /// The events a page of 1,000 rows at a time; without `first` the Block Manager gives 50.
 const EVENTS: &str = "query($dapp: String, $account: String, $name: String, $after: String) { \
     blockchain { avm_events(src_dapp_id: $dapp, src_account: $account, event_name: $name, \
@@ -373,6 +381,7 @@ impl NetworkChain {
             looked_up: Mutex::new(BTreeMap::new()),
             seller_events: OnceLock::new(),
             view_error: Mutex::default(),
+            send_error: Mutex::default(),
         })
     }
 
@@ -396,6 +405,20 @@ impl NetworkChain {
     /// the producer. Only the node's refusal is a refusal; any other result keeps the call in
     /// flight for the finalized event view (P19).
     pub async fn send(
+        &self,
+        wallet: &[u8],
+        nonce_ms: u64,
+        arguments: &[u8],
+    ) -> Result<(), SendError> {
+        let sent = self.send_message(wallet, nonce_ms, arguments).await;
+        *self.send_error.lock().unwrap() = match &sent {
+            Err(SendError::Refused(reason)) => Some(reason.clone()),
+            _ => None,
+        };
+        sent
+    }
+
+    async fn send_message(
         &self,
         wallet: &[u8],
         nonce_ms: u64,
@@ -667,27 +690,30 @@ impl NetworkChain {
         Ok((events, after))
     }
 
-    /// W1, P19: whether the wallet `wallet` executed its call `nonce`, as one
+    /// W1, P19: whether the wallet `wallet` executed its call `nonce` to the account `to`, as one
     /// `tee.wallet.sent` shows: its own, or that of a later nonce without its own, after which it
-    /// never runs; `None` before either. `from` only shortens the read: a clock ahead of the chain
-    /// (P13) can put it after the call. So the events since `from` show that the call never ran
-    /// only with an earlier nonce before the later one; without it the complete read decides, and
-    /// only once a later nonce was executed.
+    /// never runs; `None` before either. The wallet executes a nonce once, so a call to another
+    /// account with this nonce, of another program with the same key, also shows that it never
+    /// runs. `from` only shortens the read: a clock ahead of the chain (P13) can put it after the
+    /// call. So the events since `from` show that the call never ran only with an earlier nonce
+    /// before the later one; without it the complete read decides, and only once a later nonce was
+    /// executed.
     pub async fn executed(
         &self,
         wallet: &[u8; 64],
-        nonce: u64,
+        (nonce, to): (u64, &[u8; 64]),
         from: u64,
     ) -> Result<Option<bool>, String> {
         let name = Some("tee.wallet.sent");
+        let to = hex::encode(to);
         for from in [Some(from), None] {
             let (rows, _) = self.rows(Some(wallet), name, from, None).await?;
             let (mut whole, mut later) = (from.is_none(), false);
             for row in &rows {
-                let event = decoded(row, wallet).map(|(_, event)| event);
-                let executed = event.and_then(|event| event.data["nonce"].as_u64());
+                let (_, event) = decoded(row, wallet).ok_or("invalid tee.wallet.sent")?;
+                let executed = event.data["nonce"].as_u64();
                 match executed.ok_or("invalid tee.wallet.sent")? {
-                    executed if executed == nonce => return Ok(Some(true)),
+                    executed if executed == nonce => return Ok(Some(event.data["to"] == to)),
                     executed if executed > nonce => later = true,
                     _ => whole |= !later,
                 }
@@ -700,6 +726,44 @@ impl NetworkChain {
             }
         }
         Ok(None)
+    }
+
+    /// W1, P19: whether the call `nonce` of the wallet `wallet` to the account `to` did not run and
+    /// never can, as the chain itself shows: `executed`, or a finalized state of the wallet later
+    /// than the call's `expire_at` that has executed no call as late as this one. An absent event
+    /// shows nothing.
+    pub async fn never_ran(
+        &self,
+        wallet: &[u8; 64],
+        nonce: u64,
+        to: &[u8; 64],
+    ) -> Result<bool, String> {
+        use tee_market_api::Decode as _;
+        let from = (nonce / 1000).saturating_sub(crate::state::EXTERNAL_EXPIRE_S);
+        if let Some(ran) = self.executed(wallet, (nonce, to), from).await? {
+            return Ok(!ran);
+        }
+        let Some(account) = self.native_account(*wallet).await? else {
+            return Ok(false);
+        };
+        let state = account.data.strip_prefix(&[tee_market_api::ROLE_WALLET]);
+        let state = state.and_then(|state| tee_market_api::WalletState::from_bytes(state).ok());
+        let last = state.ok_or("invalid wallet state")?.nonce;
+        Ok(last < nonce && account.time_ms / 1000 > crate::state::expire_at(nonce))
+    }
+
+    /// W1: whether the wallet `wallet` holds the `value` that its call takes. A wallet that does not
+    /// would spend the message and send nothing, so no event would answer it; `send_error` then
+    /// names both amounts. An unknown balance refuses nothing.
+    pub async fn can_pay(&self, wallet: &[u8; 64], value: u128) -> bool {
+        let Ok(Account::Initialized { shell }) = self.account(wallet).await else {
+            return true;
+        };
+        if shell < value {
+            let text = format!("the wallet holds {shell} SHELL base units, the call takes {value}");
+            *self.send_error.lock().unwrap() = Some(text);
+        }
+        shell >= value
     }
 
     /// V12, X12: the proved answers of the Nitro verifier contract `nitro` to the orders of
@@ -759,7 +823,7 @@ impl NetworkChain {
         if !blocks.read.contains_key(id) {
             let at = blocks.next.iter().position(|next| next == id);
             let at = at.ok_or("invalid block id")?;
-            let end = blocks.next.len().min(at + BLOCK_READS);
+            let end = blocks.next.len().min(at + READS);
             let ids: Vec<String> = blocks.next.drain(..end).skip(at).collect();
             let read = join_all(ids.iter().map(|id| self.block(id))).await;
             blocks.read = ids.into_iter().zip(read).collect();
@@ -816,16 +880,16 @@ impl NetworkChain {
     }
 
     /// P3, P17, C6: discover Books from their first rows, including models that
-    /// the current config does not select. A Buyer's scan considers purchases too.
+    /// the current config does not select. A Buyer's scan considers purchases, not offers.
     async fn discover(&self, wallet: &[u8; 64], buyer: bool) -> Result<(), String> {
         let mut books = Vec::new();
         let mut unopened = Vec::new();
-        let names = [
-            "tee.offer.stored",
-            "tee.stream.deployed",
-            "tee.stream.extended",
-        ];
-        for name in names.into_iter().take(if buyer { 3 } else { 2 }) {
+        let names = if buyer {
+            ["tee.stream.deployed", "tee.stream.extended"]
+        } else {
+            ["tee.offer.stored", "tee.stream.deployed"]
+        };
+        for name in names {
             let (rows, _) = self.rows(None, Some(name), None, None).await?;
             for row in rows {
                 let Some((_, event)) = emitter(&row).and_then(|source| decoded(&row, &source))
@@ -1015,9 +1079,10 @@ impl NetworkChain {
     }
 
     /// 3.1: one read of the event view, once per block production time: the newest block, then
-    /// each query after its last row; the rows of the deals that a book names for this wallet
-    /// are read in the same read. A failed read moves no cursor. The request path keeps reading
-    /// from the old cursors while the view applies the events.
+    /// the queries after their last rows, together; the rows of the deals that a book names for
+    /// this wallet, and of the registrations of the sellers of a buyer's book, are read in the same
+    /// read. A failed read moves no cursor. The request path keeps reading from the old cursors
+    /// while the view applies the events.
     async fn read_with<T>(
         &self,
         spending_wallet: Option<&[u8; 64]>,
@@ -1033,8 +1098,12 @@ impl NetworkChain {
         let block_time = newest["blocks"]["edges"][0]["node"]["gen_utime"]
             .as_u64()
             .ok_or("invalid newest block")?;
+        // C6, C11: a buyer needs the deals that its disk does not name only to close them in the
+        // background, so its search of the network follows its first view.
+        let first = spending_wallet
+            .is_some_and(|wallet| !self.spending_events.lock().unwrap().contains_key(wallet));
         if let Some(wallet) = self.wallet.get() {
-            if !self.discovered.load(SeqCst) {
+            if !first && !self.discovered.load(SeqCst) {
                 self.discover(wallet, spending_wallet.is_some()).await?;
                 self.discovered.store(true, SeqCst);
             }
@@ -1048,19 +1117,6 @@ impl NetworkChain {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let seller = self.seller_events.get();
-        if let Some(seller) = seller {
-            // Read the authoritative Wallet account before the independently visible Service.
-            if let Some((_, service)) = &seller.sandbox {
-                let wallet_at = queries.iter().position(|q| q.account == seller.wallet);
-                let service_at = queries.iter().position(|q| q.account == *service);
-                if let (Some(w), Some(s)) = (wallet_at, service_at) {
-                    if w > s {
-                        let query = queries.remove(w);
-                        queries.insert(s, query);
-                    }
-                }
-            }
-        }
         let mut orders_after = None;
         if let Some((seller, (release, _))) =
             seller.and_then(|s| s.sandbox.as_ref().map(|r| (s, r)))
@@ -1083,22 +1139,37 @@ impl NetworkChain {
                 orders_after = Some(after);
             }
         }
+        let is_service = |account: &[u8; 64]| {
+            seller
+                .and_then(|seller| seller.sandbox.as_ref())
+                .is_some_and(|(_, service)| service == account)
+        };
+        // Read the authoritative Wallet account before the independently visible Service and orders.
+        let visible = |query: &Query| is_service(&query.account) || query.sandbox_order.is_some();
+        queries.sort_by_key(visible);
         let mut events = Vec::new();
         let mut recovered = Vec::new();
         // The recovered ids that this read skips, forgotten only once the read is applied.
         let mut skipped = Vec::new();
+        // The rows of the accounts from `at` on that are read together.
+        let mut read = VecDeque::new();
         let mut at = 0;
         'accounts: while at < queries.len() {
+            if read.is_empty() {
+                let together = queries[at..]
+                    .iter()
+                    .take(READS)
+                    .take_while(|query| visible(query) == visible(&queries[at]))
+                    .map(|query| {
+                        self.rows(Some(&query.account), query.name, None, query.after.clone())
+                    });
+                read.extend(join_all(together).await);
+            }
             let mut query = queries[at].clone();
-            let service = seller
-                .and_then(|seller| seller.sandbox.as_ref())
-                .is_some_and(|(_, service)| *service == query.account);
-            let rows = self
-                .rows(Some(&query.account), None, None, query.after.clone())
-                .await;
-            let (rows, after) = match rows {
+            let service = is_service(&query.account);
+            let (rows, after) = match read.pop_front().ok_or("no rows")? {
                 Ok(rows) => rows,
-                Err(_) if service || query.sandbox_order.is_some() => {
+                Err(_) if visible(&query) => {
                     at += 1;
                     continue;
                 }
@@ -1132,10 +1203,9 @@ impl NetworkChain {
             );
             // Block or visibility gaps in optional reads leave this account's cursor at its prior
             // position. Wallet failures still fail the authoritative read.
-            let optional =
-                seller.is_some() && (service || query.sandbox_order.is_some() || query.book);
-            // The deals that the account names, followed once its events are applied.
-            let mut deals = Vec::new();
+            let optional = seller.is_some() && (visible(&query) || query.book);
+            // The accounts that this one names, followed once its events are applied.
+            let mut named = Vec::new();
             for (row, (order, mut event)) in rows {
                 if let Some(seller) = seller {
                     if event.source == seller.wallet
@@ -1219,13 +1289,21 @@ impl NetworkChain {
                     }
                 }
                 if let Some((stream, ..)) = deal {
-                    deals.push(stream);
+                    named.push(Query::new(stream, false));
+                }
+                // C1, C2: of the wallet of an offer's seller the buyer reads its registration only.
+                if spending_wallet.is_some() && event.name == "tee.offer.stored" {
+                    let seller = event.data["seller_wallet"].as_str();
+                    named.extend(seller.and_then(|s| decode_hex(s).ok()).map(|seller| Query {
+                        name: Some("tee.registration"),
+                        ..Query::new(seller, false)
+                    }));
                 }
                 account_events.push((order, event));
             }
-            for stream in deals {
-                if !queries.iter().any(|query| query.account == stream) {
-                    queries.push(Query::new(stream, false));
+            for query in named {
+                if !queries.iter().any(|known| known.account == query.account) {
+                    queries.push(query);
                 }
             }
             events.extend(account_events);
@@ -1282,6 +1360,12 @@ impl NetworkChain {
         self.view_error.lock().unwrap().clone()
     }
 
+    /// Why the message of the last `send` had no effect: the node refused it, or the AVM SDK did not
+    /// start. None after a message that may run.
+    pub fn send_error(&self) -> Option<String> {
+        self.send_error.lock().unwrap().clone()
+    }
+
     /// C11, X1, W1: the retained Buyer view, including finalized Wallet sends.
     pub async fn next_spending_events(&self, wallet: &[u8; 64]) -> Result<ChainUpdate, String> {
         let read = self.read_with(Some(wallet), |update| {
@@ -1327,9 +1411,8 @@ impl Chain for NetworkChain {
             return false;
         };
         self.account_data(&root).await.is_ok_and(|state| {
-            state.is_some_and(|state| {
-                mining_eligibility::covers_idle_interval(&state, &endpoint, from, through)
-            })
+            state
+                .is_some_and(|state| mining::covers_idle_interval(&state, &endpoint, from, through))
         })
     }
     /// K1: the wallet's address follows from its key; from the first key on, the view also
@@ -1577,6 +1660,64 @@ impl Chain for NetworkChain {
         })
     }
 
+    fn market(&self) -> Option<tee_market_api::Shared> {
+        let settings = &self.settings;
+        tee_market_api::k1::shared_from_init(&settings.gosh, settings.packages.as_ref())
+    }
+
+    async fn native_account(&self, account: [u8; 64]) -> Result<Option<NativeAccount>, String> {
+        let Some((boc, time_ms)) = self.account_boc(&account).await? else {
+            return Ok(None);
+        };
+        let time_ms = time_ms.ok_or("the account's state has no time")?;
+        match read_balances(&boc, &account[32..]).ok_or("invalid account")? {
+            (Account::Initialized { shell }, _, nackl, data) => Ok(Some(NativeAccount {
+                shell,
+                nackl,
+                data: data.to_vec(),
+                time_ms,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    async fn account_events(
+        &self,
+        account: [u8; 64],
+        name: &str,
+        from: u64,
+        nonce: Option<u64>,
+    ) -> Result<Vec<Event>, String> {
+        let (rows, _) = self
+            .rows(Some(&account), Some(name), Some(from), None)
+            .await?;
+        let mut blocks = Blocks::new(&rows);
+        let mut events = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let Some((_, event)) = decoded(row, &account) else {
+                continue;
+            };
+            if nonce.is_some() {
+                let block = self.block_of(&mut blocks, row).await?.ok_or(NO_BLOCK)?;
+                let (_, _, handler) = self
+                    .proof
+                    .prove_message_with_handler(row, block)
+                    .ok_or("the event's proof does not hold")?;
+                if handler != nonce {
+                    continue;
+                }
+            }
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    async fn block_seq_no(&self) -> Result<u64, String> {
+        let newest = self.graphql(NEWEST_BLOCK_SEQ_NO, json!({})).await?;
+        let seq_no = newest["blocks"]["edges"][0]["node"]["seq_no"].as_u64();
+        seq_no.ok_or("invalid newest block".into())
+    }
+
     /// X1: whether the account is initialized in its last finalized state.
     async fn initialized(&self, account: [u8; 64]) -> Result<bool, String> {
         let account = self.account(&account).await?;
@@ -1647,6 +1788,103 @@ fn send_error(stdout: &[u8]) -> SendError {
     }
 }
 
+/// AVM `message-format.md`: the signed external deploy of a wallet in the migration mode, and its
+/// hash. Its nonce 1 is the first of the key to this address, so the network takes one such message.
+fn signed_wallet_init(
+    signer: &SigningKey,
+    config: &avm_config::AvmExecutionConfig,
+    address: &[u8; 64],
+    fuel: u64,
+    (created_at, expire_at): (u32, u32),
+    envelope: &[u8],
+) -> Option<(Vec<u8>, [u8; 32])> {
+    use avm_message_codec::{external_signed_payload_hash, message_hash, parse_message_view};
+    use ed25519_dalek::Signer;
+    let mut bytes = vec![1, 3, 0, 0]; // External, signed with the deploy flag, no money.
+    bytes.extend(u32::try_from(envelope.len()).ok()?.to_le_bytes());
+    bytes.extend(tee_market_api::k1::wallet_deploy_method(true).to_le_bytes());
+    bytes.extend(u128::from(fuel).to_le_bytes());
+    bytes.extend(1u64.to_le_bytes());
+    bytes.extend(created_at.to_le_bytes());
+    bytes.extend(expire_at.to_le_bytes());
+    bytes.extend(address);
+    bytes.extend(signer.verifying_key().to_bytes());
+    bytes.extend(64u16.to_le_bytes());
+    bytes.resize(192, 0);
+    bytes.extend(envelope);
+    let signature = bytes.len();
+    bytes.resize(signature + 64, 0);
+    let avm_message_codec::MessageView::External(unsigned) =
+        parse_message_view(&bytes, config).ok()?
+    else {
+        return None;
+    };
+    let digest = external_signed_payload_hash(&unsigned, config);
+    bytes[signature..].copy_from_slice(&signer.sign(&digest).to_bytes());
+    let hash = message_hash(&parse_message_view(&bytes, config).ok()?);
+    Some((bytes, hash))
+}
+
+/// One connection of the AVM SDK's network client to a node origin, over TLS for `https`.
+fn node_connection(
+    origin: &str,
+    roots: rustls::RootCertStore,
+    deadline: std::time::Instant,
+) -> io::Result<Box<dyn avm_network_client::Connection>> {
+    use avm_network_client::Connection;
+    use std::net::{TcpStream, ToSocketAddrs};
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid node origin");
+    let url: reqwest::Url = origin.parse().map_err(|_| invalid())?;
+    let host = url.host_str().ok_or_else(invalid)?;
+    let port = url.port_or_known_default().ok_or_else(invalid)?;
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    let mut opened = Err(invalid());
+    for address in (host, port).to_socket_addrs()? {
+        opened = TcpStream::connect_timeout(&address, left());
+        if opened.is_ok() {
+            break;
+        }
+    }
+    let mut socket = opened?;
+    if url.scheme() == "http" {
+        return Ok(Box::new(socket));
+    }
+    socket.set_io_timeout(left())?;
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| invalid())?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let session =
+        rustls::ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+    Ok(Box::new(TlsNode(rustls::StreamOwned::new(session, socket))))
+}
+
+struct TlsNode(rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>);
+
+impl io::Read for TlsNode {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl io::Write for TlsNode {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0.write(buffer)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl avm_network_client::Connection for TlsNode {
+    fn set_io_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        avm_network_client::Connection::set_io_timeout(&mut self.0.sock, timeout)
+    }
+}
+
 /// P19, AVM SDK `statuses-and-errors.md`: the node's text of a `network-status` answer that the
 /// message left the queue without being consumed. A node that does not know the message answers
 /// 404, which decides nothing.
@@ -1694,23 +1932,116 @@ impl NetworkChain {
     /// account. A refusal means nothing was consumed.
     pub async fn init_wallet(&self, seed: &[u8; 32]) -> Result<(), SendError> {
         let settings = &self.settings;
-        let acab = &settings.wallet_acab;
-        let wallet = BookArtifacts {
-            wasm: acab.with_file_name("wallet.wasm"),
-            acab: acab.clone(),
-            descriptor: acab.with_file_name("wallet.descriptor"),
-        };
+        let wallet = self.wallet_artifacts();
         let key = SigningKey::from_bytes(seed).verifying_key().to_bytes();
-        let address = k1::wallet(&settings.packages, &settings.gosh, &key);
-        let account = self.account(&address).await.map_err(SendError::Refused)?;
-        if !matches!(account, Account::Uninitialized { .. }) {
-            return Err(SendError::Refused(
-                "the wallet address is not a funded uninitialized account".into(),
-            ));
-        }
+        self.uninitialized_wallet(&key, 0).await?;
         let packages = settings.packages;
         self.deploy_committed(seed, &wallet, &key, packages.as_ref(), Some(&settings.gosh))
             .await
+    }
+
+    /// The Boosts migration: `init_wallet` in the mode whose Boosts awaits one migration
+    /// (`wallet.init_with_migration`). A wallet keeps the mode of its Init for good. The SDK's
+    /// `network-deploy` names no method, so the message is built here with the AVM's codec.
+    /// Refused below `wallet_init_funding`: the Init of a key runs once, and one that fails keeps
+    /// the money.
+    pub async fn init_wallet_with_migration(&self, seed: &[u8; 32]) -> Result<(), SendError> {
+        let settings = &self.settings;
+        let refused = |text: &str| SendError::Refused(text.into());
+        let signer = SigningKey::from_bytes(seed);
+        let key = signer.verifying_key().to_bytes();
+        let funding = self.wallet_init_funding();
+        let address = self.uninitialized_wallet(&key, funding).await?;
+        let artifacts = self.wallet_artifacts();
+        let hash = |path: &Path| {
+            std::fs::read(path)
+                .map(|bytes| *blake3::hash(&bytes).as_bytes())
+                .map_err(|error| SendError::Refused(error.to_string()))
+        };
+        let code =
+            tee_market_api::k1::child_code(&hash(&artifacts.wasm)?, &hash(&artifacts.descriptor)?);
+        let packages = settings.packages.as_ref();
+        if tee_market_api::k1::ids_of(packages).map(|ids| ids.packages.wallet)
+            != Some(code.package_id)
+        {
+            return Err(refused("the wallet code is not the code of the network"));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| now.as_secs() as u32);
+        let expire_at = now.saturating_add(crate::state::EXTERNAL_EXPIRE_S as u32);
+        let mut config = avm_config::network_execution_config([0; 32]);
+        if let Some(network_id) = settings.network_id {
+            config.system.network_id = network_id;
+        }
+        let (message, hash) = signed_wallet_init(
+            &signer,
+            &config,
+            &address,
+            self.fuel_fee_shells(),
+            (now, expire_at),
+            &tee_market_api::k1::deploy_envelope(&code, &settings.gosh, &key, packages),
+        )
+        .ok_or_else(|| refused("invalid wallet Init"))?;
+        let node = settings.node.clone();
+        let mut roots = rustls::RootCertStore::empty();
+        for root in &settings.roots {
+            roots
+                .add(root.clone().into())
+                .map_err(|_| refused("invalid trust root"))?;
+        }
+        let sent = tokio::task::spawn_blocking(move || {
+            let mut connect =
+                |origin: &str, deadline| node_connection(origin, roots.clone(), deadline);
+            avm_network_client::submit_external_through(
+                &mut connect,
+                &node,
+                None,
+                None,
+                &message,
+                hash,
+                expire_at,
+            )
+        });
+        match sent.await {
+            Ok(Ok(outcome)) if outcome["status"] == "consumed" && outcome["error"].is_null() => {
+                Ok(())
+            }
+            Ok(Ok(outcome)) => Err(send_error(
+                json!({"outcome":outcome}).to_string().as_bytes(),
+            )),
+            _ => Err(SendError::unknown()),
+        }
+    }
+
+    /// The standard wallet's committed code beside its ACAB.
+    fn wallet_artifacts(&self) -> BookArtifacts {
+        let acab = &self.settings.wallet_acab;
+        BookArtifacts {
+            wasm: acab.with_file_name("wallet.wasm"),
+            acab: acab.clone(),
+            descriptor: acab.with_file_name("wallet.descriptor"),
+        }
+    }
+
+    /// The K1 wallet address of `key` while it holds an uninitialized account with `funding`.
+    async fn uninitialized_wallet(
+        &self,
+        key: &[u8; 32],
+        funding: u128,
+    ) -> Result<[u8; 64], SendError> {
+        let settings = &self.settings;
+        let address = k1::wallet(&settings.packages, &settings.gosh, key);
+        let account = self.account(&address).await.map_err(SendError::Refused)?;
+        match account {
+            Account::Uninitialized { shell } if shell >= funding => Ok(address),
+            Account::Uninitialized { shell } => Err(SendError::Refused(format!(
+                "the wallet address holds {shell} of the {funding} SHELL base units of its Init"
+            ))),
+            _ => Err(SendError::Refused(
+                "the wallet address is not a funded uninitialized account".into(),
+            )),
+        }
     }
 
     /// GOSH Sandbox Extensions X2: the Sandbox service of the seller with this wallet key, at its
@@ -1879,30 +2210,9 @@ impl NetworkChain {
         &self,
         address: &[u8; 64],
     ) -> Result<(Account, Option<Rent>), String> {
-        let response = self
-            .client
-            .get(format!("{}/v2/account", self.settings.block_manager))
-            .query(&[
-                ("account_id", hex::encode(&address[32..])),
-                ("dapp_id", hex::encode(&address[..32])),
-            ])
-            .send()
-            .await
-            .map_err(|_| "cannot reach the Block Manager")?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let Some((boc, _)) = self.account_boc(address).await? else {
             return Ok((Account::Absent, None));
-        }
-        if !response.status().is_success() {
-            return Err("the Block Manager refused the account read".into());
-        }
-        let reply: Value = response
-            .json()
-            .await
-            .map_err(|_| "invalid Block Manager JSON")?;
-        use base64::Engine as _;
-        let boc = base64::engine::general_purpose::STANDARD
-            .decode(reply["boc"].as_str().ok_or("invalid account")?)
-            .map_err(|_| "invalid account")?;
+        };
         let (account, rent, _) = read_account(&boc, &address[32..]).ok_or("invalid account")?;
         Ok((account, rent))
     }
@@ -1910,6 +2220,21 @@ impl NetworkChain {
     /// X1: the data of the account at `address` in the same authenticated Block Manager read;
     /// none for an absent or uninitialized account.
     pub async fn account_data(&self, address: &[u8; 64]) -> Result<Option<Vec<u8>>, String> {
+        let Some((boc, _)) = self.account_boc(address).await? else {
+            return Ok(None);
+        };
+        match read_account(&boc, &address[32..]).ok_or("invalid account")? {
+            (Account::Initialized { .. }, _, data) => Ok(Some(data.to_vec())),
+            _ => Ok(None),
+        }
+    }
+
+    /// The payload of the account at `address` in the Block Manager and the time of the block of
+    /// its state in milliseconds; none for an absent account.
+    async fn account_boc(
+        &self,
+        address: &[u8; 64],
+    ) -> Result<Option<(Vec<u8>, Option<u64>)>, String> {
         let response = self
             .client
             .get(format!("{}/v2/account", self.settings.block_manager))
@@ -1931,13 +2256,10 @@ impl NetworkChain {
             .await
             .map_err(|_| "invalid Block Manager JSON")?;
         use base64::Engine as _;
-        let boc = base64::engine::general_purpose::STANDARD
+        base64::engine::general_purpose::STANDARD
             .decode(reply["boc"].as_str().ok_or("invalid account")?)
-            .map_err(|_| "invalid account")?;
-        match read_account(&boc, &address[32..]).ok_or("invalid account")? {
-            (Account::Initialized { .. }, _, data) => Ok(Some(data.to_vec())),
-            _ => Ok(None),
-        }
+            .map(|boc| Some((boc, reply["state_timestamp"].as_u64())))
+            .map_err(|_| "invalid account".into())
     }
 }
 
@@ -1955,8 +2277,16 @@ pub fn read_account<'a>(
     boc: &'a [u8],
     account_id: &[u8],
 ) -> Option<(Account, Option<Rent>, &'a [u8])> {
+    read_balances(boc, account_id).map(|(account, rent, _, data)| (account, rent, data))
+}
+
+/// `read_account` with the account's NACKL.
+fn read_balances<'a>(
+    boc: &'a [u8],
+    account_id: &[u8],
+) -> Option<(Account, Option<Rent>, u128, &'a [u8])> {
     if boc.starts_with(&[0xb5, 0xee, 0x9c, 0x72]) {
-        return native_account(boc).then_some((Account::Absent, None, &[][..]));
+        return native_account(boc).then_some((Account::Absent, None, 0, &[][..]));
     }
     let rest = &mut boc.strip_prefix(&[2, 0, 0, 0])?;
     take(rest, 32)?;
@@ -1970,12 +2300,14 @@ pub fn read_account<'a>(
     })?;
     take(rest, 8)?;
     let count = u64::from_le_bytes(take(rest, 8)?.try_into().ok()?);
-    let mut shell = 0u128;
+    let (mut shell, mut nackl) = (0u128, 0u128);
     for _ in 0..count {
         let id = u32::from_le_bytes(take(rest, 4)?.try_into().ok()?);
         let amount = u128::from_le_bytes(take(rest, 16)?.try_into().ok()?);
-        if id == tee_market_api::SHELL_CURRENCY_ID {
-            shell = shell.checked_add(amount)?;
+        match id {
+            tee_market_api::SHELL_CURRENCY_ID => shell = shell.checked_add(amount)?,
+            tee_market_api::NACKL_CURRENCY_ID => nackl = nackl.checked_add(amount)?,
+            _ => {}
         }
     }
     let init_code_hash = option(rest, 32)?;
@@ -2008,8 +2340,8 @@ pub fn read_account<'a>(
         frozen: state == 2,
     });
     match state {
-        0 => Some((Account::Uninitialized { shell }, rent, data)),
-        1 | 2 => Some((Account::Initialized { shell }, rent, data)),
+        0 => Some((Account::Uninitialized { shell }, rent, nackl, data)),
+        1 | 2 => Some((Account::Initialized { shell }, rent, nackl, data)),
         _ => None,
     }
 }
@@ -2218,6 +2550,38 @@ pub struct Start {
 }
 
 impl Start {
+    /// `read` of the network directory `image` for a program that uses the files that `read` names.
+    /// Without one of them nothing starts, and the reason names it.
+    pub fn open(image: &Path, keys: &Path) -> Result<Self, String> {
+        Self::with_files(image, keys, &["avm-local-stand", "wasmtime-profile"])
+    }
+
+    /// `open` for a network directory without the files of the AVM SDK: they are those of the SDK's
+    /// unpacked bundle `sdk`.
+    pub fn with_sdk(image: &Path, sdk: &Path, keys: &Path) -> Result<Self, String> {
+        let mut start = Self::with_files(image, keys, &[])?;
+        let settings = &mut start.settings;
+        settings.sdk = sdk.join("bin/avm-local-stand");
+        settings.wasmtime_profile = sdk.join("profiles/wasmtime-release-profile.v1");
+        for path in [&settings.sdk, &settings.wasmtime_profile] {
+            let missing = |error| format!("the AVM SDK's {}: {error}", path.display());
+            std::fs::metadata(path).map_err(missing)?;
+        }
+        Ok(start)
+    }
+
+    fn with_files(image: &Path, keys: &Path, sdk: &[&str]) -> Result<Self, String> {
+        let missing =
+            |name: &str, error: io::Error| format!("{name} of the network directory: {error}");
+        let json = std::fs::read(image.join("network.json"))
+            .map_err(|error| missing("network.json", error))?;
+        let contracts = ["wallet.acab", "book.wasm", "book.acab", "book.descriptor"];
+        for name in sdk.iter().chain(&contracts) {
+            std::fs::metadata(image.join(name)).map_err(|error| missing(name, error))?;
+        }
+        Self::read(&json, image, keys)
+    }
+
     /// T §3.5, §15: the network inputs `network.json` of the image directory `image`, whose files
     /// `avm-local-stand`, `wasmtime-profile`, `wallet.acab`, `book.wasm`, `book.acab` and
     /// `book.descriptor` it names, and its `verifier.wasm` if present; the key files go into
@@ -2383,9 +2747,7 @@ impl SellerInputs {
 /// T §3.5, §15: the seller program on the network, with the inputs of its image. A fresh start
 /// of the miner ends the serving; the program starts again, with a new view (P1, P17).
 pub async fn run() -> Result<(), String> {
-    let json = std::fs::read(Path::new(IMAGE).join("network.json"))
-        .map_err(|_| "no network inputs in the image")?;
-    let start = Start::read(&json, Path::new(IMAGE), Path::new(KEYS))?;
+    let start = Start::open(Path::new(IMAGE), Path::new(KEYS))?;
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8701")
         .await
         .map_err(|_| "cannot listen on the buyer port")?;
@@ -2709,10 +3071,7 @@ impl crate::sandbox_run::Market for SandboxMarket {
             .await?;
         Ok((events.into_iter().map(|(event, _)| event).collect(), after))
     }
-    async fn registration(
-        &self,
-        wallet: &[u8; 64],
-    ) -> Option<[u8; sandbox_records::sbc3::REGISTRATION_LEN]> {
+    async fn registration(&self, wallet: &[u8; 64]) -> Option<crate::sandbox::Registered> {
         // Security Protocol S4: the newest proved `tee.registration` of this seller wallet.
         let rows = self
             .chain
@@ -2805,10 +3164,10 @@ impl crate::sandbox_run::Market for SandboxMarket {
     async fn executed(
         &self,
         wallet: &[u8; 64],
-        nonce: u64,
+        call: (u64, &[u8; 64]),
         from: u64,
     ) -> Result<Option<bool>, String> {
-        self.chain.executed(wallet, nonce, from).await
+        self.chain.executed(wallet, call, from).await
     }
     async fn rent(&self, account: &[u8; 64]) -> Result<Option<Rent>, String> {
         Ok(self.chain.account_rent(account).await?.1)
@@ -3130,6 +3489,93 @@ mod tests {
         let chain = NetworkChain::new(start.settings, &[], &[], start.proof).unwrap();
         assert_eq!(chain.fuel_fee_shells(), 3);
         assert_eq!(chain.wallet_init_funding(), 3 + 10 + 5_000_100_011);
+    }
+
+    /// The Boosts migration: the external Init is a signed deploy with the migration method, and
+    /// the SDK's network client carries it over TLS to the node under the network's trust roots.
+    #[test]
+    fn a_migration_wallet_init_is_a_signed_deploy_sent_over_tls() {
+        use avm_message_codec::{external_signed_payload_hash, parse_message_view, MessageView};
+        use std::io::{Read, Write};
+        let signer = SigningKey::from_bytes(&[7; 32]);
+        let config = avm_config::network_execution_config([0; 32]);
+        let (address, body, times) = ([5; 64], [6; 300], (1_000, 1_300));
+        let (message, hash) =
+            signed_wallet_init(&signer, &config, &address, 9, times, &body).unwrap();
+        let MessageView::External(view) = parse_message_view(&message, &config).unwrap() else {
+            panic!("an external message")
+        };
+        assert_eq!(view.body(), body);
+        let digest = external_signed_payload_hash(&view, &config);
+        let signature = message.last_chunk::<64>().unwrap();
+        signer
+            .verifying_key()
+            .verify_strict(&digest, &signature.into())
+            .unwrap();
+        let method = tee_market_api::method::INIT_WITH_MIGRATION;
+        assert_eq!(message[1], 3);
+        assert_eq!(message[8..16], method.to_le_bytes());
+        // The FUEL reserve, and the first nonce of the key.
+        assert_eq!(message[16..32], 9u128.to_le_bytes());
+        assert_eq!(message[32..40], 1u64.to_le_bytes());
+        assert_eq!(message[48..112], address);
+
+        let certificate = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.cert.der().clone()).unwrap();
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certificate.key_pair.serialize_der().into());
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.cert.der().clone()], key)
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let answers = [
+            json!({"result":{"message_hash":hex::encode(hash),"status":"queued"}}),
+            json!({"result":{"message_hash":hex::encode(hash),"status":"consumed"}}),
+        ];
+        let node = std::thread::spawn(move || {
+            let server = Arc::new(server);
+            for answer in answers {
+                let session = rustls::ServerConnection::new(server.clone()).unwrap();
+                let (socket, _) = listener.accept().unwrap();
+                let mut stream = rustls::StreamOwned::new(session, socket);
+                let mut request = Vec::new();
+                let get =
+                    |request: &[u8]| request.starts_with(b"GET") && request.ends_with(b"\r\n\r\n");
+                while !request.ends_with(b"]") && !get(&request) {
+                    let mut part = [0; 1024];
+                    let read = stream.read(&mut part).unwrap();
+                    request.extend(&part[..read]);
+                }
+                let body = answer.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+                stream.write_all((head + &body).as_bytes()).unwrap();
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
+            }
+        });
+        let mut connect = |origin: &str, deadline| node_connection(origin, roots.clone(), deadline);
+        let outcome = avm_network_client::submit_external_through(
+            &mut connect,
+            &origin,
+            None,
+            None,
+            &message,
+            hash,
+            u32::MAX,
+        )
+        .unwrap();
+        assert_eq!(outcome["status"], "consumed", "{outcome}");
+        node.join().unwrap();
     }
 
     /// P1, M K1: the seller starts without a profile file; the book of a

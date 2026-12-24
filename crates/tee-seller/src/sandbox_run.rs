@@ -13,7 +13,8 @@
 use crate::daughter::{self, Appraiser, BootScope};
 use crate::daughter_chain::Lineage;
 use crate::sandbox::{
-    self, AssignmentData, Event, Expected, Outcome, Rent, Skip, Slots, Stage, VerifiedOrder,
+    self, AssignmentData, Event, Expected, Outcome, Registered, Rent, Skip, Slots, Stage,
+    VerifiedOrder,
 };
 use crate::state::EXTERNAL_EXPIRE_S;
 use crate::WalletCall;
@@ -31,6 +32,8 @@ use std::time::Duration;
 
 /// M global error codes: `not_active`.
 const NOT_ACTIVE: u64 = 1003;
+/// M global error codes: `bad_cert`.
+const BAD_CERT: u64 = 1401;
 
 /// W1, P19: the original send's outcome and native identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,11 +100,17 @@ pub trait Market: Send + Sync {
     async fn not_consumed(&self, _node: &str, _message_hash: &str) -> bool {
         false
     }
-    /// W1, P19: whether the wallet `wallet` executed its call `nonce`, by its proved
-    /// `tee.wallet.sent`: `false` once it executed a later nonce and never this one. AVM takes a
-    /// nonce only above the last one, so that call has no effect and never will. `None` before
-    /// either. `from`, about the time of the send, only shortens the read.
-    async fn executed(&self, wallet: &A64, nonce: u64, from: u64) -> Result<Option<bool>, String>;
+    /// W1, P19: whether the wallet `wallet` executed the `call`, its nonce and its account, by its
+    /// proved `tee.wallet.sent`: `false` once it executed a later nonce and never this one, or this
+    /// one for another account. AVM takes a nonce only above the last one, so that call has no
+    /// effect and never will. `None` before either. `from`, about the time of the send, only
+    /// shortens the read.
+    async fn executed(
+        &self,
+        wallet: &A64,
+        call: (u64, &A64),
+        from: u64,
+    ) -> Result<Option<bool>, String>;
     /// S8.4: the storage rent state of `account` in its current state at the network's node; `None`
     /// without an account.
     async fn rent(&self, account: &A64) -> Result<Option<Rent>, String>;
@@ -118,8 +127,9 @@ pub trait Market: Send + Sync {
     /// The network's block production time, `time_to_produce_block_millis` (M 3.1).
     fn block_production(&self) -> Duration;
     /// Security Protocol S4: the exact W4 registration serialization (113 bytes) of the seller
-    /// wallet's proved current `tee.registration`; `None` without one.
-    async fn registration(&self, wallet: &A64) -> Option<[u8; sbc3::REGISTRATION_LEN]>;
+    /// wallet's proved current `tee.registration`, and the block of that event; `None` without
+    /// one.
+    async fn registration(&self, wallet: &A64) -> Option<Registered>;
     /// Interfaces §4.3 buyer_wallet_init, Security Protocol S8.2: the VM's successful Init of
     /// the canonical K1 inference wallet of `key` from its external deploy signed with that key
     /// (`daughter_chain::buyer_wallet_init`); `None` without it.
@@ -296,7 +306,8 @@ struct Work {
     /// The module releases whose committed `release_requested` was verified (§5).
     released: Vec<SandboxReleaseDaughter>,
     /// Security Protocol S3, S4: the block id and block time in seconds of the newest verified
-    /// event of the order, the order decision checkpoint of the next signing.
+    /// event of the order, or of the seller's later registration while the order is pending: the
+    /// order decision checkpoint of the next signing.
     checkpoint: Option<([u8; 32], u64)>,
     /// Extensions X12: the delivery this run certified and the current transport binding of its
     /// daughter; after a restart, or a committed generation this run did not send, recovered
@@ -514,6 +525,17 @@ impl Lifecycle {
                 return;
             }
         };
+        // P19: the current registration is read again after a `bad_cert`; without it the rows are
+        // read again in the next pass.
+        let bad_cert = |e| sandbox::call_failed(e, &wallet).is_some_and(|f| f.status == BAD_CERT);
+        let registered_at = if events.iter().any(bad_cert) {
+            let Some((_, block)) = market.registration(&wallet).await else {
+                return;
+            };
+            block.1
+        } else {
+            0
+        };
         if !events.is_empty() {
             self.failures = after;
         }
@@ -551,10 +573,16 @@ impl Lifecycle {
                         release.outcome = Outcome::Refused;
                     }
                 }
-                // M P19: an invoice is made again only after `not_active`; every other
-                // status but `closed` is a defect, which is logged and never sent again.
-                Phase::Delivering { sent: invoice, .. } if named("sandbox.invoice") => {
-                    if failed.status == NOT_ACTIVE {
+                // M P19: an invoice is made again only after `not_active`, and after the
+                // `bad_cert` of a certificate older than the current registration (X12.2); every
+                // other status but `closed` is a defect, which is logged and never sent again.
+                Phase::Delivering {
+                    sent: invoice,
+                    decision,
+                    ..
+                } if named("sandbox.invoice") => {
+                    let outdated = failed.status == BAD_CERT && decision.1 < registered_at;
+                    if failed.status == NOT_ACTIVE || outdated {
                         sent(invoice)
                     } else {
                         println!(
@@ -774,40 +802,15 @@ impl Lifecycle {
                     }
                     return;
                 };
-                let Some(mut connection) = self.held().remove(order) else {
-                    return self.set(order, Phase::Stalled(placed));
-                };
-                match self
-                    .finish(
-                        appraiser,
-                        &rental,
-                        &placed,
-                        connection.as_mut(),
-                        &accepted,
-                        Some((buyer_wallet_pubkey, init)),
-                    )
-                    .await
-                {
-                    // The daughter has not seen the Init yet.
-                    None => {
-                        self.held().insert(*order, connection);
-                    }
-                    Some(Exchange::Prepared(prepared)) => {
-                        let (delivery, evidence, decision) = *prepared;
-                        self.set(
-                            order,
-                            Phase::Delivering {
-                                placed,
-                                delivery: Box::new(delivery),
-                                evidence: Box::new(evidence),
-                                decision,
-                                sent: None,
-                            },
-                        );
-                        self.held().insert(*order, connection);
-                    }
-                    Some(_) => self.set(order, Phase::Stalled(placed)),
-                }
+                self.finish_held(
+                    appraiser,
+                    &rental,
+                    placed,
+                    &accepted,
+                    Some((buyer_wallet_pubkey, init)),
+                    None,
+                )
+                .await
             }
             Phase::Delivering {
                 placed,
@@ -836,12 +839,49 @@ impl Lifecycle {
                     if !current_epoch(market, &placed).await {
                         return;
                     }
+                    let Some((registration, checkpoint)) = self.decided_at(market, order).await
+                    else {
+                        return;
+                    };
+                    // X12, X12.2: a decision before the current registration, pending or of a
+                    // refused invoice, gives way to a new one, with a fresh Session and the
+                    // original Boot and Assignment. The next pass reads the order again, still
+                    // pending, before the certificate.
+                    if decision.1 < checkpoint.1 {
+                        let evidence = *evidence;
+                        let session = evidence.session.record;
+                        let buyer_wallet = session.inference.map(|i| i.buyer_wallet_pubkey);
+                        let accepted = Accepted {
+                            spki: evidence.boot.record.tls_spki_sha256,
+                            boot: evidence.boot,
+                            boot_view: evidence.boot_view,
+                            assignment: evidence.assignment,
+                            parent_signature: evidence.parent_signature,
+                            assignment_signature: evidence.assignment_signature,
+                        };
+                        return self
+                            .finish_held(
+                                appraiser,
+                                &rental,
+                                placed,
+                                &accepted,
+                                buyer_wallet.zip(evidence.buyer_wallet_init),
+                                sent,
+                            )
+                            .await;
+                    }
                     // X12.2: the evidence handoff needs the assigning connection.
                     let Some(mut connection) = self.held().remove(order) else {
                         return self.set(order, Phase::Stalled(placed));
                     };
                     let Some((certificate, record)) = self
-                        .certify(market, &rental, &delivery, &evidence, decision)
+                        .certify(
+                            market,
+                            &rental,
+                            &delivery,
+                            &evidence,
+                            (registration, decision),
+                        )
                         .await
                     else {
                         self.held().insert(*order, connection);
@@ -1396,10 +1436,59 @@ impl Lifecycle {
         }
     }
 
+    /// §3, Extensions X12.2: `finish` on the held assigning connection. The prepared Delivery is
+    /// pending with `sent`, the outcome of the invoice it replaces, if any.
+    async fn finish_held(
+        &mut self,
+        appraiser: &dyn Appraiser,
+        rental: &Rental,
+        placed: Placed,
+        accepted: &Accepted,
+        buyer_wallet: Option<([u8; 32], Checkpoint)>,
+        sent: Option<Outcome>,
+    ) {
+        let order = &rental.order.order;
+        let Some(mut connection) = self.held().remove(order) else {
+            return self.set(order, Phase::Stalled(placed));
+        };
+        match self
+            .finish(
+                appraiser,
+                rental,
+                &placed,
+                connection.as_mut(),
+                accepted,
+                buyer_wallet,
+            )
+            .await
+        {
+            // The daughter gave no Session, as while it has not seen the wallet Init yet.
+            None => {
+                self.held().insert(*order, connection);
+            }
+            Some(Exchange::Prepared(prepared)) => {
+                let (delivery, evidence, decision) = *prepared;
+                self.set(
+                    order,
+                    Phase::Delivering {
+                        placed,
+                        delivery: Box::new(delivery),
+                        evidence: Box::new(evidence),
+                        decision,
+                        sent,
+                    },
+                );
+                self.held().insert(*order, connection);
+            }
+            Some(_) => self.set(order, Phase::Stalled(placed)),
+        }
+    }
+
     /// §3, Interfaces §4.2: the final Session of purpose `delivery` on the assigning connection,
     /// the retained original evidence and the Delivery the seller checks before signing; with
     /// inference, the Session's wallet key and the verified wallet Init (Security Protocol
-    /// S8.2). `None` when the daughter gave no Session.
+    /// S8.2). `None` when the daughter gave no Session, or when the verifier's policy could not be
+    /// read: then no Session is asked for (S2).
     async fn finish(
         &self,
         appraiser: &dyn Appraiser,
@@ -1411,6 +1500,10 @@ impl Lifecycle {
     ) -> Option<Exchange> {
         let order = &rental.order;
         let seller_wallet = self.inputs.seller_wallet;
+        // Extensions X12, Security Protocol S4: the Session view is of the order decision
+        // checkpoint the LEASE_DELIVERED Decision names.
+        let decision = self.work.get(&order.order)?.checkpoint?;
+        let session_view = appraiser.view(&decision.0)?;
         let session_challenge = challenge();
         let session = connection
             .post(
@@ -1429,10 +1522,6 @@ impl Lifecycle {
         {
             return Some(Exchange::Stalled);
         }
-        // Extensions X12, Security Protocol S4: the Session view is of the order decision
-        // checkpoint the LEASE_DELIVERED Decision names.
-        let decision = self.work.get(&order.order)?.checkpoint?;
-        let session_view = appraiser.view(&decision.0)?;
         let evidence = DeliveryEvidence {
             boot: accepted.boot.clone(),
             boot_view: accepted.boot_view.clone(),
@@ -1504,21 +1593,31 @@ impl Lifecycle {
             && artifacts == Some(record.artifacts)
     }
 
+    /// Security Protocol S2, S4: the exact W4 registration of the seller's proved current
+    /// `tee.registration`, and the decision checkpoint of `order` under it: the block of the
+    /// order's newest verified event, or the registration's own block when that is later.
+    async fn decided_at(&mut self, market: &dyn Market, order: &A64) -> Option<Registered> {
+        let wallet = self.inputs.seller_wallet;
+        let (registration, block) = market.registration(&wallet).await?;
+        let checkpoint = self.work.get_mut(order)?.checkpoint.as_mut()?;
+        if checkpoint.1 < block.1 {
+            *checkpoint = block;
+        }
+        Some((registration, *checkpoint))
+    }
+
     /// §4, Security Protocol S4: the LEASE_DELIVERED certificate of the measured parent for the
-    /// order decision checkpoint `decision` and the Decision it was signed for; `None` when the
-    /// parent did not sign.
+    /// order decision checkpoint under the current registration, and the Decision it was signed
+    /// for; `None` when the parent did not sign.
     async fn certify(
         &self,
         market: &dyn Market,
         rental: &Rental,
         delivery: &Delivery,
         evidence: &DeliveryEvidence,
-        decision: ([u8; 32], u64),
+        (registration, (block_id, checkpoint_time)): Registered,
     ) -> Option<([u8; sbc3::CERT_LEN], Decision)> {
         let order = &rental.order.order;
-        let (block_id, checkpoint_time) = decision;
-        // S4: the exact W4 registration of the seller's proved current `tee.registration`.
-        let registration = market.registration(&self.inputs.seller_wallet).await?;
         let order_init = OrderInit {
             network: self.inputs.release.network,
             market_package_vector: self.inputs.release.market_package_vector,
@@ -1573,7 +1672,8 @@ impl Lifecycle {
         };
         if executed.is_none() {
             let wallet = self.inputs.seller_wallet;
-            executed = market.executed(&wallet, nonce, from).await.unwrap_or(None);
+            let ran = market.executed(&wallet, (nonce, account), from).await;
+            executed = ran.unwrap_or(None);
             if let Some(sent) = self.sent.lock().unwrap().get_mut(&nonce) {
                 sent.executed = executed;
             }

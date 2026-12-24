@@ -1,6 +1,6 @@
 # DEX.DO Seller SDK
 
-Use `tee_seller_client::sdk::SellerClient` to connect your Miner, set provider credentials, sell inference capacity and configure your Sandbox service. The SDK does not order new machines, create wallets or supply provider API keys.
+Use `tee_seller_client::sdk::SellerClient` to connect your Miner, set provider credentials, sell inference capacity, configure your Sandbox service, mine NACKL and vote. The SDK does not order new machines or supply provider API keys.
 
 ## Install
 
@@ -122,6 +122,85 @@ async fn configure(
 
 `Status::sandbox_hosting_ready` is `None` with the current release Seller, which exposes no authenticated read for applied settings, provisioning, occupancy or cleanup. The local stand uses a hosting fixture. Rental history covers only orders the adapter can verify and follow through the existing event reader. An empty list means no order was observed. Missing delivery, close and refund fields are unknown. A refund event records the Order's native refund intent.
 
+## Mine NACKL and vote
+
+Paid work of your Miner earns NACKL, and the NACKL locked in your wallet's Boosts votes on which providers earn it. Every call below that changes something is one signed send of the seller wallet; `propose` and `vote` make two. It returns after the contracts answered: with their result, or with `Refused` and the status code of the refusal. A call that costs more than the wallet holds is not sent and returns `Unavailable`.
+
+```rust,no_run
+use tee_seller_client::sdk::{Error, SellerClient};
+
+/// Admits `endpoint` to the mining list with votes of `nackl` base units.
+async fn admit(client: &SellerClient, endpoint: &str, nackl: u128) -> Result<u64, Error> {
+    let mining = client.mining().await?;
+    println!("level {}, {} NACKL locked", mining.level, mining.locked);
+    client.propose(endpoint, true, nackl).await
+}
+
+/// Seven days later.
+async fn close(client: &SellerClient, id: u64, model: &str) -> Result<bool, Error> {
+    let accepted = client.finalize_vote(id).await?;
+    client.reclaim_votes(id).await?;
+    client.sync_mining_providers(model).await?;
+    Ok(accepted)
+}
+```
+
+`mining()` only reads. It gives the Mamaboard level, the Boosts, the locked and the free NACKL, your votes and the claimable reward. Work counts now only if all three are true: `code_listed` (the network accepts the code of your Boosts), `rewards_set` (the network has reward parameters) and the entry of the endpoint in `endpoints` (the endpoint is on the mining list). Whether work counts never changes your SHELL payment.
+
+All amounts are base units, 10^9 per SHELL or NACKL. The SHELL that a call attaches is fixed:
+
+| Call | SHELL attached | Also takes |
+|---|---|---|
+| `buy_levels(levels, max_boosts)` | 0.03 | the catalog price in Boosts; above `max_boosts` it sends nothing |
+| `claim_reward()` | 0.010100002 per finished epoch, at most two; nothing without a reward | |
+| `withdraw_nackl()` | 0.010200002 | the Mamaboard level |
+| `sync_mining_providers(model)` | 0.02, and 0.01 more per further 64 admissions; nothing if the Book is current | |
+| `propose(endpoint, admit, nackl)` | 1000.000100002; the 1000 are the fee of the proposal and never come back | votes yes with `nackl`, held like a vote |
+| `vote(id, yes, nackl)` | 0.010100002 | holds `nackl`, at least 1 NACKL, until `reclaim_votes` |
+| `finalize_vote(id)` | 0.030200002; nothing if the result is there | |
+| `reclaim_votes(id)` | 0.010100002 per side you voted | |
+| the migration calls | none | `fund_migration` moves the given NACKL |
+
+With each send the wallet also pays the delivery (0.000100001 SHELL), the network fees and the storage of its Boosts since the last send.
+
+**Never repeat a paid call blindly.** After a time limit, an `Unresolved` or a restart the call may still run, up to 300 seconds after it was signed. First read `mining()` and `proposals()`: a second `vote` adds its NACKL to the first, a second `buy_levels` buys the next levels, and a second `fund_migration` deposits again.
+
+`propose` guards its 1000 SHELL itself. Its first send, without SHELL, is a call that Boosts always refuses. The wallet's sends run in their order, so after that refusal each earlier one has reached Boosts or can never run, also one from before a restart. Then `propose` sends nothing in two cases:
+
+- `Unresolved`: an earlier proposal has no answer yet, or an earlier call may still run. Call it again.
+- `Invalid` with the id of a proposal: a vote on the same endpoint and action is open, whoever opened it. The network would take a second one, but one vote is enough: call `vote` with that id, or `finalize_vote` once its seven days are over.
+
+This leaves one case that pays twice: another seller, or another program with the same wallet key, proposes the same in the moment between this check and the send. The seller in the Miner never proposes.
+
+`vote` makes the same check first. While an earlier vote on the same proposal has no answer it returns `Unresolved` and sends no second one.
+
+**When a call does not return.** The network has no answer for a send that the wallet itself refuses or that was lost on its way. So a call waits on if its message was lost before a node answered, or if the wallet can no longer pay it: another send took the money first, or the money does not cover the storage that its Boosts owes. Such a call returns `Refused` as soon as the wallet ran any later send, also one of the seller in the Miner. Some calls can wait on after the wallet ran them:
+
+- `vote` and `reclaim_votes`: the proposal refused the call, and Boosts changed again before the client could read that.
+- `finalize_vote` and `sync_mining_providers`: the mining root refused what the proposal or the Book asked of it. No event shows that.
+- `buy_levels`, `withdraw_nackl` and the migration calls: they find their answer by the block of its event, so they wait until the Block Manager serves that block.
+
+A `propose` that paid comes back: when the mining root refuses it, the 1000 SHELL stay in your Boosts, and the client sees them there.
+
+While a call waits, the other sends of the client wait too. Put your own time limit around it. After that the next call that sends returns `Unresolved` without sending until the wallet ran the earlier one or it is known that it never can. If the message was lost before a node answered and the wallet sends nothing else, this does not end: wait until the chain time is 300 seconds past the call, then connect a new client. A new client does not know the earlier call, so first read `mining()` and `proposals()`.
+
+- **Levels.** Up to level 72 a call buys the next `levels` levels and cannot cross 72. Above it a call is one attempt at one level: a failed attempt keeps the price and lowers the level. `Levels` shows the level before and after.
+- **Reward.** The work of an epoch of 1000 blocks can be claimed once the next epoch has ended. The network mints the reward into the lock, where it votes. If the network refuses the claim, the reward of its epochs is lost.
+- **Votes.** A vote takes seven days of chain time (`MiningProposal::closes_at`). Then anyone may call `finalize_vote`. The proposal is accepted if yes is more than no and ten times yes is at least all NACKL locked on the network plus eight times no. So without votes against it needs 10% of all locked NACKL. An admission counts from the next epoch. `proposals()` lists every proposal with its votes and result, `mining_providers()` every admission.
+- **Books.** A Book needs the list for the reward of idle offers. Call `sync_mining_providers` for your model after the list changed.
+
+### Bring NACKL from the earlier network
+
+A wallet can import a Mamaboard level, Boosts and NACKL once, only if it was created for it. Fund the new wallet's address with `NetworkChain::wallet_init_funding()` SHELL and create the wallet with `NetworkChain::init_wallet_with_migration(&seed)`; an existing wallet cannot switch. Then connect with this wallet and:
+
+1. `check_migration_key()` if `mining().migration` is `AwaitingKey`; it is not needed otherwise. The Boosts keeps the first service key that it reads for good, and it takes only a record signed with that key.
+2. `submit_migration_record(&record)` with the signed record of the migration service.
+3. `fund_migration(nackl)` with the bridged NACKL of the wallet, in one part or more, before or after the record. It returns `true` once the import is active; then the NACKL is locked and votes.
+
+Deposit exactly the NACKL that the record requires. What is above it is not locked and comes back only with `withdraw_nackl()`, which also sets the Mamaboard to level 0.
+
+`cancel_migration()` ends an import that is not active yet for good; `withdraw_nackl()` then returns the deposit. Until the import is active or cancelled every other mining call is refused with status 1005.
+
 ## API at a glance
 
 | Method | Result |
@@ -134,6 +213,18 @@ async fn configure(
 | `offers().await` | `Vec<OfferInfo>`: currently orderable offers |
 | `configure_sandboxes(config).await` | Committed `SandboxConfigure` |
 | `sandboxes()` | `Vec<Rental>`: verified funded orders, committed terms and observed lifecycle |
+| `mining().await` | `Mining`: level, Boosts, NACKL, votes, reward and each condition of a reward |
+| `buy_levels(levels, max_boosts).await` | `Levels`: the level before and after, the price and the Boosts left |
+| `claim_reward().await` | The NACKL minted into the lock |
+| `withdraw_nackl().await` | The locked NACKL returned to the wallet |
+| `mining_providers().await` | `Vec<MiningProvider>`: every admission and its epochs |
+| `sync_mining_providers(model).await` | The Book of the model holds the current list |
+| `propose(endpoint, admit, nackl).await` | The id of the new proposal |
+| `proposals().await` | `Vec<MiningProposal>`: terms, votes and result |
+| `vote(id, yes, nackl).await` | The vote is counted |
+| `finalize_vote(id).await` | Whether the proposal was accepted |
+| `reclaim_votes(id).await` | The NACKL back in the lock |
+| `check_migration_key().await`, `submit_migration_record(&record).await`, `fund_migration(nackl).await`, `cancel_migration().await` | The one-time import; whether it is active |
 | `status().await` | `Status`: binding, registration, wallet balance, request closures, capacity, Sandbox settings, rentals and why the client stopped |
 
 `Allocation` reports requested, reserved, offered and active slots. `Status::available` is shared qualified capacity not reserved by any pair; it is a snapshot, not a promise. Unknown counts are `None`, not zero. `ModelInfo::slots` is the endpoint's qualified limit.
@@ -144,6 +235,6 @@ Save the binding proof and your last complete intended model configuration for r
 
 Handle errors: `Invalid` means fix the inputs; `Identity` means the Miner did not match the expected trust or binding; `Unavailable` means a resource or connection is not ready; `Refused` is a definitive refusal; `Unresolved` means reconcile the earlier action before a dependent change. Never blindly resend a configuration or paid operation after an unknown outcome.
 
-Two complete programs show the SDK on a network: [`sell_on_network`](examples/sell_on_network.rs) and, for the buyer, [`buy_on_network`](../tee-buyer/examples/buy_on_network.rs). [`rent_on_network`](../sandbox-client/examples/rent_on_network.rs) is the customer of a Sandbox rental. [`deploy/sandbox/README.md`](../../deploy/sandbox/README.md) lists the steps that come before the first rental.
+Complete programs show the SDK on a network: [`sell_on_network`](examples/sell_on_network.rs), [`vote_on_network`](examples/vote_on_network.rs) for the vote on the mining providers and, for the buyer, [`buy_on_network`](../tee-buyer/examples/buy_on_network.rs). [`rent_on_network`](../sandbox-client/examples/rent_on_network.rs) is the customer of a Sandbox rental. [`deploy/sandbox/README.md`](../../deploy/sandbox/README.md) lists the steps that come before the first rental.
 
 See the [market rules](../../specs/TEE_Market.md) and [technical specification](../../specs/TEE_Miner_Technical_Specification.md) for the underlying contract and Miner behavior.

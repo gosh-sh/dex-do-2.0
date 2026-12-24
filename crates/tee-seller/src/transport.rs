@@ -95,6 +95,17 @@ impl fmt::Display for SendError {
     }
 }
 
+/// An initialized account's native balances and data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeAccount {
+    pub shell: u128,
+    pub nackl: u128,
+    pub data: Vec<u8>,
+    /// The time of the block of this state in milliseconds: the node that gives it can be behind
+    /// the events. `u64::MAX` where both come from one state.
+    pub time_ms: u64,
+}
+
 /// The measured image supplies this adapter with fixed TLS node origins.
 /// `next_events` waits for a new event batch or chain watermark; `id` values
 /// remain stable when history is replayed. Wallet bytes use the network's own
@@ -173,6 +184,30 @@ pub trait Chain: Send + Sync {
     }
     /// P7, K1: the actual native account at the K1 address of the model's book.
     async fn book_account(&self, _model: &str) -> Result<BookAccount, String> {
+        Err("no network node".into())
+    }
+    /// K1: the published packages of the market on this adapter's network, if known.
+    fn market(&self) -> Option<tee_market_api::Shared> {
+        None
+    }
+    /// B: the authenticated read of the initialized account at `account`; `None` without one.
+    async fn native_account(&self, _account: [u8; 64]) -> Result<Option<NativeAccount>, String> {
+        Err("no network node".into())
+    }
+    /// B: the events `name` of `account` since the chain time `from`, oldest first; with `nonce`
+    /// only those whose message has it as its callback handler, which for a wallet's own `send`
+    /// is its ingress nonce (G11).
+    async fn account_events(
+        &self,
+        _account: [u8; 64],
+        _name: &str,
+        _from: u64,
+        _nonce: Option<u64>,
+    ) -> Result<Vec<Event>, String> {
+        Err("no network node".into())
+    }
+    /// B §5: the seq_no of the newest block, which numbers the mining epochs.
+    async fn block_seq_no(&self) -> Result<u64, String> {
         Err("no network node".into())
     }
     /// X1: whether the actual native account at `account` is initialized.

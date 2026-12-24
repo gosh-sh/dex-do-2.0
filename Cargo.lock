@@ -1292,6 +1292,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "book"
+version = "0.1.0"
+dependencies = [
+ "avm-contract-sdk",
+ "common",
+ "sandbox-records",
+ "tee-market-api",
+]
+
+[[package]]
+name = "boosts"
+version = "0.1.0"
+dependencies = [
+ "avm-contract-sdk",
+ "common",
+ "ed25519-dalek",
+ "tee-market-api",
+]
+
+[[package]]
 name = "borsh"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3539,6 +3559,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mamaboard-catalog"
+version = "0.1.0"
+dependencies = [
+ "avm-contract-sdk",
+ "common",
+ "tee-market-api",
+]
+
+[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3580,6 +3609,15 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "mining-vote"
+version = "0.1.0"
+dependencies = [
+ "avm-contract-sdk",
+ "common",
+ "tee-market-api",
+]
 
 [[package]]
 name = "mining_root"
@@ -5940,6 +5978,7 @@ dependencies = [
  "avm-config",
  "avm-contract-sdk",
  "avm-message-codec",
+ "avm-network-client",
  "avm-types",
  "axum",
  "base64 0.22.1",
@@ -5987,13 +6026,20 @@ name = "tee-seller-client"
 version = "1.0.0"
 dependencies = [
  "async-trait",
+ "avm-contract-sdk",
  "axum",
  "base64 0.22.1",
+ "book",
+ "boosts",
+ "common",
  "dcap-qvl",
  "ed25519-dalek",
  "hex",
  "hpke",
  "http",
+ "mamaboard-catalog",
+ "mining-vote",
+ "mining_root",
  "p384 0.14.0",
  "pem 3.0.6",
  "percent-encoding",
@@ -6005,10 +6051,12 @@ dependencies = [
  "serde_json",
  "sev",
  "sha2 0.10.9",
+ "tee-market-api",
  "tee-miner-provider-api",
  "tee-miner-verifier",
  "tee-seller",
  "tokio",
+ "wallet",
  "x509-parser",
  "zeroize",
 ]
@@ -6475,6 +6523,15 @@ checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "wallet"
+version = "0.1.0"
+dependencies = [
+ "avm-contract-sdk",
+ "common",
+ "tee-market-api",
 ]
 
 [[package]]

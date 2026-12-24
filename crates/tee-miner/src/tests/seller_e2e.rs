@@ -2853,7 +2853,20 @@ async fn p8_lawful_recovery_needs_a_live_seller_claim() {
         500,
         "TM-17.R01 INCONCLUSIVE: no qualifying ordinary failure"
     );
+    let ordinary = response.headers()["miner-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     response.bytes().await.unwrap();
+    // T §10.7: the receipt comes once the request finished, a little after its answer. Only then
+    // its failure is known, and the one refresh below can claim the recovery.
+    side.seller_tool()
+        .get(format!("http://miner/v1/receipts/{ordinary}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let first = trace.lock().unwrap().len();
     runtime.refresh().await.unwrap();
     let (failed, cert) = terminal(&mut side, Some(&active), false).await;

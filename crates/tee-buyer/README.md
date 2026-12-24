@@ -2,6 +2,48 @@
 
 Use `tee_buyer::sdk::Client` to buy inference, send OpenAI-compatible chat requests and manage purchased sessions. You can let the SDK choose a seller or pick an offer yourself.
 
+## The ready program
+
+[`buy_on_network`](examples/buy_on_network.rs) talks to a model from a terminal. It needs no code of yours, only a wallet and a JSON file. [Buy inference on Shellnet](../../shellnet/README.md#buy-inference) has every command for the test network, from the clone to the first answer.
+
+| Field of the JSON file | Value |
+|---|---|
+| `network_dir` | The directory with the network's `network.json` and contract files. The one of Shellnet is [`shellnet/network`](../../shellnet/network) |
+| `wallet_key` | The key file of your deployed and funded buyer wallet |
+| `state` | A private directory that you keep |
+| `key_dir` | A private directory on a memory-only filesystem, such as one under `/dev/shm` |
+
+The program runs the AVM SDK's `avm-local-stand`: set `AVM_SDK` to the unpacked SDK, unless the network directory has it.
+
+```sh
+cargo build --locked --release -p tee-buyer --example buy_on_network
+./target/release/examples/buy_on_network buyer.json offers "$MODEL"           # list the offers; spends nothing
+./target/release/examples/buy_on_network buyer.json chat "$MODEL" 512         # answer each line that you type
+./target/release/examples/buy_on_network buyer.json chat "$MODEL" 512 'Hello' # answer one prompt and end
+./target/release/examples/buy_on_network buyer.json close "$MODEL"            # close the deal and print its costs
+```
+
+The answers go to the standard output as they arrive, everything else to the standard error. `512` is the limit of each answer in tokens. The end of the input or Ctrl-C ends `chat` and leaves its deal open.
+
+**A deal stays open between requests and between starts.** The first prompt buys a deal, which takes a few blocks. Every later prompt uses it at once, also after a restart with the same `state`. No program has to close a deal after a request:
+
+- The SDK chooses the seller, buys the deal and tops it up from your wallet while the program runs. If the seller cannot serve, it moves to another one and closes the old deal.
+- A deal closes by itself `stream_idle_s` after its last funding, paid answer or refusal: 60 minutes at the starting value. You or its seller may close it then. Its unspent money returns to your wallet, and the next prompt buys a new deal.
+- `close` ends it earlier. It waits until the deal has ended on the chain: `closing_s`, 20 minutes at the starting value, and a few blocks more. If you interrupt it, run it again.
+
+**You see what happens to your money.** All amounts are SHELL base units, 1000000000 for one SHELL.
+
+- `chat` tells each payment from your wallet into a deal and what comes back from an ended one. An order and each top-up also cost 10000000 for the Book, and the network's fees.
+- `close` prints what each request cost and, for the whole deal, what went in, what came back and what was spent.
+- If you stop `chat` while it buys a deal, its order may already be out. The next `chat` or `close` closes that deal, and its unspent money returns to your wallet. `close` also waits for such an order. If its deal could not start, the program claims the money back, and `close` waits until it is there.
+- A message that the network does not confirm, for example because the node was not reached, can still run until 5 minutes after it was sent. The program sends no other order before that, so nothing is paid twice. Then the prompt goes to another seller. Without one it fails; type it again to order again. If the network refuses an order, the program names the network's error. If your wallet holds less than an order takes, the program says so and sends nothing.
+
+A failed request is reported and not sent again; type the prompt again if you want to. `402 not_covered` means that the money of the deal does not cover the request yet; the running program tops the deal up. Only the deal survives a restart, not the text of the conversation.
+
+Use a wallet with one `state` and one running program at a time. A second start on the same `state` is refused while the first one runs. A second `state` is no way around it: the SDK closes every open deal of the wallet whose keys are not in its `state`.
+
+The rest of this page is about the library, for a program of your own. A deal that `chat` opens without a session behaves in the same way there.
+
 ## Install
 
 Add these dependencies to your Rust application's `Cargo.toml`, using the corresponding paths in a checkout of this repository:
@@ -154,10 +196,12 @@ selection and protection controls, and session lookup.
 | `receipt(&request)` | Local protected inference evidence (`Receipt`), not payment status |
 | `session(id, model)` | Look up a live or eligible automatic-purchase session handle |
 | `close(session)` | Request deal closure |
+| `view()` | `View`: the events of the client's last read of the chain |
+| `news(trouble, block, say).await` | Tells each payment into a deal, what comes back from an ended one and each new reason why a message had no effect; it never ends |
 | `shutdown()` | Stop the client, leaving deal state for recovery |
 
 A `Request` identifies the original stream and request number. `Receipt` is `NotApplicable`, `Pending`, `Incomplete` or `Kept(bytes)` (verified package). Retain the request reference if you need protected inference evidence.
 
-Handle errors deliberately: `NoOffer` or `Unavailable` means inspect the market again; `UnknownSession` or `Closed` means do not reuse that handle (a closed purchase stays closed, also after a restart); `Insufficient` reports the minimum; `Invalid` means fix the input; `Pending` means an earlier funding action is unresolved. `NoAnswer(Some(request))`, `Failed` and `Transport` are never proof that a submitted operation did not happen. Do not blindly retry paid operations. In manual mode, an uncovered chat request can return `402 not_covered`; decide explicitly whether to fund or stop.
+Handle errors deliberately: `NoOffer` or `Unavailable` means inspect the market again; `UnknownSession` or `Closed` means do not reuse that handle (a closed purchase stays closed, also after a restart); `Insufficient` reports the minimum; `Invalid` means fix the input; `Pending` means an earlier funding action is unresolved. `NoAnswer(Some(request))`, `Failed` and `Transport` are never proof that a submitted operation did not happen. After `Failed`, `NetworkChain::send_error()` gives the reason if the last message did not go out or the node refused it. Do not blindly retry paid operations. In manual mode, an uncovered chat request can return `402 not_covered`; decide explicitly whether to fund or stop.
 
 See the [market rules](../../specs/TEE_Market.md) for purchase, funding and settlement semantics.

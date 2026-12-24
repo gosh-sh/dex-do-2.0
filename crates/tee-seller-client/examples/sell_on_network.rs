@@ -134,11 +134,7 @@ async fn main() -> Result<(), String> {
     for directory in [&inputs.state, &inputs.key_dir] {
         fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     }
-    let start = Start::read(
-        &read(&network.join("network.json"))?,
-        network,
-        &inputs.key_dir,
-    )?;
+    let start = Start::open(network, &inputs.key_dir)?;
     let (gosh, packages) = (start.settings.gosh, start.settings.packages);
     let nitro = k1::nitro_verifier(&packages, &gosh);
     let releases = k1::code_store(&packages, &gosh);

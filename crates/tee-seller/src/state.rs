@@ -946,7 +946,7 @@ fn installs(sent: Option<&Value>, body: Option<&Value>) -> bool {
 
 /// P19: the second after which no attempt of the call with this ingress
 /// nonce can run any more.
-fn expire_at(nonce: u64) -> u64 {
+pub fn expire_at(nonce: u64) -> u64 {
     nonce.div_ceil(1000).saturating_add(EXTERNAL_EXPIRE_S)
 }
 /// P19: what follows the refusal of `call` with `status`; `block`: the event

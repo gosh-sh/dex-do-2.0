@@ -7,6 +7,7 @@
 //! wallet, the cache key of its entry. It reads the blockchain through the network node adapter
 //! of the seller program (`tee_seller::Chain`, `TEE_Market.md` introduction).
 
+mod mining;
 mod operator;
 pub mod sdk;
 #[cfg(test)]

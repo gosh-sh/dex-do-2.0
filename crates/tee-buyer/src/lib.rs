@@ -1315,8 +1315,9 @@ pub trait Wallet: Send + Sync {
     fn verifier_code(&self, _hash: &[u8; 32]) -> Option<Arc<[u8]>> {
         None
     }
-    /// C11: the events of `account` from now on are needed: the parameters contract, a book or a
-    /// deal's stream. A wallet whose events cover every account ignores it.
+    /// C11: the events of `account` from now on are needed: the parameters contract, a deal's
+    /// stream or a book, with which come the registrations of the sellers of its offers. A wallet
+    /// whose events cover every account ignores it.
     fn follow(&self, _account: [u8; 64]) {}
     /// C11, B5: as `follow`, of a model's Book, whose deals of this wallet the view also proves
     /// and follows.
@@ -1337,10 +1338,12 @@ pub trait Wallet: Send + Sync {
         None
     }
 
-    /// G11, P19, AVM SDK `statuses-and-errors.md`: whether the node that queued the message sent
-    /// at the ingress `nonce` answers that it left the queue without being consumed, a definitive
-    /// refusal. Any other answer decides nothing.
-    async fn not_consumed(&self, _nonce: u64) -> bool {
+    /// G11, P19, AVM SDK `statuses-and-errors.md`: whether the message sent to the account `to` at
+    /// the ingress `nonce` did not run and never can: the node that queued it answers that it left
+    /// the queue without being consumed, or the chain shows that the wallet executed a later nonce
+    /// and not this one, or this one for another account, or that its finalized state past the
+    /// message's end has not executed it. Any other answer decides nothing.
+    async fn not_consumed(&self, _nonce: u64, _to: [u8; 64]) -> bool {
         false
     }
     /// Extensions X7.1, W1: reserves the wallet's next `count` ingress nonces for sends in that
@@ -1676,7 +1679,6 @@ pub struct Buyer {
     /// C7, C2: one call owns a session's opening or replacement at a time.
     opening: Mutex<BTreeMap<Session, Arc<tokio::sync::Mutex<()>>>>,
     books: Mutex<BTreeSet<[u8; 64]>>,
-    sellers: Mutex<BTreeSet<[u8; 64]>>,
     /// C2: the offers that the next call of a session chooses without.
     pub avoid: Mutex<BTreeMap<Session, Vec<OfferId>>>,
     /// C9: the exact cancelled keys and offers that must survive a restart.
@@ -1769,7 +1771,6 @@ impl Buyer {
             order_resolved: Notify::new(),
             opening: Mutex::default(),
             books: Mutex::default(),
-            sellers: Mutex::default(),
             avoid: Mutex::default(),
             abandoned: Mutex::default(),
             recovery: tokio::sync::Mutex::default(),
@@ -2125,10 +2126,6 @@ impl Buyer {
                 recovery.keyless.insert((book, stream), terms);
             }
         }
-        let running = self.running.lock().unwrap();
-        if !*running {
-            return;
-        }
         let pending: Vec<_> = self
             .purchases
             .lock()
@@ -2137,16 +2134,23 @@ impl Buyer {
             .filter_map(|(key, state)| Some((key.clone(), state.pending()?)))
             .filter(|(_, order)| recovery.keys.contains_key(&order.sign))
             .collect();
+        let mut failed = Vec::new();
         for (key, order) in pending {
-            // W1: an order without an allocated nonce never went out.
-            if let Some((book, nonce)) = order.submitted {
+            let ended = match order.submitted {
                 // An order submitted by this process is still owned by its waiting call.
-                if !self.call_failed(view, book, nonce) {
-                    continue;
-                }
-            } else if !self.wallet.allocates() {
-                continue;
+                Some((book, nonce)) => self.failed(view, book, nonce).await,
+                // W1: an order without an allocated nonce never went out.
+                None => self.wallet.allocates(),
+            };
+            if ended {
+                failed.push((key, order));
             }
+        }
+        let running = self.running.lock().unwrap();
+        if !*running {
+            return;
+        }
+        for (key, order) in failed {
             let Some(kept) = recovery.keys.remove(&order.sign) else {
                 continue;
             };
@@ -2221,7 +2225,6 @@ impl Buyer {
 
     async fn read_network(&self) -> Option<Arc<View>> {
         let (mut events, now) = self.wallet.event_view().await?;
-        self.follow_offer_sellers(&events);
         self.open_extended_deployments(&mut events).await;
         let view = Arc::new(View { events, now });
         {
@@ -2360,37 +2363,20 @@ impl Buyer {
         }
     }
 
-    fn follow_offer_sellers(&self, events: &[Event]) {
-        let books = self.books.lock().unwrap();
-        let mut sellers = self.sellers.lock().unwrap();
-        for event in events
-            .iter()
-            .filter(|e| e.name == "tee.offer.stored" && books.contains(&e.source))
-        {
-            if let Some((seller, _)) = offer_id(&event.data) {
-                if sellers.insert(seller) {
-                    self.wallet.follow(seller);
-                }
-            }
-        }
-    }
-
-    async fn discovery_view(&self, book: [u8; 64]) -> Option<Arc<View>> {
+    async fn discovery_view(&self) -> Option<Arc<View>> {
         // Start after the caller registered the Book. An earlier concurrent read could
         // have taken its query set before the Book was registered.
         let _reading = self.reading.lock().await;
-        let first = self.read_network().await?;
-        if first
-            .events
-            .iter()
-            .filter(|e| e.source == book && e.name == "tee.offer.stored")
-            .filter_map(|e| offer_id(&e.data))
-            .any(|(seller, _)| first.newest(seller, "tee.registration", |_| true).is_none())
-        {
-            self.read_network().await
-        } else {
-            Some(first)
+        self.read_network().await
+    }
+
+    /// C11: the view of a Book followed just now: the one already read if the Book is in it.
+    async fn first_view(&self, book: [u8; 64]) -> Option<Arc<View>> {
+        let cached = self.view.lock().unwrap().clone();
+        if cached.events.iter().any(|event| event.source == book) {
+            return Some(cached);
         }
+        self.discovery_view().await
     }
 
     /// Waits until the buyer client's view gives what `wanted` finds.
@@ -2537,23 +2523,11 @@ impl Buyer {
         }
 
         // C11: ordinary requests use the cached view. A new deal can start only after the
-        // followed Book and its sellers have been observed.
-        let cached = self.view.lock().unwrap().clone();
-        let observed = cached.events.iter().any(|event| event.source == book);
-        let unobserved_seller = cached
-            .events
-            .iter()
-            .filter(|event| event.source == book && event.name == "tee.offer.stored")
-            .filter_map(|event| offer_id(&event.data))
-            .any(|(seller, _)| {
-                cached
-                    .newest(seller, "tee.registration", |_| true)
-                    .is_none()
-            });
-        let view = if newly_followed && (!observed || unobserved_seller) {
-            self.discovery_view(book).await.unwrap_or_default()
+        // followed Book has been observed.
+        let view = if newly_followed {
+            self.first_view(book).await.unwrap_or_default()
         } else {
-            cached
+            self.view.lock().unwrap().clone()
         };
         let protected_call = self.protected.required.load(Ordering::SeqCst)
             || resume == Some(true)
@@ -3022,9 +2996,11 @@ impl Buyer {
             return self.not_created(deal, view).await;
         }
         handed(deal, view);
-        // G11: a definitively failed `next` lets the deal be topped up again.
-        let last = deal.topped.lock().unwrap().and_then(|(_, nonce)| nonce);
-        if let Some(nonce) = last {
+        // G11: a definitively failed `next` lets the deal be topped up again. One that funded the
+        // deal is over.
+        let last = *deal.topped.lock().unwrap();
+        let funded = events.iter().filter(|e| e.name == "tee.stream.funded");
+        if let Some((_, Some(nonce))) = last.filter(|(at, _)| *at >= funded.count() as u128) {
             if self.failed(view, deal.book, nonce).await {
                 self.set_topped(deal, |topped| {
                     topped.take_if(|(_, sent)| *sent == Some(nonce));
@@ -3128,7 +3104,7 @@ impl Buyer {
     /// G11: the definitive native failure of the buyer wallet's message at the ingress `nonce`:
     /// its `tee.call.failed`, or its node's answer that it was not consumed.
     async fn failed(&self, view: &View, to: [u8; 64], nonce: u64) -> bool {
-        self.call_failed(view, to, nonce) || self.wallet.not_consumed(nonce).await
+        self.call_failed(view, to, nonce) || self.wallet.not_consumed(nonce, to).await
     }
 
     /// G11: the buyer wallet's `tee.call.failed` of the ingress nonce `nonce`.
@@ -3362,7 +3338,7 @@ impl Buyer {
                     );
                     return;
                 }
-                if !self.wallet.not_consumed(nonce).await {
+                if !self.wallet.not_consumed(nonce, stream).await {
                     return;
                 }
             }
@@ -3533,7 +3509,7 @@ impl Buyer {
                 ) {
                     false
                 } else {
-                    status.is_some() || self.wallet.not_consumed(nonce).await
+                    status.is_some() || self.wallet.not_consumed(nonce, book).await
                 }
             }
             Some(Sent::Unknown(None)) => false,

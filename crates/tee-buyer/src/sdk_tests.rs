@@ -177,6 +177,8 @@ struct Recorder {
     /// The sends that `hold` keeps.
     held: std::sync::atomic::AtomicUsize,
     delayed_nonce: Mutex<Option<u64>>,
+    /// The nonces whose message never ran and never can.
+    unconsumed: Mutex<std::collections::BTreeSet<u64>>,
     release_send: Notify,
     followed: Mutex<Vec<[u8; 64]>>,
     scoped: bool,
@@ -287,12 +289,22 @@ impl Wallet for Recorder {
             return (Vec::new(), 0);
         }
         let follows = self.followed.lock().unwrap();
-        let events = self
-            .events
-            .lock()
-            .unwrap()
+        let events = self.events.lock().unwrap();
+        // As the network's view: with a Book come the registrations of its offers' sellers.
+        let sells = |wallet: &[u8; 64]| {
+            events.iter().any(|event| {
+                event.name == "tee.offer.stored"
+                    && follows.contains(&event.source)
+                    && event.data["seller_wallet"] == hex::encode(wallet)
+            })
+        };
+        let events = events
             .iter()
-            .filter(|event| !self.scoped || follows.contains(&event.source))
+            .filter(|event| {
+                !self.scoped
+                    || follows.contains(&event.source)
+                    || event.name == "tee.registration" && sells(&event.source)
+            })
             .cloned()
             .collect();
         (events, NOW)
@@ -328,6 +340,9 @@ impl Wallet for Recorder {
         _: u64,
     ) -> Option<([u8; 32], Vec<u8>)> {
         self.opening.lock().unwrap().clone()
+    }
+    async fn not_consumed(&self, nonce: u64, _: [u8; 64]) -> bool {
+        self.unconsumed.lock().unwrap().contains(&nonce)
     }
 }
 
@@ -1805,6 +1820,75 @@ async fn restarted_implicit_order_blocks_the_next_order_until_its_native_refusal
         }
     })
     .await;
+}
+
+/// P19, C9: the message of an order that never ran, as after a stop of the program before it went
+/// out or a node that was not reached, holds the session only until that is known: then the next
+/// call orders once again, over a restart too.
+#[tokio::test]
+async fn restarted_implicit_order_that_never_ran_is_replaced_once() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, _) = chain();
+    let running = client(&chain, disk.path()).await;
+    let body = json!({"model":MODEL, "messages":[], "session_id":"implicit"});
+    {
+        let first = running.chat(body.clone(), None);
+        tokio::pin!(first);
+        within(async {
+            tokio::select! {
+                _ = &mut first => panic!("the order has no outcome yet"),
+                () = wait_orders(&chain, 1) => {}
+            }
+        })
+        .await;
+    }
+    running.shutdown();
+
+    let restarted = client(&chain, disk.path()).await;
+    let second = restarted.chat(body, None);
+    tokio::pin!(second);
+    assert!(poll_once(second.as_mut()).await.is_pending());
+    settle().await;
+    assert_eq!(orders(&chain).len(), 1, "the first order can still run");
+    chain.unconsumed.lock().unwrap().insert(1);
+    within(async {
+        tokio::select! {
+            _ = &mut second => panic!("the restarted client did not order again"),
+            () = wait_orders(&chain, 2) => {}
+        }
+    })
+    .await;
+    assert!(poll_once(second.as_mut()).await.is_pending());
+    settle().await;
+    assert_eq!(orders(&chain).len(), 2);
+}
+
+/// G11: a `next` that never ran lets the deal be topped up again; one that funded the deal is over
+/// and is asked about no more.
+#[tokio::test]
+async fn a_top_up_that_never_ran_is_released_and_a_funded_one_is_not_asked_about() {
+    for funded in [false, true] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, dear) = chain();
+        let running = client(&chain, disk.path()).await;
+        let open = observed_deal(&running, disk.path(), "top-up", &dear, DM);
+        publish_deployment(&chain, &open.terms);
+        let buyer = running.buyer();
+        let fundings = |view: &View| buyer.money(&open, view).fundings;
+        let at = fundings(&*buyer.read().await);
+        if funded {
+            chain.push(open.deal.stream, "tee.stream.funded", json!({"amount":"1"}));
+        }
+        // The background reader is past the view without the payment.
+        settle().await;
+        buyer.set_topped(&open, |topped| *topped = Some((at, Some(7))));
+        chain.unconsumed.lock().unwrap().insert(7);
+        let view = buyer.read().await;
+        assert_eq!(fundings(&view), at + u128::from(funded));
+        buyer.duties(&open, &view).await;
+        let left = funded.then_some((at, Some(7)));
+        assert_eq!(*open.topped.lock().unwrap(), left);
+    }
 }
 
 #[tokio::test]
@@ -3293,6 +3377,22 @@ async fn permanent_reclaim_refusal_is_reported_without_resending() {
         .reclaim(buyer.read().await.as_ref(), book(), &terms)
         .await;
     assert_eq!(chain.sends().len(), 1);
+}
+
+/// C11: the first listing of a Book that the view already holds takes that view, with its block
+/// time, and every later one a read of its own.
+#[tokio::test]
+async fn the_first_listing_takes_the_view_already_read() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, _) = chain();
+    let client = client(&chain, disk.path()).await;
+    chain
+        .unavailable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = client.offers(MODEL).await;
+    assert!(first.available && first.at == NOW);
+    assert_eq!(first.offers.len(), 2);
+    assert!(!client.offers(MODEL).await.available);
 }
 
 #[tokio::test]

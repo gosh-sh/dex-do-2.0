@@ -32,6 +32,7 @@ const STORAGE: StorageFunding = StorageFunding {
     interval_s: 864_000,
 };
 
+mod mining;
 mod priority;
 mod sdk;
 
@@ -142,6 +143,13 @@ impl Stand {
     }
     fn book_of(&self, model: &str) -> [u8; 64] {
         account(self.record["books"][model].as_str().unwrap())
+    }
+    fn book_code(&self) -> BookCode {
+        BookCode {
+            gosh: account(self.gosh())[..32].try_into().unwrap(),
+            packages: k1::PackageIds::WithCatalog(bytes(&self.record, "ids")),
+            selected_code_id: bytes(&self.record, "book_code"),
+        }
     }
     fn gosh(&self) -> &str {
         self.record["gosh"].as_str().unwrap()
@@ -400,8 +408,12 @@ impl Stand {
     }
     /// K1: the GOSH multisig calls a shared contract.
     async fn relay(&self, to: &str, method: &str, value: &Value) {
+        self.relay_bytes(to, method, value.to_string().as_bytes())
+            .await;
+    }
+    async fn relay_bytes(&self, to: &str, method: &str, body: &[u8]) {
         let mut relay = json!({"destination":self.record["shared"][to],"method":method,
-            "body":hex::encode(value.to_string())});
+            "body":hex::encode(body)});
         // The relay attaches the method's fixed tariff, if any.
         let tariff = tee_seller::tariff(method_id(method));
         if tariff > 0 {
@@ -969,6 +981,27 @@ impl Chain for Link {
     }
     fn book_address(&self, model: &str) -> Option<[u8; 64]> {
         self.books.get(model).copied()
+    }
+    fn market(&self) -> Option<tee_market_api::Shared> {
+        self.stand.market()
+    }
+    async fn native_account(
+        &self,
+        account: [u8; 64],
+    ) -> Result<Option<tee_seller::NativeAccount>, String> {
+        self.stand.native_account(account).await
+    }
+    async fn account_events(
+        &self,
+        account: [u8; 64],
+        name: &str,
+        from: u64,
+        nonce: Option<u64>,
+    ) -> Result<Vec<Event>, String> {
+        self.stand.account_events(account, name, from, nonce).await
+    }
+    async fn block_seq_no(&self) -> Result<u64, String> {
+        self.stand.block_seq_no().await
     }
 
     async fn wallet_balance(&self, wallet: [u8; 64]) -> Option<u128> {
@@ -2195,27 +2228,28 @@ impl Program {
     /// providers and selling each of `models` through the public seller SDK; the SDK's client
     /// prepares the collateral through the seller wallet (P2, V4) and the program registers.
     /// Buyers reach it at TCP 8701 of the machine's address (P2, T §14 step 1).
-    async fn sell(stand: &Stand, models: &'static [&'static str]) -> Self {
-        let role = "developer";
+    async fn sell(stand: &Stand, role: &'static str, models: &'static [&'static str]) -> Self {
         let (seller_wallet, _) = stand.wallet(role);
         let verifier = stand.shared("tee_verifier_snp");
         let side = MinerSide::start(8000, models.contains(&SECOND)).await;
         let listener = super::seller_e2e::listen_at(8701).await;
         let address = listener.local_addr().unwrap();
         let sign = side.sign();
-        let release = stand
-            .sandbox
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|world| world.release);
         // P1, P2: the seller program's start waits for the wallet that the SDK's connection
         // installs, and that connection waits for the body the start sends, so both run at once.
         let ((clock, chain, task), sdk) = tokio::join!(
             Self::run(stand, role, &side, listener),
-            connect_seller(stand, &side, Some(address.ip()), json!({}), release)
+            connect_as(
+                stand,
+                role,
+                &side,
+                &side.owner,
+                Some(address.ip()),
+                json!({}),
+                None
+            )
         );
-        let sdk = sdk.unwrap();
+        let (sdk, _) = sdk.unwrap();
         let profiles: Value = serde_json::from_slice(&side.profiles).unwrap();
         for profile in profiles["profiles"].as_object().unwrap().keys() {
             let key = zeroize::Zeroizing::new("LOCAL_BENCH_KEY".to_owned());
@@ -2306,8 +2340,7 @@ impl Program {
         listener: TcpListener,
     ) -> (Arc<fixture::FakeClock>, Arc<Link>, JoinHandle<TcpListener>) {
         let (seller_wallet, _) = stand.wallet(role);
-        let gosh: [u8; 32] = account(stand.gosh())[..32].try_into().unwrap();
-        let packages = k1::PackageIds::WithCatalog(bytes(&stand.record, "ids"));
+        let BookCode { gosh, packages, .. } = stand.book_code();
         let seller = |tls_spki_sha256, wallet, miner| {
             Seller::new(
                 Identities {
@@ -2328,11 +2361,7 @@ impl Program {
         };
         let chain = StandChain::new(stand.endpoint.clone(), seller_wallet).unwrap();
         let chain = Arc::new(Link {
-            stand: chain.with_books(BookCode {
-                gosh,
-                packages,
-                selected_code_id: bytes(&stand.record, "book_code"),
-            }),
+            stand: chain.with_books(stand.book_code()),
             calls: stand.calls.clone(),
             down: false.into(),
             refused: Mutex::default(),
@@ -2667,7 +2696,7 @@ async fn the_market_from_the_seller_to_the_buyer() {
         chain: trade_chain,
         sdk,
         ..
-    } = Program::sell(&stand, &[MODEL]).await;
+    } = Program::sell(&stand, "developer", &[MODEL]).await;
     let sdk = sdk.unwrap();
     // GOSH Sandbox §1: the seller enables rentals through the SDK; its running seller program
     // applies the committed service configuration.
@@ -3222,6 +3251,7 @@ async fn the_market_from_the_seller_to_the_buyer() {
     // Establish a separate eligible deal before testing the pre-content loss.
     // The broken request above already invalidated its own pair and offer.
     let pre_content = "the provider failed before content";
+    candidate(&buyer, sign).await;
     let original = sdk::ask(&app, call(pre_content), None).await;
     let Ok(Answer::Stream(mut rest)) = original else {
         panic!(
@@ -4394,8 +4424,9 @@ impl tee_seller_client::Vendor for Synthetic {
 /// The seller SDK's own reader of the stand, apart from the seller program's.
 fn client_chain(stand: &Stand, role: &str) -> Link {
     let (wallet, _) = stand.wallet(role);
+    let chain = StandChain::new(stand.endpoint.clone(), wallet).unwrap();
     Link {
-        stand: StandChain::new(stand.endpoint.clone(), wallet).unwrap(),
+        stand: chain.with_books(stand.book_code()),
         calls: stand.calls.clone(),
         down: false.into(),
         refused: Mutex::default(),
@@ -4418,19 +4449,19 @@ fn client_chain(stand: &Stand, role: &str) -> Link {
     }
 }
 
-/// The seller SDK of the developer's seller wallet for the miner of `side`, with `owner`'s key:
+/// The seller SDK of the seller wallet of `role` for the miner of `side`, with `owner`'s key:
 /// the machine at `address`, or of the owner's order's `deploy.success` without one; `models`
-/// is the owner's current `models` value; `release` names the seller's Sandbox service.
+/// is the owner's current `models` value. The stand's sandbox names the seller's Sandbox service.
 async fn connect_as(
     stand: &Stand,
+    role: &str,
     side: &MinerSide,
     owner: &ed25519_dalek::SigningKey,
     address: Option<std::net::IpAddr>,
     models: Value,
-    release: Option<NetworkRelease>,
     restore: Option<Value>,
 ) -> Result<(SellerClient, Arc<StandOperator>), seller_sdk::Error> {
-    let (wallet, key) = stand.wallet("developer");
+    let (wallet, key) = stand.wallet(role);
     let gosh: [u8; 32] = account(stand.gosh())[..32].try_into().unwrap();
     let nitro = stand.shared("tee_verifier_nitro");
     // The owner's order of the machine, for a client that has no address. P2: a client with the
@@ -4468,14 +4499,14 @@ async fn connect_as(
         network: gosh,
         owner: owner.clone(),
         policy: synthetic_snp::policy(bytes(&stand.record["sandbox"], "snp_release")),
-        sandbox: release,
+        sandbox: stand.sandbox.lock().unwrap().as_ref().map(|s| s.release),
         restore,
         on_bound: None,
     };
     let api = Arc::new(StandOperator::of(side));
     let client = SellerClient::connect(
         config,
-        Arc::new(client_chain(stand, "developer")),
+        Arc::new(client_chain(stand, role)),
         Arc::new(Synthetic),
         api.clone(),
     )
@@ -4484,19 +4515,6 @@ async fn connect_as(
     let expected = address.or(ordered).unwrap();
     assert!(api.asked.lock().unwrap().iter().all(|ip| *ip == expected));
     Ok((client, api))
-}
-
-/// `connect_as` with the miner's owner key.
-async fn connect_seller(
-    stand: &Stand,
-    side: &MinerSide,
-    address: Option<std::net::IpAddr>,
-    models: Value,
-    release: Option<NetworkRelease>,
-) -> Result<SellerClient, seller_sdk::Error> {
-    connect_as(stand, side, &side.owner, address, models, release, None)
-        .await
-        .map(|(client, _)| client)
 }
 
 /// The applied `config_seq` of the miner reaches `seq`, as the SDK's status reports it, within
@@ -4596,7 +4614,15 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     let listener = listen().await;
     let ((_, _, task), connected) = tokio::join!(
         Program::run(&stand, "developer", &side, listener),
-        connect_as(&stand, &side, &side.owner, None, json!({}), None, None)
+        connect_as(
+            &stand,
+            "developer",
+            &side,
+            &side.owner,
+            None,
+            json!({}),
+            None
+        )
     );
     let (sdk, operator) = connected.unwrap();
     side.read_status().await;
@@ -4610,11 +4636,11 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     let stranger = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
     let refused = connect_as(
         &stand,
+        "developer",
         &side,
         &stranger,
         Some(address),
         json!({}),
-        None,
         None,
     )
     .await;
@@ -4751,11 +4777,11 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     stand.read().await;
     let (sdk, _) = connect_as(
         &stand,
+        "developer",
         &side,
         &side.owner,
         None,
         current.clone(),
-        None,
         binding,
     )
     .await

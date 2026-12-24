@@ -11,6 +11,11 @@ pub(super) use tee_buyer::*;
 use tee_market_api::{book::RetainedBookRecord, Decode, ReclaimArgs, BOOK_FEE};
 use tee_seller::{k1, method_id, Event, Fees};
 
+/// The ready buyer program, whose own functions the test below runs.
+#[allow(dead_code)]
+#[path = "../../../tee-buyer/examples/buy_on_network.rs"]
+mod buy_on_network;
+
 /// P14: an answer of the seller program itself, which carries no certificate.
 pub(super) async fn own_answer(response: reqwest::Response, status: u16, code: &str) {
     let body = assert_error(response, status, code).await;
@@ -1462,7 +1467,7 @@ impl Wallet for Double {
             .cloned()
     }
     async fn deploy(&self) {}
-    async fn not_consumed(&self, nonce: u64) -> bool {
+    async fn not_consumed(&self, nonce: u64, _: [u8; 64]) -> bool {
         self.unconsumed.lock().unwrap().contains(&nonce)
     }
     async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Sent {
@@ -2514,6 +2519,14 @@ type Requests = tokio::sync::mpsc::UnboundedReceiver<(u64, Value, Vec<u64>)>;
 /// `answers` once its request came; an answer of `None` never comes. It takes no connection after
 /// the last answer.
 async fn seller_program(disk: &Path, answers: Vec<Option<String>>) -> (String, [u8; 32], Requests) {
+    seller_program_at(("127.0.0.1", 0), disk, answers).await
+}
+
+async fn seller_program_at(
+    address: (&str, u16),
+    disk: &Path,
+    answers: Vec<Option<String>>,
+) -> (String, [u8; 32], Requests) {
     let identity = rcgen::generate_simple_self_signed(vec!["seller".into()]).unwrap();
     let spki = Sha256::digest(identity.key_pair.public_key_der()).into();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -2527,7 +2540,7 @@ async fn seller_program(disk: &Path, answers: Vec<Option<String>>) -> (String, [
         )
         .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(config));
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let listener = TcpListener::bind(address).await.unwrap();
     let at = listener.local_addr().unwrap().to_string();
     let (requests, received) = tokio::sync::mpsc::unbounded_channel();
     let disk = disk.to_owned();
@@ -2856,8 +2869,10 @@ impl tee_seller::network::EventProof for Proves {
     }
 }
 
-/// A Block Manager at a local address with the event `rows` of one book, and its trust root.
-async fn block_manager(rows: Vec<Value>) -> (String, Vec<u8>) {
+/// A Block Manager at a local address with the event `rows` of one book, the reply to every account
+/// read and the time of its newest block, and its trust root.
+async fn block_manager(rows: Vec<Value>, account: Option<Value>, now: u64) -> (String, Vec<u8>) {
+    use axum::response::IntoResponse;
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let root = identity.cert.der().to_vec();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -2886,13 +2901,19 @@ async fn block_manager(rows: Vec<Value>) -> (String, Vec<u8>) {
         let blockchain = if query.contains("avm_events") {
             json!({"avm_events":{"edges":edges,"pageInfo":{"endCursor":end,"hasNextPage":false}}})
         } else if query.contains("blocks(") {
-            json!({"blocks":{"edges":[{"node":{"gen_utime":NOW}}]}})
+            json!({"blocks":{"edges":[{"node":{"gen_utime":now}}]}})
         } else {
             json!({"block":{}})
         };
         async move { axum::Json(json!({"data":{"blockchain":blockchain}})) }
     };
-    let app = axum::Router::new().route("/graphql", axum::routing::post(reply));
+    let account = move || async move {
+        let missing = axum::http::StatusCode::NOT_FOUND.into_response();
+        account.map_or(missing, |reply| axum::Json(reply).into_response())
+    };
+    let app = axum::Router::new()
+        .route("/graphql", axum::routing::post(reply))
+        .route("/v2/account", axum::routing::get(account));
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
@@ -2911,13 +2932,14 @@ async fn block_manager(rows: Vec<Value>) -> (String, Vec<u8>) {
     (format!("https://localhost:{port}"), root)
 }
 
-/// The buyer wallet over the chain link that reads `rows` of `book`.
+/// The buyer wallet over the chain link that reads this Block Manager.
 async fn linked(
     book: [u8; 64],
     rows: Vec<Value>,
-    proof: Arc<dyn tee_seller::network::EventProof>,
+    account: Option<Value>,
+    now: u64,
 ) -> tee_buyer::network::NetworkWallet {
-    let (block_manager, root) = block_manager(rows).await;
+    let (block_manager, root) = block_manager(rows, account, now).await;
     let settings = tee_seller::network::Settings {
         block_manager,
         roots: vec![root],
@@ -2938,6 +2960,7 @@ async fn linked(
             descriptor: "/descriptor".into(),
         },
     };
+    let proof = Arc::new(Proves);
     let link = tee_seller::network::NetworkChain::new(settings, &[book], &[], proof).unwrap();
     let seed = hex::encode([5; 32]);
     let link = Arc::new(link);
@@ -2968,12 +2991,113 @@ async fn c1_a_row_that_the_chain_link_gives_again_is_one_event() {
             json!([number("n", 1), number("status", 5)]),
         ),
     ];
-    let wallet = linked(book, rows, Arc::new(Proves)).await;
+    let wallet = linked(book, rows, None, NOW).await;
     for read in 1..=3 {
         let (events, _) = wallet.event_view().await.unwrap();
         let names: Vec<_> = events.iter().map(|event| event.name.as_str()).collect();
         let once = ["tee.book.created", "tee.request.closed"];
         assert_eq!(names, once, "read {read}");
+    }
+}
+
+/// The account read of the buyer wallet with `shell`, whose last executed call has `nonce`, in a
+/// finalized block of the second `at` (AVM SDK `network.md`).
+fn wallet_read(shell: u128, nonce: u64, at: u64) -> Value {
+    use base64::Engine as _;
+    use tee_market_api::{blake3, Encode, ROLE_WALLET, SHELL_CURRENCY_ID};
+    let packages = k1::PackageIds::Legacy([7; 320]);
+    let shared = tee_market_api::k1::shared_from_init(&[8; 32], packages.as_ref()).unwrap();
+    let mut state = vec![ROLE_WALLET];
+    state.extend(shared.to_bytes());
+    state.extend([0; 32]);
+    state.extend(nonce.to_le_bytes());
+    // No registration, machine, module, offer or deal.
+    state.extend([0; 41]);
+    let mut boc = vec![2, 0, 0, 0];
+    boc.extend(WALLET);
+    boc.extend([0; 17]);
+    boc.extend(1u64.to_le_bytes());
+    boc.extend(SHELL_CURRENCY_ID.to_le_bytes());
+    boc.extend(shell.to_le_bytes());
+    let code = [&[1][..], &[7; 32]].concat();
+    boc.extend(&code);
+    boc.extend(1u32.to_le_bytes());
+    boc.extend(&code);
+    boc.push(1);
+    boc.extend(blake3::hash(&state));
+    boc.push(1);
+    boc.extend((state.len() as u64).to_le_bytes());
+    boc.extend(state);
+    let boc = base64::engine::general_purpose::STANDARD.encode(boc);
+    json!({"boc":boc,"state_timestamp":at * 1000})
+}
+
+/// W1, P19: a program that starts again does not know its earlier message, so only the chain tells
+/// it that the call never ran and never can: a later executed nonce, or the wallet's finalized state
+/// past the message's end. A call that ran or can still run is never sent once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p19_a_restarted_wallet_reads_from_the_chain_that_its_call_never_ran() {
+    let nonce = NOW * 1000;
+    let sent_to = |nonce: u64, to: u8| {
+        let to = format!("{}:{}", hex::encode([to; 32]), hex::encode([to; 32]));
+        json!({"chain_order":format!("{nonce:016}"),"block_id":"b",
+            "src_dapp_id":hex::encode(&WALLET[..32]),"src_account":hex::encode(&WALLET[32..]),
+            "tx_hash":format!("{nonce:064}"),"lt":"1","time":NOW,"seq":0,"kind":"EXTERNAL",
+            "event_class":"1","event_name":"tee.wallet.sent","topics":[],"fields":[
+                {"name":"nonce","type":"u64","value":nonce.to_string()},
+                {"name":"to","type":"address","value":to},
+                {"name":"value","type":"u128","value":"1"}]})
+    };
+    let sent = |nonce: u64| sent_to(nonce, 9);
+    let (end, before) = (NOW + 300, wallet_read(1, nonce - 1, NOW + 301));
+    for (now, rows, account, never) in [
+        // Its message can still run, whatever the state says.
+        (end, vec![], before.clone(), false),
+        (end + 1, vec![], before.clone(), true),
+        // The state is not past the end yet, or a call as late as this one ran.
+        (end + 1, vec![], wallet_read(1, nonce - 1, end), false),
+        (end + 1, vec![], wallet_read(1, nonce, end + 1), false),
+        (end + 1, vec![], wallet_read(1, nonce + 1, end + 1), false),
+        (NOW, vec![sent(nonce + 1)], before.clone(), true),
+        (
+            NOW,
+            vec![sent(nonce), sent(nonce + 1)],
+            before.clone(),
+            false,
+        ),
+        // Another program with the wallet's key used this nonce for a call to another account.
+        (
+            end + 1,
+            vec![sent_to(nonce, 8)],
+            wallet_read(1, nonce, end + 1),
+            true,
+        ),
+        (end + 1, vec![sent(nonce)], before, false),
+    ] {
+        let case = format!("+{} s, {} sends", now - NOW, rows.len());
+        let wallet = linked(fixture_book(), rows, Some(account), now).await;
+        Wallet::follow(&wallet, WALLET);
+        wallet.event_view().await.unwrap();
+        assert_eq!(wallet.not_consumed(nonce, [9; 64]).await, never, "{case}");
+    }
+}
+
+/// W1, G11: a call that the wallet cannot pay takes no nonce, so no message is spent and its caller
+/// gets the refusal at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w1_a_call_beyond_the_wallets_balance_takes_no_nonce() {
+    // The value 5, the FUEL reserve 1 and the callback fee 1.
+    for (shell, allocated) in [(6, false), (7, true)] {
+        let read = wallet_read(shell, 0, NOW);
+        let wallet = linked(fixture_book(), Vec::new(), Some(read), NOW).await;
+        let mut nonces = Vec::new();
+        let mut allocate = |nonce| {
+            nonces.push(nonce);
+            false
+        };
+        let sent = wallet.send_allocated([9; 64], "market.order", vec![1], 5, &mut allocate);
+        assert_eq!(sent.await, Sent::Refused);
+        assert_eq!(nonces.len() == 1, allocated, "{shell}");
     }
 }
 
@@ -4436,4 +4560,390 @@ fn c1_every_draw_value_chooses_each_candidate_by_its_weight() {
         }
         assert_eq!(chosen, weights, "{squares:?}");
     }
+}
+
+/// The program `buy_on_network` over the SDK, with one seller's offer on the chain.
+struct Program {
+    chain: Arc<Double>,
+    book: [u8; 64],
+    host: String,
+    tls: [u8; 32],
+    miner: SigningKey,
+    disk: tempfile::TempDir,
+}
+
+impl Program {
+    async fn new(number: u8, answers: Vec<Option<String>>) -> (Self, Requests) {
+        let disk = tempfile::tempdir().unwrap();
+        // C2: a handover names only the port 8701, so the seller has a loopback address of its own.
+        let host = format!("127.87.{}.{number}", std::process::id() % 250 + 1);
+        let (_, tls, requests) = seller_program_at((&host, 8701), disk.path(), answers).await;
+        let chain = Arc::new(Double::default());
+        let book = fixture_book();
+        let (parameters, _, _) = self::chain();
+        chain.state.lock().unwrap().0 = parameters.state.lock().unwrap().0[..3].to_vec();
+        chain.time(NOW);
+        let miner = SigningKey::from_bytes(&[1; 32]);
+        let mut offer = offer_in(&book, 1, 2_000_000, 4096);
+        offer.tls_spki_sha256 = tls;
+        offer.offer_sig = sign(&miner, &v3_preimage(&book, &offer));
+        let registration = json!({"miner_pubkey":hex::encode(offer.miner_pubkey),
+            "tls_spki_sha256":hex::encode(tls),"expires_at":NOW + 1000});
+        chain.push(offer.seller_wallet, "tee.registration", registration);
+        chain.push(book, "tee.offer.stored", stored(&offer));
+        let program = Self {
+            chain,
+            book,
+            host,
+            tls,
+            miner,
+            disk,
+        };
+        (program, requests)
+    }
+
+    /// A start of the program, with a new block for its first read.
+    async fn client(&self, now: u64) -> tee_buyer::sdk::Client {
+        self.chain.time(now);
+        let setup = tee_buyer::sdk::Setup {
+            address: WALLET,
+            parameters: PARAMS,
+            packages: k1::PackageIds::Legacy([7; 320]),
+            gosh: [8; 32],
+            fees: Fees {
+                rent_per_day: 86_400,
+                payout: 3,
+                invoice_report: 0,
+                work: 4,
+                deploy: 11,
+            },
+            disk: self.disk.path().into(),
+        };
+        tee_buyer::sdk::Client::start(self.chain.clone(), setup).await
+    }
+
+    fn chat(&self) -> buy_on_network::Chat {
+        buy_on_network::Chat {
+            model: "canonical".into(),
+            max_tokens: 16,
+            context: 4096,
+            messages: Vec::new(),
+        }
+    }
+
+    fn open(&self) -> buy_on_network::Deals {
+        buy_on_network::deals(self.disk.path(), "canonical", &self.book).unwrap()
+    }
+
+    /// The Book deploys the Stream of the one deal that the program ordered; its terms.
+    async fn deploys(&self) -> (Vec<u8>, u128) {
+        let (_, fields, value) = self.chain.sent("market.order", 1).await.remove(0);
+        let money = value - BOOK_FEE;
+        let mut compact = terms(0x71, &fields, money, self.tls);
+        let hash = Sha256::digest("canonical");
+        let s1 = ReclaimArgs::from_bytes(&reclaim(&compact, &hash, BENCH, BACKING)).unwrap();
+        let (package, address) = ([0x73; 32], tee_market_api::Address(self.book));
+        let stream = tee_market_api::k1::stream(&address, &package, s1.counter, &s1.terms).0;
+        compact[..64].copy_from_slice(&stream);
+        let init = tee_market_api::k1::stream_init(&s1.terms);
+        let openings = &self.chain.initialized_streams;
+        openings.lock().unwrap().insert(stream, (package, init));
+        self.chain
+            .push(self.book, "tee.stream.deployed", deployed(&compact));
+        (compact, money)
+    }
+
+    /// The chain opens the one deal that the program ordered; its Stream and its money.
+    async fn opens(&self) -> ([u8; 64], u128) {
+        let (compact, money) = self.deploys().await;
+        let kept = Kept::read(self.disk.path()).pop().unwrap();
+        let stream: [u8; 64] = compact[..64].try_into().unwrap();
+        let funded = json!({"amount":money.to_string()});
+        self.chain.push(stream, "tee.stream.funded", funded);
+        let at = format!("{}:8701", self.host);
+        let handover = handover(&self.miner, &kept.keys, stream, Some(at.as_bytes()));
+        self.chain.push(stream, "tee.stream.handover", handover);
+        (stream, money)
+    }
+
+    /// The chain ends the deal once the client closed it, with 5 base units left.
+    async fn ends(&self, stream: [u8; 64]) {
+        assert_eq!(self.chain.sent("stream.close", 1).await[0].0, stream);
+        let of = hex::encode(stream);
+        let ended = json!({"stream":of,"seller_wallet":hex::encode([1; 64]),"handover":1});
+        self.chain.push(self.book, "tee.stream.ended", ended);
+        let back = json!({"stream":of,"refunded":"5"});
+        self.chain.push(WALLET, "tee.deal.ended", back);
+    }
+
+    /// The command `close`: its one deal and what it prints for it.
+    async fn close(&self, client: &tee_buyer::sdk::Client) -> (String, String) {
+        let (state, block) = (self.disk.path(), Duration::from_millis(10));
+        let (model, open) = ("canonical", self.open());
+        let closed = buy_on_network::close(client, state, model, &self.book, open, block);
+        let mut closed = closed.await.unwrap();
+        let stream = closed.pop_first().unwrap();
+        assert!(closed.is_empty() && self.open().is_empty());
+        let paid = buy_on_network::paid(client, (WALLET, self.book), &stream, block).await;
+        (stream, paid)
+    }
+
+    /// The last line of `close` for the deal that `ends`.
+    fn cost(stream: &str, money: u128) -> String {
+        format!(
+            "deal {stream}: {money} SHELL base units went in, 5 came back, {} were spent; its \
+             payments also cost 10000000 for the Book and the network's fees",
+            money - 5
+        )
+    }
+}
+
+/// C6-C9: the program `buy_on_network` over the SDK: its first prompt orders one deal, the next
+/// prompt and the prompt of a later start on the same state are requests 2 and 3 of that deal, also
+/// after a failed one, which goes out once; its `close` closes the deal, waits until it ended and
+/// tells what it cost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c7_c9_the_ready_program_keeps_one_deal_over_prompts_and_starts() {
+    let said = |text: &str| {
+        let token = json!({"choices":[{"index":0,"delta":{"content":text}}]});
+        let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1}});
+        Some(http(
+            "200 OK",
+            &format!("data: {token}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+        ))
+    };
+    let failed = Some(http("402 Payment Required", &own("not_covered")));
+    let answers = vec![
+        said("one"),
+        said("two"),
+        said("three"),
+        failed.clone(),
+        failed,
+    ];
+    let (program, mut requests) = Program::new(1, answers).await;
+    let chain = &program.chain;
+
+    let client = program.client(NOW).await;
+    let mut first = program.chat();
+    let mut out = Vec::new();
+    let (asked, (stream, money)) = tokio::join!(first.ask(&client, "a", &mut out), program.opens());
+    let deal = format!("deal {}, request", hex::encode(stream));
+    assert!(asked.unwrap().starts_with(&format!("{deal} 1: ")));
+    let asked = first.ask(&client, "b", &mut out).await.unwrap();
+    assert!(asked.starts_with(&format!("{deal} 2: ")), "{asked}");
+    assert_eq!(out, b"one\ntwo\n");
+    client.shutdown();
+    assert_eq!(chain.sent("market.order", 1).await.len(), 1);
+    assert!(chain
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|sent| sent.0 != "stream.close"));
+
+    let client = program.client(NOW + 1).await;
+    let mut second = program.chat();
+    let asked = second.ask(&client, "c", &mut out).await.unwrap();
+    assert!(asked.starts_with(&format!("{deal} 3: ")), "{asked}");
+    let refused = second.ask(&client, "d", &mut out).await.unwrap_err();
+    assert!(
+        refused.starts_with(&format!("{deal} 4: HTTP 402 ")),
+        "{refused}"
+    );
+    assert_eq!(second.messages.len(), 2, "a failed prompt leaves");
+    let content = |message: &Value| message["content"].as_str().unwrap().to_owned();
+    // The oldest pair goes when the context would be exceeded.
+    second.context = 16;
+    assert!(second.ask(&client, "e", &mut out).await.is_err());
+    let bodies = ["a", "a one b", "c", "c three d", "e"];
+    for (n, sent) in (1..).zip(bodies) {
+        let (number, body, _) = requests.recv().await.unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let messages: Vec<String> = messages.iter().map(content).collect();
+        assert_eq!((number, messages.join(" ")), (n, sent.to_owned()));
+    }
+    assert_eq!(chain.sent("market.order", 1).await.len(), 1);
+
+    let hex = hex::encode(stream);
+    let open: Vec<_> = program.open().into_values().collect();
+    assert_eq!(open, [Some(hex.clone())]);
+    let closed = json!({"stream":hex,"n":1,"status":1,"code":200,"input":5,"cached":0,"output":7,
+        "amount":"9","commission":"1"});
+    chain.push(program.book, "tee.request.closed", closed);
+    let closed = async { tokio::join!(program.close(&client), program.ends(stream)).0 };
+    let told = tokio::time::timeout(Duration::from_secs(20), closed).await;
+    let told = told.expect("the deal ended");
+    let expected = format!(
+        "n 1, status 1, code 200, input 5, cached 0, output 7, amount 9, commission 1, in SHELL \
+         base units\n{}",
+        Program::cost(&hex, money)
+    );
+    assert_eq!(told, (hex, expected));
+}
+
+/// C2, C9: a program that ends after its order went out and before the deal leaves an order whose
+/// outcome its state does not know. `close` finds it, waits for the deal that it opens and closes
+/// that; meanwhile there is nothing to close for another model. The news tell the payment, what came
+/// back and once what holds the client up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c9_the_ready_program_closes_the_deal_of_an_interrupted_order() {
+    let (program, _requests) = Program::new(2, Vec::new()).await;
+    let client = program.client(NOW).await;
+    let mut out = Vec::new();
+    let mut first = program.chat();
+    tokio::select! {
+        asked = first.ask(&client, "a", &mut out) => panic!("{asked:?}"),
+        _ = program.chain.sent("market.order", 1) => {}
+    }
+    client.shutdown();
+    let open: Vec<_> = program.open().into_values().collect();
+    assert_eq!(open, [None], "the order has no outcome yet");
+
+    let client = program.client(NOW + 1).await;
+    let ended = async {
+        let (stream, money) = program.opens().await;
+        program.chain.sent("stream.close", 1).await;
+        let other = k1::book(&k1::PackageIds::Legacy([7; 320]), &[8; 32], "other");
+        let other = buy_on_network::deals(program.disk.path(), "other", &other);
+        assert!(other.unwrap().is_empty());
+        program.ends(stream).await;
+        (stream, money)
+    };
+    let closed = async { tokio::join!(program.close(&client), ended) };
+    let news = std::sync::Mutex::new(Vec::new());
+    let trouble = || Some("no node".into());
+    let mut tell = Box::pin(client.news(trouble, Duration::from_millis(1), |line| {
+        news.lock().unwrap().push(line)
+    }));
+    let ((closed, told), (stream, money)) = tokio::select! {
+        closed = closed => closed,
+        () = &mut tell => unreachable!(),
+        () = tokio::time::sleep(Duration::from_secs(20)) => panic!("the deal did not end"),
+    };
+    // The end of the deal can be in the view before the news have looked at it.
+    let last = tokio::time::timeout(Duration::from_millis(100), &mut tell);
+    last.await.expect_err("the news never end");
+    drop(tell);
+    assert_eq!(closed, hex::encode(stream));
+    assert_eq!(told, Program::cost(&closed, money));
+    let mut news = news.into_inner().unwrap();
+    let trouble = news
+        .iter()
+        .position(|line| line == "the network: no node")
+        .expect("the trouble was told");
+    news.remove(trouble);
+    let went = format!("deal {closed}: {money} SHELL base units went in; this also cost 10000000");
+    assert!(news[0].starts_with(&went), "{news:?}");
+    let back = format!("deal {closed}: ended, 5 SHELL base units came back");
+    assert_eq!(news[1..], [back]);
+}
+
+/// C9: the news of a start are what happens after it. A deal of another Book, which the client reads
+/// only later, has old payments: they are not told, a payment after the start is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c9_the_news_leave_out_an_old_payment_that_is_read_late() {
+    let (program, _requests) = Program::new(4, Vec::new()).await;
+    let client = program.client(NOW).await;
+    while client.view().now == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let told = std::sync::Mutex::new(Vec::new());
+    let news = client.news(
+        || None,
+        Duration::from_millis(1),
+        |line| told.lock().unwrap().push(line),
+    );
+    let mut events = Vec::new();
+    for (id, name, field, block_time) in [
+        (0x51, "tee.stream.funded", "amount", NOW - 86_400),
+        (0x52, "tee.deal.ended", "refunded", NOW - 86_400),
+        (0x53, "tee.stream.funded", "amount", NOW + 1),
+    ] {
+        events.push(Event {
+            id: vec![id],
+            source: stream(id),
+            name: name.into(),
+            data: json!({"stream":hex::encode(stream(id)), field:"7"}),
+            block_time,
+        });
+    }
+    program.chain.state.lock().unwrap().0.extend(events);
+    program.chain.time(NOW + 1);
+    let news = tokio::time::timeout(Duration::from_millis(500), news);
+    news.await.expect_err("the news never end");
+    let told = told.into_inner().unwrap();
+    let new = format!(
+        "deal {}: 7 SHELL base units went in",
+        hex::encode(stream(0x53))
+    );
+    assert!(told.len() == 1 && told[0].starts_with(&new), "{told:?}");
+}
+
+/// C6, B14: the money of a deal that did not start comes back only by a claim. `close` waits for it
+/// and says that it is back, also while the client cannot send the claim yet and has no record of
+/// the deal; a later `close` knows an open claim from its record, and one that the Book refused for
+/// good holds nothing up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c6_the_ready_program_waits_for_the_money_of_a_deal_that_did_not_start() {
+    let (program, _requests) = Program::new(5, Vec::new()).await;
+    let (chain, book) = (&program.chain, program.book);
+    let client = program.client(NOW).await;
+    let mut out = Vec::new();
+    let mut first = program.chat();
+    tokio::select! {
+        asked = first.ask(&client, "a", &mut out) => panic!("{asked:?}"),
+        _ = chain.sent("market.order", 1) => {}
+    }
+    client.shutdown();
+
+    let client = program.client(NOW + 1).await;
+    let mut closed = Box::pin(program.close(&client));
+    let fails = async {
+        let (compact, _) = program.deploys().await;
+        let of = hex::encode(&compact[..64]);
+        let failure = json!({"stream":of,"amount":"1"});
+        chain.push(book, "tee.stream.failed", failure);
+        while !program.open().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let state = program.disk.path();
+        let open = buy_on_network::open_deals(&client, state, "canonical", &book).unwrap();
+        let open: Vec<_> = open.into_values().collect();
+        assert_eq!(open, [Some(of.clone())], "the claim is due");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        chain.failed_backing(book, &compact, BACKING);
+        chain.time(NOW + 2);
+        chain.sent("market.reclaim", 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        of
+    };
+    let of = tokio::select! {
+        closed = &mut closed => panic!("the money is not back: {closed:?}"),
+        of = fails => of,
+    };
+    let open: Vec<_> = program.open().into_values().collect();
+    assert_eq!(open, [Some(of.clone())], "the claim is open");
+    chain.push(book, "tee.stream.reclaimed", json!({"stream":of}));
+    let told = tokio::time::timeout(Duration::from_secs(20), closed).await;
+    let back = format!("deal {of} did not start; its money is back in the wallet");
+    assert_eq!(told.expect("the money is back"), (of.clone(), back));
+
+    let refused = json!({"book":hex::encode(book),"sent":[1],"refusal":1001});
+    let claim = program.disk.path().join(of).with_extension("reclaim");
+    std::fs::write(claim, refused.to_string()).unwrap();
+    assert!(program.open().is_empty(), "the Book's refusal is final");
+}
+
+/// G11: a prompt without an answer names the network's own error, if the network took no message of
+/// the wallet.
+#[test]
+fn g11_a_failed_prompt_of_the_ready_program_names_the_networks_error() {
+    let error = "no seller could be used and no request went out";
+    let failed = |network: Option<&str>| {
+        buy_on_network::failed(error.to_owned(), network.map(str::to_owned))
+    };
+    assert_eq!(failed(None), error);
+    let named = format!("{error}; the network took no message of the wallet: AccountKeyNotAllowed");
+    assert_eq!(failed(Some("AccountKeyNotAllowed")), named);
 }

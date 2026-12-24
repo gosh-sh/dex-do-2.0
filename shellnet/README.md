@@ -10,7 +10,7 @@ Everything on Shellnet is a test and its SHELL is free.
 | Read accounts and events | Works | [Read the network](#read-the-network) |
 | Run the miner, the seller and the buyer | Works on your computer | [Run the miner locally](#run-the-miner-locally) |
 | Order a miner on the shared TEE machine | Works, a delivered miner keeps the machine for at least 30 minutes | [Order a miner](#order-a-miner-on-the-shared-machine) |
-| Sell and buy inference through that miner | Proved on 2026-12-19; the programs are not published yet | [What is missing](#what-is-missing) |
+| Talk to a model of a seller | Works | [Buy inference](#buy-inference) |
 | Rent a sandbox from that miner | One shared sandbox server | [Sandboxes](#sandboxes) |
 
 ## Current status
@@ -18,7 +18,7 @@ Everything on Shellnet is a test and its SHELL is free.
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-24 03:15 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
+**Checked at 2026-12-20 10:10 UTC:** 32 of 32 accounts active, 5 of 5 nodes up.
 
 ### Nodes
 
@@ -200,6 +200,42 @@ avm-local-stand network-call --endpoint https://shellnet-3.testbk.ackinacki.org 
 ```
 
 `"status": "consumed"` in the output means that the network took the message. Read the account to see its effect.
+
+## Buy inference
+
+[Install the tools](#install-the-tools) and [create a wallet](#create-a-wallet). Then, in the same terminal and in the
+repository root, build the [buyer program](../crates/tee-buyer/README.md#the-ready-program) and write its settings:
+
+```sh
+cargo build --locked --release -p tee-buyer --example buy_on_network
+cat > buyer.json <<END
+{
+  "network_dir": "$PWD/shellnet/network",
+  "wallet_key": "$HOME/.local/share/dex-do-shellnet/wallet.key",
+  "state": "$HOME/.local/share/dex-do-shellnet/buyer",
+  "key_dir": "/dev/shm/dex-do-buyer"
+}
+END
+```
+
+List the offers of a model and talk to it. `chat` answers each line that you type, with at most 512 tokens each; with a
+text at its end it answers only that text:
+
+```sh
+MODEL=z-ai/glm-5.3
+./target/release/examples/buy_on_network buyer.json offers "$MODEL"
+./target/release/examples/buy_on_network buyer.json chat "$MODEL" 512
+./target/release/examples/buy_on_network buyer.json chat "$MODEL" 512 'Hello'
+./target/release/examples/buy_on_network buyer.json close "$MODEL"
+```
+
+All prompts, also those after a restart, use one deal, which stays open until it was unused for a while or you close it.
+`chat` tells what your wallet puts into the deal, `close` what came back and what was spent. In a new terminal, set
+`AVM_SDK` again.
+
+[`network`](network) holds the settings of the test market for programs: `network.json`, and the ACAB of the wallet and
+the WASM module, ACAB and descriptor of the book that run on Shellnet. A test compares them with
+[`contracts.json`](contracts.json).
 
 ## Deploy a contract
 
@@ -393,20 +429,8 @@ interruption, use the same configuration and state to resume the order or close 
 ./target/release/examples/rent_on_network renter.json close
 ```
 
-[`tee-buyer`](../crates/tee-buyer/README.md) is the inference buyer. Use its own `buyer.json` with `network_dir`,
-`wallet_key`, `state` and `key_dir`. If an inference seller has published an offer, list offers or send a paid request:
-
-```sh
-./target/release/examples/buy_on_network buyer.json offers "$MODEL"
-./target/release/examples/buy_on_network buyer.json chat "$MODEL" 'Hello' 32
-```
-
 ## What is missing
 
-- **Programs that sell and buy on Shellnet.** On 2026-12-19 two miners, the second one ordered exactly as above, were
-  registered by the SNP verifier with their genuine hardware evidence and offered a model in the book. The first one
-  also answered a paid request of a buyer. The two programs that did it, with the fixes of the seller SDK that they
-  needed, are not in this repository yet, so the book usually has no offer to buy.
 - **Shellnet sandbox release inputs.** The client sources are in this tree. The admitted network directory, miner
   policy, canonical release and daughter manifests, and daughter TLS test CA used by the shared installation must
   be obtained from the market operator before using the [sandbox commands](#sandboxes).

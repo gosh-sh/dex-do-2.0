@@ -6,11 +6,14 @@ use sandbox_supervisor::inference::request_reserve;
 use sandbox_supervisor::test_buyer::{
     allows, request_body, CallRefusal, ChainClock, Funds, Gate, Native, PolicyWallet,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tee_buyer::{Deal, Keys, Offer, Sent, Wallet};
 use tee_market_api::{economics, Prices, BOOK_FEE, SHELL_CURRENCY_ID};
-use tee_seller::Event;
+use tee_seller::{
+    network::{BookArtifacts, EventProof, NetworkChain, Settings},
+    Event,
+};
 
 const MODEL: &str = "llama-3.1-8b-instant";
 const PROVIDER: &str = "https://api.groq.com/openai/v1";
@@ -152,24 +155,27 @@ struct Chain {
 }
 
 #[async_trait]
-impl Native for Chain {
-    async fn send(
-        &self,
-        _to: [u8; 64],
-        method: &str,
-        _fields: Vec<u8>,
-        value: u128,
-    ) -> Option<u64> {
+impl Wallet for Chain {
+    async fn deploy(&self) {}
+    async fn send(&self, _to: [u8; 64], method: &str, _fields: Vec<u8>, value: u128) -> Sent {
         let mut sent = self.sent.lock().unwrap();
         sent.push((method.into(), value));
-        Some(sent.len() as u64)
+        Sent::Unknown(Some(sent.len() as u64))
+    }
+    async fn balance(&self, _account: [u8; 64]) -> Option<u128> {
+        None
+    }
+    async fn account_data(&self, _account: [u8; 64]) -> Option<Vec<u8>> {
+        None
     }
     async fn events(&self) -> (Vec<Event>, u64) {
         // The event cursor yields each event once.
         let page = std::mem::take(&mut *self.events.lock().unwrap());
         (page, 1)
     }
-    fn follow(&self, _account: [u8; 64]) {}
+}
+
+impl Native for Chain {
     fn close(&self) {
         *self.closed.lock().unwrap() = true;
     }
@@ -564,8 +570,15 @@ async fn a_stopped_test_buyer_neither_dispatches_nor_sends() {
 struct Counted(std::sync::atomic::AtomicUsize);
 
 #[async_trait]
-impl Native for Counted {
-    async fn send(&self, _: [u8; 64], _: &str, _: Vec<u8>, _: u128) -> Option<u64> {
+impl Wallet for Counted {
+    async fn deploy(&self) {}
+    async fn send(&self, _: [u8; 64], _: &str, _: Vec<u8>, _: u128) -> Sent {
+        Sent::Refused
+    }
+    async fn balance(&self, _account: [u8; 64]) -> Option<u128> {
+        None
+    }
+    async fn account_data(&self, _account: [u8; 64]) -> Option<Vec<u8>> {
         None
     }
     async fn events(&self) -> (Vec<Event>, u64) {
@@ -573,7 +586,9 @@ impl Native for Counted {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (Vec::new(), 1)
     }
-    fn follow(&self, _account: [u8; 64]) {}
+}
+
+impl Native for Counted {
     fn close(&self) {}
 }
 
@@ -698,16 +713,25 @@ struct Held {
 }
 
 #[async_trait]
-impl Native for Held {
-    async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Option<u64> {
+impl Wallet for Held {
+    async fn deploy(&self) {}
+    async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Sent {
         self.seen.send("send").unwrap();
         self.open.acquire().await.unwrap().forget();
         self.chain.send(to, method, fields, value).await
     }
+    async fn balance(&self, _account: [u8; 64]) -> Option<u128> {
+        None
+    }
+    async fn account_data(&self, _account: [u8; 64]) -> Option<Vec<u8>> {
+        None
+    }
     async fn events(&self) -> (Vec<Event>, u64) {
         self.chain.events().await
     }
-    fn follow(&self, _account: [u8; 64]) {}
+}
+
+impl Native for Held {
     fn close(&self) {}
 }
 
@@ -768,14 +792,23 @@ async fn fr09_concurrent_purchases_are_each_counted_once_within_the_cap() {
 struct Refusing;
 
 #[async_trait]
-impl Native for Refusing {
-    async fn send(&self, _: [u8; 64], _: &str, _: Vec<u8>, _: u128) -> Option<u64> {
+impl Wallet for Refusing {
+    async fn deploy(&self) {}
+    async fn send(&self, _: [u8; 64], _: &str, _: Vec<u8>, _: u128) -> Sent {
+        Sent::Refused
+    }
+    async fn balance(&self, _account: [u8; 64]) -> Option<u128> {
+        None
+    }
+    async fn account_data(&self, _account: [u8; 64]) -> Option<Vec<u8>> {
         None
     }
     async fn events(&self) -> (Vec<Event>, u64) {
         (Vec::new(), 1)
     }
-    fn follow(&self, _account: [u8; 64]) {}
+}
+
+impl Native for Refusing {
     fn close(&self) {}
 }
 
@@ -797,4 +830,287 @@ async fn fr09_a_definitively_refused_purchase_is_not_counted() {
         wallet.send(BOOK, "market.order", Vec::new(), 100).await;
         assert_eq!(wallet.spent(), 0);
     }
+}
+
+/// The network's transaction proofs: the inbound message of a stored offer is this `sell`.
+struct Sell(Vec<u8>);
+
+impl EventProof for Sell {
+    fn linked_input(&self, _row: &Value, _block: &Value) -> Option<(u64, Vec<u8>)> {
+        Some((tee_seller::method_id("market.sell"), self.0.clone()))
+    }
+}
+
+/// A Block Manager at a local TLS address with the event `rows`, and its trust root.
+async fn block_manager(rows: Vec<Value>) -> (String, Vec<u8>) {
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let root = identity.cert.der().to_vec();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![identity.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let answer = move |axum::extract::Json(request): axum::extract::Json<Value>| {
+        let vars = &request["variables"];
+        let blockchain = if vars["hash"].is_string() {
+            json!({"block": {}})
+        } else if vars.get("account").is_none() {
+            json!({"blocks": {"edges": [{"node": {"gen_utime": 1}}]}})
+        } else {
+            let after = vars["after"].as_str().unwrap_or_default();
+            let of = |row: &&Value| {
+                row["src_account"] == vars["account"]
+                    && row["chain_order"].as_str().unwrap() > after
+            };
+            let edges: Vec<_> = rows.iter().filter(of).map(|r| json!({"node": r})).collect();
+            let end = edges.last().map(|edge| edge["node"]["chain_order"].clone());
+            json!({"avm_events": {"edges": edges,
+                "pageInfo": {"endCursor": end, "hasNextPage": false}}})
+        };
+        async move { axum::response::Json(json!({"data": {"blockchain": blockchain}})) }
+    };
+    let app = axum::Router::new().route("/graphql", axum::routing::post(answer));
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (acceptor, app) = (acceptor.clone(), app.clone());
+            tokio::spawn(async move {
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let service = hyper_util::service::TowerToHyperService::new(app);
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    (url, root)
+}
+
+/// GOSH Sandbox §5, C1, C11: a Book that the test buyer follows over its policy wallet is a Book of
+/// the network's view, so its stored offer comes opened from the original `sell`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_of_a_followed_book_is_visible_through_the_policy_wallet() {
+    use sandbox_supervisor::test_buyer::{start, BuyerInputs};
+    use sha2::{Digest, Sha256};
+    use tee_seller::k1;
+    let (packages, gosh) = (k1::PackageIds::Legacy([7; 320]), [8; 32]);
+    let book = k1::book(&packages, &gosh, MODEL);
+    let stored = offer(PROVIDER, [1_000_000, 250_000, 4_000_000], 8_192);
+    let registration = [&stored.miner_pubkey[..], &stored.tls_spki_sha256, &[0; 49]].concat();
+    let prices = stored.prices.map(u64::to_le_bytes).concat();
+    let sell = [
+        &stored.wallet_pubkey[..],
+        &registration,
+        &prices,
+        &(PROVIDER.len() as u32).to_le_bytes(),
+        PROVIDER.as_bytes(),
+        &stored.context_length.to_le_bytes(),
+        &stored.add_slots.to_le_bytes(),
+        &stored.slot_backing.to_le_bytes(),
+        &stored.expires_at.to_le_bytes(),
+        &[0; 16],
+        &stored.signed_at.to_le_bytes(),
+        &stored.offer_sig,
+    ]
+    .concat();
+    let sell = [&(sell.len() as u32).to_le_bytes()[..], &sell].concat();
+    let field =
+        |name: &str, kind: &str, value: String| json!({"name": name, "type": kind, "value": value});
+    let data = |name: &str, bytes: &[u8]| field(name, "data", hex::encode(bytes));
+    let number = |name: &str, value: u64| field(name, "u64", value.to_string());
+    let row = |order: &str, name: &str, fields: Value| {
+        json!({"chain_order": order, "block_id": order, "src_dapp_id": hex::encode(&book[..32]),
+            "src_account": hex::encode(&book[32..]), "tx_hash": format!("{order:0>64}"),
+            "lt": "1", "time": 1, "seq": 0, "kind": "EXTERNAL", "event_class": "1",
+            "event_name": name, "topics": [], "fields": fields})
+    };
+    let seller = hex::encode(&stored.seller_wallet[..32]);
+    let rows = vec![
+        row(
+            "01",
+            "tee.book.created",
+            json!([data("model_hash", &Sha256::digest(MODEL))]),
+        ),
+        row(
+            "02",
+            "tee.offer.stored",
+            json!([
+                field("seller_wallet", "address", format!("{seller}:{seller}")),
+                data("wallet_pubkey", &stored.wallet_pubkey),
+                data("miner_pubkey", &stored.miner_pubkey),
+                data("tls_spki_sha256", &stored.tls_spki_sha256),
+                data("prices", &stored.prices.map(u64::to_be_bytes).concat()),
+                data("provider", &Sha256::digest(PROVIDER)),
+                number("context_length", stored.context_length.into()),
+                number("signed_at", stored.signed_at),
+                data("offer_sig", &stored.offer_sig),
+                number("expires_at", stored.expires_at),
+            ]),
+        ),
+    ];
+    let (block_manager, root) = block_manager(rows).await;
+    let settings = Settings {
+        block_manager,
+        roots: vec![root],
+        block_production_ms: 0,
+        node: "http://node.invalid".into(),
+        sdk: "/sdk".into(),
+        wasmtime_profile: "/profile".into(),
+        network_id: Some([5; 32]),
+        wallet_acab: "/acab".into(),
+        key_dir: "/keys".into(),
+        max_message_execution_fuel: 1,
+        fuel_per_shell: 1,
+        gosh,
+        packages,
+        book: BookArtifacts {
+            wasm: "/wasm".into(),
+            acab: "/acab".into(),
+            descriptor: "/descriptor".into(),
+        },
+    };
+    let chain = NetworkChain::new(settings, &[], &[], Arc::new(Sell(sell))).unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let inputs = BuyerInputs {
+        chain: Arc::new(chain),
+        packages,
+        gosh,
+        fees: tee_seller::Fees::MARKET,
+        disk: disk.path().into(),
+    };
+    let gate = Arc::new(Gate::default());
+    gate.open();
+    let test = start(&inputs, &[3; 32], policy(), gate).await;
+    // The first call of a model follows its Book. No market value is known, so it buys nothing.
+    let body = json!({"model": MODEL, "messages": []});
+    assert!(test.chat(body).await.is_ok());
+    let view = test.buyer.read().await;
+    test.stop();
+    let event = view
+        .events
+        .iter()
+        .find(|event| event.name == "tee.offer.stored");
+    let visible = Offer::stored(&event.unwrap().data).expect("an opened offer");
+    assert_eq!(
+        (visible.provider.as_str(), visible.id()),
+        (PROVIDER, stored.id())
+    );
+}
+
+/// A native wallet that answers what no default of the trait answers.
+#[derive(Default)]
+struct Answers(Mutex<Vec<([u8; 64], &'static str)>>);
+
+const NETWORK: [u8; 32] = [5; 32];
+const OPENING: ([u8; 32], [u8; 2]) = ([1; 32], [2, 3]);
+
+#[async_trait]
+impl Wallet for Answers {
+    async fn deploy(&self) {}
+    async fn send(&self, _: [u8; 64], _: &str, _: Vec<u8>, _: u128) -> Sent {
+        Sent::Unknown(None)
+    }
+    async fn send_allocated(
+        &self,
+        _: [u8; 64],
+        _: &str,
+        _: Vec<u8>,
+        _: u128,
+        allocated: &mut (dyn FnMut(u64) -> bool + Send),
+    ) -> Sent {
+        match allocated(4) {
+            true => Sent::Unknown(Some(4)),
+            false => Sent::Refused,
+        }
+    }
+    fn allocates(&self) -> bool {
+        true
+    }
+    async fn balance(&self, _account: [u8; 64]) -> Option<u128> {
+        None
+    }
+    async fn account_data(&self, _account: [u8; 64]) -> Option<Vec<u8>> {
+        None
+    }
+    async fn events(&self) -> (Vec<Event>, u64) {
+        (Vec::new(), 1)
+    }
+    async fn event_view(&self) -> Option<(Vec<Event>, u64)> {
+        None
+    }
+    fn network_id(&self) -> Option<[u8; 32]> {
+        Some(NETWORK)
+    }
+    fn follow(&self, account: [u8; 64]) {
+        self.0.lock().unwrap().push((account, "account"));
+    }
+    fn follow_book(&self, book: [u8; 64]) {
+        self.0.lock().unwrap().push((book, "book"));
+    }
+    async fn initialized_stream(
+        &self,
+        _: [u8; 64],
+        _: [u8; 64],
+        _: u64,
+    ) -> Option<([u8; 32], Vec<u8>)> {
+        Some((OPENING.0, OPENING.1.into()))
+    }
+}
+
+impl Native for Answers {
+    fn close(&self) {}
+}
+
+/// GOSH Sandbox §5: the policy wallet answers as the native wallet does wherever the policy has no
+/// say, C9 and W1 among it: a failed read is no view (C11), the nonce of a message is known before it
+/// goes out, X6 has its network and C2 the Init of a deal. A send with that nonce keeps the gate and
+/// the cap.
+#[tokio::test]
+async fn the_policy_wallet_answers_as_its_native_wallet() {
+    let p = InferencePolicy {
+        max_total_spend: 100,
+        ..policy()
+    };
+    let native = Arc::new(Answers::default());
+    let funds = Arc::new(Balance(Mutex::new(Some(1_000))));
+    let gate = Arc::new(Gate::default());
+    let wallet = PolicyWallet::new(native.clone(), &p, funds, gate.clone());
+    assert!(wallet.event_view().await.is_none());
+    assert_eq!(wallet.network_id(), Some(NETWORK));
+    assert_eq!(
+        wallet.initialized_stream(BOOK, ME, 1).await,
+        Some((OPENING.0, OPENING.1.into()))
+    );
+    wallet.follow(ME);
+    wallet.follow_book(BOOK);
+    assert_eq!(*native.0.lock().unwrap(), [(ME, "account"), (BOOK, "book")]);
+    assert!(wallet.allocates());
+    let mut nonces = Vec::new();
+    let mut order = async |value: u128, take: bool| {
+        let mut allocated = |nonce| {
+            nonces.push(nonce);
+            take
+        };
+        let sent = wallet
+            .send_allocated(BOOK, "market.order", Vec::new(), value, &mut allocated)
+            .await;
+        (sent, nonces.len(), wallet.spent())
+    };
+    assert_eq!(order(100, true).await, (Sent::Refused, 0, 0));
+    gate.open();
+    // The buyer did not take the nonce, so nothing went out.
+    assert_eq!(order(100, false).await, (Sent::Refused, 1, 0));
+    assert_eq!(order(100, true).await, (Sent::Unknown(Some(4)), 2, 100));
+    assert_eq!(order(1, true).await, (Sent::Refused, 2, 100));
 }

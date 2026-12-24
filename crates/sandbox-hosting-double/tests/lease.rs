@@ -418,12 +418,13 @@ impl Market for Ledger {
         }
     }
     /// No call of this ledger has an unknown outcome.
-    async fn executed(&self, _: &A64, _: u64, _: u64) -> Result<Option<bool>, String> {
+    async fn executed(&self, _: &A64, _: (u64, &A64), _: u64) -> Result<Option<bool>, String> {
         unreachable!("no call has an unknown outcome")
     }
-    async fn registration(&self, wallet: &A64) -> Option<[u8; sbc3::REGISTRATION_LEN]> {
+    async fn registration(&self, wallet: &A64) -> Option<sandbox::Registered> {
         assert_eq!(*wallet, seller_wallet());
-        Some(registration().0)
+        // Its block is before every order.
+        Some((registration().0, ([0; 32], 0)))
     }
     /// Interfaces §4.1 at the measured parent: ASSIGNMENT signs the Assignment of the checked
     /// co-signature; LEASE_DELIVERED certifies the Delivery for this seller.

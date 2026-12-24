@@ -6,13 +6,14 @@
 
 use crate::{
     call, evidence, network::NetworkWallet, reserve, Allow, Buyer, Next, Offer, Reply, Sent, Sort,
-    Wallet,
+    View, Wallet,
 };
 use rand_core::RngCore;
 use serde_json::Value;
 use std::{
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
+    time::Duration,
 };
 use tee_market_api::economics;
 use tee_seller::{k1, network::NetworkChain, Fees};
@@ -175,7 +176,8 @@ pub enum Error {
     Unavailable,
     /// The manual deal money is below the B4 minimum of the offer.
     Insufficient { minimum: u128 },
-    /// The order or `next` went out and was refused, or its deal failed C2 or X6.
+    /// The order or `next` was refused or never went out, which `NetworkChain::send_error` then
+    /// explains, or its deal failed C2 or X6.
     Failed,
     /// An earlier `next` of this deal has no outcome yet.
     Pending,
@@ -219,11 +221,6 @@ impl Client {
             .verifying_key()
             .to_bytes();
         let address = k1::wallet(&packages, &gosh, &key);
-        // K1, B5: the view follows the Wallet and, from its identity, its deals in the Books.
-        let seed_hex = zeroize::Zeroizing::new(hex::encode(seed));
-        if tee_seller::Chain::wallet_public_key(&*chain, seed_hex.as_bytes()).is_err() {
-            chain.follow(address);
-        }
         let transport = Arc::new(NetworkWallet::new(chain, seed, address));
         let setup = Setup {
             address,
@@ -240,6 +237,81 @@ impl Client {
     pub async fn wallet(&self) -> ([u8; 64], Option<u128>) {
         let address = self.buyer.address;
         (address, self.buyer.wallet.balance(address).await)
+    }
+
+    /// The chain as the client read it last (C11): the events of the wallet, of the Books in use
+    /// and of the wallet's deals, among them the money and the costs of each deal.
+    pub fn view(&self) -> Arc<View> {
+        self.buyer.view.lock().unwrap().clone()
+    }
+
+    /// B14, C6: the Streams of the wallet's deals with the Book of `model` that did not start and
+    /// whose money is not back in the wallet yet. The client claims it; a deal whose claim the Book
+    /// refused for good is not among them.
+    pub fn unreturned(&self, model: &str) -> Vec<[u8; 64]> {
+        let (buyer, view) = (&self.buyer, self.view());
+        let book = buyer.book(model);
+        let events = view.events.iter().filter(|event| event.source == book);
+        let opened = events.filter_map(|event| crate::opened_terms(book, event));
+        let own = opened.filter(|terms| terms[128..192] == buyer.address);
+        let streams = own.map(|terms| terms[..64].try_into().expect("S1 stream address"));
+        let waits = streams.filter(|stream| {
+            let named = |name| view.of_deal(book, *stream).any(|event| event.name == name);
+            let refused = crate::read_reclaim(&buyer.disk, *stream)
+                .is_some_and(|(_, _, refusal)| refusal.is_some());
+            named("tee.stream.failed") && !named("tee.stream.reclaimed") && !refused
+        });
+        waits.collect()
+    }
+
+    /// For the user of a ready program: tells each payment into a deal and what came back from an
+    /// ended one, as the client reads them from this call on, and each new `trouble` that holds the
+    /// client up, such as `NetworkChain::send_error`. It looks once per `block` and never ends.
+    pub fn news<'a>(
+        &'a self,
+        trouble: impl Fn() -> Option<String> + 'a,
+        block: Duration,
+        say: impl Fn(String) + 'a,
+    ) -> impl std::future::Future<Output = ()> + 'a {
+        let (mut last, mut told) = (self.view(), None);
+        let mut since = last.now;
+        async move {
+            loop {
+                tokio::time::sleep(block).await;
+                let view = self.view();
+                // The first read brings the past, and so does a later one that finds another Book.
+                if since == 0 {
+                    since = view.now;
+                }
+                let new = view.events.iter().skip(last.events.len());
+                for event in new.filter(|event| event.block_time >= since) {
+                    let text = |name: &str| event.data[name].as_str().unwrap_or_default();
+                    match event.name.as_str() {
+                        "tee.stream.funded" => say(format!(
+                            "deal {}: {} SHELL base units went in; this also cost {} for the Book \
+                             and the network's fees",
+                            hex::encode(event.source),
+                            text("amount"),
+                            tee_market_api::BOOK_FEE
+                        )),
+                        "tee.deal.ended" => say(format!(
+                            "deal {}: ended, {} SHELL base units came back",
+                            text("stream"),
+                            text("refunded")
+                        )),
+                        _ => {}
+                    }
+                }
+                last = view;
+                let new = trouble();
+                if new != told {
+                    if let Some(reason) = &new {
+                        say(format!("the network: {reason}"));
+                    }
+                    told = new;
+                }
+            }
+        }
     }
 
     /// C1 step 6: the order of the automatic selection; none for the default choice.
@@ -267,8 +339,12 @@ impl Client {
     pub async fn offers(&self, model: &str) -> Offers {
         let buyer = &self.buyer;
         let book = buyer.book(model);
-        buyer.follow_book(book);
-        let Some(view) = buyer.discovery_view(book).await else {
+        let view = if buyer.follow_book(book) {
+            buyer.first_view(book).await
+        } else {
+            buyer.discovery_view().await
+        };
+        let Some(view) = view else {
             return Offers {
                 available: false,
                 at: 0,
@@ -322,7 +398,7 @@ impl Client {
         };
         let book = buyer.book(model);
         buyer.follow_book(book);
-        let view = buyer.discovery_view(book).await.ok_or(Error::Transport)?;
+        let view = buyer.discovery_view().await.ok_or(Error::Transport)?;
         let protected = buyer.protected.required.load(Ordering::SeqCst);
         let offers: Vec<Offer> = buyer
             .eligible(&view, model, &Value::Null, protected)

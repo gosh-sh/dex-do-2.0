@@ -72,10 +72,16 @@ struct WalletSubmission {
 }
 
 impl NetworkWallet {
+    /// The Wallet `address` of `seed` on the network `chain`.
     pub fn new(chain: std::sync::Arc<NetworkChain>, seed: &[u8; 32], address: [u8; 64]) -> Self {
+        let key = Zeroizing::new(hex::encode(seed));
+        // K1, B5: the view follows the Wallet and, from its identity, its deals in the Books.
+        if chain.wallet_public_key(key.as_bytes()).is_err() {
+            chain.follow(address);
+        }
         Self {
             chain,
-            key: Mutex::new(Some(Zeroizing::new(hex::encode(seed)))),
+            key: Mutex::new(Some(key)),
             address,
             nonce: tokio::sync::Mutex::new(0),
             sent: Mutex::new(0),
@@ -132,11 +138,17 @@ impl NetworkWallet {
     ) -> Option<u64> {
         let fuel = u128::from(self.chain.fuel_fee_shells());
         let body = tee_seller::send_body(&to, tee_seller::method_id(method), value, fuel, &fields);
+        // W5, G11: the wallet's own message takes the value, its FUEL and the callback fee.
+        let whole = value.saturating_add(fuel + tee_market_api::CALLBACK_FEE);
         // W1, P13: one nonce order, `max(clock_ms, previous_nonce + 1)` over the buyer's clock,
         // which a chain read right before each nonce sets; nothing is sent before it is set.
         let mut last = self.nonce.lock().await;
-        let newest = self.chain.newest_block_time().await.ok()?;
-        self.clock.read(newest.checked_mul(1000)?);
+        let pays = self.chain.can_pay(&self.address, whole);
+        let (pays, newest) = tokio::join!(pays, self.chain.newest_block_time());
+        self.clock.read(newest.ok()?.checked_mul(1000)?);
+        if !pays {
+            return None;
+        }
         let nonce = wallet_nonce(*last, self.clock.now_ms()?).ok()?;
         let key = self.key.lock().unwrap().clone()?;
         if !allocated(nonce) {
@@ -349,18 +361,22 @@ impl Wallet for NetworkWallet {
         })
     }
 
-    async fn not_consumed(&self, nonce: u64) -> bool {
-        let Some(WalletSubmission {
+    async fn not_consumed(&self, nonce: u64, to: [u8; 64]) -> bool {
+        let queued = self.queued.lock().unwrap().get(&nonce).cloned();
+        if let Some(WalletSubmission {
             message_hash,
             node: Some(node),
-        }) = self.queued.lock().unwrap().get(&nonce).cloned()
-        else {
-            return false;
-        };
-        self.chain
-            .message_status(&node, &hex::encode(message_hash))
-            .await
-            .is_some()
+        }) = queued
+        {
+            let hash = hex::encode(message_hash);
+            if self.chain.message_status(&node, &hash).await.is_some() {
+                return true;
+            }
+        }
+        // P19: the chain itself is asked only after a later nonce or past the message's end.
+        let expired = *self.now.lock().unwrap() > tee_seller::expire_at(nonce);
+        (expired || *self.sent.lock().unwrap() > nonce)
+            && self.chain.never_ran(&self.address, nonce, &to).await == Ok(true)
     }
     async fn reserve(&self, count: u64) -> Option<(u64, u128)> {
         let mut last = self.nonce.lock().await;

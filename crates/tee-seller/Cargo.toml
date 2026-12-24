@@ -57,6 +57,9 @@ x509-parser = "0.16"
 webpki-roots = "1"
 # AVM SDK `runtime-limits.md`: the network's storage price, the pin of `tee-event-proof`.
 avm-config = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+# The Boosts migration: the signed external Init of a wallet in the migration mode.
+avm-message-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+avm-network-client = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
 
 [dev-dependencies]
 p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
@@ -68,5 +71,4 @@ common = { path = "../../contracts/common", features = ["testing"] }
 mining_root = { path = "../../contracts/mining_root" }
 avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
 # A traced stand execution's inbound message, built with the native codec of the proved reader.
-avm-message-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
 avm-types = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }

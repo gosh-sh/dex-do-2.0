@@ -116,11 +116,7 @@ async fn snp_collateral() -> Result<Collateral, String> {
 
 async fn run() -> Result<(), String> {
     let invalid = |what: &str| format!("invalid {what}");
-    let start = Start::read(
-        &read(&format!("{}/network.json", image::NETWORK))?,
-        Path::new(image::NETWORK),
-        Path::new(image::KEYS),
-    )?;
+    let start = Start::open(Path::new(image::NETWORK), Path::new(image::KEYS))?;
     let period = Duration::from_millis(start.settings.block_production_ms);
     #[cfg(feature = "test-stand")]
     let host = Host::parse(&read(image::HOST)?)?;

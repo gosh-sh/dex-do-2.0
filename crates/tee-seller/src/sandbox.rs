@@ -360,10 +360,14 @@ pub struct CallFailed {
 /// The `tee.registration` event of the seller wallet.
 pub const REGISTRATION: &str = "tee.registration";
 
+/// The exact W4 registration serialization, and the block id and block time in seconds of its
+/// `tee.registration`, or of a later decision under it.
+pub type Registered = ([u8; sbc3::REGISTRATION_LEN], ([u8; 32], u64));
+
 /// Security Protocol S4, M C9.3: the exact W4 registration serialization of the seller wallet
 /// `wallet`'s `tee.registration`: miner_pubkey, tls_spki_sha256, platform (u8), release_id,
 /// issued_at and expires_at (u64le), 113 bytes.
-pub fn registration(event: &Event, wallet: &A64) -> Option<[u8; sbc3::REGISTRATION_LEN]> {
+pub fn registration(event: &Event, wallet: &A64) -> Option<Registered> {
     let source = [&event.src_dapp_id[..], &event.src_account[..]].concat();
     if event.event_name != REGISTRATION || source != hex::encode(wallet) {
         return None;
@@ -385,7 +389,8 @@ pub fn registration(event: &Event, wallet: &A64) -> Option<[u8; sbc3::REGISTRATI
     out[65..97].copy_from_slice(&<[u8; 32]>::try_from(bytes("release_id")?).ok()?);
     out[97..105].copy_from_slice(&number("issued_at")?.to_le_bytes());
     out[105..].copy_from_slice(&number("expires_at")?.to_le_bytes());
-    Some(out)
+    let block = hex::decode(&event.block_id).ok()?.try_into().ok()?;
+    Some((out, (block, event.time)))
 }
 
 /// §5, M G11: `tee.call.failed{to,nonce,status}` of the ordinary market wallet `wallet`. A

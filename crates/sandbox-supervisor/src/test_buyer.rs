@@ -21,6 +21,7 @@ use futures_util::StreamExt;
 use sandbox_records::InferencePolicy;
 use serde_json::{json, Value};
 use std::{
+    future::Future,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -202,35 +203,7 @@ pub trait Funds: Send + Sync {
 }
 
 /// W1: the native inference wallet the policy wallet drives.
-#[async_trait]
-pub trait Native: Send + Sync {
-    /// One signed message; its ingress nonce, none when nothing went out.
-    async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Option<u64>;
-    /// Extensions X7.1: reserves the next `count` ingress nonces; the first and the FUEL reserve
-    /// of each send. None when nothing can be reserved.
-    async fn reserve(&self, _count: u64) -> Option<(u64, u128)> {
-        None
-    }
-    /// Extensions X7.1: one signed message at exactly the reserved `nonce`; false when nothing
-    /// went out, also when a later nonce of the wallet already went out.
-    async fn send_at(
-        &self,
-        _nonce: u64,
-        _to: [u8; 64],
-        _method: &str,
-        _fields: Vec<u8>,
-        _value: u128,
-    ) -> bool {
-        false
-    }
-    async fn events(&self) -> (Vec<Event>, u64);
-    /// P19, AVM SDK `statuses-and-errors.md`: one status read of the message sent at `nonce`;
-    /// true only when its node answers that it left the queue without being consumed. Any other
-    /// answer decides nothing.
-    async fn not_consumed(&self, _nonce: u64) -> bool {
-        false
-    }
-    fn follow(&self, account: [u8; 64]);
+pub trait Native: Wallet {
     /// Drops the wallet's key copy: nothing is signed after it.
     fn close(&self);
 }
@@ -272,53 +245,61 @@ impl PolicyWallet {
         *self.spent.lock().unwrap()
     }
 
-    /// One send, at the reserved `at` nonce when present; its ingress nonce, none when nothing
-    /// went out.
+    /// The one send `send` of `method` with `value`, under the gate, the balance and the cap.
     async fn effect(
         &self,
-        at: Option<u64>,
-        to: [u8; 64],
         method: &str,
-        fields: Vec<u8>,
         value: u128,
-    ) -> Option<u64> {
+        send: impl Future<Output = Sent> + Send,
+    ) -> Sent {
         if !self.gate.is_open() {
-            return None;
+            return Sent::Refused;
         }
-        let balance = self.funds.balance().await?;
+        let Some(balance) = self.funds.balance().await else {
+            return Sent::Refused;
+        };
         let purchase = matches!(method, "market.order" | "market.next");
         {
             let mut spent = self.spent.lock().unwrap();
             let amount = if purchase { value } else { 0 };
-            admit(self.max_total_spend, *spent, amount, balance).ok()?;
-            if value > balance {
-                return None;
+            if admit(self.max_total_spend, *spent, amount, balance).is_err() || value > balance {
+                return Sent::Refused;
             }
             *spent += amount;
         }
-        let nonce = match at {
-            Some(nonce) => {
-                let sent = self.inner.send_at(nonce, to, method, fields, value).await;
-                sent.then_some(nonce)
-            }
-            None => self.inner.send(to, method, fields, value).await,
-        };
+        let sent = send.await;
         // A definitive native refusal: the purchase was not authorized.
-        if nonce.is_none() && purchase {
+        if sent == Sent::Refused && purchase {
             *self.spent.lock().unwrap() -= value;
         }
-        nonce
+        sent
     }
 }
 
+/// What the native wallet does itself is passed on: a default of the trait in its place answers for a
+/// wallet that cannot.
 #[async_trait]
 impl Wallet for PolicyWallet {
     async fn deploy(&self) {}
     async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Sent {
-        match self.effect(None, to, method, fields, value).await {
-            Some(nonce) => Sent::Unknown(Some(nonce)),
-            None => Sent::Refused,
-        }
+        let send = self.inner.send(to, method, fields, value);
+        self.effect(method, value, send).await
+    }
+    async fn send_allocated(
+        &self,
+        to: [u8; 64],
+        method: &str,
+        fields: Vec<u8>,
+        value: u128,
+        allocated: &mut (dyn FnMut(u64) -> bool + Send),
+    ) -> Sent {
+        let send = self
+            .inner
+            .send_allocated(to, method, fields, value, allocated);
+        self.effect(method, value, send).await
+    }
+    fn allocates(&self) -> bool {
+        self.inner.allocates()
     }
     async fn balance(&self, account: [u8; 64]) -> Option<u128> {
         self.funds.account_balance(account).await
@@ -334,21 +315,43 @@ impl Wallet for PolicyWallet {
         fields: Vec<u8>,
         value: u128,
     ) -> bool {
-        self.effect(Some(nonce), to, method, fields, value)
-            .await
-            .is_some()
+        let send = async {
+            if self.inner.send_at(nonce, to, method, fields, value).await {
+                Sent::Unknown(Some(nonce))
+            } else {
+                Sent::Refused
+            }
+        };
+        self.effect(method, value, send).await != Sent::Refused
     }
     async fn events(&self) -> (Vec<Event>, u64) {
         self.inner.events().await
     }
+    async fn event_view(&self) -> Option<(Vec<Event>, u64)> {
+        self.inner.event_view().await
+    }
+    fn network_id(&self) -> Option<[u8; 32]> {
+        self.inner.network_id()
+    }
     fn follow(&self, account: [u8; 64]) {
         self.inner.follow(account)
+    }
+    fn follow_book(&self, book: [u8; 64]) {
+        self.inner.follow_book(book)
     }
     async fn account_data(&self, account: [u8; 64]) -> Option<Vec<u8>> {
         self.funds.account_data(account).await
     }
-    async fn not_consumed(&self, nonce: u64) -> bool {
-        self.inner.not_consumed(nonce).await
+    async fn initialized_stream(
+        &self,
+        book: [u8; 64],
+        stream: [u8; 64],
+        counter: u64,
+    ) -> Option<([u8; 32], Vec<u8>)> {
+        self.inner.initialized_stream(book, stream, counter).await
+    }
+    async fn not_consumed(&self, nonce: u64, to: [u8; 64]) -> bool {
+        self.inner.not_consumed(nonce, to).await
     }
 }
 
@@ -380,33 +383,7 @@ impl Funds for NetworkFunds {
 /// W1: the daughter's inference wallet on the network is the buyer client's network Wallet.
 pub use tee_buyer::network::{ChainClock, NetworkWallet};
 
-#[async_trait]
 impl Native for NetworkWallet {
-    async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Option<u64> {
-        self.send_nonce(to, method, fields, value).await
-    }
-    async fn reserve(&self, count: u64) -> Option<(u64, u128)> {
-        Wallet::reserve(self, count).await
-    }
-    async fn send_at(
-        &self,
-        nonce: u64,
-        to: [u8; 64],
-        method: &str,
-        fields: Vec<u8>,
-        value: u128,
-    ) -> bool {
-        Wallet::send_at(self, nonce, to, method, fields, value).await
-    }
-    async fn events(&self) -> (Vec<Event>, u64) {
-        Wallet::events(self).await
-    }
-    async fn not_consumed(&self, nonce: u64) -> bool {
-        Wallet::not_consumed(self, nonce).await
-    }
-    fn follow(&self, account: [u8; 64]) {
-        Wallet::follow(self, account)
-    }
     fn close(&self) {
         NetworkWallet::close(self)
     }
@@ -492,7 +469,6 @@ pub async fn start(
         chain: chain.clone(),
         address,
     });
-    chain.follow(address);
     let network: Arc<dyn Native> = Arc::new(NetworkWallet::new(chain.clone(), seed, address));
     let wallet = Arc::new(PolicyWallet::new(
         network.clone(),

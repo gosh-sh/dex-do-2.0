@@ -158,6 +158,10 @@ struct Fake {
     /// The requests being answered, and the most at one time.
     open: usize,
     most_open: usize,
+    /// How many requests each round has: they are answered once all of them have come.
+    rounds: Vec<usize>,
+    /// What the requests asked for, in the order in which they came.
+    came: Vec<String>,
     requests: Vec<(Instant, Value)>,
 }
 
@@ -182,6 +186,8 @@ impl Default for Fake {
             delay: Duration::ZERO,
             open: 0,
             most_open: 0,
+            rounds: Vec::new(),
+            came: Vec::new(),
             requests: Vec::new(),
         }
     }
@@ -195,6 +201,17 @@ impl Fake {
             .filter(|(_, request)| query(request).contains("avm_events"))
             .map(|(_, request)| request["variables"].clone())
             .collect()
+    }
+    /// What the requests of each round asked for, sorted.
+    fn asked(&self) -> Vec<Vec<String>> {
+        let mut came = self.came.iter().cloned();
+        let mut rounds: Vec<Vec<String>> = Vec::new();
+        for size in &self.rounds {
+            rounds.push(came.by_ref().take(*size).collect());
+        }
+        rounds.push(came.collect());
+        rounds.iter_mut().for_each(|round| round.sort_unstable());
+        rounds
     }
     /// The requests other than `avm_events`, as their first word after `blockchain {`.
     fn other_reads(&self) -> Vec<String> {
@@ -217,6 +234,26 @@ fn query(request: &Value) -> &str {
     request["query"].as_str().unwrap_or_default()
 }
 
+/// What a request asks for: the newest block, a block, or the events of an account, all or those
+/// of a name, after a row.
+fn asks(request: &Value) -> String {
+    let vars = &request["variables"];
+    if let Some(block) = vars["hash"].as_str() {
+        return format!("block {block}");
+    }
+    if vars.get("account").is_none() {
+        return "newest".into();
+    }
+    events_of(
+        vars["account"].as_str().unwrap_or("*"),
+        vars["name"].as_str().unwrap_or("*"),
+        vars["after"].as_str().unwrap_or("-"),
+    )
+}
+fn events_of(account: &str, name: &str, after: &str) -> String {
+    format!("{account} {name} {after}")
+}
+
 /// The Block Manager's answer, with the paging of `blockchain { avm_events }` (Relay, ascending
 /// `chain_order`, `after` exclusive), its `blocks(last: 1)`, `block(hash)` and `bkSetUpdates`.
 fn answer(fake: &mut Fake, request: &Value) -> Value {
@@ -227,7 +264,8 @@ fn answer(fake: &mut Fake, request: &Value) -> Value {
     let query = query(request);
     let vars = &request["variables"];
     if query.contains("blocks(last: 1)") {
-        return json!({"data": {"blockchain": {"blocks": {"edges": [{"node": {"gen_utime": fake.newest}}]}}}});
+        let node = json!({"gen_utime": fake.newest, "height": 9_300, "seq_no": 7_100});
+        return json!({"data": {"blockchain": {"blocks": {"edges": [{"node": node}]}}}});
     }
     if query.contains("avm_events") {
         if fake
@@ -389,9 +427,10 @@ async fn block_manager(fake: Arc<Mutex<Fake>>) -> (String, Vec<u8>) {
                                     .unwrap());
                             }
                             return Ok(match state.accounts.get(account) {
-                                Some(boc) => {
-                                    Response::new(Body::from(json!({"boc":boc}).to_string()))
-                                }
+                                Some(boc) => Response::new(Body::from(
+                                    json!({"boc":boc,"state_timestamp":1_700_000_000_123u64})
+                                        .to_string(),
+                                )),
                                 None => {
                                     Response::builder().status(404).body(Body::empty()).unwrap()
                                 }
@@ -402,6 +441,18 @@ async fn block_manager(fake: Arc<Mutex<Fake>>) -> (String, Vec<u8>) {
                             .await
                             .unwrap();
                         let request: Value = serde_json::from_slice(&body).unwrap();
+                        let round = {
+                            let mut fake = fake.lock().unwrap();
+                            fake.came.push(asks(&request));
+                            let mut ends = fake.rounds.iter().scan(0, |end, size| {
+                                *end += size;
+                                Some(*end)
+                            });
+                            ends.find(|end| *end >= fake.came.len()).unwrap_or(0)
+                        };
+                        while fake.lock().unwrap().came.len() < round {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
                         let delay = {
                             let mut fake = fake.lock().unwrap();
                             fake.open += 1;
@@ -648,18 +699,23 @@ async fn a_read_takes_the_newest_block_then_pages_each_query_from_its_first_row(
         read(1),
         (Value::Null, Value::Null, json!("tee.stream.deployed"))
     );
-    // The book's query pages until a page has no next page; each starts at its first row.
-    assert_eq!(read(2), (json!(account(&BOOK)), Value::Null, Value::Null));
-    assert_eq!(read(3), (json!(account(&BOOK)), json!("03"), Value::Null));
+    // Then the accounts, together. The book's query pages until a page has no next page; each
+    // starts at its first row.
+    let of = |address: [u8; 64]| -> Vec<_> {
+        let reads = reads[2..].iter();
+        reads
+            .filter(|read| {
+                read["account"] == json!(account(&address)) && read["dapp"] == json!(dapp(&address))
+            })
+            .map(|read| (read["after"].clone(), read["name"].clone()))
+            .collect()
+    };
     assert_eq!(
-        read(4),
-        (json!(account(&PARAMETERS)), Value::Null, Value::Null)
+        of(BOOK),
+        [(Value::Null, Value::Null), (json!("03"), Value::Null)]
     );
-    assert_eq!(
-        read(5),
-        (json!(account(&wallet())), Value::Null, Value::Null)
-    );
-    assert_eq!(reads[2]["dapp"], json!(dapp(&BOOK)));
+    assert_eq!(of(PARAMETERS), [(Value::Null, Value::Null)]);
+    assert_eq!(of(wallet()), [(Value::Null, Value::Null)]);
 }
 
 #[tokio::test]
@@ -680,11 +736,13 @@ async fn a_read_resumes_after_the_last_row_each_query_read() {
     let reads = link.fake.lock().unwrap().event_reads();
     // P3, P17: the books of the wallet's offers and deals are looked for once.
     assert_eq!(reads.len(), 8);
-    assert_eq!(reads[5]["account"], json!(account(&BOOK)));
-    assert_eq!(reads[5]["after"], json!("01"));
+    let second = |address: [u8; 64]| {
+        let mut reads = reads[5..].iter();
+        reads.find(|read| read["account"] == json!(account(&address)))
+    };
+    assert_eq!(second(BOOK).unwrap()["after"], json!("01"));
     // A query that has read no row yet still starts at its first row.
-    assert_eq!(reads[6]["account"], json!(account(&PARAMETERS)));
-    assert_eq!(reads[6]["after"], Value::Null);
+    assert_eq!(second(PARAMETERS).unwrap()["after"], Value::Null);
 }
 
 #[tokio::test]
@@ -973,8 +1031,8 @@ async fn a_buyers_deal_is_followed_and_reads_no_block() {
 /// as with a guest clock ahead of the chain, is decided by the complete one, made only then.
 #[tokio::test]
 async fn p19_a_later_executed_nonce_proves_that_a_call_never_ran() {
-    let sent = |order: &str, time: u64, nonce: u64| {
-        let to = format!("{}:{}", dapp(&DEAL), account(&DEAL));
+    let sent_to = |order: &str, time: u64, nonce: u64, to: [u8; 64]| {
+        let to = format!("{}:{}", dapp(&to), account(&to));
         let fields = json!([
             field("nonce", "u64", json!(nonce.to_string())),
             field("to", "address", json!(to)),
@@ -982,8 +1040,16 @@ async fn p19_a_later_executed_nonce_proves_that_a_call_never_ran() {
         ]);
         row(order, wallet(), "tee.wallet.sent", "b1", time, fields)
     };
+    let sent = |order: &str, time: u64, nonce: u64| sent_to(order, time, nonce, DEAL);
     for (rows, expected, reads) in [
         (vec![], None, 1),
+        // Another program with the key of the wallet used the nonce for another account.
+        (vec![sent_to("01", 10, 7, OTHER_WALLET)], Some(false), 1),
+        (
+            vec![sent_to("01", 9, 7, OTHER_WALLET), sent("02", 11, 8)],
+            Some(false),
+            2,
+        ),
         (vec![sent("01", 10, 6)], None, 1),
         (vec![sent("01", 10, 6), sent("02", 11, 8)], Some(false), 1),
         (vec![sent("01", 10, 7), sent("02", 11, 8)], Some(true), 1),
@@ -1009,7 +1075,7 @@ async fn p19_a_later_executed_nonce_proves_that_a_call_never_ran() {
         };
         let link = link(fake, |_| {}).await;
         let seller = wallet();
-        let executed = || link.chain.executed(&seller, 7, 10);
+        let executed = || link.chain.executed(&seller, (7, &DEAL), 10);
         assert_eq!(executed().await, Ok(expected), "{case}");
         let read = link.fake.lock().unwrap().event_reads().len();
         assert_eq!(read, reads, "{case}");
@@ -1017,6 +1083,93 @@ async fn p19_a_later_executed_nonce_proves_that_a_call_never_ran() {
         link.fake.lock().unwrap().fail_account = Some(account(&wallet()));
         assert!(executed().await.is_err(), "{case}");
     }
+}
+
+/// W1, P19: a call whose message never reached the network ends for its sender only by the chain's
+/// own facts: a later executed nonce, or a finalized wallet state past the message's end that has
+/// executed nothing as late. A call that ran, with or without its event read, never does.
+#[tokio::test]
+async fn p19_a_finalized_state_past_the_end_proves_that_a_call_never_ran() {
+    // The fake's `state_timestamp`; a message ends 300 s after the second of its nonce.
+    const STATE_S: u64 = 1_700_000_000;
+    let (ended, open) = ((STATE_S - 301) * 1000, (STATE_S - 300) * 1000);
+    let state = |nonce: u64| {
+        let state = tee_market_api::WalletState {
+            shared: tee_market_api::k1::shared_from_init(&GOSH, PACKAGES.as_ref()).unwrap(),
+            key: wallet_key(),
+            nonce,
+            registration: None,
+            machine: None,
+            proven_hw: None,
+            module: None,
+            boosts_at: 0,
+            boosts_portions: [0; 3],
+            boosts_epoch: 0,
+            boosts_offers: 0,
+            boosts_deals: 0,
+            boosts_counts_due: false,
+            boosts_purchase_receipts: 0,
+            pending_deployment: None,
+            paid_deployment: None,
+            migrate_boosts: false,
+        };
+        let state = tee_market_api::Encode::to_bytes(&state);
+        Some([&[tee_market_api::ROLE_WALLET], &state[..]].concat())
+    };
+    let sent = |nonce: u64| {
+        let to = format!("{}:{}", dapp(&DEAL), account(&DEAL));
+        let fields = json!([
+            field("nonce", "u64", json!(nonce.to_string())),
+            field("to", "address", json!(to)),
+            field("value", "u128", json!("0")),
+        ]);
+        let order = format!("{nonce:016}");
+        row(&order, wallet(), "tee.wallet.sent", "b1", STATE_S, fields)
+    };
+    for (nonce, last, rows, expected) in [
+        (ended, state(ended - 1), vec![], true),
+        // Its end is not past, or the wallet executed this call or a later one.
+        (open, state(ended - 1), vec![], false),
+        (ended, state(ended), vec![], false),
+        (ended, state(ended + 1), vec![], false),
+        // The wallet's own events decide without the state.
+        (open, None, vec![sent(open + 1)], true),
+        (ended, None, vec![sent(ended), sent(ended + 1)], false),
+        // No wallet at the address.
+        (ended, None, vec![], false),
+    ] {
+        let case = format!("{} {rows:?}", nonce == ended);
+        let boc = last.map(|state| (account(&wallet()), account_payload(wallet(), &state)));
+        let fake = Fake {
+            accounts: boc.into_iter().collect(),
+            rows,
+            ..Fake::default()
+        };
+        let link = link(fake, |_| {}).await;
+        let never = link.chain.never_ran(&wallet(), nonce, &DEAL).await;
+        assert_eq!(never, Ok(expected), "{case}");
+        // A failed read shows nothing.
+        link.fake.lock().unwrap().fail_account = Some(account(&wallet()));
+        let never = link.chain.never_ran(&wallet(), nonce, &DEAL).await;
+        assert!(never.is_err(), "{case}");
+    }
+}
+
+/// W1: the network answers a call that the wallet cannot pay with no event, so the shortage is known
+/// before the call, with both amounts. An unknown balance refuses nothing.
+#[tokio::test]
+async fn w1_a_wallet_that_cannot_pay_a_call_says_so_before_it() {
+    let fake = Fake {
+        accounts: BTreeMap::from([(account(&wallet()), funded_payload(wallet(), 10))]),
+        ..Fake::default()
+    };
+    let link = link(fake, |_| {}).await;
+    assert!(link.chain.can_pay(&wallet(), 10).await);
+    assert!(link.chain.can_pay(&OTHER_WALLET, 11).await);
+    assert_eq!(link.chain.send_error(), None);
+    assert!(!link.chain.can_pay(&wallet(), 11).await);
+    let text = "the wallet holds 10 SHELL base units, the call takes 11";
+    assert_eq!(link.chain.send_error().as_deref(), Some(text));
 }
 
 /// W1, P19: the requests of that read depend on its start alone, not on the wallet's calls before
@@ -1045,7 +1198,8 @@ async fn p19_the_requests_for_a_lost_call_do_not_grow_with_the_rental() {
             ..Fake::default()
         };
         let link = link(fake, |_| {}).await;
-        let executed = link.chain.executed(&wallet(), rental, rental - 300).await;
+        let call = (rental, &DEAL);
+        let executed = link.chain.executed(&wallet(), call, rental - 300).await;
         assert_eq!(executed, Ok(None));
         let reads = link.fake.lock().unwrap().event_reads().len();
         reads
@@ -1176,6 +1330,261 @@ async fn the_first_view_of_a_book_reads_only_the_blocks_it_needs_and_together() 
     read.sort_unstable();
     needed.sort_unstable();
     assert_eq!(read, needed);
+    assert!((2..=32).contains(&fake.most_open), "{}", fake.most_open);
+}
+
+/// 3.1, C1, C6: a buyer's first view takes the newest block, then its accounts together, then the
+/// blocks of the offers, then the registrations of their sellers and no other event of those
+/// wallets. Its search of the network for deals that its disk lost follows with the next read, and
+/// a refresh takes two rounds. The events of all accounts come in their `chain_order`.
+#[tokio::test]
+async fn a_buyers_first_view_and_its_refreshes_read_their_accounts_together() {
+    const SELLERS: [[u8; 64]; 2] = [[0xa1; 64], [0xa2; 64]];
+    let created = |order: &str, book: [u8; 64], model: &[u8]| {
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(model);
+        let fields = json!([
+            field("model_hash", "data", data(&hash)),
+            field("flags", "u64", json!("0")),
+        ]);
+        row(order, book, "tee.book.created", "b0", 10, fields)
+    };
+    let book = k1::book(&PACKAGES, &GOSH, "canonical");
+    let lost = k1::book(&PACKAGES, &GOSH, "lost");
+    let deal: [u8; 64] = [&lost[..32], &DEAL[32..]].concat().try_into().unwrap();
+    let stored = |order: &str, seller: [u8; 64], block: &str| {
+        let seller = format!("{}:{}", dapp(&seller), account(&seller));
+        let fields = json!([field("seller_wallet", "address", json!(seller))]);
+        row(order, book, "tee.offer.stored", block, 10, fields)
+    };
+    let plain =
+        |order: &str, source: [u8; 64], name: &str| row(order, source, name, "b0", 10, json!([]));
+    let first = [1, 3, 2, 2];
+    let second = [1, 1, 1, 6, 1];
+    let fake = Arc::new(Mutex::new(Fake {
+        rows: vec![
+            created("01", book, b"canonical"),
+            plain("02", SELLERS[0], "tee.registration"),
+            stored("03", SELLERS[0], "b1"),
+            plain("04", PARAMETERS, "tee.params.tuning"),
+            plain("05", SELLERS[1], "tee.registration"),
+            stored("06", SELLERS[1], "b2"),
+            plain("07", SELLERS[0], "tee.received"),
+            plain("08", wallet(), "tee.wallet.sent"),
+            created("09", lost, b"lost"),
+            row(
+                "10",
+                lost,
+                "tee.stream.deployed",
+                "b0",
+                10,
+                terms(deal, OTHER_WALLET, wallet()),
+            ),
+            plain("11", deal, "tee.stream.closing"),
+        ],
+        blocks: BTreeMap::from([("b1".into(), block("b1", 7)), ("b2".into(), block("b2", 8))]),
+        rounds: [&first[..], &second, &[1, 7]].concat(),
+        ..Fake::default()
+    }));
+    let (url, root) = block_manager(fake.clone()).await;
+    let memory = Memory::new();
+    let proof = Arc::new(Proof::default());
+    *proof.input.lock().unwrap() = Some((method_id("market.sell"), vec![7]));
+    let settings = settings(url, root, &memory.0);
+    let chain = NetworkChain::new(settings, &[book], &[PARAMETERS], proof).unwrap();
+    chain.wallet_public_key(seed_hex().as_bytes()).unwrap();
+    let own_wallet = wallet();
+    let mut views = Vec::new();
+    for _ in 0..3 {
+        // An account read after another one would leave a round without its last request.
+        let read = chain.next_spending_events(&own_wallet);
+        let read = tokio::time::timeout(Duration::from_secs(20), read);
+        views.push(read.await.expect("a round").unwrap().events);
+    }
+    let own = [
+        "tee.book.created",
+        "tee.registration",
+        "tee.offer.stored",
+        "tee.params.tuning",
+        "tee.registration",
+        "tee.offer.stored",
+        "tee.wallet.sent",
+    ];
+    assert_eq!(names(&views[0]), own);
+    assert_eq!(views[0][2].data["input"], json!("07"));
+    assert_eq!(views[0][1].source, SELLERS[0]);
+    let found = [
+        "tee.book.created",
+        "tee.stream.deployed",
+        "tee.stream.closing",
+    ];
+    assert_eq!(names(&views[1]), [&own[..], &found].concat());
+    assert_eq!(names(&views[2]), names(&views[1]));
+
+    let all = |address: [u8; 64], after: &str| events_of(&account(&address), "*", after);
+    let registration =
+        |seller: [u8; 64], after: &str| events_of(&account(&seller), "tee.registration", after);
+    let mut known = vec![
+        all(book, "06"),
+        all(PARAMETERS, "04"),
+        all(wallet(), "08"),
+        registration(SELLERS[0], "02"),
+        registration(SELLERS[1], "05"),
+    ];
+    let rounds = [
+        // The first view.
+        vec!["newest".into()],
+        vec![all(book, "-"), all(PARAMETERS, "-"), all(wallet(), "-")],
+        vec!["block b1".into(), "block b2".into()],
+        vec![registration(SELLERS[0], "-"), registration(SELLERS[1], "-")],
+        // The next read, with the search for the wallet's deals.
+        vec!["newest".into()],
+        vec![events_of("*", "tee.stream.deployed", "-")],
+        vec![events_of("*", "tee.stream.extended", "-")],
+        [&known[..], &[all(lost, "-")]].concat(),
+        vec![all(deal, "-")],
+        // A refresh.
+        vec!["newest".into()],
+        {
+            known.extend([all(lost, "10"), all(deal, "11")]);
+            known
+        },
+        vec![],
+    ];
+    let rounds = rounds.map(|mut round| {
+        round.sort_unstable();
+        round
+    });
+    assert_eq!(fake.lock().unwrap().asked(), rounds);
+}
+
+/// 3.1, S2: the seller's accounts are read together, its Service after its Wallet. The failed read
+/// of the Service leaves only the Service's cursor, that of another account among those read
+/// together fails the whole read, and the next read gives every event once, in its `chain_order`.
+#[tokio::test]
+async fn a_failed_account_among_those_read_together_keeps_the_rule_of_its_own() {
+    let key = wallet_key();
+    let release = sandbox_order::release();
+    let service = tee_seller::sandbox::service_address(&release, &key).unwrap();
+    let plain =
+        |order: &str, source: [u8; 64], name: &str| row(order, source, name, "b0", 10, json!([]));
+    let read = [1, 1, 3, 1];
+    let fake = Fake {
+        rows: vec![
+            plain("01", wallet(), "tee.received"),
+            plain("02", service, "tee.sandbox.funded"),
+            plain("03", BOOK, "tee.offer.deleted"),
+            plain("04", PARAMETERS, "tee.params.tuning"),
+        ],
+        fail_account: Some(account(&service)),
+        rounds: [&[1, 1, 1, 1, 3, 1][..], &read, &read[..3], &read].concat(),
+        ..Fake::default()
+    };
+    let link = link(fake, |_| {}).await;
+    link.chain.observe_seller(wallet(), &key, Some(&release));
+    let next = || async {
+        let read = tokio::time::timeout(Duration::from_secs(20), link.chain.next_events());
+        read.await
+            .expect("a round")
+            .map(|update| names(&update.events))
+    };
+    // The Service's failure holds only the Service.
+    assert_eq!(
+        next().await.unwrap(),
+        ["tee.received", "tee.offer.deleted", "tee.params.tuning"]
+    );
+    link.fake.lock().unwrap().fail_account = None;
+    assert_eq!(next().await.unwrap(), ["tee.sandbox.funded"]);
+    // The failure of any other account, here the last of those read together, fails the read.
+    {
+        let mut fake = link.fake.lock().unwrap();
+        fake.fail_account = Some(account(&wallet()));
+        fake.rows.extend([
+            plain("05", PARAMETERS, "tee.params.market"),
+            plain("06", service, "tee.sandbox.funded"),
+            plain("07", wallet(), "tee.received"),
+            plain("08", BOOK, "tee.offer.deleted"),
+        ]);
+    }
+    assert!(next().await.is_err());
+    link.fake.lock().unwrap().fail_account = None;
+    assert_eq!(
+        next().await.unwrap(),
+        [
+            "tee.params.market",
+            "tee.sandbox.funded",
+            "tee.received",
+            "tee.offer.deleted"
+        ]
+    );
+    let of = |address: [u8; 64], after: &str| events_of(&account(&address), "*", after);
+    let orders = events_of("*", tee_seller::sandbox::ORDER_CREATED, "-");
+    let together = |book: &str, parameters: &str, own: &str| {
+        let mut round = vec![
+            of(BOOK, book),
+            of(PARAMETERS, parameters),
+            of(wallet(), own),
+        ];
+        round.sort_unstable();
+        round
+    };
+    let newest = || vec!["newest".to_owned()];
+    let later = || together("03", "04", "01");
+    assert_eq!(
+        link.fake.lock().unwrap().asked(),
+        [
+            newest(),
+            vec![events_of("*", "tee.offer.stored", "-")],
+            vec![events_of("*", "tee.stream.deployed", "-")],
+            vec![orders.clone()],
+            together("-", "-", "-"),
+            vec![of(service, "-")],
+            newest(),
+            vec![orders.clone()],
+            later(),
+            vec![of(service, "-")],
+            newest(),
+            vec![orders.clone()],
+            later(),
+            newest(),
+            vec![orders],
+            later(),
+            vec![of(service, "02")],
+            vec![],
+        ]
+    );
+}
+
+/// 3.1: however many accounts a view follows, at most 32 requests of a read are open at a time.
+#[tokio::test]
+async fn a_read_of_many_accounts_keeps_its_open_requests_bounded() {
+    let accounts: Vec<[u8; 64]> = (0..70).map(|account| [0x80 + account; 64]).collect();
+    let rows = accounts.iter().enumerate();
+    let rows = rows.map(|(at, source)| {
+        row(
+            &format!("{at:02}"),
+            *source,
+            "tee.received",
+            "b0",
+            10,
+            json!([]),
+        )
+    });
+    let fake = Arc::new(Mutex::new(Fake {
+        rows: rows.collect(),
+        delay: Duration::from_millis(50),
+        rounds: vec![1, 32, 32, 6],
+        ..Fake::default()
+    }));
+    let (url, root) = block_manager(fake.clone()).await;
+    let memory = Memory::new();
+    let settings = settings(url, root, &memory.0);
+    let chain = NetworkChain::new(settings, &[], &accounts, Arc::new(Proof::default())).unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(20), chain.next_events());
+    let events = read.await.expect("a round").unwrap().events;
+    let sources: Vec<_> = events.iter().map(|event| event.source).collect();
+    assert_eq!(sources, accounts);
+    let fake = fake.lock().unwrap();
+    assert_eq!(fake.came.len(), 71);
     assert!((2..=32).contains(&fake.most_open), "{}", fake.most_open);
 }
 
@@ -1881,8 +2290,39 @@ async fn p19_a_send_whose_sdk_did_not_start_is_refused_with_the_reason() {
             .wallet_send(seed_hex().as_bytes(), 1_000_123, close_call())
             .await;
         let text = format!("the AVM SDK did not start: {reason}");
+        assert_eq!(link.chain.send_error(), Some(text.clone()));
         assert_eq!(refused, Err(SendError::Refused(text)));
     }
+}
+
+/// W1: the reason of a send without an effect stays readable until a send that may run.
+#[tokio::test]
+async fn a_send_without_an_effect_says_why_until_one_that_may_run() {
+    let link = link(Fake::default(), |_| {}).await;
+    let dir = &link._memory.0;
+    let send = async |nonce| {
+        let key = seed_hex();
+        link.chain
+            .wallet_send(key.as_bytes(), nonce, close_call())
+            .await
+    };
+    assert_eq!(link.chain.send_error(), None);
+    let refused = json!({"outcome": {"status": "refused", "error": {
+        "code": "INVALID_MESSAGE",
+        "message": "cannot pay the external: InsufficientBalance",
+    }}});
+    fs::write(dir.join("reply"), refused.to_string()).unwrap();
+    fs::write(dir.join("status"), "1").unwrap();
+    assert!(send(1_000_123).await.is_err());
+    let reason = "cannot pay the external: InsufficientBalance";
+    assert_eq!(link.chain.send_error().as_deref(), Some(reason));
+    fs::write(
+        dir.join("reply"),
+        r#"{"outcome":{"status":"not_final","http_status":200}}"#,
+    )
+    .unwrap();
+    assert_eq!(send(1_000_124).await, Err(SendError::unknown()));
+    assert_eq!(link.chain.send_error(), None);
 }
 
 #[tokio::test]
@@ -2236,9 +2676,16 @@ async fn the_view_follows_the_wallet_and_the_books_from_the_wallets_key_on() {
     // P3, P17: from the wallet's key on, the books of its offers and deals, by name.
     assert_eq!(reads[1]["name"], json!("tee.offer.stored"));
     assert_eq!(reads[2]["name"], json!("tee.stream.deployed"));
-    assert_eq!(read(3), (json!(account(&BOOK)), Value::Null));
-    assert_eq!(read(4), (json!(account(&PARAMETERS)), json!("02")));
-    assert_eq!(read(5), (json!(account(&wallet())), Value::Null));
+    // Then the accounts, together.
+    let mut together: Vec<_> = (3..6).map(read).collect();
+    together.sort_by_key(|(account, _)| account.to_string());
+    let mut accounts = [
+        (json!(account(&BOOK)), Value::Null),
+        (json!(account(&PARAMETERS)), json!("02")),
+        (json!(account(&wallet())), Value::Null),
+    ];
+    accounts.sort_by_key(|(account, _)| account.to_string());
+    assert_eq!(together, accounts);
 }
 
 /// P7, B5: a book that a `config` selects later is followed like the books at the start: from
@@ -2696,6 +3143,110 @@ fn the_network_inputs_of_the_image() {
         json["fees"][name] = json!("6");
         let json = json.to_string();
         assert!(Start::read(json.as_bytes(), image, keys).is_err(), "{name}");
+    }
+}
+
+/// T §3.5: a network directory without one of the files that a program of it uses starts nothing, and
+/// the reason names the file.
+#[test]
+fn a_network_directory_without_one_of_its_files_is_refused_by_name() {
+    let image = tempfile::tempdir().unwrap();
+    let open = || Start::open(image.path(), Path::new("/keys")).map(|start| start.settings);
+    let names = [
+        "network.json",
+        "avm-local-stand",
+        "wasmtime-profile",
+        "wallet.acab",
+        "book.wasm",
+        "book.acab",
+        "book.descriptor",
+    ];
+    for name in names {
+        fs::write(image.path().join(name), network_json().to_string()).unwrap();
+    }
+    assert_eq!(open().unwrap().sdk, image.path().join("avm-local-stand"));
+    for name in names {
+        let (path, aside) = (image.path().join(name), image.path().join("aside"));
+        fs::rename(&path, &aside).unwrap();
+        assert_eq!(
+            open().err(),
+            Some(format!(
+                "{name} of the network directory: No such file or directory (os error 2)"
+            ))
+        );
+        fs::rename(&aside, &path).unwrap();
+    }
+}
+
+/// K1, K2: the network directory of the Shellnet page starts a user's program with nothing but the
+/// AVM SDK's bundle. Its contract files are the code that the network runs: a `selected_code_id`
+/// commits the hashes of the WASM module and of the descriptor, and the descriptor names the ACAB.
+#[test]
+fn the_shellnet_network_directory_holds_the_code_of_the_network() {
+    let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shellnet");
+    let sdk = tempfile::tempdir().unwrap();
+    let open = || Start::with_sdk(&page.join("network"), sdk.path(), Path::new("/keys"));
+    let missing = open().err().expect("no SDK");
+    assert!(
+        missing.contains("bin/avm-local-stand: No such file"),
+        "{missing}"
+    );
+    for (directory, name) in [
+        ("bin", "avm-local-stand"),
+        ("profiles", "wasmtime-release-profile.v1"),
+    ] {
+        fs::create_dir(sdk.path().join(directory)).unwrap();
+        fs::write(sdk.path().join(directory).join(name), "").unwrap();
+    }
+    let settings = open().unwrap().settings;
+    assert_eq!(settings.sdk, sdk.path().join("bin/avm-local-stand"));
+
+    let listed: Value =
+        serde_json::from_slice(&fs::read(page.join("contracts.json")).unwrap()).unwrap();
+    let entry = |list: &str, name: &str| {
+        let mut entries = listed[list].as_array().unwrap().iter();
+        entries.find(|entry| entry["name"] == name).unwrap().clone()
+    };
+    let gosh = hex::encode(settings.gosh);
+    let multisig = entry("market", "GOSH multisig");
+    assert_eq!(multisig["address"], format!("{gosh}:{gosh}"));
+    let packages = [
+        "book",
+        "boosts",
+        "code-store",
+        "miner-order",
+        "mining_root",
+        "parameters",
+        "tee-verifier-nitro",
+        "tee-verifier-snp",
+        "tee-verifier-tdx",
+        "wallet",
+        "mamaboard-catalog",
+    ];
+    let id = |name: &&str| {
+        entry("contracts", name)["package_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let packages: String = packages.iter().map(id).collect();
+    assert_eq!(hex::encode(settings.packages.as_ref()), packages);
+
+    let book = fs::read(&settings.book.descriptor).unwrap();
+    assert_eq!(book[1..33], fs::read(&settings.book.acab).unwrap()[8..40]);
+    let wasm = blake3::hash(&fs::read(&settings.book.wasm).unwrap());
+    // The wallet's own module and descriptor are not in the directory: only its ACAB is read.
+    let wallet = &fs::read(&settings.wallet_acab).unwrap()[8..40];
+    let wallet = [&[0], wallet, &[0; 33], &[0xa1, 1, 0, 0]].concat();
+    let wallet_wasm = "1b3900aa6b6a9f13a6a7f480285da7da6d0d417f2eba3e98015ff7d1752a7676";
+    let wallet_wasm = hex::decode(wallet_wasm).unwrap().try_into().unwrap();
+    for (name, wasm, descriptor) in [
+        ("book", *wasm.as_bytes(), book),
+        ("wallet", wallet_wasm, wallet),
+    ] {
+        let code = tee_market_api::k1::child_code(&wasm, blake3::hash(&descriptor).as_bytes());
+        let code = hex::encode(code.selected_code_id);
+        assert_eq!(entry("contracts", name)["selected_code_id"], code, "{name}");
     }
 }
 
@@ -3778,6 +4329,8 @@ async fn buyer_discovery_follows_books_of_bought_compact_and_extended_deals() {
     let proof = Arc::new(Proof::default());
     let chain = NetworkChain::new(settings, &[], &[PARAMETERS], proof.clone()).unwrap();
     chain.wallet_public_key(seed_hex().as_bytes()).unwrap();
+    // C6: the search for its deals follows the buyer's first view.
+    chain.next_spending_events(&wallet()).await.unwrap();
     let update = chain.next_spending_events(&wallet()).await.unwrap();
     let reads = fake.lock().unwrap().event_reads();
     for (book, stream) in [(compact_book, compact), (other_book, stream)] {
@@ -3922,6 +4475,8 @@ async fn buyer_discovery_revisits_the_extended_deal_when_s1_appears() {
     let proof = Arc::new(Proof::default());
     let chain = NetworkChain::new(settings, &[], &[PARAMETERS], proof.clone()).unwrap();
     chain.wallet_public_key(seed_hex().as_bytes()).unwrap();
+    // C6: the search for its deals follows the buyer's first view.
+    chain.next_spending_events(&wallet()).await.unwrap();
     let initial = chain.next_spending_events(&wallet()).await.unwrap();
     assert!(initial
         .events
@@ -4068,6 +4623,8 @@ async fn buyer_reconnect_replays_the_spending_events() {
     let proof = Arc::new(Proof::default());
     let chain = NetworkChain::new(settings, &[], &[PARAMETERS], proof.clone()).unwrap();
     chain.wallet_public_key(seed_hex().as_bytes()).unwrap();
+    // C6: the search for its deals follows the buyer's first view.
+    chain.next_spending_events(&wallet()).await.unwrap();
     let update = chain.next_spending_events(&wallet()).await.unwrap();
     assert!(update
         .events
@@ -5151,4 +5708,175 @@ fn malformed_sandbox_inputs_fail_the_start() {
     assert!(read(&image).is_err());
     fs::remove_file(&release).unwrap();
     assert!(read(&image).is_err());
+}
+
+/// B §5, the NACKL vote: the reads of the mining calls: the market, both balances and the state of
+/// an account, the seq_no that numbers the epochs, and the events of one name since a time, for
+/// which no block is read.
+#[tokio::test]
+async fn the_mining_calls_read_the_market_accounts_the_seq_no_and_events() {
+    use base64::Engine as _;
+    const PROPOSAL: &str = "tee.mining_root.proposal";
+    let base64 = &base64::engine::general_purpose::STANDARD;
+    let mut funded = base64.decode(account_payload(BOOK, b"state")).unwrap();
+    // The currencies follow the address, the last transaction, the balance and the owner nonce.
+    let mut money = 2u64.to_le_bytes().to_vec();
+    for (id, amount) in [
+        (tee_market_api::NACKL_CURRENCY_ID, 7u128),
+        (tee_market_api::SHELL_CURRENCY_ID, 11),
+    ] {
+        money.extend(id.to_le_bytes());
+        money.extend(amount.to_le_bytes());
+    }
+    funded.splice(85..93, money);
+    let event = |order, name, time| {
+        row(
+            order,
+            BOOK,
+            name,
+            "b1",
+            time,
+            json!([field("id", "u64", json!("5"))]),
+        )
+    };
+    let rows = vec![
+        event("01", PROPOSAL, 100),
+        event("02", "tee.mining_root.decided", 200),
+        event("03", PROPOSAL, 200),
+        // Without the form of an event: only this row is skipped.
+        row("04", BOOK, PROPOSAL, "b1", 200, Value::Null),
+    ];
+    let fake = Fake {
+        accounts: BTreeMap::from([
+            (account(&BOOK), base64.encode(&funded)),
+            (account(&PARAMETERS), uninitialized_payload(PARAMETERS, 5)),
+        ]),
+        rows,
+        ..Fake::default()
+    };
+    let link = link(fake, |_| {}).await;
+    let chain = &link.chain;
+
+    let market = chain.market().unwrap();
+    let wallet = tee_market_api::k1::wallet(&market, &wallet_key());
+    assert_eq!(chain.wallet_address(&wallet_key()), Some(wallet.0));
+    let read = chain.native_account(BOOK).await.unwrap().unwrap();
+    assert_eq!((read.nackl, read.shell), (7, 11));
+    assert_eq!(read.time_ms, 1_700_000_000_123);
+    assert_eq!(read.data, b"state");
+    for none in [PARAMETERS, OTHER_WALLET] {
+        assert!(chain.native_account(none).await.unwrap().is_none());
+    }
+    assert_eq!(chain.block_seq_no().await, Ok(7_100));
+
+    for (from, expected) in [(0, vec![100, 200]), (200, vec![200]), (201, vec![])] {
+        let events = chain.account_events(BOOK, PROPOSAL, from, None).await;
+        let events = events.unwrap();
+        assert!(events
+            .iter()
+            .all(|event| event.name == PROPOSAL && event.source == BOOK && event.data["id"] == 5));
+        let times = events.iter().map(|event| event.block_time);
+        assert_eq!(times.collect::<Vec<_>>(), expected, "from {from}");
+    }
+    let reads = link.fake.lock().unwrap().other_reads();
+    assert_eq!(reads, ["blocks"], "only the read of the seq_no");
+}
+
+/// 3.1, G11: the answers to one call of the wallet are the events whose message has its nonce as
+/// the callback handler. Their blocks are read once each, at most 32 at a time; an event whose
+/// block is not served or does not hold it fails the read.
+#[tokio::test]
+async fn the_answers_to_a_mining_call_are_read_from_their_blocks_together() {
+    const LEVEL: &str = "tee.boosts.level";
+    let mut fake = Fake {
+        delay: Duration::from_millis(50),
+        ..Fake::default()
+    };
+    // Two events in a block, and one of another name, whose block no read needs.
+    for event in 0..80u64 {
+        let (order, id) = (format!("{event:03}"), format!("b{:02}", event / 2));
+        fake.rows
+            .push(row(&order, BOOK, LEVEL, &id, event, json!([])));
+        fake.blocks.insert(id.clone(), block(&id, event));
+    }
+    fake.rows.push(row(
+        "080",
+        BOOK,
+        "tee.boosts.withdrawn",
+        "b99",
+        80,
+        json!([]),
+    ));
+    let blocks: Vec<String> = fake.blocks.keys().cloned().collect();
+    let rows = fake.rows.clone();
+    let link = link(fake, |_| {}).await;
+    for (event, row) in rows.iter().enumerate() {
+        let tx = row["tx_hash"].as_str().unwrap().to_owned();
+        let input = Inbound {
+            hash: [1; 32],
+            source: None,
+            destination: ([0; 32], [0; 32]),
+            signer: None,
+            method_id: 1,
+            deploy: false,
+            body: Vec::new(),
+            event_index: 0,
+        };
+        let held = (serde_json::from_value(row.clone()).unwrap(), input);
+        let mut messages = link.proof.messages.lock().unwrap();
+        messages.insert(tx.clone(), held);
+        // Of every three events one is this call's, one another call's and one has no handler.
+        if event % 3 < 2 {
+            let handler = 77 + event as u64 % 3;
+            link.proof.handlers.lock().unwrap().insert(tx, handler);
+        }
+    }
+    let answers = async || {
+        let events = link.chain.account_events(BOOK, LEVEL, 0, Some(77)).await?;
+        Ok::<_, String>(events.iter().map(|event| event.block_time).collect())
+    };
+    let own: Vec<u64> = (0..80).step_by(3).collect();
+    assert_eq!(answers().await, Ok(own));
+    {
+        let fake = link.fake.lock().unwrap();
+        let read = fake.requests.iter();
+        let read = read.filter_map(|(_, request)| request["variables"]["hash"].as_str());
+        let mut read: Vec<&str> = read.collect();
+        read.sort_unstable();
+        assert_eq!(read, blocks);
+        assert!((2..=32).contains(&fake.most_open), "{}", fake.most_open);
+    }
+    link.proof.refuses.store(true, Ordering::SeqCst);
+    assert!(answers().await.is_err());
+    link.proof.refuses.store(false, Ordering::SeqCst);
+    link.fake.lock().unwrap().blocks.remove("b39");
+    assert!(answers().await.is_err());
+}
+
+/// The Boosts migration: the one Init of a key goes only with its whole funding and only as the
+/// wallet code of the network.
+#[tokio::test]
+async fn a_migration_wallet_init_needs_its_funding_and_the_code_of_the_network() {
+    let release = tempfile::tempdir().unwrap();
+    for name in ["wallet.wasm", "wallet.descriptor"] {
+        fs::write(release.path().join(name), b"another code").unwrap();
+    }
+    let acab = release.path().join("wallet.acab");
+    let link = link(Fake::default(), |settings| settings.wallet_acab = acab).await;
+    let seed: [u8; 32] = hex::decode(seed_hex()).unwrap().try_into().unwrap();
+    let wallet = link.chain.wallet_address(&wallet_key()).unwrap();
+    let funding = link.chain.wallet_init_funding();
+    for (payload, reason) in [
+        (uninitialized_payload(wallet, funding - 1), "holds"),
+        (account_payload(wallet, b"state"), "uninitialized"),
+        (uninitialized_payload(wallet, funding), "wallet code"),
+    ] {
+        let accounts = BTreeMap::from([(account(&wallet), payload)]);
+        link.fake.lock().unwrap().accounts = accounts;
+        let refused = link.chain.init_wallet_with_migration(&seed).await;
+        assert!(
+            matches!(&refused, Err(SendError::Refused(text)) if text.contains(reason)),
+            "{reason}: {refused:?}"
+        );
+    }
 }

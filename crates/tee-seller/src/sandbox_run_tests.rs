@@ -304,6 +304,12 @@ struct MarketState {
     rent: Option<Result<Option<Rent>, String>>,
     /// §2: the current SHELL balance of the orders, ample unless set; `rent` states their storage.
     balance: Option<Result<u128, String>>,
+    /// S4: the time of the seller's current registration, and an order event that the chain
+    /// commits before its next read.
+    registered_at: u64,
+    /// How many of the next reads of the registration fail.
+    registration_fails: usize,
+    before_registration: Option<Event>,
 }
 
 #[derive(Clone, Default)]
@@ -516,7 +522,12 @@ impl Market for FakeMarket {
             .unconsumed
             .contains(&message_hash.parse().unwrap())
     }
-    async fn executed(&self, wallet: &A64, nonce: u64, from: u64) -> Result<Option<bool>, String> {
+    async fn executed(
+        &self,
+        wallet: &A64,
+        (nonce, _): (u64, &A64),
+        from: u64,
+    ) -> Result<Option<bool>, String> {
         assert_eq!(*wallet, SELLER_WALLET);
         let mut state = self.state();
         let covered = state.now - from;
@@ -559,11 +570,21 @@ impl Market for FakeMarket {
         let balance = self.state().balance.clone().unwrap_or(Ok(u128::MAX))?;
         Ok(rent.map(|rent| (balance, rent)))
     }
-    async fn registration(&self, wallet: &A64) -> Option<[u8; sbc3::REGISTRATION_LEN]> {
+    async fn registration(&self, wallet: &A64) -> Option<Registered> {
         assert_eq!(*wallet, SELLER_WALLET);
+        if self.state().registration_fails > 0 {
+            self.state().registration_fails -= 1;
+            return None;
+        }
+        let before = self.state().before_registration.take();
+        if let Some(event) = before {
+            self.event(event);
+        }
+        let at = self.state().registered_at;
         let mut registration = [0; sbc3::REGISTRATION_LEN];
+        registration[97..105].copy_from_slice(&at.to_le_bytes());
         registration[105..].copy_from_slice(&u64::MAX.to_le_bytes());
-        Some(registration)
+        Some((registration, ([0x77; 32], at)))
     }
     async fn newest_block_time(&self) -> Result<u64, String> {
         let state = self.state();
@@ -606,10 +627,16 @@ impl Market for FakeMarket {
             // Security Protocol S4: {decision,order_init,lease_nonce,delivery,evidence}.
             let decision = Decision::decode(d.key("decision").unwrap()).unwrap();
             let mut delivery = Delivery::decode(d.key("delivery").unwrap()).unwrap();
-            DeliveryEvidence::decode(d.key("evidence").unwrap()).unwrap();
+            let evidence = DeliveryEvidence::decode(d.key("evidence").unwrap()).unwrap();
             let _: [u8; 32] = d.key("lease_nonce").unwrap().hex().unwrap();
             OrderInit::decode(d.key("order_init").unwrap()).unwrap();
             d.end().unwrap();
+            // S4: the core signs no decision before its registration, nor for another view.
+            assert_eq!(evidence.session_view.decision_block, decision.block_id);
+            let registration = sbc3::Registration(decision.registration);
+            if registration.issued_at() > decision.checkpoint_time {
+                return None;
+            }
             if fault == Some("unbound") {
                 delivery.attestation_challenge = [0; 32];
             }
@@ -3521,4 +3548,207 @@ async fn an_epoch_that_rose_after_the_assignment_withholds_the_delivery() {
     run.life.step(&market, &hosting, &ModuleMachine).await;
     assert_eq!(market.state().signed, ["ASSIGNMENT", "LEASE_DELIVERED"]);
     assert_eq!(market.sends("sandbox.invoice"), 1);
+}
+
+/// The seller's registration, renewed after every order was created.
+const RENEWED: u64 = EVENT_TIME + 60;
+
+/// `a` was delivered once, with one machine and one Assignment, by the decision at the renewed
+/// registration's block.
+fn assert_delivered_once(market: &FakeMarket, hosting: &FakeHosting, a: &VerifiedOrder) {
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    let signed = |kind| market.state().signed.iter().filter(|k| *k == kind).count();
+    assert_eq!((signed("ASSIGNMENT"), signed("LEASE_DELIVERED")), (1, 1));
+    let state = hosting.state();
+    assert_eq!(state.provisions, 1);
+    let [(delivery, evidence, decision)] = &state.handoffs[..] else {
+        panic!("{} handoffs", state.handoffs.len())
+    };
+    assert_eq!(delivery.manifest.lease, a.order);
+    assert_eq!(evidence.assignment.lease, a.order);
+    assert_eq!(
+        (decision.block_id, decision.checkpoint_time),
+        ([0x77; 32], RENEWED)
+    );
+}
+
+/// Security Protocol S2, S4, Extensions X12: an order created before the seller's newest
+/// registration is delivered, by a decision at that registration's block: one that waited for a
+/// place, one whose machine was starting, also over a restart of the seller, and one whose
+/// Session was already prepared, with inference too.
+#[tokio::test]
+async fn an_order_before_the_newest_registration_is_delivered_once() {
+    for case in ["waited", "starting", "restarted", "prepared", "inference"] {
+        let a = match case {
+            "inference" => inference_order(0x44),
+            _ => order(0x44),
+        };
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        let mut run = Run::new(market.clone(), hosting.clone(), config(case != "waited", 1));
+        match case {
+            "waited" => {
+                run.steps(2).await;
+                assert_eq!(run.phase(&a.order), Phase::Waiting);
+                market.configure(config(true, 1));
+            }
+            "starting" | "restarted" => {
+                hosting.state().creates = None;
+                run.steps(3).await;
+                assert_eq!(run.phase(&a.order), Phase::Ordered);
+                hosting.holds(&a, vlek(1));
+            }
+            "inference" => {
+                hosting.state().inference = true;
+                run.steps(5).await;
+                hosting.state().wallet_init = true;
+                let init = Checkpoint {
+                    block_id: [0xb1; 32],
+                    transaction_id: [0xc1; 32],
+                    event_index: 2,
+                };
+                market
+                    .state()
+                    .wallet_inits
+                    .insert(wallet_key(&a.order), init);
+                run.steps(1).await;
+            }
+            _ => run.steps(4).await,
+        }
+        let prepared = match case {
+            "prepared" | "inference" => match run.phase(&a.order) {
+                Phase::Delivering { evidence, .. } => Some(evidence),
+                other => panic!("{case}: {other:?}"),
+            },
+            _ => None,
+        };
+        market.state().registered_at = RENEWED;
+        if case == "restarted" {
+            run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        }
+        run.steps(8).await;
+        assert_delivered_once(&market, &hosting, &a);
+        // X12.2: a fresh Session with the original Boot and Assignment.
+        if let Some(prepared) = prepared {
+            let evidence = hosting.state().handoffs[0].1.clone();
+            assert_ne!(evidence.session.challenge, prepared.session.challenge);
+            let original = DeliveryEvidence {
+                session: evidence.session.clone(),
+                session_view: evidence.session_view.clone(),
+                ..*prepared
+            };
+            assert_eq!(evidence, original, "{case}");
+        }
+        market.event(delivered(&a.order, EVENT_TIME + 3_700));
+        run.steps(3).await;
+        assert_eq!(run.life.stage(&a.order), Some(Stage::Active), "{case}");
+        assert_delivered_once(&market, &hosting, &a);
+    }
+}
+
+/// Extensions X12.2: a sent invoice keeps its decision over a renewed registration while its
+/// outcome is unknown; after the order's proved `not_active`, or its `bad_cert` of the certificate
+/// older than that registration, the delivery goes out once more, by a fresh Session and the
+/// decision at the renewed registration. A failed read of the registration loses no refusal.
+#[tokio::test]
+async fn only_a_refused_invoice_gives_way_to_the_renewed_registration() {
+    for (outcome, status) in [
+        (Outcome::Accepted, 1003),
+        (Outcome::Unknown, 1003),
+        (Outcome::Accepted, 1401),
+        (Outcome::Unknown, 1401),
+    ] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        market.next("sandbox.invoice", outcome);
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(5).await;
+        let sent = run.phase(&a.order);
+        market.state().registered_at = RENEWED;
+        run.steps(4).await;
+        assert_eq!(run.phase(&a.order), sent);
+        assert_eq!(market.sends("sandbox.invoice"), 1);
+        assert_eq!(hosting.state().handoffs.len(), 1);
+        market.failed(&a.order, "sandbox.invoice", status);
+        market.state().registration_fails = 1;
+        run.steps(6).await;
+        assert_eq!(market.sends("sandbox.invoice"), 2);
+        let handoffs = hosting.state().handoffs.clone();
+        let [(first, _, old), (second, _, new)] = &handoffs[..] else {
+            panic!("{} handoffs", handoffs.len())
+        };
+        assert_ne!(first.attestation_challenge, second.attestation_challenge);
+        assert_eq!(
+            (old.checkpoint_time, new.checkpoint_time),
+            (EVENT_TIME, RENEWED)
+        );
+        assert_eq!(hosting.state().provisions, 1);
+        // A certificate at the current registration that the order refuses is a defect.
+        market.failed(&a.order, "sandbox.invoice", 1401);
+        run.steps(4).await;
+        assert_eq!(market.sends("sandbox.invoice"), 2);
+    }
+}
+
+/// S2, S4: the order must still be pending at the renewed registration's block: one closed by
+/// then gets no certificate, and its machine is cleaned up.
+#[tokio::test]
+async fn an_order_closed_before_the_renewed_registration_is_not_delivered() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(4).await;
+    market.state().registered_at = RENEWED;
+    market.state().before_registration = Some(closed(&a.order));
+    run.steps(1).await;
+    assert_eq!(market.state().signed, ["ASSIGNMENT"]);
+    run.steps(3).await;
+    assert_eq!(market.state().signed, ["ASSIGNMENT"]);
+    assert_eq!(market.sends("sandbox.invoice"), 0);
+    assert_eq!(hosting.state().cleaned, [a.order]);
+}
+
+/// The appraiser of a pass that could not read the verifier's policy: it answers nothing.
+struct NoPolicy;
+
+impl Appraiser for NoPolicy {
+    fn appraise(&self, _: &[u8], _: &[Vec<u8>], _: &[u8; 64]) -> Option<Daughter> {
+        None
+    }
+    fn view(&self, _: &[u8; 32]) -> Option<AppraisalView> {
+        None
+    }
+}
+
+/// Security Protocol S2: an unknown read is tried again. While the verifier's policy cannot be
+/// read, the seller asks the daughter for no final Session and changes nothing, and the next pass
+/// delivers the paid order: one whose Session a renewed registration made old, and one whose
+/// inference wallet has just run its Init.
+#[tokio::test]
+async fn a_failed_policy_read_before_the_final_session_stalls_no_order() {
+    for inference in [false, true] {
+        let a = match inference {
+            true => inference_order(0x44),
+            false => order(0x44),
+        };
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.state().inference = inference;
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(if inference { 5 } else { 4 }).await;
+        if inference {
+            hosting.state().wallet_init = true;
+            let init = Checkpoint {
+                block_id: [0xb1; 32],
+                transaction_id: [0xc1; 32],
+                event_index: 2,
+            };
+            let key = wallet_key(&a.order);
+            market.state().wallet_inits.insert(key, init);
+        }
+        market.state().registered_at = RENEWED;
+        let before = run.phase(&a.order);
+        run.life.step(&market, &hosting, &NoPolicy).await;
+        assert_eq!(run.phase(&a.order), before, "inference: {inference}");
+        run.steps(4).await;
+        assert_delivered_once(&market, &hosting, &a);
+    }
 }

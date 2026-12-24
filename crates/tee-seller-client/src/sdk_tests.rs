@@ -22,6 +22,9 @@ use zeroize::Zeroizing;
 #[path = "../../../tests/tee-verifier/fixtures/synthetic-https-v2/snp.rs"]
 mod snp;
 
+#[path = "mining_tests.rs"]
+mod mining;
+
 const RELEASE: [u8; 32] = [0x21; 32];
 const NETWORK: [u8; 32] = [0x41; 32];
 const WALLET: [u8; 64] = [0x51; 64];

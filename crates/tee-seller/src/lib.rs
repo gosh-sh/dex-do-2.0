@@ -12,7 +12,7 @@ pub mod daughter_chain;
 pub mod daughter_tls;
 pub mod evidence;
 pub mod k1;
-mod mining_eligibility;
+pub mod mining;
 pub mod module_hosting;
 pub mod network;
 pub mod policy_opening;
@@ -47,10 +47,10 @@ pub fn hide_panic_payloads() {
 
 pub use calls::{method_id, offer_request, send_body, tariff, VERIFIER_CALL_FEE};
 pub use state::{
-    Action, Admission, BookAccount, BookOf, BuyerRequest, Event, Fees, GuestClock, Identities,
-    Seller, SellerError, SystemClock, WalletCall,
+    expire_at, Action, Admission, BookAccount, BookOf, BuyerRequest, Event, Fees, GuestClock,
+    Identities, Seller, SellerError, SystemClock, WalletCall,
 };
 pub use tee_miner_provider_api::StreamFormat;
 pub use transport::{
-    wallet_nonce, Chain, ChainUpdate, Runtime, SandboxRun, SendError, TlsIdentity,
+    wallet_nonce, Chain, ChainUpdate, NativeAccount, Runtime, SandboxRun, SendError, TlsIdentity,
 };

@@ -231,22 +231,31 @@ struct Recorder {
 }
 
 #[async_trait]
-impl sandbox_supervisor::test_buyer::Native for Recorder {
+impl tee_buyer::Wallet for Recorder {
+    async fn deploy(&self) {}
     async fn send(
         &self,
         _to: [u8; 64],
         method: &str,
         _fields: Vec<u8>,
         _value: u128,
-    ) -> Option<u64> {
+    ) -> tee_buyer::Sent {
         let mut sent = self.sent.lock().unwrap();
         sent.push(method.into());
-        Some(sent.len() as u64)
+        tee_buyer::Sent::Unknown(Some(sent.len() as u64))
+    }
+    async fn balance(&self, _account: [u8; 64]) -> Option<u128> {
+        None
+    }
+    async fn account_data(&self, _account: [u8; 64]) -> Option<Vec<u8>> {
+        None
     }
     async fn events(&self) -> (Vec<tee_seller::Event>, u64) {
         (Vec::new(), 1)
     }
-    fn follow(&self, _account: [u8; 64]) {}
+}
+
+impl sandbox_supervisor::test_buyer::Native for Recorder {
     fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
