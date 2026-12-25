@@ -1,6 +1,8 @@
 """Offline tests of the Shellnet tools: python3 -m unittest discover -s shellnet -p 'test_*.py'"""
 import base64
+import hashlib
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -82,6 +84,16 @@ class Status(unittest.TestCase):
             for field in ("account", "package_id", "selected_code_id"):
                 self.assertRegex(entry[field], r"\A[0-9a-f]{64}\Z")
 
+    def test_the_release_files_belong_to_the_listed_miner_release(self):
+        listed = json.loads((HERE / "contracts.json").read_text())
+        network = HERE / "network"
+        policy = json.loads((network / "miner-policy.json").read_text())
+        self.assertEqual({uki["release_id"] for uki in policy["snp"]["uki"]}, {listed["miner_release"]})
+        manifest = json.loads((network / "daughter-manifest.json").read_text())
+        self.assertEqual(manifest["launch"]["vlek_miner_release"], listed["miner_release"])
+        self.assertEqual(manifest["network_release_sha256"],
+                         hashlib.sha256((network / "network-release.json").read_bytes()).hexdigest())
+
 
 class OrderMiner(unittest.TestCase):
     WALLET, OTHER = f"{ACCOUNT}:{ACCOUNT}", f"{CODE}:{CODE}"
@@ -96,6 +108,9 @@ class OrderMiner(unittest.TestCase):
         self.assertEqual(call[72:96], b"\x01\0\0\0\x02\0\0\0" + (5_000_000).to_bytes(16, "little"))
         self.assertEqual(call[96:112], (10_000).to_bytes(16, "little"))
         self.assertEqual(call[112:], order_miner.sized(order_miner.sized(order)))
+        other = order_miner.order_call(self.OTHER, "ef" * 32, 100, 7)
+        self.assertEqual(other[80:96], (7).to_bytes(16, "little"))
+        self.assertEqual(other[112:], order_miner.sized(order_miner.sized(order.replace(b":1,", b":100,"))))
 
     def test_only_the_wallet_s_own_new_order_counts(self):
         listed = [self.event("deploy.order", order="1"), self.event("deploy.order", self.OTHER, order="2"),
@@ -114,6 +129,22 @@ class OrderMiner(unittest.TestCase):
         done = self.event("deploy.success", order="3", address=address)
         result = self.event("deploy.result", order="3", kind="0", step="4", attempt="2", code="00" * 32)
         self.assertEqual(order_miner.answers([failed, result, done], self.WALLET, 3), ("192.0.2.1", text))
+
+    def test_a_refused_order_ends_the_program(self):
+        order = f"{ACCOUNT}{CODE}"
+        old, foreign, new = (self.event("tee.call.failed", nonce=nonce, status=status, to=to) for nonce, status, to in
+                             (("5", "1802", order), ("6", "1301", CODE * 2), ("7", "1801", order)))
+        read = iter([[], [old], [], [old], [], [old, foreign], [], [old, foreign, new]])
+        sent = mock.Mock(returncode=0, stdout=b'{"outcome":{"status":"consumed"}}')
+        with tempfile.TemporaryDirectory() as work, mock.patch.dict(order_miner.os.environ, AVM_SDK=work), \
+                mock.patch.object(order_miner, "events", lambda api, address: next(read)), \
+                mock.patch.object(order_miner.subprocess, "run", return_value=sent), \
+                mock.patch.object(order_miner.time, "sleep"), mock.patch.object(order_miner, "HERE", Path(work)), mock.patch.object(order_miner.sys, "argv", ["order", work]):
+            (Path(work) / "quote.json").write_text(json.dumps(dict(address=self.WALLET)))
+            (Path(work) / "contracts.json").write_text(json.dumps(dict(api="api", miner_release=CODE, market=[
+                dict(name="order contract", address=f"{ACCOUNT}:{CODE}"), dict(name="Nitro verifier", address=self.OTHER)])))
+            with self.assertRaisesRegex(SystemExit, "refused with the status 1801: the price is too low"):
+                order_miner.main()
 
 
 if __name__ == "__main__":

@@ -199,6 +199,9 @@ pub(super) struct State {
     /// When set, the images of the account, the machine's own last: the console holds at most
     /// `IMAGE_LIMIT` of them and deletes none that the machine uses.
     stored_images: Option<Vec<String>>,
+    /// When set, the image that each machine of one account runs: a deployment onto a machine
+    /// stores its own image there, and the console deletes no image that a machine runs.
+    machine_images: Option<BTreeMap<String, String>>,
     /// With `stored_images`: the machine was stopped and uses none of them.
     detached: bool,
     /// The image whose deletion fails.
@@ -272,6 +275,11 @@ impl ConsolePlugin for DummyConsole {
                 s.attempts.front(),
                 Some(Attempt::UnknownCreate | Attempt::Fail(DeployStep::Request, ..))
             );
+            if let Some(running) = &mut s.machine_images {
+                let machine = plan["server_id"].to_string();
+                image_id = format!("{machine}-{uploads}");
+                running.insert(machine, image_id.clone());
+            }
             if let Some(stored) = s.stored_images.as_mut().filter(|_| ordered) {
                 if stored.len() == IMAGE_LIMIT {
                     s.plans.push(plan.clone());
@@ -335,7 +343,7 @@ impl ConsolePlugin for DummyConsole {
         {
             let mut state = self.0.lock().unwrap();
             // The existing machine keeps its own name, which is no order label.
-            let labelled = state.stored_images.is_none();
+            let labelled = state.stored_images.is_none() && state.machine_images.is_none();
             let resources = state
                 .labelled
                 .entry(label.digest.into())
@@ -395,6 +403,9 @@ impl ConsolePlugin for DummyConsole {
             address: MACHINE_ADDRESS.into(),
             running: true,
             image_id: match &s.stored_images {
+                _ if s.machine_images.is_some() => {
+                    s.machine_images.as_ref().unwrap().get(id).cloned()
+                }
                 Some(_) if s.detached => None,
                 Some(stored) => stored.last().cloned(),
                 None => Some("456".into()),
@@ -520,7 +531,9 @@ fn deletion(
     }
     let attached = s.stored_images.as_ref().filter(|_| !s.detached);
     let attached = attached.and_then(|stored| stored.last());
-    let refused = attached.is_some_and(|image| image == id) || s.kept_image == Some(id);
+    let running = s.machine_images.iter().flat_map(BTreeMap::values);
+    let refused =
+        attached.into_iter().chain(running).any(|image| image == id) || s.kept_image == Some(id);
     if s.fail_deletes || (kind == "image" && refused) {
         Err(PluginError::Provider(s.deletion_status.unwrap_or(503)))
     } else {
@@ -772,33 +785,93 @@ fn unbound_with_plan(
     verifier_executables: Vec<Vec<u8>>,
     plan: Value,
 ) -> Arc<Deployment> {
+    unbound_with_plans(
+        state,
+        policy,
+        collateral,
+        now_seconds,
+        verifier_executables,
+        &[("dummy", plan)],
+    )
+}
+
+/// `unbound_with_executables` with a console profile of this name for each default plan.
+fn unbound_with_plans(
+    state: Arc<Mutex<State>>,
+    policy: tee_miner_verifier::VerificationPolicy,
+    collateral: tee_miner_verifier::Collateral,
+    now_seconds: u64,
+    verifier_executables: Vec<Vec<u8>>,
+    plans: &[(&str, Value)],
+) -> Arc<Deployment> {
+    let profiles: serde_json::Map<_, _> = plans
+        .iter()
+        .map(|(name, plan)| {
+            let origins = json!({"api":"https://dummy.invalid"});
+            let profile = json!({"plugin":"dummy","origins":origins,"params":{"plan":plan}});
+            (name.to_string(), profile)
+        })
+        .collect();
     let target = Arc::new(SyntheticSnp::new());
     let release = Sha256::digest(IMAGE).into();
-    let deployment=Deployment::new_for_test(DeploymentInputs{
-        profiles_json:serde_json::to_vec(&json!({"v":1,"profiles":{"dummy":{"plugin":"dummy","origins":{"api":"https://dummy.invalid"},"params":{"plan":plan}}}})).unwrap(),
-        releases:vec![Release{release_id:release,image:IMAGE.to_vec()}],daughters:vec![],policy,collateral:vec![collateral],module_release_id:[0x71;32],verifier_executables},
-        vec![Box::new(DummyConsole(state.clone()))],Arc::new(FixtureAttestor::default()),Arc::new(Target(target,state)),Origins::new,
-        TestOptions{origins_client:reqwest::Client::builder().no_proxy().build().unwrap(),nonces:vec![[0x55;32];64],now_seconds,first_try:Duration::ZERO,poll_interval:Duration::from_secs(10)}).unwrap();
-    *deployment.providers["dummy"].session.write().unwrap() = Some(Arc::new(Session {
-        key_origin: KeyOrigin::Operator,
-        key_id: None,
-        state: Box::new(Zeroizing::new(TOKEN.as_bytes().to_vec())),
-    }));
+    let deployment = Deployment::new_for_test(
+        DeploymentInputs {
+            profiles_json: serde_json::to_vec(&json!({"v":1,"profiles":profiles})).unwrap(),
+            releases: vec![Release {
+                release_id: release,
+                image: IMAGE.to_vec(),
+            }],
+            daughters: vec![],
+            policy,
+            collateral: vec![collateral],
+            module_release_id: [0x71; 32],
+            verifier_executables,
+        },
+        vec![Box::new(DummyConsole(state.clone()))],
+        Arc::new(FixtureAttestor::default()),
+        Arc::new(Target(target, state)),
+        Origins::new,
+        TestOptions {
+            origins_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            nonces: vec![[0x55; 32]; 64],
+            now_seconds,
+            first_try: Duration::ZERO,
+            poll_interval: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    for provider in deployment.providers.values() {
+        *provider.session.write().unwrap() = Some(Arc::new(Session {
+            key_origin: KeyOrigin::Operator,
+            key_id: None,
+            state: Box::new(Zeroizing::new(TOKEN.as_bytes().to_vec())),
+        }));
+    }
     deployment
 }
 
 /// Test builds: `module` whose console profile pins existing machine 123.
 #[cfg(feature = "test-certificates")]
 pub(super) fn pinned_module(state: Arc<Mutex<State>>) -> Arc<Deployment> {
+    pinned_modules(state, &[("dummy", 123)])
+}
+
+/// Test builds: `module` with a console profile for each of these pinned existing machines.
+#[cfg(feature = "test-certificates")]
+fn pinned_modules(state: Arc<Mutex<State>>, machines: &[(&str, u64)]) -> Arc<Deployment> {
     let target = SyntheticSnp::new();
     let release = Sha256::digest(IMAGE).into();
-    let deployment = unbound_with_plan(
+    let plans: Vec<_> = machines
+        .iter()
+        .map(|(name, id)| (*name, json!({"server_id":id})))
+        .collect();
+    let deployment = unbound_with_plans(
         state,
         target.policy(release),
         target.collateral(),
         NOW,
         vec![],
-        json!({"server_id":123}),
+        &plans,
     );
     let binding = binding_request(&owner(), &deployment.status());
     deployment
@@ -937,6 +1010,64 @@ async fn after_a_restart_a_delivered_miner_keeps_the_pinned_machine_until_the_in
     let answer = c.decoded().pop().unwrap();
     assert_eq!(answer.order, 2);
     assert!(matches!(answer.body, AnswerBody::Success { .. }));
+}
+
+/// Test builds: each pinned machine serves only the orders of its own provider and has its own
+/// interval. A machine that gets no further order keeps its miner, also after a restart.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn pinned_machines_of_three_providers_stay_apart() {
+    use crate::orders::MACHINE_INTERVAL;
+    let shared = ["124", "123", "124", "123"].map(Attempt::SuccessOn);
+    let own = [Attempt::SuccessOn("123"), Attempt::SuccessOn("125")];
+    let s = state(own.into_iter().chain(shared).collect());
+    let module = || {
+        let m = pinned_modules(
+            s.clone(),
+            &[("shared", 123), ("sandbox", 124), ("own", 125)],
+        );
+        m.on_network.store(true, Ordering::Relaxed);
+        m
+    };
+    let on = |number, provider: &str| DeployOrder {
+        provider: provider.into(),
+        ..order(number)
+    };
+    let plans = || {
+        let s = s.lock().unwrap();
+        let ids = s.plans.iter().map(|plan| plan["server_id"].as_u64());
+        ids.map(Option::unwrap).collect::<Vec<_>>()
+    };
+    let c = Chain::new(vec![on(1, "shared")]);
+    let m = module();
+    step(&m, &c).await;
+    c.acknowledge();
+    // The interval of the shared machine does not hold the other provider's order.
+    c.snapshot.lock().unwrap().orders.push(on(2, "own"));
+    step(&m, &c).await;
+    c.acknowledge();
+    assert_eq!(plans(), [123, 125]);
+    let later = [on(3, "sandbox"), on(4, "shared"), on(5, "sandbox")];
+    c.snapshot.lock().unwrap().orders.extend(later);
+    for m in [m, module()] {
+        for _ in 0..4 {
+            step(&m, &c).await;
+            c.acknowledge();
+            tokio::time::advance(MACHINE_INTERVAL).await;
+        }
+        c.prime_live.store(false, Ordering::Relaxed);
+        let mut orders = c.snapshot.lock().unwrap();
+        if orders.orders.len() == 5 {
+            orders.orders.push(on(6, "shared"));
+        }
+    }
+    let mut others = plans().split_off(2);
+    others.sort_unstable();
+    assert_eq!(others, [123, 123, 124, 124]);
+    // Only its own attempt looked at the machine; nothing stopped or deleted it.
+    let calls = s.lock().unwrap().calls.clone();
+    let own: Vec<_> = calls.iter().filter(|c| c.ends_with(":125")).collect();
+    assert_eq!(own, ["inspect:125"], "{calls:?}");
 }
 
 /// Test builds: takes order `number` onto the pinned machine at its first attempt, records the
@@ -4128,4 +4259,55 @@ async fn an_order_of_an_unpackaged_release_takes_no_interval_and_is_answered_onc
     }
     let orders: Vec<_> = c.decoded().iter().map(|answer| answer.order).collect();
     assert_eq!(orders, [1, 2, 3]);
+}
+
+/// A delivery that the network did not execute is sent again while no order of another provider
+/// counts as a later use of this pinned machine.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn a_pinned_machine_beside_others_repeats_an_unexecuted_delivery() {
+    let machines = [("shared", 123), ("sandbox", 124), ("own", 125)];
+    let m = pinned_modules(state(vec![Attempt::Success; 3]), &machines);
+    m.on_network.store(true, Ordering::Relaxed);
+    // Neither the first nor the last of the module's providers.
+    let c = Chain::new(vec![DeployOrder {
+        provider: "sandbox".into(),
+        ..order(1)
+    }]);
+    let refused = crate::orders::SendFailure::NotExecuted("MESSAGE_REJECTED".into());
+    *c.send_failure.lock().unwrap() = Some(refused);
+    step(&m, &c).await;
+    step(&m, &c).await;
+    let answers = c.decoded();
+    assert_eq!(answers.len(), 2);
+    for answer in answers {
+        assert_eq!((answer.order, answer.attempt), (1, 1));
+        assert!(matches!(answer.body, AnswerBody::Success { .. }));
+    }
+}
+
+/// The clean-up before an order touches no image of another provider's orders.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn an_order_onto_a_pinned_machine_deletes_no_image_of_another_provider() {
+    use crate::orders::MACHINE_INTERVAL;
+    let s = state(vec![Attempt::Success; 4]);
+    s.lock().unwrap().machine_images = Some(BTreeMap::new());
+    let machines = [("shared", 123), ("sandbox", 124), ("own", 125)];
+    let m = pinned_modules(s.clone(), &machines);
+    m.on_network.store(true, Ordering::Relaxed);
+    let c = Chain::new(vec![]);
+    for (number, provider) in (1..).zip(["own", "shared", "shared", "shared"]) {
+        c.snapshot.lock().unwrap().orders.push(DeployOrder {
+            provider: provider.into(),
+            ..order(number)
+        });
+        step(&m, &c).await;
+        c.acknowledge();
+        tokio::time::advance(MACHINE_INTERVAL).await;
+    }
+    assert_eq!(s.lock().unwrap().plans.len(), 4);
+    let calls = s.lock().unwrap().calls.clone();
+    let deleted: Vec<_> = calls.iter().filter(|c| c.starts_with("delete-")).collect();
+    assert_eq!(deleted, ["delete-image:123-1"]);
 }

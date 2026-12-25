@@ -241,7 +241,8 @@ on this computer with the same `buyer.json`. In a new terminal, set `AVM_SDK` ag
 
 [`network`](network) holds the settings of the test market for programs: `network.json`, and the ACAB of the wallet and
 the WASM module, ACAB and descriptor of the book that run on Shellnet. A test compares them with
-[`contracts.json`](contracts.json).
+[`contracts.json`](contracts.json). The other files there belong to the current miner release and serve its
+[sellers and renters](#sandboxes).
 
 ## Deploy a contract
 
@@ -371,13 +372,31 @@ cargo build --locked --release -p tee-buyer --example buy_on_network
 (cd contracts/sandbox-order && avm-contract-build build --manifest-path Cargo.toml)
 ```
 
-The seller and rental programs need the inputs of the **admitted Shellnet sandbox release**. Obtain the release's
-network directory, miner verification policy, canonical `network-release.json`, admitted
-`daughter-manifest.json` files and the DER test CA for the daughter TLS certificate from the market operator.
-The network directory contains the miner image's `network.json`, which pins the Block Manager trust inputs and
-market settings, plus the SDK executable, Wasmtime profile and matching contract artifacts. The builds above
-produce `contract.wasm`, `contract.acab` and `contract.descriptor` in each contract's `target/avm`. Use the release
-artifacts if your build differs from the code selected on Shellnet. Shellnet's SNP verifier accepts Milan firmware
+The seller and rental programs need the inputs of the **admitted Shellnet sandbox release**. They are in this
+repository, for the miner release that `contracts.json` names:
+
+| File | What it is |
+|---|---|
+| [`network/network.json`](network/network.json), `wallet.acab`, `book.*` | The market settings and contract files |
+| `network/verifier.wasm`, `network/nitro-verifier.wasm` | The SNP and the Nitro verifier that Shellnet runs |
+| [`network/network-release.json`](network/network-release.json) | The canonical network release |
+| [`network/miner-policy.json`](network/miner-policy.json) | The verification policy of the miner release |
+| [`network/daughter-manifest.json`](network/daughter-manifest.json) | The admitted manifest of the sandbox release |
+| [`test-ca.der`](../crates/tee-miner/test-ca/test-ca.der) | The test CA that signs the sandbox's TLS certificate |
+
+Both programs also want two files of the AVM SDK in the network directory, so make a copy of it for them:
+
+```sh
+mkdir -p ~/.local/share/dex-do-shellnet/network
+cp shellnet/network/* ~/.local/share/dex-do-shellnet/network/
+cp "$AVM_SDK/bin/avm-local-stand" ~/.local/share/dex-do-shellnet/network/
+cp "$AVM_SDK/profiles/wasmtime-release-profile.v1" ~/.local/share/dex-do-shellnet/network/wasmtime-profile
+```
+
+After a new miner release, run `git pull` and make the copy again.
+
+The builds above produce `contract.wasm`, `contract.acab` and `contract.descriptor` in each contract's `target/avm`;
+their BLAKE3 hashes are the WASM hashes of the status table. Shellnet's SNP verifier accepts Milan firmware
 28 and later, as this source does, but its code was built with other memory settings, so a verifier built from this source
 has a different hash.
 
@@ -392,13 +411,13 @@ the client. Keep the key and credential files private.
 
 | Field | Value |
 |---|---|
-| `network_dir`, `policy` | Admitted release's network directory and miner verification policy |
+| `network_dir`, `policy` | The copy of the network directory and `miner-policy.json` in it |
 | `wallet`, `wallet_key` | Seller wallet address as `<dapp>:<account>` and path to its signing key |
 | `owner_key` | Path to the seller-controlled Ed25519 key used to bind and control the miner |
 | `order`, `verifier_snp` | Miner order number as a JSON integer, and the test market SNP verifier's full address from this page |
 | `endpoint`, `api_key` | Provider API base URL and path to its credential file, both required by the seller example |
 | `state`, `key_dir` | Private seller state directory and a private directory on a memory-only filesystem such as `/dev/shm` |
-| `sandbox.network_release`, `sandbox.service_code` | Path to the canonical network release file and the matching service artifact directory |
+| `sandbox.network_release`, `sandbox.service_code` | `network-release.json` of the copy and `contracts/sandbox-service/target/avm` |
 
 `sandbox` is a nested JSON object. Set `SERVICE_FUNDING` to the SHELL base units to fund the service and
 `SANDBOX_PRICE` to the minimum SHELL base units per minute. Deploy the service once, then leave the seller client
@@ -417,8 +436,8 @@ Create and fund a separate buyer wallet. Write `renter.json` with these fields:
 
 | Field | Value |
 |---|---|
-| `network_dir`, `network_release`, `order_code` | Release network directory, canonical release file and matching order artifact directory |
-| `daughter_manifests`, `daughter_tls_roots` | JSON arrays of paths to the admitted daughter manifests and their DER TLS roots |
+| `network_dir`, `network_release`, `order_code` | The copy of the network directory, `network-release.json` in it and `contracts/sandbox-order/target/avm` |
+| `daughter_manifests`, `daughter_tls_roots` | JSON arrays with the paths of `daughter-manifest.json` and `test-ca.der` |
 | `wallet_key`, `seller_wallet` | Path to the funded buyer wallet's key and the seller's full wallet address |
 | `vcpu`, `ram_mib`, `disk_mib` | JSON integers `1`, `256` and `128` |
 | `minutes`, `price_per_minute`, `native_fees` | Requested rental duration, price at or above the seller's minimum and the order's separate native fee funding, all JSON integers. The Shellnet run used `10`, `1000000` and `1000000000`, respectively. |
@@ -437,9 +456,6 @@ interruption, use the same configuration and state to resume the order or close 
 
 ## What is missing
 
-- **Shellnet sandbox release inputs.** The client sources are in this tree. The admitted network directory, miner
-  policy, canonical release and daughter manifests, and daughter TLS test CA used by the shared installation must
-  be obtained from the market operator before using the [sandbox commands](#sandboxes).
 - **Mining rewards.** Only the owner of the network's NACKL minter can connect a mining root to it.
 - **Test NACKL and USDC.** The ECC minter works, but its ABI file is not published yet.
 - **The bridge from the TVM.** It is closed at the moment.
@@ -454,6 +470,7 @@ interruption, use the same configuration and state to resume the order or close 
 | The minted SHELL does not arrive | The destination is a deployed market contract, which refuses the minter's message. Mint before the deploy. |
 | `NonceReplay` | This key already deployed to this address. Read the account. |
 | The account stays `no_code` | Init failed. Repeat the deploy on the local stand to see the status. |
+| `the order is refused with the status 1802` | Your copy names an earlier miner release, which can no longer be ordered. The price came back. Run `git pull` and order again. |
 | `order_miner.py` waits for a long time | Another order was installed less than 30 minutes ago. Your order stays open. |
 
 ## Update this page

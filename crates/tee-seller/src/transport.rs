@@ -1182,7 +1182,6 @@ impl Runtime {
                 }
                 return Ok(());
             }
-            Action::SaleCapacity { body } if !self.seller.capacity_latest(body) => return Ok(()),
             // T section 10.9: a held probe claim; the answer of a group that
             // ended or was deferred releases it, and without one it stays
             // held and is sent again at the next dispatch.
@@ -1207,7 +1206,13 @@ impl Runtime {
                 return Ok(());
             }
             // T §9.1: the changed counts, or `null`, on the exclusive socket.
+            // They never follow the observation of a `config` applied since: the install of one
+            // holds the same lock until the miner took its own (§10.11).
             Action::SaleCapacity { body } => {
+                let _local = self.local.lock().await;
+                if !self.seller.capacity_latest(body) {
+                    return Ok(());
+                }
                 let response = self
                     .miner
                     .put("http://miner/v1/tool/admitted")

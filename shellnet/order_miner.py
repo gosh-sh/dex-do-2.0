@@ -23,7 +23,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 # wallet.send's ids: the method of the order contract and the currency SHELL.
 ORDER_METHOD, SHELL = 0xE769209310A2AB61, 2
-VPSBG, PRICE, FUEL = 1, 5_000_000, 10_000
+FUEL = 10_000
+REFUSED = {"1801": ": the price is too low", "1802": ": the miner release is not admitted", "1803": ": no such provider"}
 EVENTS = """query($dapp: String!, $account: String!) { blockchain { avm_events(src_dapp_id: $dapp,
 src_account: $account, last: 50) { edges { node { time event_name fields { name value } } } } } }"""
 
@@ -36,10 +37,10 @@ def sized(raw):
     return number(len(raw), 4) + raw
 
 
-def order_call(order_contract, release):
+def order_call(order_contract, release, provider=1, price=5_000_000):
     """The argument of wallet.send: the target, the method, the SHELL to attach, the fuel and the order."""
-    body = json.dumps({"provider": VPSBG, "release_id": release}, separators=(",", ":")).encode()
-    value = number(1, 4) + number(SHELL, 4) + number(PRICE, 16)
+    body = json.dumps({"provider": provider, "release_id": release}, separators=(",", ":")).encode()
+    value = number(1, 4) + number(SHELL, 4) + number(price, 16)
     target = bytes.fromhex(order_contract.replace(":", ""))
     return target + number(ORDER_METHOD, 8) + value + number(FUEL, 16) + sized(sized(body))
 
@@ -72,6 +73,12 @@ def last_order(listed, wallet, after=0):
     return max((order for order in own if order > after), default=None)
 
 
+def refusals(listed, contract):
+    """The calls of a wallet that `contract` refused: their nonces with the status that it answered."""
+    return {fields["nonce"]: fields["status"] for _, name, fields in listed or []
+            if name == "tee.call.failed" and fields["to"] == contract.replace(":", "")}
+
+
 def answers(listed, wallet, order):
     """The address of the order's machine, None before the success, and the failed attempts as text."""
     address, failed = None, []
@@ -89,6 +96,8 @@ def answers(listed, wallet, order):
 def main():
     parser = argparse.ArgumentParser(description="Orders a miner on the shared Shellnet machine.")
     parser.add_argument("--wait", action="store_true", help="only wait for the answer to the last order")
+    parser.add_argument("--provider", type=int, default=1, help="the entry of the hosting list, by default the shared machine")
+    parser.add_argument("--price", type=int, default=5_000_000, help="the price of that entry in SHELL base units")
     parser.add_argument("work", nargs="?", type=Path, default=Path.home() / ".local/share/dex-do-shellnet")
     options = parser.parse_args()
     listed = json.loads((HERE / "contracts.json").read_text())
@@ -100,8 +109,9 @@ def main():
     if options.wait:
         order = before or sys.exit(f"{wallet} has no order")
     else:
-        call = "0x" + order_call(contract, listed["miner_release"]).hex()
+        call = "0x" + order_call(contract, listed["miner_release"], options.provider, options.price).hex()
         sdk = Path(os.environ.get("AVM_SDK") or sys.exit("set AVM_SDK to the unpacked AVM SDK bundle"))
+        refused = refusals(wait(lambda: events(api, wallet)), contract)
         sent = subprocess.run(
             [sdk / "bin/avm-local-stand", "network-call",
              "--endpoint", os.environ.get("AVM_ENDPOINT", "https://shellnet-3.testbk.ackinacki.org"),
@@ -113,7 +123,11 @@ def main():
         if sent.returncode or json.loads(sent.stdout)["outcome"]["status"] != "consumed":
             sys.exit(f"the network did not take the call; see {options.work / 'order.json'}")
         print(f"the order is sent from {wallet}", flush=True)
-        order = wait(lambda: last_order(events(api, contract), wallet, before))
+        while (order := last_order(events(api, contract), wallet, before)) is None:
+            for nonce, status in refusals(events(api, wallet), contract).items():
+                if nonce not in refused:
+                    sys.exit(f"the order is refused with the status {status}{REFUSED.get(status, '')}")
+            time.sleep(3)
     print(f"order {order} is open; the module starts at most one deployment every 30 minutes", flush=True)
     shown = set()
     while True:

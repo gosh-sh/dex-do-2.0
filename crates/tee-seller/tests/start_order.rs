@@ -138,6 +138,10 @@ struct Miner {
     tool_reads: Mutex<Vec<(String, Option<u64>)>>,
     /// The status reports no passed probe (T §10.9).
     probe_failed: AtomicBool,
+    /// The `config_seq` of each `sale_capacity` observation, in the order the miner took them;
+    /// with `slow_capacity` the next one arrives late.
+    capacities: Mutex<Vec<Option<u64>>>,
+    slow_capacity: AtomicBool,
     /// The tool data `seller/policy` under `Miner-Seq` 4 (T §15).
     policy: Option<Vec<u8>>,
 }
@@ -243,7 +247,14 @@ async fn miner(
             (200, "{}".into())
         }
         // T §9.1: the sale-capacity observation is not a release list.
-        ("PUT /v1/tool/admitted", _) if value.get("sale_capacity").is_some() => (200, "{}".into()),
+        ("PUT /v1/tool/admitted", _) if value.get("sale_capacity").is_some() => {
+            if m.slow_capacity.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let seq = value["sale_capacity"]["config_seq"].as_u64();
+            m.capacities.lock().unwrap().push(seq);
+            (200, "{}".into())
+        }
         // T section 10.9: a probe claim is answered as the core does.
         ("PUT /v1/tool/admitted", _) if value.get("probe_claim").is_some() => {
             (200, admitted_answer(&value).to_string())
@@ -2701,6 +2712,45 @@ async fn p16_a_start_withdraws_the_earlier_applied_sequence_before_applying_one(
         .unwrap();
     assert!(withdrawn < wallet, "{calls:?}");
     drop(runtime);
+    h.task.abort();
+}
+
+/// T §9.1, §10.11, P16: the miner signs a handover only for the sequence of its last sale-capacity
+/// observation, so a change of the counts that is still on its way when a newer `config` is applied
+/// does not reach the miner after that `config`'s own observation.
+#[tokio::test(flavor = "multi_thread")]
+async fn p16_an_observation_of_the_earlier_config_does_not_follow_the_newer_one() {
+    let h = harness(configured());
+    let node = Arc::new(Node::default());
+    let runtime = start(&h, node.clone()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let serve = tokio::spawn(runtime.serve(listener));
+    let capacities = || h.miner.capacities.lock().unwrap().clone();
+    let earlier = || capacities().iter().filter(|seq| **seq == Some(2)).count();
+    // Without the market's parameters the applied sequence has no counts.
+    observed("no counts yet", || {
+        earlier() == 1 && capacities().last() == Some(&None)
+    })
+    .await;
+    h.miner.slow_capacity.store(true, Ordering::SeqCst);
+    node.batches
+        .lock()
+        .unwrap()
+        .push_back(vec![market_event(now_ms() / 1000 - 1)]);
+    observed("the counts are on their way", || {
+        !h.miner.slow_capacity.load(Ordering::SeqCst)
+    })
+    .await;
+    let mut update = config();
+    update["address"] = json!("moved.invalid:8701");
+    *h.miner.config_update.lock().unwrap() = Some(serde_json::to_vec(&update).unwrap());
+    h.miner.config_changed.notify_waiters();
+    observed("both observations", || {
+        earlier() == 2 && capacities().contains(&Some(3))
+    })
+    .await;
+    assert_eq!(capacities().last(), Some(&Some(3)), "{:?}", capacities());
+    serve.abort();
     h.task.abort();
 }
 

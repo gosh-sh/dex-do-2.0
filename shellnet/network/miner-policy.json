@@ -1,0 +1,112 @@
+{
+  "releases": [],
+  "tdx": {
+    "root_ca_der": "",
+    "modules": [],
+    "xfam": [],
+    "mr_config_ids": [],
+    "mr_owners": [],
+    "mr_owner_configs": []
+  },
+  "snp": {
+    "platforms": [
+      {
+        "product": "turin",
+        "key_type": "vcek",
+        "ark_sha256": "1f084161a44bb6d93778a904877d4819cafa5d05ef4193b2ded9dd9c73dd3f6a",
+        "allowed_report_versions": [
+          5
+        ],
+        "vmpl": 0,
+        "min_reported_tcb": {
+          "bootloader": 3,
+          "tee": 2,
+          "snp": 6,
+          "microcode": 98,
+          "fmc": 1
+        },
+        "up_to_date_tcb": {
+          "bootloader": 3,
+          "tee": 2,
+          "snp": 6,
+          "microcode": 98,
+          "fmc": 1
+        }
+      },
+      {
+        "product": "milan",
+        "stepping": 1,
+        "key_type": "vcek",
+        "ark_sha256": "69d063b45344d26a2e94e1f4210de49ef555308287d4c174445c95639a540bcd",
+        "allowed_report_versions": [
+          5
+        ],
+        "vmpl": 0,
+        "min_reported_tcb": {
+          "bootloader": 3,
+          "tee": 0,
+          "snp": 28,
+          "microcode": 222,
+          "fmc": null
+        },
+        "up_to_date_tcb": {
+          "bootloader": 3,
+          "tee": 0,
+          "snp": 28,
+          "microcode": 222,
+          "fmc": null
+        }
+      },
+      {
+        "product": "milan",
+        "stepping": 2,
+        "key_type": "vcek",
+        "ark_sha256": "69d063b45344d26a2e94e1f4210de49ef555308287d4c174445c95639a540bcd",
+        "allowed_report_versions": [
+          5
+        ],
+        "vmpl": 0,
+        "min_reported_tcb": {
+          "bootloader": 3,
+          "tee": 0,
+          "snp": 28,
+          "microcode": 71,
+          "fmc": null
+        },
+        "up_to_date_tcb": {
+          "bootloader": 3,
+          "tee": 0,
+          "snp": 28,
+          "microcode": 71,
+          "fmc": null
+        }
+      }
+    ],
+    "uki": [
+      {
+        "firmware_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
+        "guest_features": 1,
+        "guest_policy": 196608,
+        "measurement": "22b1d19b3f99d93f5dde6675c085ad270f6f551d79bc595093179d9ae082dec3b33eb189e9c40fc5c0496121ab57f49a",
+        "release_id": "de2251aacbb3f2eca080b25faacaf1df2b2dd13ce637f9e985cdb591bfbf9d62",
+        "vcpu_type": "EPYC-Turin",
+        "vcpus": 1
+      },
+      {
+        "firmware_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
+        "guest_features": 1,
+        "guest_policy": 196608,
+        "measurement": "a2434e45996b30d6d632526feac0ffe52542a6522d7bb48ee411ea6b08572881a69ca0f6ef1b1f6825354e6c3aed221f",
+        "release_id": "de2251aacbb3f2eca080b25faacaf1df2b2dd13ce637f9e985cdb591bfbf9d62",
+        "vcpu_type": "EPYC-Milan",
+        "vcpus": 1
+      }
+    ]
+  },
+  "tcb": {
+    "rules": []
+  },
+  "provider": {
+    "level": "a"
+  }
+}

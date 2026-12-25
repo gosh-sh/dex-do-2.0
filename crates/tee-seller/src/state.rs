@@ -288,6 +288,10 @@ mod outcome_tests;
 mod offer_tests;
 
 #[cfg(test)]
+#[path = "endpoint_tests.rs"]
+mod endpoint_tests;
+
+#[cfg(test)]
 #[test]
 fn p10_reads_of_foreign_deals_keep_no_early_events_and_no_seen_ids() {
     use support::*;
@@ -5050,13 +5054,20 @@ impl Shared {
                         .get(&(model.clone(), provider.clone()))
                         .is_some_and(|pair| pair.deals > 0)
             };
-            let recovery = pairs
+            // A renewal can recheck one member within the existing bound; it
+            // is not a request to promote upstream concurrency. The pair
+            // whose last probe is the oldest comes first, so a model that
+            // always fails does not keep the others from their renewals.
+            let waiting = pairs
                 .iter()
                 .filter(|(model, deals)| {
                     let latest = probe(model);
-                    retry
-                        && usable(model, *deals)
-                        && (latest.is_null() || latest["ok"] != true && !latest["at"].is_null())
+                    let due = if latest["ok"] == true {
+                        renewal_rechecks.contains(&((*model).clone(), provider.clone()))
+                    } else {
+                        latest.is_null() || !latest["at"].is_null()
+                    };
+                    retry && usable(model, *deals) && due
                 })
                 .min_by_key(|(model, _)| probe(model)["at"].as_u64())
                 .map(|(model, _)| *model);
@@ -5073,20 +5084,11 @@ impl Shared {
                         .then_some(*model)
                 })
             };
-            // A renewal can recheck one member within the existing bound;
-            // it is not a request to promote upstream concurrency.
-            let recheck = pairs.iter().find_map(|(model, deals)| {
-                (retry
-                    && usable(model, *deals)
-                    && probe(model)["ok"] == true
-                    && renewal_rechecks.contains(&((*model).clone(), provider.clone())))
-                .then_some(*model)
-            });
-            let Some(model) = recovery.or(recheck).or_else(higher) else {
+            let Some(model) = waiting.or_else(higher) else {
                 continue;
             };
-            let ordinary_probe = recovery.is_some() || recheck.is_some();
-            let is_recheck = recovery.is_none() && recheck.is_some();
+            let ordinary_probe = waiting.is_some();
+            let is_recheck = ordinary_probe && probe(model)["ok"] == true;
             let mut guard = lock(&self.pool);
             let pool = &mut *guard;
             let extra = pool.providers.get(provider).map_or(0, |entry| entry.1);
@@ -5103,39 +5105,49 @@ impl Shared {
                 .filter(|((_, pair_provider), _)| pair_provider == provider)
                 .map(|(_, pair)| pair.active)
                 .sum();
-            let (total, running) = if recovery.is_some() {
+            let (total, running) = if is_recheck {
+                (1, 0)
+            } else if ordinary_probe {
                 if probe(model).is_null() {
                     (1, 0)
                 } else {
                     let total = demand.max(1).min(limit.max(1));
                     (total, running.min(total - 1))
                 }
-            } else if recheck.is_some() {
-                (1, 0)
             } else {
                 if demand <= limit {
                     continue;
                 }
                 (demand, running)
             };
-            // Keep the room of still-qualified pairs at their prior bounds.
-            let offered: u64 = pool
-                .providers
+            // P8: the unused part of a limit is not a reservation. A group leaves
+            // only what still-qualified pairs request within their prior
+            // bounds and have not reserved yet.
+            let mut requested: BTreeMap<&str, u64> = BTreeMap::new();
+            for (model, pairs) in program.config.iter().flat_map(|config| &config.models) {
+                for (other, pair) in pairs {
+                    if (!ordinary_probe || other != provider) && program.qualified(other, model) {
+                        let own = &(model.clone(), other.clone());
+                        let held = reservations.pairs.get(own).map_or(0, Reserved::reserved);
+                        *requested.entry(other).or_default() +=
+                            u64::from(pair.deals).saturating_sub(held);
+                    }
+                }
+            }
+            let offered: u64 = requested
                 .iter()
-                .filter(|(other, _)| {
-                    (!ordinary_probe || *other != provider)
-                        && program.config.iter().flat_map(|config| &config.models).any(
-                            |(model, pairs)| {
-                                pairs.contains_key(*other) && program.qualified(other, model)
-                            },
-                        )
+                .filter_map(|(other, slots)| {
+                    let entry = pool.providers.get(*other)?;
+                    Some(entry.0.saturating_sub(entry.1).min(*slots))
                 })
-                .map(|(_, entry)| entry.0.saturating_sub(entry.1))
                 .sum();
-            let local = pool
-                .limit
-                .saturating_sub(pool.extra)
+            // One probe takes any unpromised slot, after the offers took theirs
+            // and only until its outcome; otherwise two endpoints that
+            // request all of C_local would keep each other from every probe.
+            let unpromised = pool.limit.saturating_sub(pool.extra);
+            let local = unpromised
                 .saturating_sub(offered)
+                .max(unpromised.min(u64::from(ordinary_probe)))
                 .min(program.status["slots"]["free"].as_u64().unwrap_or(0));
             let provider_free = pool
                 .providers
