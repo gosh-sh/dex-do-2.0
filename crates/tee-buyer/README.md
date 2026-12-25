@@ -314,3 +314,6 @@ Handle errors deliberately: `NoOffer` or `Unavailable` means inspect the market 
 **Upgrade from v1.0.16:** `Error::NoFunds` is new. A `match` over `Error` that names every variant and has no `_` arm does not compile until you add one for it. Until v1.0.16 this case was `Failed`.
 
 See the [market rules](../../specs/TEE_Market.md) for purchase, funding and settlement semantics.
+
+For read-only incident triage, see
+[how to distinguish buyer receipts, payments and mining credits](docs/payment-evidence.md).
