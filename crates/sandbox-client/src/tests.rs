@@ -1927,10 +1927,9 @@ async fn an_unknown_funding_that_was_not_consumed_is_refused() {
         s.period = std::time::Duration::from_secs(2);
         s.not_consumed = Some("expired".into());
     }
-    assert_eq!(
-        client.create(&request(), &key(ACCESS)).await.err(),
-        Some(Error::Refused)
-    );
+    let error = client.create(&request(), &key(ACCESS)).await.err().unwrap();
+    assert_eq!(error, Error::Refused);
+    assert_eq!(error.diagnostic_code(), "submission_refused");
     let s = chain.state.lock().unwrap();
     assert_eq!((s.funds.len(), s.deploys), (1, 0));
 }
@@ -2194,10 +2193,12 @@ async fn a_cut_command_stream_is_unknown_and_not_redispatched() {
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Unknown { pid: Some(7) });
-    assert_eq!(
-        sandbox.write(None, "a.txt", b"x".to_vec()).await,
-        Err(Error::Unresolved)
-    );
+    let error = sandbox
+        .write(None, "a.txt", b"x".to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(error, Error::Unresolved);
+    assert_eq!(error.diagnostic_code(), "submission_unresolved");
     let requests = &seen.lock().unwrap().requests;
     let dispatched = |p: &str| requests.iter().filter(|r| r.1.starts_with(p)).count();
     assert_eq!(dispatched("/process.Process/Start"), 1);
