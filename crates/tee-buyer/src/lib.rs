@@ -4313,7 +4313,11 @@ impl Buyer {
         body: &Value,
         id: Option<&str>,
     ) -> (u64, Answer, Option<Next>) {
-        let (buyer, deal, body) = (self.clone(), deal.clone(), body.clone());
+        let (buyer, deal, mut body) = (self.clone(), deal.clone(), body.clone());
+        // C7: the session key selects a deal locally. Every attempt sends only provider fields.
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("session_id");
+        }
         let id = id.map(str::to_owned);
         let request = tokio::spawn(async move { buyer.send_request(&deal, &body, id).await });
         request.await.expect("the request ran to its end")

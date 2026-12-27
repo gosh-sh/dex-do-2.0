@@ -131,9 +131,9 @@ class OrderMiner(unittest.TestCase):
         self.assertEqual(order_miner.answers([failed, result, done], self.WALLET, 3), ("192.0.2.1", text))
 
     def test_a_refused_order_ends_the_program(self):
-        order = f"{ACCOUNT}{CODE}"
+        order = f"{ACCOUNT}:{CODE}"  # the form of the live event view
         old, foreign, new = (self.event("tee.call.failed", nonce=nonce, status=status, to=to) for nonce, status, to in
-                             (("5", "1802", order), ("6", "1301", CODE * 2), ("7", "1801", order)))
+                             (("5", "1802", order), ("6", "1301", f"{CODE}:{CODE}"), ("7", "1801", order)))
         read = iter([[], [old], [], [old], [], [old, foreign], [], [old, foreign, new]])
         sent = mock.Mock(returncode=0, stdout=b'{"outcome":{"status":"consumed"}}')
         with tempfile.TemporaryDirectory() as work, mock.patch.dict(order_miner.os.environ, AVM_SDK=work), \

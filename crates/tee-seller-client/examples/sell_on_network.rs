@@ -11,6 +11,8 @@
 //!
 //! The first run binds the miner to the seller. `sell` then keeps running, because the client also
 //! delivers the collateral with which the seller registers and renews; stop it with Ctrl-C.
+//! `withdraw` removes one model at the configured endpoint. Keep the seller running for open
+//! deals and other models. Run `withdraw` again after the last deal closes to revoke an idle key.
 //! `sandbox-service` deploys the seller's Sandbox service once with `FUNDING` SHELL base units from
 //! the seller wallet; run it before the first `sandbox`. `sandbox` rents sandboxes out at `PRICE`
 //! SHELL base units per minute and keeps running like `sell`.
@@ -25,6 +27,7 @@ use tee_seller::{
     k1,
     network::{read_key, BookArtifacts, NetworkChain, Start},
 };
+use tee_seller_client::sdk::SaleCapacity;
 use tee_seller_client::{
     sdk::{Config, NetworkRelease, Profile, SandboxConfigure, SellOptions, SellerClient, Status},
     ChipVendor, Https, Seller,
@@ -119,6 +122,39 @@ async fn watch(client: &SellerClient) -> ! {
             last = now;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+// B3, P8, T §9.1: the applied snapshot reports funded offers and reservations separately.
+// An idle open deal still reserves a slot even when it has no active request.
+fn withdrawn(
+    capacity: &SaleCapacity,
+    accepted: Option<u64>,
+    pair: &(String, String),
+) -> Option<(u32, bool)> {
+    let (applied, pairs) = capacity;
+    if Some(*applied) != accepted {
+        return None;
+    }
+    let reserved = match pairs.get(pair) {
+        None => 0,
+        Some(p) if p.requested == Some(0) && p.offered == Some(0) => p.reserved?,
+        _ => return None,
+    };
+    // The snapshot includes configured models and reservations from earlier withdrawals.
+    let keep_key = pairs.keys().any(|(_, endpoint)| endpoint == &pair.1);
+    Some((reserved, keep_key))
+}
+
+fn remove_pair(models: &mut Value, model: &str, endpoint: &str) {
+    let Some(models) = models.as_object_mut() else {
+        return;
+    };
+    if let Some(endpoints) = models.get_mut(model).and_then(Value::as_object_mut) {
+        endpoints.remove(endpoint);
+        if endpoints.is_empty() {
+            models.remove(model);
+        }
     }
 }
 
@@ -289,26 +325,81 @@ async fn main() -> Result<(), String> {
         ("withdraw", [model]) => {
             let sale = client.withdraw(model, &endpoint).await.map_err(failed)?;
             println!("{sale:?}");
-            // The machine gets the change with the next collateral input, then empties the book.
             let pair = (model.clone(), endpoint.clone());
-            loop {
-                let status = client.status().await;
-                let sold = match status.as_ref().map(|status| &status.sale) {
-                    Ok(Some((_, sale))) => sale.contains_key(&pair),
-                    _ => true,
-                };
-                let offers = client.offers().await;
-                if !sold && offers.as_ref().is_ok_and(Vec::is_empty) {
-                    break;
+            let (reserved, keep_key) = loop {
+                if let Ok(Status {
+                    sale: Some(capacity),
+                    config_seq,
+                    ..
+                }) = client.status().await
+                {
+                    if let Some(result) = withdrawn(&capacity, config_seq, &pair) {
+                        break result;
+                    }
                 }
-                println!("still offered: {sold}, offers {offers:?}");
+                println!("waiting for withdrawal of {model} at {endpoint}");
                 tokio::time::sleep(Duration::from_secs(5)).await;
+            };
+            remove_pair(&mut models, model, &endpoint);
+            save(&models)?;
+            if reserved > 0 {
+                println!("withdrawn: {model} at {endpoint} still has {reserved} reserved slots for open deals or pending settlement");
+            } else {
+                if !keep_key {
+                    client.set_provider(&endpoint, None).await.map_err(failed)?;
+                }
+                println!("withdrawn");
             }
-            client.set_provider(&endpoint, None).await.map_err(failed)?;
-            save(&json!({}))?;
-            println!("withdrawn");
         }
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tee_seller_client::sdk::Allocation;
+
+    #[test]
+    fn withdraw_only_the_named_pair() {
+        let pair = ("a".into(), "url".into());
+        let offer = Allocation {
+            requested: Some(1),
+            reserved: Some(1),
+            offered: Some(1),
+            active: Some(0),
+        };
+        let mut capacity = (
+            7,
+            [
+                (("b".into(), "url".into()), offer),
+                (("a".into(), "other".into()), offer),
+            ]
+            .into(),
+        );
+        assert_eq!(withdrawn(&capacity, Some(6), &pair), None);
+        assert_eq!(withdrawn(&capacity, Some(7), &pair), Some((0, true)));
+        capacity.1.remove(&("b".into(), "url".into()));
+        assert_eq!(withdrawn(&capacity, Some(7), &pair), Some((0, false)));
+        capacity.1.insert(
+            pair.clone(),
+            Allocation {
+                requested: Some(0),
+                ..offer
+            },
+        );
+        assert_eq!(withdrawn(&capacity, Some(7), &pair), None);
+        capacity.1.get_mut(&pair).unwrap().offered = Some(0);
+        assert_eq!(withdrawn(&capacity, Some(7), &pair), Some((1, true)));
+    }
+
+    #[test]
+    fn save_the_remaining_models() {
+        let mut models = json!({"a":{"url":1,"other":2},"b":{"url":3}});
+        remove_pair(&mut models, "a", "url");
+        assert_eq!(models, json!({"a":{"other":2},"b":{"url":3}}));
+        remove_pair(&mut models, "b", "url");
+        assert_eq!(models, json!({"a":{"other":2}}));
+    }
 }

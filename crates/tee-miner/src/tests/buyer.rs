@@ -2549,6 +2549,15 @@ async fn seller_program_at(
     disk: &Path,
     answers: Vec<Option<String>>,
 ) -> (String, [u8; 32], Requests) {
+    mock_provider(address, disk, answers, false).await
+}
+
+async fn mock_provider(
+    address: (&str, u16),
+    disk: &Path,
+    answers: Vec<Option<String>>,
+    strict: bool,
+) -> (String, [u8; 32], Requests) {
     let (acceptor, spki) = seller_tls();
     let listener = TcpListener::bind(address).await.unwrap();
     let at = listener.local_addr().unwrap().to_string();
@@ -2560,6 +2569,20 @@ async fn seller_program_at(
             let (tcp, _) = listener.accept().await.unwrap();
             let mut tls = acceptor.accept(tcp).await.unwrap();
             let (n, body) = read_request(&mut tls).await;
+            let mut answer = answer;
+            if strict {
+                let allowed = ["model", "messages", "stream", "max_tokens"];
+                if let Some(field) = body
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .find(|k| !allowed.contains(&k.as_str()))
+                {
+                    let message = format!("property '{field}' is unsupported");
+                    let error = json!({"error":{"message":message}});
+                    answer = Some(http("400 Bad Request", &error.to_string()));
+                }
+            }
             let next = Kept::read(&disk).iter().map(|kept| kept.next).collect();
             requests.send((n, body, next)).ok();
             match answer {
@@ -3175,6 +3198,7 @@ async fn c0_c11_a_call_without_stream_gets_one_answer_and_reaches_no_chain() {
         reply => panic!("{reply:?}"),
     }
     let mut sent = body.clone();
+    sent.as_object_mut().unwrap().remove("session_id");
     sent["stream"] = json!(true);
     for _ in 0..2 {
         assert_eq!(requests.recv().await.unwrap().1, sent);
@@ -4614,10 +4638,18 @@ struct Program {
 
 impl Program {
     async fn new(number: u8, answers: Vec<Option<String>>) -> (Self, Requests) {
+        Self::with_provider(number, answers, false).await
+    }
+
+    async fn with_provider(
+        number: u8,
+        answers: Vec<Option<String>>,
+        strict: bool,
+    ) -> (Self, Requests) {
         let disk = tempfile::tempdir().unwrap();
         // C2: a handover names only the port 8701, so the seller has a loopback address of its own.
         let host = format!("127.87.{}.{number}", std::process::id() % 250 + 1);
-        let (_, tls, requests) = seller_program_at((&host, 8701), disk.path(), answers).await;
+        let (_, tls, requests) = mock_provider((&host, 8701), disk.path(), answers, strict).await;
         let chain = Arc::new(Double::default());
         let book = fixture_book();
         let (parameters, _, _) = self::chain();
@@ -4749,6 +4781,36 @@ impl Program {
     }
 }
 
+/// C7: the session field selects the deal locally, including with an explicit handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c7_session_field_stays_with_the_buyer() {
+    let answer = Some(http("402 Payment Required", &own("not_covered")));
+    let (program, mut requests) = Program::new(10, vec![answer; 3]).await;
+    let client = program.client(NOW).await;
+    let body = |id| json!({"model":"canonical","messages":[],"session_id":id});
+    let (first, (stream, _)) = tokio::join!(client.chat(body("a"), None), program.opens());
+    assert_eq!(first.unwrap().0, sdk::Request { stream, n: 1 });
+    let handle = client.session("a", "canonical").unwrap();
+    let second = client.chat(body("a"), Some(&handle)).await.unwrap();
+    assert_eq!(second.0, sdk::Request { stream, n: 2 });
+    let (third, (other, _)) = tokio::join!(client.chat(body("b"), None), program.opens_order(2));
+    assert_ne!(stream, other);
+    assert_eq!(
+        third.unwrap().0,
+        sdk::Request {
+            stream: other,
+            n: 1
+        }
+    );
+    for _ in 0..3 {
+        let (_, sent, _) = requests.recv().await.unwrap();
+        assert_eq!(
+            sent,
+            json!({"model":"canonical","messages":[],"stream":true})
+        );
+    }
+}
+
 /// C6-C9: the program `buy_on_network` over the SDK: its first prompt orders one deal, the next
 /// prompt and the prompt of a later start on the same state are requests 2 and 3 of that deal, also
 /// after a failed one, which goes out once; its `close` closes the deal, waits until it ended and
@@ -4772,7 +4834,7 @@ async fn c7_c9_the_ready_program_keeps_one_deal_over_prompts_and_starts() {
         failed.clone(),
         failed,
     ];
-    let (program, mut requests) = Program::new(1, answers).await;
+    let (program, mut requests) = Program::with_provider(1, answers, true).await;
     let chain = &program.chain;
 
     let client = program.client(NOW).await;
@@ -5472,7 +5534,8 @@ async fn c4_c8_c9_every_attempt_of_a_call_has_a_record_with_its_id() {
         tokio::spawn(async move { client.chat_with_id(&id, body, None).await })
     };
     for _ in 0..3 {
-        requests.recv().await.unwrap();
+        let (_, sent, _) = requests.recv().await.unwrap();
+        assert!(sent.get("session_id").is_none());
     }
     call.abort();
     assert!(call.await.is_err(), "the call was cut off");
@@ -5641,6 +5704,7 @@ async fn c0_c7_the_local_chat_completions_api() {
         (200, sse("one"))
     );
     assert_eq!(requests.recv().await.unwrap().1, body);
+    body["session_id"] = json!(session);
 
     body["stream"] = json!(false);
     let messages = body["messages"].as_array_mut().unwrap();
@@ -5656,10 +5720,9 @@ async fn c0_c7_the_local_chat_completions_api() {
     body["messages"] = json!([{"role":"user","content":"another start"}]);
     let named = [LOCAL, ("x-session-id", &session[..])];
     assert_eq!(post_local(&app, path, &named, &body).await.0, 200);
-    let numbers = [
-        requests.recv().await.unwrap().0,
-        requests.recv().await.unwrap().0,
-    ];
+    let (number, second, _) = requests.recv().await.unwrap();
+    assert!(second.get("session_id").is_none());
+    let numbers = [number, requests.recv().await.unwrap().0];
     assert_eq!(numbers, [2, 3], "the requests of one deal");
     assert!(chain
         .sent

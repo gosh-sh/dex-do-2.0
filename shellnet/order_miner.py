@@ -76,7 +76,7 @@ def last_order(listed, wallet, after=0):
 def refusals(listed, contract):
     """The calls of a wallet that `contract` refused: their nonces with the status that it answered."""
     return {fields["nonce"]: fields["status"] for _, name, fields in listed or []
-            if name == "tee.call.failed" and fields["to"] == contract.replace(":", "")}
+            if name == "tee.call.failed" and fields["to"].replace(":", "") == contract.replace(":", "")}
 
 
 def answers(listed, wallet, order):
