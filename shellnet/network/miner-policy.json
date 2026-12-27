@@ -87,8 +87,8 @@
         "firmware_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
         "guest_features": 1,
         "guest_policy": 196608,
-        "measurement": "22b1d19b3f99d93f5dde6675c085ad270f6f551d79bc595093179d9ae082dec3b33eb189e9c40fc5c0496121ab57f49a",
-        "release_id": "de2251aacbb3f2eca080b25faacaf1df2b2dd13ce637f9e985cdb591bfbf9d62",
+        "measurement": "7553c86647103913f5ed7d5dce5d265a977008a7abd330588209991fd8d8401279343c849aea3183a316de25ea47254b",
+        "release_id": "629be885b9bd483b934d159d5bb93c4f907a39c2258f1536b27cfa4aa3b157f7",
         "vcpu_type": "EPYC-Turin",
         "vcpus": 1
       },
@@ -96,8 +96,8 @@
         "firmware_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
         "guest_features": 1,
         "guest_policy": 196608,
-        "measurement": "a2434e45996b30d6d632526feac0ffe52542a6522d7bb48ee411ea6b08572881a69ca0f6ef1b1f6825354e6c3aed221f",
-        "release_id": "de2251aacbb3f2eca080b25faacaf1df2b2dd13ce637f9e985cdb591bfbf9d62",
+        "measurement": "94d10c8080493c19ed6254dacce1bb5b9b22f58ce394d26c0948cbe8f4be631775456355eb362a3e48107cbf0cde73d4",
+        "release_id": "629be885b9bd483b934d159d5bb93c4f907a39c2258f1536b27cfa4aa3b157f7",
         "vcpu_type": "EPYC-Milan",
         "vcpus": 1
       }

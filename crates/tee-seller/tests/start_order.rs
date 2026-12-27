@@ -39,6 +39,8 @@ fn now_ms() -> u64 {
 /// `fail_reads` reads fail.
 #[derive(Default)]
 struct Node {
+    recovery: Mutex<Vec<tokio::time::Instant>>,
+    fail_recovery: AtomicBool,
     reads: AtomicU64,
     batches: Mutex<VecDeque<Vec<Event>>>,
     fail_reads: AtomicU64,
@@ -60,6 +62,16 @@ impl Node {
 impl Chain for Node {
     fn wallet_public_key(&self, _: &[u8]) -> Result<[u8; 32], String> {
         Ok(WALLET)
+    }
+    async fn restored_calls(&self, _: &[u64]) -> Result<Vec<Event>, String> {
+        self.recovery
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+        if self.fail_recovery.swap(false, Ordering::SeqCst) {
+            return Err("Wallet history unavailable".into());
+        }
+        Ok(Vec::new())
     }
     async fn next_events(&self) -> Result<ChainUpdate, String> {
         let gate = self.gate.lock().unwrap().clone();
@@ -2830,4 +2842,22 @@ async fn k4_the_seller_policy_resend_opens_the_selection_only_with_its_code_hash
         serve.abort();
         h.task.abort();
     }
+}
+
+/// M §5.8: recovering the sealed Wallet history is part of startup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_wallet_recovery_waits_one_second_and_resumes_startup() {
+    let h = harness(Miner::default());
+    let node = Arc::new(Node::default());
+    node.batches
+        .lock()
+        .unwrap()
+        .push_back(vec![market_event(now_ms() / 1000 - 1)]);
+    node.fail_recovery.store(true, Ordering::SeqCst);
+    let runtime = start(&h, node.clone()).await.unwrap();
+    let attempts = node.recovery.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts[1] - attempts[0] >= Duration::from_secs(1));
+    drop(runtime);
+    h.task.abort();
 }

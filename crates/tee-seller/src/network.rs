@@ -169,6 +169,8 @@ pub struct NetworkChain {
     /// P10: the deals of this wallet whose deployment a read on the request path found, and
     /// the last `tee.stream.handover` row read of each, until the view follows the deal.
     looked_up: Mutex<BTreeMap<[u8; 64], Option<String>>>,
+    program_view: bool,
+    wallet_tail: OnceLock<Option<String>>,
     seller_events: OnceLock<SellerEvents>,
     /// Why the last read of the buyer's event view failed; none after one that succeeded.
     view_error: Mutex<Option<String>>,
@@ -379,10 +381,18 @@ impl NetworkChain {
             discovered: AtomicBool::new(false),
             unopened: Mutex::default(),
             looked_up: Mutex::new(BTreeMap::new()),
+            program_view: false,
+            wallet_tail: OnceLock::new(),
             seller_events: OnceLock::new(),
             view_error: Mutex::default(),
             send_error: Mutex::default(),
         })
+    }
+
+    /// P1, P3: read the seller program view, restricted to this Wallet's offers.
+    pub fn seller_program(mut self) -> Self {
+        self.program_view = true;
+        self
     }
 
     /// X6, P19: the AVM network id that the SDK signs every message for (`--network-id`); none
@@ -530,7 +540,19 @@ impl NetworkChain {
         account: Option<&[u8; 64]>,
         name: Option<&str>,
         from: Option<u64>,
+        after: Option<String>,
+    ) -> Result<(Vec<Value>, Option<String>), String> {
+        self.select_rows(account, name, from, after, |_| true).await
+    }
+
+    // Consume every page, including a completely discarded suffix, before committing a cursor.
+    async fn select_rows(
+        &self,
+        account: Option<&[u8; 64]>,
+        name: Option<&str>,
+        from: Option<u64>,
         mut after: Option<String>,
+        mut keep: impl FnMut(&Value) -> bool,
     ) -> Result<(Vec<Value>, Option<String>), String> {
         let query = match from {
             Some(from) => &EVENTS.replace(
@@ -561,7 +583,12 @@ impl NetworkChain {
             } else if next {
                 return Err("invalid events page".into());
             }
-            rows.extend(edges.into_iter().map(|mut edge| edge["node"].take()));
+            rows.extend(
+                edges
+                    .into_iter()
+                    .map(|mut edge| edge["node"].take())
+                    .filter(|row| keep(row)),
+            );
             if !next {
                 return Ok((rows, after));
             }
@@ -628,10 +655,11 @@ impl NetworkChain {
         release: &sandbox_records::NetworkRelease,
         after: Option<String>,
     ) -> Result<(Vec<sandbox::VerifiedOrder>, Option<String>), String> {
-        let (mut rows, after) = self
-            .rows(None, Some(sandbox::ORDER_CREATED), None, after)
+        let (rows, after) = self
+            .select_rows(None, Some(sandbox::ORDER_CREATED), None, after, |row| {
+                sandbox::hint(row, release).is_ok()
+            })
             .await?;
-        rows.retain(|row| sandbox::hint(row, release).is_ok());
         let mut blocks = Blocks::new(&rows);
         let mut orders = Vec::new();
         for row in &rows {
@@ -681,7 +709,36 @@ impl NetworkChain {
         ),
         String,
     > {
-        let (rows, after) = self.rows(Some(account), name, None, after).await?;
+        self.proved_to(account, name, after, None).await
+    }
+
+    /// S8.2: select Wallet payments before fetching blocks. Every selected
+    /// event and its inbound message still have to pass the same proof.
+    pub(crate) async fn proved_to(
+        &self,
+        account: &[u8; 64],
+        name: Option<&str>,
+        after: Option<String>,
+        to: Option<&[u8; 64]>,
+    ) -> Result<
+        (
+            Vec<(tee_event_proof::Event, tee_event_proof::Inbound)>,
+            Option<String>,
+        ),
+        String,
+    > {
+        let target = to.map(address);
+        let (rows, after) = self
+            .select_rows(Some(account), name, None, after, |row| {
+                target.as_ref().is_none_or(|to| {
+                    row["fields"].as_array().is_some_and(|fields| {
+                        fields
+                            .iter()
+                            .any(|f| f["name"] == "to" && f["value"] == *to)
+                    })
+                })
+            })
+            .await?;
         let mut blocks = Blocks::new(&rows);
         let mut events = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -707,16 +764,25 @@ impl NetworkChain {
         let name = Some("tee.wallet.sent");
         let to = hex::encode(to);
         for from in [Some(from), None] {
-            let (rows, _) = self.rows(Some(wallet), name, from, None).await?;
             let (mut whole, mut later) = (from.is_none(), false);
-            for row in &rows {
-                let (_, event) = decoded(row, wallet).ok_or("invalid tee.wallet.sent")?;
-                let executed = event.data["nonce"].as_u64();
-                match executed.ok_or("invalid tee.wallet.sent")? {
-                    executed if executed == nonce => return Ok(Some(event.data["to"] == to)),
-                    executed if executed > nonce => later = true,
-                    _ => whole |= !later,
+            let mut answer = None;
+            self.select_rows(Some(wallet), name, from, None, |row| {
+                if answer.is_none() {
+                    let event = decoded(row, wallet).map(|(_, e)| e);
+                    match event.as_ref().and_then(|e| e.data["nonce"].as_u64()) {
+                        None => answer = Some(Err("invalid tee.wallet.sent".into())),
+                        Some(n) if n == nonce => {
+                            answer = Some(Ok(Some(event.is_some_and(|e| e.data["to"] == to))))
+                        }
+                        Some(n) if n > nonce => later = true,
+                        _ => whole |= !later,
+                    }
                 }
+                false
+            })
+            .await?;
+            if let Some(result) = answer {
+                return result;
             }
             if !later {
                 return Ok(None);
@@ -795,12 +861,13 @@ impl NetworkChain {
         let wallet = hex::encode(wallet);
         let mut answers = Vec::new();
         for name in [DEPLOY_RESULT, DAUGHTER_RECHECKED] {
-            let (mut rows, _) = self.rows(Some(nitro), Some(name), Some(from), None).await?;
-            rows.retain(|row| {
-                let fields = row["fields"].as_array();
-                let names = |f: &Value| f["name"] == "wallet" && f["value"] == *wallet;
-                name == DAUGHTER_RECHECKED || fields.is_some_and(|f| f.iter().any(names))
-            });
+            let (rows, _) = self
+                .select_rows(Some(nitro), Some(name), Some(from), None, |row| {
+                    let fields = row["fields"].as_array();
+                    let names = |f: &Value| f["name"] == "wallet" && f["value"] == *wallet;
+                    name == DAUGHTER_RECHECKED || fields.is_some_and(|f| f.iter().any(names))
+                })
+                .await?;
             let mut blocks = Blocks::new(&rows);
             for row in &rows {
                 answers.push(self.prove_message(&mut blocks, row).await?);
@@ -906,14 +973,12 @@ impl NetworkChain {
             ["tee.offer.stored", "tee.stream.deployed"]
         };
         for name in names {
-            let (rows, _) = self.rows(None, Some(name), None, None).await?;
-            for row in rows {
-                let Some((_, event)) = emitter(&row).and_then(|source| decoded(&row, &source))
-                else {
-                    continue;
+            self.select_rows(None, Some(name), None, None, |row| {
+                let Some((_, event)) = emitter(row).and_then(|source| decoded(row, &source)) else {
+                    return false;
                 };
                 if books.contains(&event.source) {
-                    continue;
+                    return false;
                 }
                 let mine = match name {
                     "tee.offer.stored" => event.data["seller_wallet"]
@@ -921,10 +986,10 @@ impl NetworkChain {
                         .is_some_and(|seller| decode_hex::<64>(seller).ok() == Some(*wallet)),
                     "tee.stream.extended" => {
                         if ExtendedStream::from_event(event.source, &event.data).is_none() {
-                            continue;
+                            return false;
                         }
                         unopened.push(event);
-                        continue;
+                        return false;
                     }
                     _ => self
                         .deal(&event)
@@ -934,7 +999,9 @@ impl NetworkChain {
                 if mine {
                     books.push(event.source);
                 }
-            }
+                false
+            })
+            .await?;
         }
         for book in books {
             self.follow_book(book);
@@ -1067,7 +1134,17 @@ impl NetworkChain {
         let to = hex::encode(configured_event.source);
         let config = configured(&configured_event.data)?;
         let (rows, _) = self
-            .rows(Some(&seller.wallet), Some("tee.wallet.sent"), None, None)
+            .select_rows(
+                Some(&seller.wallet),
+                Some("tee.wallet.sent"),
+                None,
+                None,
+                |row| {
+                    decoded(row, &seller.wallet).is_some_and(|(_, e)| {
+                        e.data["nonce"].as_u64() == Some(nonce) && e.data["to"] == to
+                    })
+                },
+            )
             .await
             .ok()?;
         for row in rows {
@@ -1092,6 +1169,149 @@ impl NetworkChain {
             return None;
         }
         None
+    }
+
+    /// P19: the cursor after the newest event of `wallet` at the first call; `None` for a wallet
+    /// without events. Failed reads and later calls do not move it.
+    async fn pinned_tail(&self, wallet: &[u8; 64]) -> Result<Option<String>, String> {
+        if let Some(after) = self.wallet_tail.get() {
+            return Ok(after.clone());
+        }
+        let tail = EVENTS.replace("first: 1000", "last: 1");
+        let variables = json!({"dapp":hex::encode(&wallet[..32]),"account":hex::encode(&wallet[32..]),"name":null,"after":null});
+        let newest = self.graphql(&tail, variables).await?;
+        let page = &newest["avm_events"];
+        let edges = page["edges"].as_array().ok_or("invalid Wallet tail")?;
+        let after = if edges.is_empty() {
+            None
+        } else {
+            let end = page["pageInfo"]["endCursor"].as_str();
+            Some(end.ok_or("missing Wallet cursor")?.to_owned())
+        };
+        Ok(self.wallet_tail.get_or_init(|| after).clone())
+    }
+
+    // P1/P4: registration and machine history. P3/P10/P19: a sealed invoice
+    // or refusal can have an old nonce. S2: preserve linked Service inputs.
+    // Once the Wallet cursor exists every new send can settle a live call.
+    async fn view_rows(
+        &self,
+        query: &Query,
+        seller: bool,
+    ) -> Result<(Vec<Value>, Option<String>), String> {
+        let seller = seller && self.program_view;
+        let own = seller && self.wallet.get() == Some(&query.account);
+        // A refresh replays rows racing the named reads with the same ids.
+        if own && query.after.is_none() {
+            if let Some(after) = self.pinned_tail(&query.account).await? {
+                let mut facts = Vec::new();
+                for name in ["tee.machine", "tee.registration"] {
+                    facts.extend(
+                        self.rows(Some(&query.account), Some(name), None, None)
+                            .await?
+                            .0,
+                    );
+                }
+                facts.sort_by(|a, b| a["chain_order"].as_str().cmp(&b["chain_order"].as_str()));
+                return Ok((facts, Some(after)));
+            }
+        }
+        let cold_book = seller && query.book && query.after.is_none();
+        let stream = |event: &Event| {
+            event.data["stream"]
+                .as_str()
+                .and_then(|v| decode_hex::<64>(v).ok())
+        };
+        // P3/P10/P19: an ended stream has no payable requests. Keep its
+        // deployment, linked offer inputs and end for fees and sealed cleanup.
+        // Confirm every end in the cursor-bearing read before using the hint.
+        let mut ended = std::collections::BTreeSet::new();
+        if cold_book {
+            self.select_rows(
+                Some(&query.account),
+                Some("tee.stream.ended"),
+                None,
+                None,
+                |row| {
+                    if let Some((_, event)) = decoded(row, &query.account) {
+                        if self.wallet.get().is_some_and(|wallet| {
+                            event.data["seller_wallet"]
+                                .as_str()
+                                .and_then(|v| decode_hex::<64>(v).ok())
+                                == Some(*wallet)
+                        }) {
+                            ended.extend(stream(&event));
+                        }
+                    }
+                    false
+                },
+            )
+            .await?;
+        }
+        let mut confirmed = std::collections::BTreeSet::new();
+        let result = self
+            .select_rows(
+                Some(&query.account),
+                query.name,
+                None,
+                query.after.clone(),
+                |row| {
+                    let name = row["event_name"].as_str().unwrap_or_default();
+                    if own {
+                        // P1/P4: registration and machine. W2 receipts have
+                        // no transition. P19/G11: keep all new outcomes.
+                        return matches!(
+                            name,
+                            "tee.registration"
+                                | "tee.machine"
+                                | "tee.wallet.sent"
+                                | "tee.call.failed"
+                        );
+                    }
+                    if cold_book && matches!(name, "tee.request.closed" | "tee.stream.ended") {
+                        if let Some(id) = decoded(row, &query.account).and_then(|(_, e)| stream(&e))
+                        {
+                            if name == "tee.request.closed" && ended.contains(&id) {
+                                return false;
+                            }
+                            if name == "tee.stream.ended" && self.for_seller(row, &query.account) {
+                                confirmed.insert(id);
+                            }
+                        }
+                    }
+                    if seller && query.book {
+                        return self.for_seller(row, &query.account);
+                    }
+                    true
+                },
+            )
+            .await?;
+        if !ended.is_subset(&confirmed) {
+            return Err("incomplete Book history".into());
+        }
+        Ok(result)
+    }
+
+    fn for_seller(&self, row: &Value, book: &[u8; 64]) -> bool {
+        let Some(wallet) = self.wallet.get() else {
+            return true;
+        };
+        let Some((_, event)) = decoded(row, book) else {
+            return false;
+        };
+        match event.name.as_str() {
+            // B5/P7: identify the Book before using its offers. P8/P19: its
+            // stored/deleted offers and P10/P18: its settled requests.
+            "tee.offer.stored" | "tee.offer.deleted" | "tee.request.closed"
+            | "tee.stream.ended" => event.data["seller_wallet"]
+                .as_str()
+                .and_then(|v| decode_hex::<64>(v).ok())
+                .is_none_or(|w| w == *wallet),
+            // P3/P10: follow only deals sold here. Extended terms still need
+            // the account opening, so leave that decision to open_extended.
+            "tee.stream.deployed" => self.deal(&event).is_none_or(|(_, _, sold)| sold),
+            _ => true,
+        }
     }
 
     /// 3.1: one read of the event view, once per block production time: the newest block, then
@@ -1174,11 +1394,16 @@ impl NetworkChain {
             if read.is_empty() {
                 let together = queries[at..]
                     .iter()
-                    .take(READS)
+                    .take(if self.program_view && queries[at].after.is_none() {
+                        8
+                    } else {
+                        READS
+                    })
+                    .take_while(|q| {
+                        !self.program_view || q.after.is_none() == queries[at].after.is_none()
+                    })
                     .take_while(|query| visible(query) == visible(&queries[at]))
-                    .map(|query| {
-                        self.rows(Some(&query.account), query.name, None, query.after.clone())
-                    });
+                    .map(|query| self.view_rows(query, spending_wallet.is_none()));
                 read.extend(join_all(together).await);
             }
             let mut query = queries[at].clone();
@@ -1260,9 +1485,12 @@ impl NetworkChain {
                         }
                     }
                 }
-                if spending_wallet.is_some() && query.book && !query.canonical_book {
+                if (spending_wallet.is_some() || self.program_view)
+                    && query.book
+                    && !query.canonical_book
+                {
                     self.observe_book(&mut query, &event);
-                    if !query.canonical_book {
+                    if spending_wallet.is_some() && !query.canonical_book {
                         continue;
                     }
                 }
@@ -1316,6 +1544,14 @@ impl NetworkChain {
                     }));
                 }
                 account_events.push((order, event));
+            }
+            if self.program_view && query.canonical_book && query.after.is_none() {
+                let ended: std::collections::BTreeSet<[u8; 64]> = account_events
+                    .iter()
+                    .filter(|(_, e)| e.name == "tee.stream.ended")
+                    .filter_map(|(_, e)| decode_hex(e.data["stream"].as_str()?).ok())
+                    .collect();
+                named.retain(|q| !ended.contains(&q.account));
             }
             for query in named {
                 if !queries.iter().any(|known| known.account == query.account) {
@@ -1498,6 +1734,49 @@ impl Chain for NetworkChain {
             Account::Uninitialized { shell } | Account::Initialized { shell } => Some(shell),
             Account::Absent => None,
         }
+    }
+
+    async fn restored_calls(&self, nonces: &[u64]) -> Result<Vec<Event>, String> {
+        if !self.program_view {
+            return Ok(Vec::new());
+        }
+        let wallet = self.wallet.get().ok_or("missing seller wallet")?;
+        // P19: pin the boundary before recovering old calls or issuing the
+        // first new one. Neither a recovery retry nor a failed view moves it.
+        self.pinned_tail(wallet).await?;
+        if nonces.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut waiting: std::collections::BTreeSet<_> = nonces.iter().copied().collect();
+        let mut calls = Vec::new();
+        // P3/P10: the nonces in sealed state become known only after the
+        // miner has accepted its first body. P19 needs each matching send,
+        // or the first later send, and the exact native failure if any.
+        for name in ["tee.wallet.sent", "tee.call.failed"] {
+            self.select_rows(Some(wallet), Some(name), None, None, |row| {
+                let Some((order, event)) = decoded(row, wallet) else {
+                    return false;
+                };
+                if let Some(n) = event.data["nonce"].as_u64() {
+                    let needed = if name == "tee.wallet.sent" {
+                        let needed = waiting.first().is_some_and(|first| *first <= n);
+                        while waiting.first().is_some_and(|first| *first <= n) {
+                            waiting.pop_first();
+                        }
+                        needed
+                    } else {
+                        nonces.contains(&n)
+                    };
+                    if needed {
+                        calls.push((order, event));
+                    }
+                }
+                false
+            })
+            .await?;
+        }
+        calls.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(calls.into_iter().map(|(_, event)| event).collect())
     }
 
     async fn next_events(&self) -> Result<ChainUpdate, String> {
@@ -2785,7 +3064,8 @@ pub async fn serve(
         |tls_spki_sha256, wallet, miner| inputs.build(&start, tls_spki_sha256, wallet, miner);
     loop {
         let settings = start.settings.clone();
-        let chain = NetworkChain::new(settings, &[], &inputs.contracts, proof.clone())?;
+        let chain =
+            NetworkChain::new(settings, &[], &inputs.contracts, proof.clone())?.seller_program();
         let chain = Arc::new(chain);
         let runtime = Runtime::start(socket.clone(), chain.clone(), &seller, clock.clone()).await?;
         listener = match &start.sandbox {

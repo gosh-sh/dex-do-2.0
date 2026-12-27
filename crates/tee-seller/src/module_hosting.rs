@@ -184,6 +184,15 @@ pub trait OrderingChain: Send + Sync {
         account: &A64,
         name: Option<&str>,
     ) -> Result<Vec<(Event, Inbound)>, String>;
+    /// S8.2: only payments and refusals to this ordering wallet.
+    async fn payments(
+        &self,
+        account: &A64,
+        name: &str,
+        _to: &A64,
+    ) -> Result<Vec<(Event, Inbound)>, String> {
+        self.events(account, Some(name)).await
+    }
     /// V12, X12: the answers of the Nitro verifier contract `nitro` to the orders of `wallet` since
     /// `from` (`daughter_chain::recorded_since`): its `deploy.result` and, of any order, its
     /// `deploy.daughter.rechecked`.
@@ -225,6 +234,18 @@ impl OrderingChain for SandboxMarket {
         name: Option<&str>,
     ) -> Result<Vec<(Event, Inbound)>, String> {
         Ok(self.chain.proved_events(account, name, None).await?.0)
+    }
+    async fn payments(
+        &self,
+        account: &A64,
+        name: &str,
+        to: &A64,
+    ) -> Result<Vec<(Event, Inbound)>, String> {
+        Ok(self
+            .chain
+            .proved_to(account, Some(name), None, Some(to))
+            .await?
+            .0)
     }
     async fn answers(
         &self,
@@ -485,10 +506,10 @@ impl ModuleHosting {
         }
         let failed = self
             .chain
-            .events(seller, Some(sandbox::CALL_FAILED))
+            .payments(seller, sandbox::CALL_FAILED, wallet)
             .await?;
         let refused = Self::refused(&failed, seller, wallet);
-        let rows = self.chain.events(seller, Some(WALLET_SENT)).await?;
+        let rows = self.chain.payments(seller, WALLET_SENT, wallet).await?;
         let sent: Vec<(u64, u128, u64)> = rows
             .iter()
             .filter_map(|(event, _)| {

@@ -142,6 +142,11 @@ pub trait Chain: Send + Sync {
     async fn wallet_balance(&self, _wallet: [u8; 64]) -> Option<u128> {
         None
     }
+    /// P3, P19: recover ingress facts omitted from the initial Wallet
+    /// history for the nonces of certificates restored from sealed state.
+    async fn restored_calls(&self, _nonces: &[u64]) -> Result<Vec<Event>, String> {
+        Ok(Vec::new())
+    }
     /// Reads a batch for startup, before the runtime serves deal lookups.
     async fn next_events(&self) -> Result<ChainUpdate, String>;
     /// Applies one batch to the running event view. The network adapter advances the cursors
@@ -618,10 +623,28 @@ impl Runtime {
         seller
             .restore_state(&state)
             .map_err(|_| "malformed seller state")?;
+        let nonces: Vec<_> = state["unsent"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["nonce"].as_u64())
+            .collect();
+        // M §5.8: a failed Wallet page is a failed startup read.
+        let calls = loop {
+            match chain.restored_calls(&nonces).await {
+                Ok(calls) => break calls,
+                Err(_) => tokio::time::sleep(failed_read_pause(&mut pause, &view, &*clock)).await,
+            }
+        };
+        for call in calls.into_iter().rev() {
+            if ids.insert(call.id.clone()) {
+                let at = events.partition_point(|event| event.block_time < call.block_time);
+                events.insert(at, call);
+            }
+        }
         let runtime = Self::new(seller, miner_socket, chain, tls, clock)?;
         runtime.local.lock().await.tls_declared = declared;
-        // P13: the read that gave the delivered body; the start makes no
-        // other chain read, so a chain outage alone does not end it. That
+        // P13: the read that gave the delivered body. That
         // read already set the guest clock, which is never set back; P10:
         // the view's lag runs from that read, not from the miner calls.
         runtime.seller.clock_started(&view);

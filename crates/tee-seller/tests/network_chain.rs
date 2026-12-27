@@ -130,6 +130,7 @@ fn block(id: &str, height: u64) -> Value {
 
 /// The Block Manager's state and the requests it was sent.
 struct Fake {
+    long_history: bool,
     newest: u64,
     rows: Vec<Value>,
     blocks: BTreeMap<String, Value>,
@@ -168,6 +169,7 @@ struct Fake {
 impl Default for Fake {
     fn default() -> Self {
         Self {
+            long_history: false,
             newest: 1_000,
             rows: Vec::new(),
             blocks: BTreeMap::new(),
@@ -304,6 +306,60 @@ fn answer(fake: &mut Fake, request: &Value) -> Value {
         // Without `first` the Block Manager serves pages of 50 rows.
         let first = usize::try_from(number("first: ").unwrap_or(50)).unwrap();
         let page = fake.page.min(first);
+        if query.contains("last: 1")
+            && vars["account"] == account(&wallet())
+            && fake
+                .rows
+                .iter()
+                .any(|r| r["src_account"] == vars["account"])
+        {
+            let end = fake
+                .rows
+                .iter()
+                .rfind(|r| r["src_account"] == vars["account"])
+                .unwrap();
+            return json!({"data":{"blockchain":{"avm_events":{"edges":[{"node":end}],"pageInfo":{"endCursor":end["chain_order"],"hasNextPage":false}}}}});
+        }
+
+        if fake.long_history && vars["name"].is_null() && !query.contains("last: 1") {
+            let history = if vars["account"] == account(&wallet())
+                && vars["after"].as_str().unwrap_or_default() < "00100001"
+            {
+                Some((wallet(), 100_000, "tee.received"))
+            } else if vars["account"] == account(&BOOK) {
+                Some((BOOK, 25_000, "tee.offer.deleted"))
+            } else {
+                None
+            };
+            if let Some((source, count, name)) = history {
+                let start = after.parse::<usize>().unwrap_or_default();
+                if start < count {
+                    let end = (start + page).min(count);
+                    let edges: Vec<_> = (start + 1..=end)
+                        .map(|i| {
+                            let order = format!("{i:08}");
+                            let fields = if source == BOOK {
+                                json!([field(
+                                    "seller_wallet",
+                                    "address",
+                                    format!("{}:{}", dapp(&[4; 64]), account(&[4; 64])).into()
+                                )])
+                            } else {
+                                json!([])
+                            };
+                            let name = if source == wallet() && i % 2 == 0 {
+                                "tee.wallet.sent"
+                            } else {
+                                name
+                            };
+                            let node = row(&order, source, name, "b1", 10, fields);
+                            json!({"cursor":order,"node":node})
+                        })
+                        .collect();
+                    return json!({"data":{"blockchain":{"avm_events":{"edges":edges,"pageInfo":{"endCursor":format!("{end:08}"),"hasNextPage":true}}}}});
+                }
+            }
+        }
         let matching: Vec<&Value> = fake
             .rows
             .iter()
@@ -4761,6 +4817,31 @@ async fn an_unavailable_extended_opening_does_not_hold_the_book_cursor() {
         ],
         ..Fake::default()
     };
+    // P10: the program must also follow the live extended stream when
+    // the retained opening is already available at startup.
+    let mut program = link(
+        Fake {
+            accounts: fake.accounts.clone(),
+            rows: fake.rows.clone(),
+            ..Fake::default()
+        },
+        |_| {},
+    )
+    .await;
+    program.chain = program.chain.seller_program();
+    program.chain.restored_calls(&[]).await.unwrap();
+    let replay = program.chain.next_events().await.unwrap();
+    assert_eq!(
+        names(&replay.events),
+        [
+            "tee.stream.extended",
+            "tee.offer.deleted",
+            "tee.params.tuning",
+            "tee.stream.closing"
+        ]
+    );
+    assert_eq!(replay.events[0].data["s1"], hex::encode(&init));
+
     let link = link(fake, |_| {}).await;
     let first = link.chain.next_events().await.unwrap();
     assert_eq!(
@@ -5903,4 +5984,431 @@ async fn a_migration_wallet_init_needs_its_funding_and_the_code_of_the_network()
             "{reason}: {refused:?}"
         );
     }
+}
+
+/// P1, P3: a filtered page still advances the cursor, including its last row.
+#[tokio::test]
+async fn seller_history_crosses_long_empty_pages_without_retaining_receipts() {
+    let history = |long_history| Fake {
+        long_history,
+        rows: vec![
+            row(
+                "00100001",
+                wallet(),
+                "tee.machine",
+                "b1",
+                11,
+                json!([
+                    field("hw_identity", "data", json!(hex::encode([0; 32]))),
+                    field("nitro_epoch", "u64", json!("1"))
+                ]),
+            ),
+            row(
+                "00100002",
+                wallet(),
+                "tee.machine",
+                "b1",
+                12,
+                json!([
+                    field("hw_identity", "data", json!(hex::encode([1; 32]))),
+                    field("nitro_epoch", "u64", json!("2"))
+                ]),
+            ),
+            row("00100003", BOOK, "tee.book.created", "b1", 13, json!([])),
+        ],
+        ..Default::default()
+    };
+    let mut long = link(history(true), |_| {}).await;
+    let short = link(history(false), |_| {}).await;
+    long.chain = long.chain.seller_program();
+
+    use support::{
+        books, config, miner_key, status, DEPLOY_FEE, MODEL, NOW, RELEASES, RENT_PER_DAY, TLS,
+        VERIFIER,
+    };
+    use tee_seller::{Action, Fees, Identities, Seller};
+    long.chain.restored_calls(&[]).await.unwrap();
+    let read = long.chain.next_events().await.unwrap();
+    let expected = short.chain.next_events().await.unwrap();
+    assert_eq!(names(&read.events), names(&expected.events));
+    assert_eq!(read.events.len(), 3);
+    for (a, b) in read.events.iter().zip(&expected.events) {
+        assert_eq!((&a.id, &a.data, a.source), (&b.id, &b.data, b.source));
+    }
+    let mut seller = Seller::new(
+        Identities {
+            wallet: wallet_key(),
+            wallet_address: wallet(),
+            miner: miner_key(),
+            tls_spki_sha256: TLS,
+            parameters: PARAMETERS,
+            verifier: VERIFIER,
+            book: books(&[(MODEL, BOOK)]),
+            releases: RELEASES,
+            platform: "tdx".into(),
+        },
+        Fees {
+            rent_per_day: RENT_PER_DAY,
+            payout: 3,
+            invoice_report: 0,
+            work: 0,
+            deploy: DEPLOY_FEE,
+        },
+    )
+    .unwrap();
+
+    seller
+        .check_clock((NOW - 1) * 1000, (NOW - 1) * 1000)
+        .unwrap();
+    seller.check_clock(NOW * 1000, NOW * 1000).unwrap();
+    for event in read.events {
+        seller.observe(event).unwrap();
+    }
+    seller
+        .configure(&serde_json::to_vec(&config()).unwrap())
+        .unwrap();
+    seller.update_status(status(256, 4, true)).unwrap();
+    assert!(seller.tick().iter().any(
+        |a| matches!(a,Action::Wallet(call) if call.to==VERIFIER && call.method=="challenge")
+    ));
+    long.chain.follow(VERIFIER);
+    long.fake.lock().unwrap().rows.push(row(
+        "00100004",
+        VERIFIER,
+        "tee.challenge",
+        "b1",
+        NOW,
+        json!([
+            field(
+                "caller",
+                "address",
+                json!(format!("{}:{}", dapp(&wallet()), account(&wallet())))
+            ),
+            field("nonce", "data", json!(hex::encode([0x83; 32]))),
+            field("expires_at", "u64", json!((NOW + 600).to_string()))
+        ]),
+    ));
+    let update = long.chain.next_events().await.unwrap();
+    assert_eq!(names(&update.events), ["tee.challenge"]);
+    for event in update.events {
+        seller.observe(event).unwrap();
+    }
+    assert!(seller
+        .tick()
+        .iter()
+        .any(|a| matches!(a,Action::Attest{nonce} if *nonce==[0x83;32])));
+    seller
+        .attested(json!({"nonce":hex::encode([0x83;32]),"evidence":"LOCAL TEST ATTESTATION"}))
+        .unwrap();
+    assert!(seller
+        .tick()
+        .iter()
+        .any(|a| matches!(a,Action::Wallet(call) if call.to==VERIFIER && call.method=="verify")));
+    long.fake.lock().unwrap().rows.push(row(
+        "00100005",
+        wallet(),
+        "tee.wallet.sent",
+        "b1",
+        14,
+        json!([field("nonce", "u64", json!("42"))]),
+    ));
+    assert_eq!(
+        names(&long.chain.next_events().await.unwrap().events),
+        ["tee.wallet.sent"]
+    );
+    assert!(long.chain.next_events().await.unwrap().events.is_empty());
+}
+
+/// P3, P10, P19: old calls come from sealed nonces, new ones from the
+/// pinned cursor, even when both recovery and the initial view fail once.
+#[tokio::test]
+async fn wallet_recovery_keeps_the_boundary_across_failed_reads() {
+    let outcome = |order, name, nonce: u64| {
+        row(
+            order,
+            wallet(),
+            name,
+            "b1",
+            support::NOW,
+            json!([
+                field("nonce", "u64", json!(nonce.to_string())),
+                field(
+                    "to",
+                    "address",
+                    json!(format!("{}:{}", dapp(&BOOK), account(&BOOK)))
+                ),
+                field("status", "u64", json!("1"))
+            ]),
+        )
+    };
+    let mut node = link(
+        Fake {
+            rows: vec![
+                outcome("01", "tee.wallet.sent", 6),
+                outcome("02", "tee.wallet.sent", 7),
+                outcome("03", "tee.call.failed", 7),
+                outcome("04", "tee.wallet.sent", 9),
+            ],
+            page: 1,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    node.chain = node.chain.seller_program();
+    node.fake.lock().unwrap().page_after = Some((
+        account(&wallet()),
+        "01",
+        json!({"errors":[{"message":"Request timeout"}]}),
+    ));
+    assert!(node.chain.restored_calls(&[7, 8]).await.is_err());
+    {
+        let mut fake = node.fake.lock().unwrap();
+        fake.page_after = None;
+        fake.rows.push(outcome("05", "tee.call.failed", 9));
+    }
+    let old = node.chain.restored_calls(&[7, 8]).await.unwrap();
+    assert_eq!(
+        names(&old),
+        ["tee.wallet.sent", "tee.call.failed", "tee.wallet.sent"]
+    );
+    assert_eq!(
+        old.iter()
+            .map(|e| e.data["nonce"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [7, 7, 9]
+    );
+    node.fake.lock().unwrap().fail_account = Some(account(&wallet()));
+    assert!(node.chain.next_events().await.is_err());
+    {
+        let mut fake = node.fake.lock().unwrap();
+        fake.fail_account = None;
+        fake.rows.push(outcome("06", "tee.wallet.sent", 10));
+        fake.rows.push(outcome("07", "tee.call.failed", 10));
+    }
+    node.chain.next_events().await.unwrap();
+    let live = node.chain.next_events().await.unwrap();
+    assert_eq!(
+        names(&live.events),
+        ["tee.call.failed", "tee.wallet.sent", "tee.call.failed"]
+    );
+    assert_eq!(live.events[0].data["nonce"], 9);
+    assert!(node.chain.next_events().await.unwrap().events.is_empty());
+    assert_eq!(
+        node.fake
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(_, r)| query(r).contains("last: 1")
+                && r["variables"]["account"] == account(&wallet()))
+            .count(),
+        1
+    );
+}
+
+/// B5, P1, P10: replay the same history through the full and seller views.
+#[tokio::test]
+async fn seller_book_replay_keeps_open_work_and_retires_ended_streams() {
+    use support::{
+        config, miner_key, status, DEPLOY_FEE, MODEL, NOW, RELEASES, RENT_PER_DAY, TLS, VERIFIER,
+    };
+    use tee_seller::{Fees, Identities, Seller};
+    let book = k1::book(&PACKAGES, &GOSH, MODEL);
+    let stream = |id: u8| support::stream_address(book, id);
+    let open = stream(1);
+    let ended = stream(2);
+    let address = |name, a: [u8; 64]| {
+        field(
+            name,
+            "address",
+            json!(format!("{}:{}", dapp(&a), account(&a))),
+        )
+    };
+    let event = |order, name, fields| row(order, book, name, "b1", NOW, fields);
+    let deployment = |stream| {
+        let mut fields = support::deal_fields(stream);
+        fields["seller_wallet"] = data(&wallet());
+        json!([field(
+            "terms",
+            "data",
+            support::pack(&fields)["terms"].clone()
+        )])
+    };
+    let offer = |seller| {
+        json!([
+            address("seller_wallet", seller),
+            field("signed_at", "u64", json!("1")),
+            field("miner_pubkey", "data", data(&miner_key())),
+            field(
+                "provider",
+                "data",
+                data(&support::endpoint_digest(support::PROVIDER))
+            )
+        ])
+    };
+    let close = |deal| {
+        json!([
+            address("stream", deal),
+            address("seller_wallet", wallet()),
+            field("n", "u64", json!("1")),
+            field("amount", "u128", json!("5")),
+            field("status", "u64", json!("1"))
+        ])
+    };
+    let mut registration = support::registration(NOW - 1, NOW + 600);
+    registration["wallet_pubkey"] = data(&wallet_key());
+    registration["platform"] = data(b"tdx");
+    let fields = registration
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| {
+            if let Some(n) = value.as_u64() {
+                field(key, "u64", json!(n.to_string()))
+            } else {
+                field(key, "data", value.clone())
+            }
+        })
+        .collect::<Vec<_>>();
+    let rows = vec![
+        row("01", wallet(), "tee.registration", "b1", NOW, json!(fields)),
+        event(
+            "02",
+            "tee.book.created",
+            json!([field(
+                "model_hash",
+                "data",
+                data(&<sha2::Sha256 as sha2::Digest>::digest(MODEL.as_bytes()))
+            )]),
+        ),
+        event("03", "tee.offer.stored", offer(wallet())),
+        event("04", "tee.offer.stored", offer(OTHER_WALLET)),
+        event("05", "tee.stream.deployed", deployment(open)),
+        event("06", "tee.stream.deployed", deployment(ended)),
+        event("07", "tee.request.closed", close(open)),
+        event("08", "tee.request.closed", close(ended)),
+        event(
+            "09",
+            "tee.stream.ended",
+            json!([address("stream", ended), address("seller_wallet", wallet())]),
+        ),
+        row(
+            "10",
+            ended,
+            "tee.stream.closing",
+            "b1",
+            NOW,
+            json!([field("ends_at", "u64", json!("999"))]),
+        ),
+    ];
+    let fixture = || Fake {
+        rows: rows.clone(),
+        blocks: BTreeMap::from([("b1".into(), block("b1", 7))]),
+        ..Default::default()
+    };
+    let mut filtered = link(fixture(), |_| {}).await;
+    filtered.chain = filtered.chain.seller_program();
+    filtered.chain.restored_calls(&[]).await.unwrap();
+    let full = link(fixture(), |_| {}).await;
+    for node in [&filtered, &full] {
+        node.chain.follow_book(book);
+    }
+    // M §3.1: the named end read is ahead of the paged Book read.
+    // Accepting that cursor would lose the already skipped close at 08:
+    // a refresh after 08 cannot return it.
+    {
+        let mut fake = filtered.fake.lock().unwrap();
+        fake.page = 1;
+        let edges = fake.rows[2..8]
+            .iter()
+            .map(|r| json!({"cursor":r["chain_order"],"node":r}))
+            .collect::<Vec<_>>();
+        fake.page_after = Some((
+            account(&book),
+            "02",
+            json!({"data":{"blockchain":{"avm_events":{"edges":edges,"pageInfo":{"endCursor":"08","hasNextPage":false}}}}}),
+        ));
+    }
+    assert_eq!(
+        filtered.chain.next_events().await.err().unwrap(),
+        "incomplete Book history"
+    );
+    filtered.fake.lock().unwrap().page_after = None;
+    let read = filtered.chain.next_events().await.unwrap();
+    let all = full.chain.next_events().await.unwrap();
+    assert_eq!(
+        names(&read.events),
+        [
+            "tee.registration",
+            "tee.book.created",
+            "tee.offer.stored",
+            "tee.stream.deployed",
+            "tee.stream.deployed",
+            "tee.request.closed",
+            "tee.stream.ended"
+        ]
+    );
+    assert_eq!(read.events[2].data["seller_wallet"], hex::encode(wallet()));
+    assert_eq!(read.events[5].data["stream"], hex::encode(open));
+    assert_eq!(all.events.len(), 10);
+    let replay = |events| {
+        let mut seller = Seller::new(
+            Identities {
+                wallet: wallet_key(),
+                wallet_address: wallet(),
+                miner: miner_key(),
+                tls_spki_sha256: TLS,
+                parameters: PARAMETERS,
+                verifier: VERIFIER,
+                book: support::books(&[(MODEL, book)]),
+                releases: RELEASES,
+                platform: "tdx".into(),
+            },
+            Fees {
+                rent_per_day: RENT_PER_DAY,
+                payout: 3,
+                invoice_report: 0,
+                work: 0,
+                deploy: DEPLOY_FEE,
+            },
+        )
+        .unwrap();
+        seller
+            .check_clock((NOW - 1) * 1000, (NOW - 1) * 1000)
+            .unwrap();
+        seller.check_clock(NOW * 1000, NOW * 1000).unwrap();
+        // A close clears the first sealed invoice, an end clears all of
+        // that stream's invoices. Only the second open invoice survives.
+        let invoice = |stream, n| {
+            json!({"stream":hex::encode(stream),"n":n,"method":"invoice",
+            "cost":5,"nonce":7+n,"cert":support::certificate(stream,n,1)})
+        };
+        seller
+            .restore_state(&json!({"unsent":[invoice(open,1),invoice(open,2),invoice(ended,1)]}))
+            .unwrap();
+        for event in events {
+            seller.observe(event).unwrap();
+        }
+        seller
+            .configure(&serde_json::to_vec(&config()).unwrap())
+            .unwrap();
+        seller.update_status(status(256, 4, true)).unwrap();
+        let state = seller.take_state().unwrap();
+        assert_eq!(state["unsent"].as_array().unwrap().len(), 1);
+        assert_eq!(state["unsent"][0]["stream"], hex::encode(open));
+        assert_eq!(state["unsent"][0]["n"], 2);
+        (state, format!("{:?}", seller.tick()))
+    };
+    assert_eq!(replay(read.events), replay(all.events));
+    filtered.fake.lock().unwrap().requests.clear();
+    filtered.chain.next_events().await.unwrap();
+    let fake = filtered.fake.lock().unwrap();
+    let follows = |deal| {
+        fake.requests
+            .iter()
+            .any(|(_, r)| r["variables"]["account"] == account(&deal))
+    };
+    assert!(follows(open));
+    assert!(!follows(ended));
 }
