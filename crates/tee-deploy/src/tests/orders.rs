@@ -170,6 +170,12 @@ pub(super) struct State {
     pub(super) calls: Vec<String>,
     pub(super) plans: Vec<Value>,
     labels: Vec<String>,
+    list_delay: Option<Duration>,
+    stop_locked: bool,
+    selection_locked: bool,
+    /// Simulated receipt delay or a halted guest after selection.
+    console_step: Option<(Option<DeployStep>, Option<Duration>)>,
+    pause_upload: bool,
     machines: Vec<String>,
     images: Vec<String>,
     labelled: BTreeMap<String, ConsoleResources>,
@@ -177,6 +183,7 @@ pub(super) struct State {
     lose_delete_response: bool,
     refuse_reuse: bool,
     fail_deletes: bool,
+    fail_selection_read: bool,
     /// The status of a failed deletion instead of 503.
     deletion_status: Option<u16>,
     deployment_delay: Option<Duration>,
@@ -188,6 +195,8 @@ pub(super) struct State {
     stop_fails: bool,
     /// The console accepts a stop and never confirms it.
     stop_hangs: bool,
+    /// Receipt of the first stop, delayed by the console.
+    stop_receipt: Option<Arc<tokio::sync::Notify>>,
     target_panics: bool,
     stop_panics: bool,
     fail_find: bool,
@@ -302,6 +311,83 @@ impl ConsolePlugin for DummyConsole {
                 .pop_front()
                 .expect("unexpected deployment attempt")
         };
+        if std::mem::take(&mut self.0.lock().unwrap().pause_upload) {
+            progress.changing();
+            progress.record(DeployStep::Upload, Some("123"), Some(&image_id));
+            return std::future::pending().await;
+        }
+        let delayed = self.0.lock().unwrap().console_step.take();
+        if let Some((step, lasts)) = delayed {
+            // As the VPSBG plugin reports: the image has a number only from its upload's answer.
+            let image = matches!(step, Some(DeployStep::Start)).then(|| image_id.clone());
+            if let Some(image) = &image {
+                let mut state = self.0.lock().unwrap();
+                let own = state.labelled.entry(label.digest.into()).or_default();
+                own.image_ids.push(image.clone());
+            }
+            if let Some(step) = step {
+                let machine = (step != DeployStep::Order).then_some("123");
+                progress.record(step, machine, image.as_deref());
+            }
+            if step.is_some() {
+                progress.changing();
+            }
+            if lasts.is_some() && !self.0.lock().unwrap().selection_locked {
+                progress.exchanging(true);
+            } else if lasts.is_some() {
+                progress.accepted();
+            } else {
+                progress.finished();
+            }
+            match lasts {
+                Some(lasts) => tokio::time::sleep(lasts).await,
+                None => {
+                    // The operation has settled but the guest never runs again.
+                    while !progress.finish_requested() {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                }
+            }
+        }
+        if let Some((step, _)) = delayed.filter(|_| progress.finish_requested()) {
+            // A refused first inspection returns directly without any mutation receipt.
+            if step.is_some() {
+                progress.finished();
+            }
+            let image =
+                matches!(step, Some(DeployStep::Start | DeployStep::Upload)).then_some(image_id);
+            let mut s = self.0.lock().unwrap();
+            s.active -= 1;
+            let owned = s.labelled.entry(label.digest.into()).or_default();
+            if plan.get("server_id").is_none() && step.is_some() {
+                owned.machine_ids.push("123".into());
+            }
+            if let Some(id) = &image {
+                owned.image_ids = vec![id.clone()];
+            }
+            let terminal_step = step.unwrap_or(DeployStep::Request);
+            let machine = step.map(|_| "123");
+            progress.record(terminal_step, machine, image.as_deref());
+            return Err(DeployFailure {
+                step: terminal_step,
+                machine_id: machine.map(str::to_owned),
+                image_id: image,
+                error: PluginError::Provider(409),
+            });
+        }
+        if std::mem::take(&mut self.0.lock().unwrap().fail_selection_read) {
+            progress.record(DeployStep::Start, Some("123"), Some(&image_id));
+            progress.changing();
+            progress.accepted();
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            self.0.lock().unwrap().active -= 1;
+            return Err(DeployFailure {
+                step: DeployStep::Start,
+                machine_id: Some("123".into()),
+                image_id: Some(image_id),
+                error: PluginError::Provider(502),
+            });
+        }
         let delay = self.0.lock().unwrap().deployment_delay.take();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
@@ -316,6 +402,7 @@ impl ConsolePlugin for DummyConsole {
                 .or_default()
                 .machine_ids
                 .push(machine.into());
+            progress.changing();
             progress.record(DeployStep::Order, Some(machine), None);
             return std::future::pending().await;
         }
@@ -369,12 +456,16 @@ impl ConsolePlugin for DummyConsole {
                 machine_id: machine.map(str::to_owned),
                 image_id: image.map(str::to_owned),
             }),
-            Attempt::UnknownCreate => Err(DeployFailure {
-                step: DeployStep::Order,
-                error: PluginError::Timeout,
-                machine_id: None,
-                image_id: None,
-            }),
+            Attempt::UnknownCreate => {
+                progress.changing();
+                progress.record(DeployStep::Order, None, None);
+                Err(DeployFailure {
+                    step: DeployStep::Order,
+                    error: PluginError::Timeout,
+                    machine_id: None,
+                    image_id: None,
+                })
+            }
             Attempt::TransportCreate => Err(DeployFailure {
                 step: DeployStep::Order,
                 error: PluginError::Transport("provider transport failed".into()),
@@ -421,13 +512,42 @@ impl ConsolePlugin for DummyConsole {
         assert_session(&self.0, session);
         let mut s = self.0.lock().unwrap();
         s.calls.push(format!("reuse:{id}"));
-        if s.refuse_reuse {
+        if s.refuse_reuse || s.selection_locked {
             Err(PluginError::Provider(404))
         } else {
             Ok(())
         }
     }
+    async fn stop_observed(
+        &self,
+        net: &Origins,
+        session: &Session,
+        id: &str,
+        observer: &dyn DeployProgress,
+    ) -> Result<(), PluginError> {
+        observer.changing();
+        if self.0.lock().unwrap().stop_locked {
+            observer.accepted();
+            if observer.finish_requested() {
+                self.0.lock().unwrap().stop_locked = false;
+                return Err(PluginError::Provider(409));
+            }
+        } else if self.0.lock().unwrap().stop_receipt.is_some() {
+            observer.exchanging(true);
+        }
+        let result = self.stop(net, session, id).await;
+        observer.exchanging(false);
+        result
+    }
     async fn stop(&self, _: &Origins, _: &Session, id: &str) -> Result<(), PluginError> {
+        let receipt = self.0.lock().unwrap().stop_receipt.take();
+        if let Some(receipt) = receipt {
+            self.0.lock().unwrap().calls.push(format!("stopping:{id}"));
+            receipt.notified().await;
+        }
+        if std::mem::take(&mut self.0.lock().unwrap().stop_locked) {
+            tokio::time::sleep(Duration::from_secs(7200)).await;
+        }
         if self.0.lock().unwrap().stop_hangs {
             self.0.lock().unwrap().calls.push(format!("stop:{id}"));
             return std::future::pending().await;
@@ -465,6 +585,10 @@ impl ConsolePlugin for DummyConsole {
             );
         } else {
             assert_session(&self.0, session);
+        }
+        let delay = self.0.lock().unwrap().list_delay.take();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
         }
         let mut s = self.0.lock().unwrap();
         s.calls.push(format!("find:{label}"));
@@ -610,6 +734,7 @@ struct Chain {
     prime_live: AtomicBool,
     snapshot: Mutex<ChainSnapshot>,
     sent: Mutex<Vec<DeployAnswer>>,
+    pause_replacement: AtomicBool,
     snapshot_seen: tokio::sync::Notify,
     answer_sent: tokio::sync::Notify,
     first_send_delay: Mutex<Option<Duration>>,
@@ -624,6 +749,9 @@ struct Chain {
 #[async_trait]
 impl DeploymentChain for Chain {
     async fn snapshot(&self) -> Result<ChainSnapshot, String> {
+        if self.pause_replacement.swap(false, Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
         self.snapshot_count.fetch_add(1, Ordering::Relaxed);
         if self.fail_snapshot.load(Ordering::Relaxed) {
             self.snapshot_seen.notify_one();
@@ -686,6 +814,7 @@ impl Chain {
                 ..Default::default()
             }),
             sent: Mutex::new(vec![]),
+            pause_replacement: AtomicBool::new(false),
             snapshot_seen: tokio::sync::Notify::new(),
             answer_sent: tokio::sync::Notify::new(),
             first_send_delay: Mutex::new(None),

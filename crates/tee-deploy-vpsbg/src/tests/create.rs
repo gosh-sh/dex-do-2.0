@@ -542,3 +542,35 @@ async fn bootstrap_response_echoes_do_not_escape_deployment_failures() {
         );
     }
 }
+
+#[tokio::test]
+async fn create_reports_acceptance_before_the_first_inspection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tee_miner_provider_api::{DeployProgress, DeployStep};
+    struct Cancel(AtomicBool);
+    impl DeployProgress for Cancel {
+        fn record(&self, _: DeployStep, _: Option<&str>, _: Option<&str>) {}
+        fn accepted(&self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+        fn finish_requested(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+    let dummy = Dummy::start(vec![
+        Reply::json(plans()),
+        Reply::status(202, created()),
+        Reply::json(active()),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let cancelled = Cancel(AtomicBool::new(false));
+    let mut console = Console::new(&net, &session).unwrap();
+    console.observer = Some(&cancelled);
+    assert!(console
+        .create(&plan(), crate::Inspections::NOW)
+        .await
+        .is_err());
+    assert!(cancelled.finish_requested());
+    assert_eq!(dummy.methods(), ["GET", "POST"]);
+}

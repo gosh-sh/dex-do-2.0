@@ -208,7 +208,12 @@ pub fn in_scope(facts: &Facts, session_tenant: Option<[u8; 32]>) -> bool {
 /// start a new daughter delivery".
 pub fn delivery(facts: &Facts, module_release_id: &[u8; 32]) -> Gate {
     let o = &facts.order;
-    if facts.retired || !facts.admitted || o.module_release_id != *module_release_id {
+    if facts.delete.is_some()
+        || facts.deleted
+        || facts.retired
+        || !facts.admitted
+        || o.module_release_id != *module_release_id
+    {
         return Gate::Refused;
     }
     match facts.serving {

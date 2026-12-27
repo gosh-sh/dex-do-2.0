@@ -994,11 +994,8 @@ fn boot(dry: Option<(&str, Vec<Interface>, Option<&str>)>) -> Result<()> {
         trace("list /sys/block")?;
     }
     if !planning && !daughter {
-        let disks = tee_miner_provider_api::state_disk_candidates(
-            Path::new("/sys/block"),
-            Path::new("/dev"),
-        )
-        .map_err(|error| format!("list /sys/block: {error}"))?;
+        let disks = tee_miner_provider_api::state_disk_candidates(Path::new("/sys/block"))
+            .map_err(|error| format!("list /sys/block: {error}"))?;
         for name in disks {
             let path = format!("/dev/{name}");
             wait_path(&path, planning)?;

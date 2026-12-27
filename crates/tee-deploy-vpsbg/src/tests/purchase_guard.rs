@@ -310,11 +310,28 @@ async fn purchase_guard_upload_hook_failure_prevents_workflow_selection() {
             "/ip_addresses/0/ip_address",
             json!("8.8.8.8"),
         )),
+        Reply::json(changed(
+            server(111),
+            "/ip_addresses/0/ip_address",
+            json!("8.8.8.8"),
+        )),
+        Reply::json(json!({"id":123})),
+        Reply::json(changed(
+            server(111),
+            "/ip_addresses/0/ip_address",
+            json!("8.8.8.8"),
+        )),
         Reply::status(201, json!({"id":456,"size":UKI.len()})),
     ])
     .await;
     let net = dummy.origins();
-    let (endpoint, seen) = guard(vec![json!({"ok":true}), json!({"ok":false})]).await;
+    let (endpoint, seen) = guard(vec![
+        json!({"ok":true}),
+        json!({"ok":true}),
+        json!({"ok":true}),
+        json!({"ok":false}),
+    ])
+    .await;
     let plugin = GuardedVpsbg::new(reqwest::Client::new(), endpoint);
     let session = plugin
         .activate(&net, &profile(), Zeroizing::new(TOKEN.as_bytes().to_vec()))
@@ -325,8 +342,8 @@ async fn purchase_guard_upload_hook_failure_prevents_workflow_selection() {
         .deploy_for_test(&net, &session, UKI, &json!({"server_id":123}))
         .await;
     assert!(result.is_err());
-    assert_eq!(dummy.methods(), ["GET", "POST"]);
-    assert_eq!(seen.lock().unwrap()[1]["id"], 456);
+    assert_eq!(dummy.methods(), ["GET", "GET", "POST", "GET", "POST"]);
+    assert_eq!(seen.lock().unwrap()[3]["id"], 456);
 }
 
 fn purchase_plan() -> Value {

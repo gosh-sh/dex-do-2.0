@@ -459,6 +459,7 @@ pub struct Deployment {
     on_network: std::sync::atomic::AtomicBool,
     orders: tokio::sync::Mutex<orders::OrderState>,
     orders_changed: tokio::sync::Notify,
+    view_changed: tokio::sync::Notify,
     // Status must remain available while orders holds a lock across chain I/O.
     order_worker: std::sync::Mutex<orders::WorkerStatus>,
     event_view: std::sync::Mutex<orders::EventView>,
@@ -706,6 +707,7 @@ impl Deployment {
             on_network: false.into(),
             orders: tokio::sync::Mutex::new(orders::OrderState::default()),
             orders_changed: tokio::sync::Notify::new(),
+            view_changed: tokio::sync::Notify::new(),
             order_worker: std::sync::Mutex::new(orders::WorkerStatus::default()),
             event_view: std::sync::Mutex::new(orders::EventView::default()),
             rechecks: std::sync::Mutex::new(Vec::new()),

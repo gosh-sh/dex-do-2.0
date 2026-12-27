@@ -136,14 +136,26 @@ async fn an_upload_names_the_machine_and_the_image_once_its_receipt_did() {
     let (failure, _) = deploy_failing(
         existing.clone(),
         UKI,
-        vec![Reply::json(public(111)), unavailable()],
+        vec![
+            Reply::json(public(111)),
+            Reply::json(public(111)),
+            Reply::json(json!({"id":123})),
+            Reply::json(public(111)),
+            unavailable(),
+        ],
     )
     .await;
     assert_reported(&failure, DeployStep::Upload, Some(SERVER_ID), None);
     let (failure, _) = deploy_failing(
         existing,
         UKI,
-        vec![Reply::json(public(111)), upload(UKI.len() + 1)],
+        vec![
+            Reply::json(public(111)),
+            Reply::json(public(111)),
+            Reply::json(json!({"id":123})),
+            Reply::json(public(111)),
+            upload(UKI.len() + 1),
+        ],
     )
     .await;
     assert_reported(
@@ -171,6 +183,9 @@ async fn a_start_names_the_machine_and_the_uploaded_image() {
         UKI,
         vec![
             Reply::json(public(111)),
+            Reply::json(public(111)),
+            Reply::json(json!({"id":123})),
+            Reply::json(public(111)),
             upload(UKI.len()),
             Reply::json(public(111)),
             unavailable(),
@@ -184,6 +199,9 @@ async fn a_start_names_the_machine_and_the_uploaded_image() {
 #[tokio::test]
 async fn a_started_and_an_inspected_machine_name_the_image_the_console_reports_booted() {
     let dummy = Dummy::start(vec![
+        Reply::json(public(111)),
+        Reply::json(public(111)),
+        Reply::json(json!({"id":123})),
         Reply::json(public(111)),
         upload(UKI.len()),
         Reply::json(public(111)),

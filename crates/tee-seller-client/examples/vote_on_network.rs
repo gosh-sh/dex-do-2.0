@@ -159,7 +159,10 @@ async fn main() -> Result<(), String> {
             }
         })),
     };
-    let (vendor, api) = (Arc::new(ChipVendor::new()?), Arc::new(Https::new()?));
+    let (vendor, api) = (
+        Arc::new(ChipVendor::new()?.with_state(&inputs.state)),
+        Arc::new(Https::new()?),
+    );
     let client = SellerClient::connect(config, chain, vendor, api).await;
     let client = client.map_err(debug)?;
     println!("connected");

@@ -1431,6 +1431,13 @@ type Answer = (String, Vec<(&'static str, String)>, Vec<u8>);
 /// A vendor origin that answers the recorded paths with their headers and bodies, and logs each
 /// path asked.
 async fn origin(answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<String>>>) {
+    scripted_origin(answers, false).await
+}
+
+pub(crate) async fn scripted_origin(
+    answers: Vec<Answer>,
+    busy_once: bool,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     use axum::{body::Body, http::Uri, response::Response};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1441,7 +1448,14 @@ async fn origin(answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<String>>>) {
         let (log, answers) = (log.clone(), answers.clone());
         async move {
             let path = uri.path_and_query().unwrap().to_string();
-            log.lock().unwrap().push(path.clone());
+            let first = {
+                let mut requests = log.lock().unwrap();
+                requests.push(path.clone());
+                requests.len() == 1
+            };
+            if first && busy_once {
+                return Response::builder().status(429).body(Body::empty()).unwrap();
+            }
             let mut response = Response::builder();
             let Some((_, headers, body)) = answers.iter().find(|answer| answer.0 == path) else {
                 return response.status(404).body(Body::empty()).unwrap();
@@ -1464,8 +1478,7 @@ fn pem(der: &[u8]) -> String {
     pem::encode(&pem::Pem::new("CERTIFICATE", der.to_vec()))
 }
 
-#[tokio::test]
-async fn v10_amd_kds_gives_the_snp_collateral_that_the_core_prepares() {
+pub(crate) fn milan() -> (CollateralPreparationCall, String, Vec<Answer>) {
     let call = fixture(SNP_CALL);
     let Collateral::Snp(recorded) = &call.submission.collateral else {
         panic!("the fixture's collateral is SNP")
@@ -1485,8 +1498,16 @@ async fn v10_amd_kds_gives_the_snp_collateral_that_the_core_prepares() {
             recorded.crls_der[0].clone(),
         ),
     ];
+    (call, vcek, answers)
+}
+
+#[tokio::test]
+async fn v10_amd_kds_gives_the_snp_collateral_that_the_core_prepares() {
+    let (call, vcek, answers) = milan();
     let (base, asked) = origin(answers).await;
-    let vendor = vendor::recorded(plain(), &base);
+    let state = std::env::temp_dir().join(format!("vcek-{}", std::process::id()));
+    std::fs::create_dir(&state).unwrap();
+    let vendor = vendor::recorded(plain(), &base).with_state(&state);
     let collateral = vendor.collateral(&call.submission.evidence).await.unwrap();
     assert_eq!(
         *asked.lock().unwrap(),
@@ -1501,7 +1522,12 @@ async fn v10_amd_kds_gives_the_snp_collateral_that_the_core_prepares() {
     // KDS refuses a chip's VCEK that is asked again within seconds (429), so a connection and its
     // collateral duty ask for it once. The CRL is read anew.
     asked.lock().unwrap().clear();
-    let again = vendor.collateral(&call.submission.evidence).await.unwrap();
+    let restarted = vendor::recorded(plain(), &base).with_state(&state);
+    let again = restarted
+        .collateral(&call.submission.evidence)
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(state).unwrap();
     assert_eq!(
         *asked.lock().unwrap(),
         ["/vcek/v1/Milan/cert_chain", "/vcek/v1/Milan/crl"]

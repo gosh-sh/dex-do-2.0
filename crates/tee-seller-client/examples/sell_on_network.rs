@@ -11,8 +11,9 @@
 //!
 //! The first run binds the miner to the seller. `sell` then keeps running, because the client also
 //! delivers the collateral with which the seller registers and renews; stop it with Ctrl-C.
-//! `withdraw` removes one model at the configured endpoint. Keep the seller running for open
-//! deals and other models. Run `withdraw` again after the last deal closes to revoke an idle key.
+//! `withdraw` removes one model at the configured endpoint. Stop the running seller first,
+//! run `withdraw`, then restart the seller for open deals and other models. Use the same sequence
+//! after the last deal closes to revoke an idle key.
 //! `sandbox-service` deploys the seller's Sandbox service once with `FUNDING` SHELL base units from
 //! the seller wallet; run it before the first `sandbox`. `sandbox` rents sandboxes out at `PRICE`
 //! SHELL base units per minute and keeps running like `sell`.
@@ -68,7 +69,7 @@ struct SandboxInputs {
     service_code: PathBuf,
 }
 
-const USAGE: &str = "usage: sell_on_network CONFIG models | sell MODEL INPUT,CACHED,OUTPUT SLOTS | \
+const USAGE: &str = "usage: sell_on_network CONFIG status | models | sell MODEL INPUT,CACHED,OUTPUT SLOTS | \
     withdraw MODEL | sandbox-service FUNDING | sandbox VCPU,RAM_MIB,DISK_MIB PRICE SLOTS | sandbox off";
 
 fn address(text: &str) -> Result<[u8; 64], String> {
@@ -105,6 +106,7 @@ async fn watch(client: &SellerClient) -> ! {
         let offers = client.offers().await;
         let now = match status {
             Ok(Status {
+                sealed,
                 registration,
                 stopped,
                 sale,
@@ -112,7 +114,7 @@ async fn watch(client: &SellerClient) -> ! {
                 rentals,
                 ..
             }) => format!(
-                "registration {registration:?}, stopped {stopped:?}, sale {sale:?}, \
+                "sealed {sealed}, registration {registration:?}, stopped {stopped:?}, sale {sale:?}, \
                  offers {offers:?}, sandbox {sandbox:?}, rentals {rentals:?}"
             ),
             Err(error) => format!("{error:?}"),
@@ -186,6 +188,9 @@ async fn main() -> Result<(), String> {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "invalid saved state")?,
         Err(_) => json!({"binding":null,"models":{}}),
     };
+    if command == "status" && !state["binding"].is_object() {
+        return Err("status requires a saved owner binding".into());
+    }
     let mut models = state["models"].clone();
     let wallet_key = read_key(&inputs.wallet_key)?;
     let sandbox = match &inputs.sandbox {
@@ -245,7 +250,7 @@ async fn main() -> Result<(), String> {
             }),
         },
         chain,
-        Arc::new(ChipVendor::new()?),
+        Arc::new(ChipVendor::new()?.with_state(&inputs.state)),
         Arc::new(Https::new()?),
     )
     .await
@@ -255,6 +260,15 @@ async fn main() -> Result<(), String> {
         "connected: owner bound {}, registration {:?}",
         status.owner_bound, status.registration
     );
+    println!("sealed {}", status.sealed);
+    if !status.sealed {
+        eprintln!(
+            "Warning: miner state is not sealed. A restart can lose the keys and owner binding."
+        );
+    }
+    if command == "status" && rest.is_empty() {
+        return Ok(());
+    }
     let save = |models: &Value| save(&saved, &json!(status.binding), models);
     save(&models)?;
     let endpoint = inputs.endpoint.clone();

@@ -12,9 +12,17 @@ fn existing(value: Value) -> Value {
 }
 
 #[tokio::test]
-async fn existing_machine_plan_inspects_uploads_and_selects_without_ordering() {
+async fn existing_machine_reinstalls_before_upload_and_selection_without_ordering() {
     let dummy = Dummy::start(vec![
         Reply::json(existing(server(111))),
+        Reply::json(existing(server(111))),
+        Reply::json(json!({"id":123})),
+        Reply::json(existing(changed(server(111), "/locked", json!(true)))),
+        Reply::json(existing(changed(
+            server(111),
+            "/state/running",
+            json!(false),
+        ))),
         Reply::status(201, json!({"id":456,"size":UKI.len(),"in_use":false})),
         Reply::json(existing(server(111))),
         Reply::json(existing(changed(server(111), "/locked", json!(true)))),
@@ -37,6 +45,10 @@ async fn existing_machine_plan_inspects_uploads_and_selects_without_ordering() {
             .collect::<Vec<_>>(),
         [
             ("GET", "/v1/servers/123"),
+            ("GET", "/v1/servers/123"),
+            ("POST", "/v1/servers/123/reinstall"),
+            ("GET", "/v1/servers/123"),
+            ("GET", "/v1/servers/123"),
             ("POST", "/v1/measured-boot-images"),
             ("GET", "/v1/servers/123"),
             ("POST", "/v1/servers/123/measured-boot"),
@@ -44,9 +56,13 @@ async fn existing_machine_plan_inspects_uploads_and_selects_without_ordering() {
         ],
         "the existing machine was not inspected, or a plan was listed or ordered"
     );
-    assert_image_multipart(&requests[1], None);
+    let request: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(request["image_id"], 122);
+    assert!(request["password"].as_str().is_some_and(|p| !p.is_empty()));
+    assert!(request.get("user_data").is_none());
+    assert_image_multipart(&requests[5], None);
     assert_eq!(
-        serde_json::from_slice::<Value>(&requests[3].body).unwrap(),
+        serde_json::from_slice::<Value>(&requests[7].body).unwrap(),
         json!({"kernel_image_id":456})
     );
     assert_eq!(dummy.remaining_count(), 0);
@@ -153,4 +169,74 @@ async fn existing_locked_machine_is_refused_before_the_upload_without_waiting() 
         1,
         "the plugin waited for the lock to clear"
     );
+}
+
+/// The confirmed selection stays due for inspection. No poll follows cancellation.
+#[tokio::test]
+async fn cancelled_selection_returns_before_the_first_locked_poll() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tee_miner_provider_api::{DeployProgress, DeployStep};
+
+    struct Cancel(AtomicBool, AtomicBool);
+    impl DeployProgress for Cancel {
+        fn record(&self, _: DeployStep, _: Option<&str>, _: Option<&str>) {}
+        fn finish_requested(&self) -> bool {
+            self.1.load(Ordering::Relaxed)
+        }
+        fn accepted(&self) {
+            self.1.store(true, Ordering::Relaxed);
+        }
+        fn finished(&self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let dummy = Dummy::start(vec![
+        Reply::json(server(111)),
+        Reply::json(changed(server(111), "/locked", json!(true))),
+        Reply::json(changed(server(456), "/state/running", json!(false))),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let mut console = crate::Console::new(&net, &session).unwrap();
+    let cancelled = Cancel(AtomicBool::new(false), AtomicBool::new(false));
+    console.observer = Some(&cancelled);
+    // Cancellation after the selection was issued, before the first inspection.
+    assert!(select(&console).await.is_err());
+    assert_eq!(dummy.methods(), ["GET", "POST"]);
+    assert!(cancelled.1.load(Ordering::Relaxed));
+    assert!(!cancelled.0.load(Ordering::Relaxed));
+    assert_eq!(dummy.remaining_count(), 1);
+}
+
+#[tokio::test]
+async fn refused_reinstall_prevents_upload_and_selection() {
+    let dummy = Dummy::start(vec![
+        Reply::json(existing(server(111))),
+        Reply::json(existing(server(111))),
+        Reply::status(423, json!({})),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let failure = Vpsbg
+        .deploy_for_test(&net, &session, UKI, &json!({"server_id":123}))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(failure.error, PluginError::Provider(423)));
+    assert_eq!(dummy.methods(), ["GET", "GET", "POST"]);
+    assert_eq!(dummy.requests()[2].target, "/v1/servers/123/reinstall");
+}
+
+/// Reopening a console session to inspect a delivered miner must only read the server.
+#[tokio::test]
+async fn inspection_after_delivery_and_module_restart_keeps_the_disk() {
+    use tee_miner_provider_api::ConsolePlugin;
+    for _ in 0..2 {
+        let dummy = Dummy::start(vec![Reply::json(existing(server(456)))]).await;
+        let (net, session) = dummy.activate().await;
+        let machine = Vpsbg.inspect(&net, &session, SERVER_ID).await.unwrap();
+        assert_eq!(machine.image_id.as_deref(), Some(IMAGE_ID));
+        assert_eq!(dummy.methods(), ["GET"]);
+    }
 }

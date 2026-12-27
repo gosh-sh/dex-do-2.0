@@ -522,6 +522,11 @@ async fn connect_binds_a_fresh_miner_and_installs_the_wallet() {
     }
     assert_eq!(miner.secrets("seller/wallet"), [(1, wallet_key().to_vec())]);
     assert!(client.status().await.unwrap().owner_bound);
+    assert!(!client.status().await.unwrap().sealed);
+    miner.state().status_extra["sealed"] = json!(true);
+    assert!(client.status().await.unwrap().sealed);
+    miner.state().status_extra["sealed"] = json!(false);
+    assert!(!client.status().await.unwrap().sealed);
 }
 
 /// T §9.2, §14 step 3: a miner another owner bound, a connection whose leaf key is not the
@@ -1310,25 +1315,36 @@ async fn the_first_config_survives_a_broken_connection() {
 /// The status says why the client's collateral duty stopped.
 #[tokio::test]
 async fn the_status_gives_the_reason_of_a_stopped_duty() {
-    /// A vendor that answers only the two checks of `connect`.
-    struct Limited(std::sync::atomic::AtomicU64);
+    use crate::tests::{milan, scripted_origin};
+    let (call, path, answers) = milan();
+    let (base, asked) = scripted_origin(answers, true).await;
+    struct Limited(
+        crate::ChipVendor,
+        EvidenceEnvelope,
+        std::sync::atomic::AtomicU64,
+    );
     #[async_trait]
     impl Vendor for Limited {
-        async fn collateral(&self, _: &EvidenceEnvelope) -> Result<Collateral, Failure> {
-            match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 | 1 => Ok(snp::collateral()),
-                _ => Err("the chip has no concrete identity".into()),
+        async fn collateral(&self, evidence: &EvidenceEnvelope) -> Result<Collateral, Failure> {
+            if self.2.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+                return Err("the chip has no concrete identity".into());
             }
+            self.0.collateral(&self.1).await?;
+            self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Synthetic.collateral(evidence).await
         }
     }
     let owner = SigningKey::generate(&mut OsRng);
     let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
     feed.push(Vec::new());
+    feed.push(Vec::new());
     let config = config(&owner, json!({}));
-    let vendor = Arc::new(Limited(0.into()));
+    let recorded = crate::vendor::recorded(reqwest::Client::new(), &base);
+    let vendor = Arc::new(Limited(recorded, call.submission.evidence, 0.into()));
     let client = SellerClient::connect(config, feed.clone(), vendor, miner)
         .await
         .unwrap();
+    assert_eq!(asked.lock().unwrap()[..2], [path.clone(), path]);
     assert_eq!(client.status().await.unwrap().stopped, None);
     feed.push(Vec::new());
     while client.status().await.unwrap().stopped.is_none() {

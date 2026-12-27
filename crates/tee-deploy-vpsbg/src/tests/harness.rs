@@ -58,7 +58,7 @@ pub(super) fn profile() -> Profile {
 
 pub(super) fn server(image_id: u64) -> Value {
     json!({
-        "id":123, "hostname":"dedicated-test-target", "status":"active", "locked":false,
+        "id":123, "server_image":{"id":122}, "hostname":"dedicated-test-target", "status":"active", "locked":false,
         "ip_addresses":[{"ip_address":IP}],
         "state":{"running":true,"amd_sev_level":3,
                  "measured_boot":{"kernel_image":{"id":image_id}}}

@@ -451,12 +451,83 @@ async fn settle() {
     }
 }
 
+/// A cloud root disk is the only disk on the server. Re-enumerate it on restart.
+#[tokio::test]
+async fn t3_5_cloud_root_restores_the_signing_key() {
+    let sys = tempfile::tempdir().unwrap();
+    let dev = tempfile::tempdir().unwrap();
+    let disk = Disk::new();
+    let node = sys.path().join("sda");
+    std::fs::create_dir_all(node.join("device")).unwrap();
+    for flag in ["ro", "removable", "dev"] {
+        std::fs::write(node.join(flag), "0").unwrap();
+    }
+    for n in [1, 14, 15, 16] {
+        let partition = node.join(format!("sda{n}"));
+        std::fs::create_dir(&partition).unwrap();
+        std::fs::write(partition.join("partition"), n.to_string()).unwrap();
+    }
+    let mut image = disk.bytes();
+    image[512..520].copy_from_slice(b"EFI PART");
+    disk.restore(&image);
+    std::fs::hard_link(&disk.path, dev.path().join("sda")).unwrap();
+    let chip = TestChip::new(1);
+    let boot = || {
+        let disks: Vec<_> = tee_miner_provider_api::state_disk_candidates(sys.path())
+            .unwrap()
+            .into_iter()
+            .map(|name| dev.path().join(name))
+            .collect();
+        Store::start(&disks, chip.clone())
+    };
+    let running = Stand::found(boot(), &disk, &["seller", "beta"]).await;
+    running.admitted(5).await;
+    assert!(running.sealed().await);
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    assert_eq!(running.bind(&owner).await.0, 200);
+    assert_eq!(running.secret(&owner, "bench", 1, b"key").await.0, 200);
+    assert_eq!(running.put("seller", b"pending").await.0, 200);
+    let key = running.sign();
+    let before = running.status().await;
+    drop(running);
+    let next = Stand::found(boot(), &disk, &["seller", "beta"]).await;
+    assert_eq!(next.sign(), key);
+    let after = next.status().await;
+    assert!(before["owner_binding"].is_object());
+    assert_eq!(before["last_seq"], 1);
+    for field in [
+        "key_manifest",
+        "owner_binding",
+        "last_seq",
+        "tool_data",
+        "sealed",
+    ] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    assert_eq!(next.state().await, (200, b"pending".to_vec()));
+    settle().await;
+    assert_eq!(next.status().await["profiles"]["bench"]["ready"], true);
+    drop(next);
+    disk.restore(&image);
+    let fresh = Stand::found(boot(), &disk, &["seller", "beta"]).await;
+    fresh.admitted(5).await;
+    assert!(fresh.sealed().await);
+    let after_reinstall = fresh.status().await;
+    assert!(after_reinstall["owner_binding"].is_null());
+    for name in ["sign", "kem", "tls_spki_sha256"] {
+        assert_ne!(
+            after_reinstall["key_manifest"][name], before["key_manifest"][name],
+            "{name}"
+        );
+    }
+}
+
 /// Section 3.5: the candidates are the whole disks that the provider presents, on any bus, that are
-/// neither removable nor read-only, begin with `TMSTATE1` or hold no partition, and are not the
+/// neither removable nor read-only, and are not the
 /// cloud-init medium, in the byte order of their kernel names; a loop disk is no disk the provider
 /// presents, and a path of a multipath NVMe disk, which the kernel hides, is none either.
 #[test]
-fn t3_5_the_candidates_leave_out_removable_read_only_partitioned_and_cloud_init_disks() {
+fn t3_5_the_candidates_leave_out_removable_read_only_and_cloud_init_disks() {
     let (sys_block, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     const BLANK: &[u8; 8] = &[0; 8];
     for (name, device, removable, ro, partition, head) in [
@@ -492,9 +563,8 @@ fn t3_5_the_candidates_leave_out_removable_read_only_partitioned_and_cloud_init_
     std::fs::create_dir_all(hidden.join("device")).unwrap();
     std::fs::write(hidden.join("removable"), "0\n").unwrap();
     std::fs::write(hidden.join("ro"), "0\n").unwrap();
-    let candidates =
-        tee_miner_provider_api::state_disk_candidates(sys_block.path(), dev.path()).unwrap();
-    assert_eq!(candidates, ["nvme0n1", "sda", "vdb", "vde"]);
+    let candidates = tee_miner_provider_api::state_disk_candidates(sys_block.path()).unwrap();
+    assert_eq!(candidates, ["nvme0n1", "sda", "vda", "vdb", "vde"]);
 }
 
 /// Section 3.5: of the candidates, the state disk is the one holding a slot that opens, the one

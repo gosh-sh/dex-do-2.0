@@ -19,7 +19,12 @@ fn record(image_id: u64, locked: bool) -> Value {
 /// the existing machine, then the upload, the selection precheck and the POST.
 fn before_selection(plan: &Value) -> Vec<Reply> {
     let mut replies = if plan.get("server_id").is_some() {
-        vec![Reply::json(record(111, false))]
+        vec![
+            Reply::json(record(111, false)),
+            Reply::json(record(111, false)),
+            Reply::json(json!({"id":123})),
+            Reply::json(record(111, false)),
+        ]
     } else {
         vec![
             Reply::json(json!({"data":[{"id":9,"key":"vps-test"}]})),
@@ -59,6 +64,10 @@ async fn deploy_through_restart_lock(
     if ordered {
         // The order is first inspected 90 s after its request.
         dummy.wait_for_requests(2).await;
+        settle_https_io().await;
+        tokio::time::advance(Duration::from_secs(90)).await;
+    } else {
+        dummy.wait_for_requests(3).await;
         settle_https_io().await;
         tokio::time::advance(Duration::from_secs(90)).await;
     }

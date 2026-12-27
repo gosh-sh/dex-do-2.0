@@ -525,7 +525,7 @@ async fn run_prepared(tools: Vec<String>, prepared: PreparedRuntime) -> Result<(
     let policy = crate::handoff::Policy::compiled()?;
     // Sections 3.5 and 6.1, Start; TDX does not seal.
     let found = if snp {
-        let disks: Vec<_> = state_disk_candidates(Path::new("/sys/block"), Path::new("/dev"))
+        let disks: Vec<_> = state_disk_candidates(Path::new("/sys/block"))
             .unwrap_or_default()
             .into_iter()
             .map(|name| Path::new("/dev").join(name))

@@ -352,6 +352,9 @@ async fn release_deployment_preserves_existing_hostname_and_labels_image_and_rep
     );
     let dummy = Dummy::start(vec![
         Reply::json(public.clone()),
+        Reply::json(public.clone()),
+        Reply::json(json!({"id":123})),
+        Reply::json(public.clone()),
         Reply::json(
             json!({"id":456,"name":format!("o{}", &label[..19]),"size":UKI.len(),"in_use":false}),
         ),
@@ -377,8 +380,11 @@ async fn release_deployment_preserves_existing_hostname_and_labels_image_and_rep
     assert_eq!(machine.machine_id, SERVER_ID);
     assert_eq!(machine.image_id.as_deref(), Some(IMAGE_ID));
     let requests = dummy.requests();
-    assert_eq!(dummy.methods(), ["GET", "POST", "GET", "POST", "GET"]);
-    assert_image_multipart(&requests[1], Some(&format!("o{}", &label[..19])));
+    assert_eq!(
+        dummy.methods(),
+        ["GET", "GET", "POST", "GET", "POST", "GET", "POST", "GET"]
+    );
+    assert_image_multipart(&requests[4], Some(&format!("o{}", &label[..19])));
     assert!(progress.0.lock().unwrap().contains(&(
         DeployStep::Upload,
         Some(SERVER_ID.into()),
@@ -571,6 +577,18 @@ async fn reuse_preflight_is_read_only_and_requires_an_eligible_unlocked_snp_mach
     let (net, session) = dummy.activate().await;
     Vpsbg.check_reuse(&net, &session, SERVER_ID).await.unwrap();
     assert_eq!(dummy.methods(), ["GET"]);
+    let mut installing = public.clone();
+    // The seed may keep reporting installation for hours after the lock clears.
+    installing["state"]["cloud_init_installing"] = json!(true);
+    let dummy = Dummy::start(vec![
+        Reply::json(installing.clone()),
+        Reply::json(installing),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    Vpsbg.check_reuse(&net, &session, SERVER_ID).await.unwrap();
+    Vpsbg.check_reuse(&net, &session, SERVER_ID).await.unwrap();
+    assert_eq!(dummy.methods(), ["GET", "GET"]);
     for record in [
         changed(public.clone(), "/locked", json!(true)),
         changed(public.clone(), "/state/amd_sev_level", json!(2)),
@@ -766,6 +784,69 @@ async fn pinned(dummy: &Dummy) -> (tee_miner_provider_api::Origins, crate::Sessi
     let token = zeroize::Zeroizing::new(TOKEN.as_bytes().to_vec());
     let (session, _) = Vpsbg.activate(&net, &profile, token).await.unwrap();
     (net, session)
+}
+
+/// A new miner order on the pinned machine replaces the disk before uploading the UKI.
+#[tokio::test]
+#[cfg(feature = "test-existing-machine")]
+async fn a_new_miner_order_on_the_pinned_server_reinstalls_once_before_upload() {
+    use tee_miner_provider_api::OrderLabel;
+    let earlier = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    let image = "/state/measured_boot/kernel_image";
+    let detached = changed(earlier.clone(), image, json!(null));
+    let mut clean = detached.clone();
+    clean["state"]["cloud_init_installing"] = json!(true);
+    let measured = changed(clean.clone(), image, json!({"id":456}));
+    let dummy = Dummy::start(vec![
+        Reply::json(earlier.clone()),
+        Reply::json(earlier.clone()),
+        Reply::json(earlier),
+        Reply::json(json!({"id":123})),
+        Reply::json(detached),
+        Reply::json(json!({"id":123})),
+        Reply::json(clean.clone()),
+        Reply::json(json!({"id":456,"size":UKI.len()})),
+        Reply::json(clean),
+        Reply::json(json!({"id":123})),
+        Reply::json(measured),
+    ])
+    .await;
+    let (net, session) = pinned(&dummy).await;
+    let label = OrderLabel {
+        digest: &"e".repeat(64),
+        daughter_locator: None,
+    };
+    let machine = Vpsbg
+        .deploy_labeled(
+            &net,
+            &session,
+            UKI,
+            &json!({}),
+            label,
+            &CapturedProgress::default(),
+            crate::Inspections::NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(machine.image_id.as_deref(), Some(IMAGE_ID));
+    let requests = dummy.requests();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.target.as_str())
+        .collect();
+    assert_eq!(
+        posts,
+        [
+            "/v1/servers/123/measured-boot",
+            "/v1/servers/123/reinstall",
+            "/v1/measured-boot-images",
+            "/v1/servers/123/measured-boot",
+        ]
+    );
+    let body: serde_json::Value = serde_json::from_slice(&requests[5].body).unwrap();
+    assert_eq!(body["image_id"], 122);
+    assert!(body.get("user_data").is_none());
 }
 
 /// Test builds: a sandbox order on the pinned server, which has its own hostname and still runs

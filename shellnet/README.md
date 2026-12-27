@@ -309,10 +309,10 @@ To write an application, start with the [buyer SDK](../crates/tee-buyer/README.m
 ## Order a miner on the shared machine
 
 One AMD SEV-SNP server serves everyone. A deployment module in an AWS Nitro enclave reads the orders of the test market
-and installs the miner on that server. The module runs generation 24 with hosting number 16.
+and installs the miner on that server. The module runs generation 25 with hosting number 17.
 
-- Miner release: `b4bcb54f031067d89fc55143ce192ad00531055a1ff1515c2a22126226762f40`
-- Sandbox release: `ff260127dd04b05b8fe8e6198f123f22dcd87dc79d66dc4269ef251423678c86`
+- Miner release: `79df659abab4003e11dd614f49980bb37d92dc2eb97097eff849764aec348504`
+- Sandbox release: `17e0c48abae6abad182ab0a2b6f5fc3f1efc3b51ea4653ecc3f3f8930eb5998b`
 
 ```sh
 python3 -I shellnet/order_miner.py

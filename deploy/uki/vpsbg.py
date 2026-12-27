@@ -29,6 +29,14 @@ class Error(Exception):
     """An operator-facing failure whose message contains no credentials."""
 
 
+class Unavailable(Error):
+    pass
+
+
+class Locked(Error):
+    """The console refused the request while the server was locked."""
+
+
 def require(condition, message):
     if not condition:
         raise Error(message)
@@ -122,9 +130,13 @@ class Client:
         except urllib.error.HTTPError as error:
             code = error.code
             error.close()
+            if code == 423:
+                raise Locked("API server locked") from None
+            if 500 <= code < 600:
+                raise Unavailable(f"API request failed with HTTP {code}") from None
             raise Error(f"API request failed with HTTP {code}") from None
         except (OSError, http.client.HTTPException, UnicodeError, ValueError):
-            raise Error("API transport failed; the request was not retried") from None
+            raise Unavailable("API transport failed; the request was not retried") from None
         try:
             value = json.loads(raw, object_pairs_hook=json_object,
                                parse_constant=reject_json_constant)
@@ -280,6 +292,42 @@ class Client:
                 time.sleep(interval)
         raise Error("API selection did not complete within the poll bound; it was not reissued")
 
+    def restart(self, server_id, expected_ip):
+        server_id = positive_integer(server_id)
+        expected_ip = ip_address(expected_ip)
+        for action in ("stop", "start"):
+            deadline = time.monotonic() + 180
+            sent = False
+
+            def remaining(action=action, deadline=deadline):
+                left = deadline - time.monotonic()
+                require(left > 0, f"server {action} not confirmed")
+                return left
+
+            while True:
+                try:
+                    posting = False
+                    current = self._target(server_id, expected_ip, min(remaining(), 60))
+                    remaining()
+                    running = current["state"].get("running")
+                    require(type(running) is bool, "invalid server running state")
+                    if not current["locked"]:
+                        if running == (action == "start"):
+                            break
+                        if not sent:
+                            url = API_ROOT + f"/servers/{server_id}/{action}"
+                            posting = True
+                            reply = self._request("POST", url, timeout=min(remaining(), 60))
+                            self._server(reply, server_id)
+                            sent = True
+                except Locked:
+                    pass
+                except Unavailable:
+                    if not sent and (posting or action == "stop"):
+                        raise
+                time.sleep(min(4, remaining()))
+        return {"server_id": server_id, "status": "api-state-confirmed"}
+
     def stop(self, server_id, expected_ip, max_polls=45, poll_interval=4):
         server_id, max_polls = positive_integer(server_id), positive_integer(max_polls)
         require(max_polls <= 45, "stop poll count must be at most 45")
@@ -418,6 +466,9 @@ def main(argv=None):
     select.add_argument("--expected-ip", required=True)
     select.add_argument("--max-polls", default=150)
     select.add_argument("--poll-interval", default=4)
+    restart = commands.add_parser("restart", help="stop and start the same server with its disk intact")
+    restart.add_argument("server_id")
+    restart.add_argument("--expected-ip", required=True)
     stop = commands.add_parser("stop", help="stop an existing server and wait until it is not running")
     stop.add_argument("server_id")
     stop.add_argument("--expected-ip", required=True)
@@ -453,6 +504,8 @@ def main(argv=None):
         elif args.command == "select":
             result = client.select(args.server_id, args.image_id, args.expected_ip,
                                    args.max_polls, args.poll_interval)
+        elif args.command == "restart":
+            result = client.restart(args.server_id, args.expected_ip)
         elif args.command == "stop":
             result = client.stop(args.server_id, args.expected_ip, args.max_polls, args.poll_interval)
         elif args.command == "firewall":

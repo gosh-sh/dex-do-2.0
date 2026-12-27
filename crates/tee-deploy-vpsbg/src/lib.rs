@@ -175,7 +175,7 @@ impl ConsolePlugin for Vpsbg {
         check_snp(&server)?;
         if lock_state(&server)? {
             return Err(invalid_response(
-                "API server is locked; it cannot be reused",
+                "API server is still busy; it cannot be reused",
             ));
         }
         select_public_ip(addresses(&server)?)
@@ -353,6 +353,18 @@ impl ConsolePlugin for Vpsbg {
         })
     }
 
+    async fn stop_observed(
+        &self,
+        net: &Origins,
+        session: &Session,
+        machine_id: &str,
+        observer: &dyn DeployProgress,
+    ) -> Result<(), PluginError> {
+        let mut console = Console::new(net, session)?;
+        console.observer = Some(observer);
+        console.stop(machine_id, INSPECTIONS).await
+    }
+
     async fn stop(
         &self,
         net: &Origins,
@@ -452,14 +464,13 @@ impl Vpsbg {
             } else {
                 plan
             };
-            let server = if let Some(server_id) = existing_server(plan)? {
-                // Nothing is ordered; the machine is checked before the upload,
-                // the first mutation.
+            let existing = existing_server(plan)?;
+            let server = if let Some(server_id) = existing {
                 let server = console.inspect(&server_id.to_string()).await?;
                 check_snp(&server)?;
                 if lock_state(&server)? {
                     return Err(invalid_response(
-                        "API server is locked; the image was not uploaded",
+                        "API server is locked; deployment was refused",
                     ));
                 }
                 server
@@ -483,16 +494,15 @@ impl Vpsbg {
             };
             let server_id = positive_id(&server["id"])
                 .ok_or_else(|| invalid_response("API server record has no positive server ID"))?;
-            if let Some((
-                hostname,
-                OrderLabel {
-                    daughter_locator: Some(_),
-                    ..
-                },
-            )) = &label
-            {
+            let daughter = label.as_ref().and_then(|(hostname, order)| {
+                order
+                    .daughter_locator
+                    .as_ref()
+                    .map(|locator| (*hostname, locator))
+            });
+            if let Some((hostname, _)) = daughter {
                 if console.pinned_server() != Some(server_id)
-                    && server["hostname"].as_str() != Some(*hostname)
+                    && server["hostname"].as_str() != Some(hostname)
                 {
                     return Err(invalid_response(
                         "API daughter server has another order label",
@@ -502,8 +512,15 @@ impl Vpsbg {
             let address = select_public_ip(addresses(&server)?)
                 .ok_or_else(|| invalid_response("API server has no eligible public IP address"))?
                 .to_string();
+            console.check_deployment()?;
             console.set_step(DeployStep::Upload);
             console.set_machine(server_id);
+            // Inspection and restart keep the disk. Only deployment can reinstall it.
+            if existing.is_some() && daughter.is_none() {
+                console
+                    .reinstall(server_id, parse_ip(&address)?, None, wait)
+                    .await?;
+            }
             let basename = label.as_ref().map_or_else(
                 || IMAGE_BASENAME.to_owned(),
                 |(_, label)| order_image_name(label.digest),
@@ -511,26 +528,23 @@ impl Vpsbg {
             let receipt = console.upload_bytes(image, &basename, &digest).await?;
             let image_id = positive_id(&receipt["id"])
                 .ok_or_else(|| invalid_response("API upload response has no positive image ID"))?;
+            console.check_deployment()?;
             console.set_step(DeployStep::Start);
-            if let Some((
-                hostname,
-                OrderLabel {
-                    daughter_locator: Some(locator),
-                    ..
-                },
-            )) = label
-            {
+            if let Some((hostname, locator)) = daughter {
                 console
-                    .attach_daughter_locator(
+                    .reinstall(
                         server_id,
                         parse_ip(&address)?,
                         // The order label of an ordered server; a pinned one keeps its own name.
-                        server["hostname"].as_str().unwrap_or(hostname),
-                        &locator,
+                        Some((
+                            server["hostname"].as_str().unwrap_or(hostname),
+                            &daughter_locator::envelope(locator, server_id),
+                        )),
                         wait,
                     )
                     .await?;
             }
+            console.check_deployment()?;
             console
                 .select(
                     &server_id.to_string(),
@@ -643,6 +657,26 @@ impl<'a> Console<'a> {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    /// Stop at a call boundary. An accepted server mutation can still be locked.
+    fn check_deployment(&self) -> Result<(), PluginError> {
+        if self.observer.is_some_and(|o| o.finish_requested()) {
+            return Err(bad_request("deployment ended"));
+        }
+        Ok(())
+    }
+
+    fn accepted(&self) {
+        if let Some(observer) = self.observer {
+            observer.accepted();
+        }
+    }
+
+    fn settled(&self) {
+        if let Some(observer) = self.observer {
+            observer.finished();
+        }
+    }
+
     fn report_progress(&self) {
         let progress = *self.progress();
         if let Some(observer) = self.observer {
@@ -732,6 +766,15 @@ impl<'a> Console<'a> {
         }
         #[cfg(feature = "test-purchase-guard")]
         let guard_target = (method.clone(), path.clone());
+        if let Some(observer) = self.observer {
+            if observer.finish_requested() {
+                return Err(bad_request("deployment ended"));
+            }
+            observer.exchanging(true);
+            if method != Method::GET {
+                observer.changing();
+            }
+        }
         let response = self
             .net
             .send(Request {
@@ -743,6 +786,9 @@ impl<'a> Console<'a> {
                 body,
             })
             .await;
+        if let Some(observer) = self.observer {
+            observer.exchanging(false);
+        }
         #[cfg(feature = "test-purchase-guard")]
         if let Some(guard) = guarded {
             guard
@@ -894,6 +940,12 @@ impl<'a> Console<'a> {
     async fn stop(&self, machine_id: &str, wait: Inspections) -> Result<(), PluginError> {
         let machine_id = identifier(machine_id)?;
         let current = self.inspect(&machine_id.to_string()).await?;
+        if self.observer.is_some()
+            && self.pinned_server() == Some(machine_id)
+            && lock_state(&current)?
+        {
+            return Err(invalid_response("API server is locked; stop was not sent"));
+        }
         if !running_state(&current)? {
             return self.detach_pinned(machine_id, wait).await;
         }
@@ -907,14 +959,23 @@ impl<'a> Console<'a> {
             )
             .await?;
         exact_server(&acknowledgement, machine_id)?;
+        self.accepted();
+        self.check_deployment()?;
         tokio::time::sleep(wait.first).await;
         // Technical section 22.2: inspected until stopped, with no bound of its
         // own; an inspection that gets no answer is repeated at the next one.
         loop {
+            self.check_deployment()?;
             match self.inspect(&machine_id.to_string()).await {
                 Err(error) if unanswered(&error) => {}
                 current => {
-                    if !running_state(&current?)? {
+                    let current = current?;
+                    if !running_state(&current)?
+                        && (self.observer.is_none()
+                            || self.pinned_server() != Some(machine_id)
+                            || !lock_state(&current)?)
+                    {
+                        self.settled();
                         return self.detach_pinned(machine_id, wait).await;
                     }
                 }
@@ -931,12 +992,14 @@ impl<'a> Console<'a> {
         }
         let mut sent = false;
         loop {
+            self.check_deployment()?;
             match self.inspect(&server_id.to_string()).await {
                 Err(error) if unanswered(&error) => {}
                 current => {
                     let current = current?;
                     if !lock_state(&current)? {
                         if current["state"]["measured_boot"]["kernel_image"].is_null() {
+                            self.settled();
                             return Ok(());
                         }
                         if !sent {
@@ -950,6 +1013,8 @@ impl<'a> Console<'a> {
                                 )
                                 .await?;
                             exact_server(&result, server_id)?;
+                            self.accepted();
+                            self.check_deployment()?;
                             sent = true;
                             tokio::time::sleep(wait.first).await;
                             continue;
@@ -997,6 +1062,7 @@ impl<'a> Console<'a> {
         let id = positive_id(&receipt["id"])
             .ok_or_else(|| invalid_response("API upload response has no positive image ID"))?;
         self.set_image(id);
+        self.settled();
         if receipt["size"].as_u64() != Some(image.len() as u64) {
             return Err(invalid_response(
                 "API upload receipt size does not match the UKI",
@@ -1017,26 +1083,27 @@ impl<'a> Console<'a> {
         Ok(current)
     }
 
-    /// The reinstall API installs the NoCloud seed. The separate Measured Boot
-    /// API selects only the already uploaded, release-fixed UKI.
-    async fn attach_daughter_locator(
+    /// Reinstall the server's own OS before selecting the measured image.
+    /// Only a daughter needs a NoCloud seed. A miner always needs a clean disk.
+    async fn reinstall(
         &self,
         server_id: u64,
         expected_ip: IpAddr,
-        hostname: &str,
-        locator: &[u8; 40],
+        seed: Option<(&str, &str)>,
         wait: Inspections,
     ) -> Result<(), PluginError> {
+        let envelope = seed.map_or("", |(_, data)| data);
+        let wrong_label = |server: &Value| {
+            seed.is_some_and(|(hostname, _)| server["hostname"].as_str() != Some(hostname))
+        };
         let current = self.target(server_id, expected_ip).await?;
-        if lock_state(&current)? || current["hostname"].as_str() != Some(hostname) {
+        if lock_state(&current)? || wrong_label(&current) {
             return Err(invalid_response(
-                "API daughter server is locked or has another order label",
+                "API server is locked or has another order label",
             ));
         }
-        let os_image = positive_id(&current["server_image"]["id"]).ok_or_else(|| {
-            invalid_response("API daughter server has no current bootstrap OS image")
-        })?;
-        let envelope = daughter_locator::envelope(locator, server_id);
+        let os_image = positive_id(&current["server_image"]["id"])
+            .ok_or_else(|| invalid_response("API server has no current bootstrap OS image"))?;
         let digest = hex::encode(Sha256::digest(envelope.as_bytes()));
         let attached = |server: &Value| {
             let script = &server["startup_script"];
@@ -1045,15 +1112,18 @@ impl<'a> Console<'a> {
                 && script["bytes"].as_u64() == Some(envelope.len() as u64)
                 && script["sha256"].as_str() == Some(digest.as_str())
         };
-        if attached(&current) {
+        if seed.is_some() && attached(&current) {
             return Ok(());
         }
-        // The sandbox of the order before ends before its seed is replaced.
         self.detach_pinned(server_id, wait).await?;
+        self.check_deployment()?;
         let password = bootstrap_password()?;
-        let mut request = json!({"image_id":os_image,"password":&*password,"user_data":&envelope});
+        let mut request = json!({"image_id":os_image,"password":&*password});
+        if seed.is_some() {
+            request["user_data"] = json!(envelope);
+        }
         let body = serde_json::to_vec(&request)
-            .map_err(|_| bad_request("API daughter seed request is invalid"))?;
+            .map_err(|_| bad_request("API reinstall request is invalid"))?;
         if let Some(Value::String(secret)) =
             request.as_object_mut().and_then(|o| o.remove("password"))
         {
@@ -1070,27 +1140,38 @@ impl<'a> Console<'a> {
             )
             .await?;
         exact_server(&receipt, server_id)?;
+        self.accepted();
+        self.check_deployment()?;
 
         tokio::time::sleep(wait.first).await;
         loop {
+            self.check_deployment()?;
             let current = match self.target(server_id, expected_ip).await {
                 Err(error) if unanswered(&error) => {
+                    self.check_deployment()?;
                     tokio::time::sleep(wait.every).await;
                     continue;
                 }
                 current => current?,
             };
-            if current["hostname"].as_str() != Some(hostname)
+            if wrong_label(&current)
                 || positive_id(&current["server_image"]["id"]) != Some(os_image)
             {
                 return Err(invalid_response(
-                    "API daughter server changed its order label or bootstrap image",
+                    "API server changed its order label or bootstrap image",
                 ));
             }
-            if !lock_state(&current)?
-                && current["state"]["cloud_init_installing"].as_bool() != Some(true)
-            {
+            if !lock_state(&current)? {
+                if seed.is_none() {
+                    self.settled();
+                    return Ok(());
+                }
+                if current["state"]["cloud_init_installing"].as_bool() == Some(true) {
+                    tokio::time::sleep(wait.every).await;
+                    continue;
+                }
                 if attached(&current) {
+                    self.settled();
                     return Ok(());
                 }
                 return Err(invalid_response(
@@ -1116,6 +1197,7 @@ impl<'a> Console<'a> {
                 "API server is locked; selection was not sent",
             ));
         }
+        self.check_deployment()?;
         let result = self
             .request(
                 Method::POST,
@@ -1127,11 +1209,14 @@ impl<'a> Console<'a> {
             )
             .await?;
         exact_server(&result, server_id)?;
+        self.accepted();
+        self.check_deployment()?;
         tokio::time::sleep(wait.first).await;
         // Technical section 22: inspected until the selection is up, with no
         // bound of its own and never reissued; an inspection that gets no
         // answer is repeated at the next one.
         loop {
+            self.check_deployment()?;
             let current = match self.target(server_id, expected_ip).await {
                 Err(error) if unanswered(&error) => {
                     tokio::time::sleep(wait.every).await;
@@ -1139,7 +1224,13 @@ impl<'a> Console<'a> {
                 }
                 current => current?,
             };
-            if !lock_state(&current)?
+            let unlocked = !lock_state(&current)?;
+            if unlocked {
+                self.settled();
+                // The selection has ended even if the cancelled guest already powered off.
+                self.check_deployment()?;
+            }
+            if unlocked
                 && current["state"]["running"].as_bool() == Some(true)
                 && positive_id(&current["state"]["measured_boot"]["kernel_image"]["id"])
                     == Some(image_id)
@@ -1239,6 +1330,7 @@ impl<'a> Console<'a> {
         if let Some(Value::String(secret)) = request.remove("password") {
             let _secret = Zeroizing::new(secret);
         }
+        self.check_deployment()?;
         self.set_step(DeployStep::Order);
         let result = self
             .request_with_bootstrap(
@@ -1258,6 +1350,8 @@ impl<'a> Console<'a> {
         let server_id = positive_id(&created["id"])
             .ok_or_else(|| invalid_response("API create receipt has no positive server ID"))?;
         self.set_machine(server_id);
+        self.accepted();
+        self.check_deployment()?;
         let mut observed_ips = None;
         let mut observed_snp = false;
         observe_create(created, &mut observed_ips, &mut observed_snp, false)?;
@@ -1266,6 +1360,7 @@ impl<'a> Console<'a> {
         // never reissued; only a refusal or a failed order ends it, and an
         // inspection that gets no answer is repeated at the next one.
         loop {
+            self.check_deployment()?;
             let mut current = match self.inspect(&server_id.to_string()).await {
                 Err(error) if unanswered(&error) => {
                     tokio::time::sleep(wait.every).await;
@@ -1285,6 +1380,7 @@ impl<'a> Console<'a> {
             }
             let complete = observe_create(&current, &mut observed_ips, &mut observed_snp, active)?;
             if active && complete && !lock_state(&current)? {
+                self.settled();
                 return Ok(current);
             }
             tokio::time::sleep(wait.every).await;

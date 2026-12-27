@@ -29,6 +29,7 @@ pub struct ChipVendor {
     root_crl: String,
     /// The VCEK of each KDS request, which names the chip and its TCB, so it never changes. KDS
     /// answers 429 to a request repeated within seconds.
+    state: Option<std::path::PathBuf>,
     vceks: Mutex<HashMap<String, Vec<u8>>>,
 }
 
@@ -39,12 +40,19 @@ impl ChipVendor {
         Ok(Self::at(client, KDS, PCS, ROOT_CRL))
     }
 
+    /// Share only the immutable VCEKs across starts. The verifier still checks every certificate.
+    pub fn with_state(mut self, state: &std::path::Path) -> Self {
+        self.state = Some(state.to_owned());
+        self
+    }
+
     fn at(client: reqwest::Client, kds: &str, pcs: &str, root_crl: &str) -> Self {
         Self {
             client,
             kds: kds.into(),
             pcs: pcs.into(),
             root_crl: root_crl.into(),
+            state: None,
             vceks: Mutex::default(),
         }
     }
@@ -71,7 +79,26 @@ impl ChipVendor {
         if let Some(vcek) = held().get(&path).cloned() {
             return Ok(vcek);
         }
+        use sha2::{Digest, Sha256};
+        let file = self.state.as_ref().map(|state| {
+            let id = hex::encode(Sha256::digest(path.as_bytes()));
+            state.join(format!("vcek-{id}.der"))
+        });
+        if let Some(bytes) = file.as_ref().and_then(|name| std::fs::read(name).ok()) {
+            held().insert(path, bytes.clone());
+            return Ok(bytes);
+        }
         let (_, vcek) = self.get(&format!("{}{path}", self.kds)).await?;
+        if let Some(name) = file {
+            // Publish complete files only. A cache write failure cannot prevent verification.
+            let tmp = name.with_extension(format!("{}.tmp", std::process::id()));
+            if std::fs::write(&tmp, &vcek)
+                .and_then(|()| std::fs::rename(&tmp, name))
+                .is_err()
+            {
+                let _ = std::fs::remove_file(tmp);
+            }
+        }
         held().insert(path, vcek.clone());
         Ok(vcek)
     }

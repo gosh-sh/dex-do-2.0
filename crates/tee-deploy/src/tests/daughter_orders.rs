@@ -163,6 +163,7 @@ struct DaughterTarget {
     /// The first boots answer from a host the trust policy does not admit.
     wrong_hosts: std::sync::atomic::AtomicUsize,
     /// Runs at the next boot, while the attempt certifies.
+    pause_boot: AtomicBool,
     on_boot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -202,6 +203,9 @@ impl MinerTransport for DaughterTarget {
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         assert_eq!(address, MACHINE_ADDRESS);
         self.challenges.lock().unwrap().push(challenge);
+        if self.pause_boot.swap(false, Ordering::Relaxed) {
+            return std::future::pending().await;
+        }
         if let Some(hook) = self.on_boot.lock().unwrap().take() {
             hook();
         }
@@ -352,6 +356,7 @@ fn target(order: u64) -> Arc<DaughterTarget> {
         order: order.into(),
         challenges: Mutex::new(vec![]),
         wrong_hosts: Default::default(),
+        pause_boot: AtomicBool::new(false),
         on_boot: Mutex::new(None),
     })
 }
@@ -2249,6 +2254,11 @@ async fn the_installation_of_a_daughter_counts_in_its_interval() {
 /// its rental ends at once. Then order 2 arrives.
 #[cfg(feature = "test-certificates")]
 async fn ended_after_a_timeout(m: &Deployment, t: &DaughterTarget) -> Chain {
+    ended_after_failure(m, t, "provider_timeout").await
+}
+
+#[cfg(feature = "test-certificates")]
+async fn ended_after_failure(m: &Deployment, t: &DaughterTarget, code: &str) -> Chain {
     use crate::orders::MACHINE_INTERVAL;
     let c = daughter_chain(facts());
     step(m, &c).await;
@@ -2270,7 +2280,7 @@ async fn ended_after_a_timeout(m: &Deployment, t: &DaughterTarget) -> Chain {
         c.acknowledge();
     }
     let timed_out = c.snapshot.lock().unwrap().results[0].code.clone();
-    assert_eq!(timed_out, "provider_timeout");
+    assert_eq!(timed_out, code);
     let original = success(&c).expect("a delivery after the timeout");
     {
         let mut view = c.snapshot.lock().unwrap();
@@ -3865,4 +3875,703 @@ async fn a_due_attempt_on_an_ineligible_order_waits_for_the_d3_interval() {
     tokio::time::advance(RETRY + Duration::from_secs(1)).await;
     let (before, after) = reads_while_waiting(&m, &c).await;
     assert!(after <= before + 1, "{before} -> {after} chain reads");
+}
+
+#[cfg(feature = "test-certificates")]
+mod cancellation {
+    use super::*;
+
+    #[derive(PartialEq, Debug)]
+    enum During {
+        Upload,
+        Boot,
+        Delivery,
+        Queue,
+    }
+
+    async fn cancel(phase: During) {
+        let s = state(vec![Attempt::Success, Attempt::Success]);
+        let t = target(1);
+        let m = pinned(&s, &t);
+        let c = Arc::new(daughter_chain(facts()));
+        let queued = phase == During::Queue;
+        if queued {
+            push_second(&c, &t);
+            t.order.store(1, Ordering::Relaxed);
+        }
+        if phase == During::Upload || queued {
+            let duration = if queued { 3 } else { 2 };
+            s.lock().unwrap().console_step = Some((
+                Some(DeployStep::Upload),
+                Some(Duration::from_secs(duration)),
+            ));
+        }
+        t.pause_boot.store(phase == During::Boot, Ordering::Relaxed);
+        if phase == During::Delivery {
+            let chain = c.clone();
+            *t.on_boot.lock().unwrap() = Some(Box::new(move || {
+                // R7 wins while the final Boot evidence is being returned.
+                chain.snapshot.lock().unwrap().daughters[0].delete = Some([0; 32]);
+                chain.event.notify_one();
+            }));
+        }
+        prime_live(&m, &c).await;
+        let task = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(s.lock().unwrap().plans.len(), 1);
+        if queued {
+            c.snapshot.lock().unwrap().daughters[1].delete = Some([0; 32]);
+            c.event.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(c.sent.lock().unwrap().is_empty());
+            push_daughter(&c, &t, 3);
+        } else {
+            push_second(&c, &t);
+        }
+        c.snapshot.lock().unwrap().daughters[0].delete = Some([0; 32]);
+        c.event.notify_one();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        task.abort();
+        let calls = s.lock().unwrap().calls.clone();
+        assert_eq!(s.lock().unwrap().plans.len(), 2, "{phase:?} {calls:?}");
+        assert!(calls.contains(&"delete-image:image-0".to_string()));
+        let sent = c.sent.lock().unwrap();
+        let mut disposed = Vec::new();
+        let mut delivered = Vec::new();
+        for send in sent.iter() {
+            if let Ok(disposal) = answer::decode_disposal(&send.answer) {
+                assert_eq!(disposal.outcome, 0);
+                disposed.push(disposal.order);
+            } else {
+                let (answer, _) = answer::decode_daughter(&send.answer).unwrap();
+                assert!(matches!(answer.body, AnswerBody::Success { .. }));
+                delivered.push(answer.order);
+            }
+        }
+        assert!(disposed.contains(&1));
+        if queued {
+            assert!(disposed.contains(&2));
+        }
+        assert_eq!(delivered, [if queued { 3 } else { 2 }]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn during_boot() {
+        cancel(During::Boot).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn during_upload() {
+        cancel(During::Upload).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn at_delivery() {
+        cancel(During::Delivery).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn while_queued() {
+        cancel(During::Queue).await
+    }
+}
+
+/// R7 and S6 with receipts but no operation history.
+mod disposal_steps {
+    use super::*;
+
+    const PAUSE: u64 = 10;
+
+    /// The console is in `step` for `lasts` (None for a halted guest) when order 1 is cancelled
+    /// 36 seconds after its attempt began. Returns the seconds, since the attempt began, of the
+    /// second deployment, of every deletion and of every signed disposal in the next 48 hours.
+    pub(super) async fn cancelled(
+        m: Arc<Deployment>,
+        s: Arc<Mutex<State>>,
+        c: Arc<Chain>,
+        step: Option<DeployStep>,
+        lasts: Option<Duration>,
+        second: impl FnOnce(&Chain),
+    ) -> (Option<u64>, Vec<(String, u64)>, Vec<(u64, u8, u64)>) {
+        s.lock().unwrap().console_step = Some((step, lasts));
+        prime_live(&m, &c).await;
+        let task = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+        let began = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(36)).await;
+        assert_eq!(s.lock().unwrap().plans.len(), 1);
+        second(&c);
+        c.snapshot.lock().unwrap().daughters[0].delete = Some([0; 32]);
+        c.event.notify_one();
+        let (mut next, mut deleted, mut disposed) = (None, vec![], vec![]);
+        let (mut seen, mut calls) = (0, 0);
+        for pass in 0..48 * 3600 / PAUSE {
+            tokio::time::sleep(Duration::from_secs(if pass == 0 { 1 } else { PAUSE })).await;
+            let at = began.elapsed().as_secs();
+            c.snapshot.lock().unwrap().block_time += PAUSE;
+            {
+                let console = s.lock().unwrap();
+                if next.is_none() && console.plans.len() == 2 {
+                    next = Some(at);
+                }
+                for call in &console.calls[calls..] {
+                    if call.starts_with("delete-") || call.starts_with("stop:") {
+                        deleted.push((call.clone(), at));
+                    }
+                }
+                calls = console.calls.len();
+            }
+            {
+                let sent = c.sent.lock().unwrap();
+                for send in &sent[seen..] {
+                    if let Ok(disposal) = answer::decode_disposal(&send.answer) {
+                        disposed.push((disposal.order, disposal.outcome, at));
+                    }
+                }
+                seen = sent.len();
+            }
+            if !disposed.is_empty()
+                && (next.is_some() || c.snapshot.lock().unwrap().orders.len() == 1)
+            {
+                break;
+            }
+            c.event.notify_one();
+        }
+        task.abort();
+        (next, deleted, disposed)
+    }
+
+    #[cfg(feature = "test-certificates")]
+    async fn on_the_pinned_machine(step: Option<DeployStep>, lasts: Option<u64>, second: bool) {
+        let s = state(vec![Attempt::Success, Attempt::Success, Attempt::Success]);
+        let t = target(1);
+        let m = pinned(&s, &t);
+        let c = Arc::new(daughter_chain(facts()));
+        let name = format!("{step:?}");
+        let result = cancelled(m, s, c, step, lasts.map(Duration::from_secs), |c| {
+            if second {
+                push_second(c, &t)
+            }
+        })
+        .await;
+        let at = lasts.unwrap_or(37);
+        let done = result.2.first().copied().unwrap();
+        assert_eq!((done.0, done.1), (1, 0));
+        assert!((at..=at + PAUSE).contains(&done.2));
+        if second {
+            assert_eq!(result.0, Some(done.2));
+        }
+        if step.is_some() {
+            assert!(result.1.contains(&("delete-image:image-0".into(), done.2)));
+        }
+        if step == Some(DeployStep::Start) {
+            assert!(result.1.contains(&("stop:123".into(), done.2)));
+        }
+        println!(
+            "R7 pinned cancel at 36 s in {name}, console lasts {lasts:?} s: \
+             second order starts {:?}, deletions {:?}, TDD1 (order, outcome, second) {:?}",
+            result.0, result.1, result.2
+        );
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn accepted_selection_needs_an_unlocked_read_and_absence() {
+        let (s, t) = (state(vec![Attempt::Success]), target(1));
+        s.lock().unwrap().selection_locked = true;
+        s.lock().unwrap().console_step = Some((Some(DeployStep::Start), Some(HOUR * 2)));
+        let m = pinned(&s, &t);
+        let c = daughter_chain(facts());
+        step(&m, &c).await;
+        c.acknowledge();
+        c.snapshot.lock().unwrap().daughters[0].delete = Some([0; 32]);
+        let disposed = || {
+            c.sent.lock().unwrap().iter().any(|sent| {
+                answer::decode_disposal(&sent.answer).is_ok_and(|d| d.order == 1 && d.outcome == 0)
+            })
+        };
+        step(&m, &c).await;
+        assert!(!disposed());
+        assert!(!s.lock().unwrap().calls.contains(&"stop:123".into()));
+        s.lock().unwrap().selection_locked = false;
+        tokio::time::advance(RETRY).await;
+        step(&m, &c).await;
+        assert!(disposed());
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn locked_console_turns() {
+        for stopping in [false, true] {
+            for other in [false, true] {
+                let (s, t) = (state(vec![Attempt::Success; 4]), target(1));
+                if stopping {
+                    t.wrong_hosts.store(1, Ordering::Relaxed);
+                    s.lock().unwrap().stop_locked = true;
+                } else {
+                    s.lock().unwrap().selection_locked = true;
+                    s.lock().unwrap().console_step =
+                        Some((Some(DeployStep::Start), Some(HOUR * 2)));
+                }
+                let mut m = pinned(&s, &t);
+                let c = Arc::new(daughter_chain(facts()));
+                if other {
+                    Arc::get_mut(&mut m)
+                        .unwrap()
+                        .providers
+                        .get_mut("dummy-sandbox")
+                        .unwrap()
+                        .profile
+                        .params = json!({"plan":{"server_id":124}});
+                    install_at(&m, "dummy-sandbox", TOKEN.as_bytes(), Some(TENANT));
+                }
+                prime_live(&m, &c).await;
+                let worker = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(s.lock().unwrap().plans.len(), 1);
+                if other {
+                    c.snapshot.lock().unwrap().orders.push(DeployOrder {
+                        provider: "dummy-sandbox".into(),
+                        ..order(2)
+                    });
+                } else {
+                    push_second(&c, &t);
+                }
+                c.event.notify_one();
+                tokio::time::sleep(Duration::from_secs(1799)).await;
+                assert_eq!(s.lock().unwrap().plans.len(), 1);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                worker.abort();
+                assert_eq!(
+                    s.lock().unwrap().plans.len(),
+                    2,
+                    "stop={stopping}, other={other}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn cancel_at_terminal_boundaries() {
+        for phase in ["list", "refused", "replaced"] {
+            let (s, t) = (state(vec![Attempt::Success; 2]), target(1));
+            match phase {
+                "list" => s.lock().unwrap().list_delay = Some(Duration::from_secs(2)),
+                "refused" => {
+                    s.lock().unwrap().console_step = Some((None, Some(Duration::from_secs(2))))
+                }
+                _ => t.wrong_hosts.store(1, Ordering::Relaxed),
+            }
+            let m = pinned(&s, &t);
+            let c = Arc::new(daughter_chain(facts()));
+            prime_live(&m, &c).await;
+            if phase == "replaced" {
+                let view = c.clone();
+                *t.on_boot.lock().unwrap() = Some(Box::new(move || {
+                    view.pause_replacement.store(true, Ordering::Relaxed)
+                }));
+            }
+            let worker = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if phase == "replaced" {
+                assert!(s
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .contains(&"delete-image:image-0".into()));
+            }
+            c.snapshot.lock().unwrap().daughters[0].delete = Some([0; 32]);
+            for _ in 0..5 {
+                c.event.notify_one();
+                tokio::time::sleep(RETRY).await;
+            }
+            worker.abort();
+            assert_eq!(
+                s.lock().unwrap().plans.len(),
+                usize::from(phase != "list"),
+                "{phase}"
+            );
+            assert!(
+                c.sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|send| answer::decode_disposal(&send.answer)
+                        .is_ok_and(|d| d.order == 1 && d.outcome == 0)),
+                "{phase}"
+            );
+        }
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_waits_for_stop_and_orders_no_wrong_host_replacement() {
+        let s = state(vec![Attempt::Success, Attempt::Success]);
+        let stop = Arc::new(tokio::sync::Notify::new());
+        s.lock().unwrap().stop_receipt = Some(stop.clone());
+        let t = target(1);
+        t.wrong_hosts.store(1, Ordering::Relaxed);
+        let m = pinned(&s, &t);
+        let c = Arc::new(daughter_chain(facts()));
+        prime_live(&m, &c).await;
+        let worker = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+        tokio::time::sleep(RETRY).await;
+        assert!(s.lock().unwrap().calls.contains(&"stopping:123".into()));
+        push_second(&c, &t);
+        c.snapshot.lock().unwrap().daughters[0].delete = Some([0; 32]);
+        c.event.notify_one();
+        tokio::time::sleep(RETRY).await;
+        assert!(c.sent.lock().unwrap().is_empty());
+        assert_eq!(s.lock().unwrap().plans.len(), 1);
+        stop.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        worker.abort();
+        assert_eq!(s.lock().unwrap().plans.len(), 2);
+        assert!(s
+            .lock()
+            .unwrap()
+            .calls
+            .contains(&"delete-image:image-0".into()));
+        assert!(c
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|send| answer::decode_disposal(&send.answer)
+                .is_ok_and(|d| d.order == 1 && d.outcome == 0)));
+        for send in c.sent.lock().unwrap().iter() {
+            if let Ok((answer, _)) = answer::decode_daughter(&send.answer) {
+                assert_eq!(answer.order, 2);
+            }
+        }
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_upload_response_cannot_prove_deletion() {
+        let s = state(vec![Attempt::Success]);
+        s.lock().unwrap().pause_upload = true;
+        let m = pinned(&s, &target(1));
+        let c = Arc::new(daughter_chain(facts()));
+        prime_live(&m, &c).await;
+        let task = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+        tokio::time::sleep(Duration::from_secs(36)).await;
+        assert_eq!(s.lock().unwrap().plans.len(), 1);
+        c.snapshot.lock().unwrap().daughters[0].delete = Some([0; 32]);
+        for _ in 0..3 {
+            c.event.notify_one();
+            tokio::time::sleep(HOUR).await;
+        }
+        task.abort();
+        assert!(c
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|send| !send.answer.starts_with(b"TDD1")));
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn pinned_guest_stays_off_until_timeout() {
+        let s = state(vec![Attempt::Success, Attempt::Success]);
+        s.lock().unwrap().console_step = Some((Some(DeployStep::Start), None));
+        let t = target(1);
+        let m = pinned(&s, &t);
+        let c = daughter_chain(facts());
+        prime_live(&m, &c).await;
+        step(&m, &c).await;
+        assert!(matches!(&tda2(&c)[0].0.body,
+            AnswerBody::Failure { code, step: Step::Start, .. } if code == "provider_timeout"));
+        c.acknowledge();
+        c.snapshot.lock().unwrap().daughters[0].delete = Some([0; 32]);
+        step(&m, &c).await;
+        let calls = s.lock().unwrap().calls.clone();
+        assert!(calls.contains(&"stop:123".into()), "{calls:?}");
+        assert!(calls.contains(&"delete-image:image-0".into()));
+        assert!(c
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|sent| answer::decode_disposal(&sent.answer)
+                .is_ok_and(|d| d.order == 1 && d.outcome == 0)));
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn pinned_start_completes() {
+        on_the_pinned_machine(Some(DeployStep::Start), Some(270), false).await
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn pinned_start_completes_with_a_second_order() {
+        on_the_pinned_machine(Some(DeployStep::Start), Some(270), true).await
+    }
+
+    /// The cancelled sandbox halted, so the console never reported it up.
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn pinned_start_never_ends_with_a_second_order() {
+        on_the_pinned_machine(Some(DeployStep::Start), None, true).await
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn pinned_upload_completes() {
+        on_the_pinned_machine(Some(DeployStep::Upload), Some(60), false).await
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn pinned_upload_completes_with_a_second_order() {
+        on_the_pinned_machine(Some(DeployStep::Upload), Some(60), true).await
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn pinned_request_completes() {
+        on_the_pinned_machine(None, Some(60), true).await
+    }
+
+    /// Release behaviour: the module buys the server.
+    async fn on_a_bought_machine(step: DeployStep, lasts: u64) {
+        let s = state(vec![Attempt::Success, Attempt::Success, Attempt::Success]);
+        let t = target(1);
+        let m = daughter_module(s.clone(), t.clone(), Some(TENANT));
+        let c = Arc::new(daughter_chain(facts()));
+        let name = format!("{step:?}");
+        let lasts = Some(Duration::from_secs(lasts));
+        let result = cancelled(m, s, c, Some(step), lasts, |c| {
+            #[cfg(feature = "test-certificates")]
+            push_second(c, &t);
+            #[cfg(not(feature = "test-certificates"))]
+            let _ = c;
+        })
+        .await;
+        #[cfg(feature = "test-certificates")]
+        assert_eq!(result.0, Some(277));
+        assert_eq!(result.2[0], (1, 0, 277));
+        assert!(result.1.contains(&("delete-machine:123".into(), 277)));
+        if step != DeployStep::Order {
+            assert!(result.1.contains(&("delete-image:456".into(), 277)));
+        }
+        println!(
+            "R7 bought cancel at 36 s in {name}, console lasts {lasts:?}: next {:?}, deletions {:?}, \
+             TDD1 (order, outcome, second) {:?}",
+            result.0, result.1, result.2
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bought_order_completes() {
+        on_a_bought_machine(DeployStep::Order, 270).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bought_upload_completes() {
+        on_a_bought_machine(DeployStep::Upload, 270).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bought_start_completes() {
+        on_a_bought_machine(DeployStep::Start, 270).await
+    }
+
+    /// A restarted module: the cancelled order without TDD1 is still in the chain's list.
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn pinned_restart_with_an_undisposed_cancelled_order() {
+        for undisposed in [true, false] {
+            let s = state(vec![Attempt::Success, Attempt::Success]);
+            let t = target(1);
+            let c = Arc::new(daughter_chain(facts()));
+            let original = pinned(&s, &t);
+            s.lock().unwrap().console_step = Some((Some(DeployStep::Start), None));
+            prime_live(&original, &c).await;
+            let first = tokio::spawn(original.run_orders(c.clone(), chain_inputs()));
+            tokio::time::sleep(Duration::from_secs(36)).await;
+            assert_eq!(s.lock().unwrap().plans.len(), 1);
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            let m = pinned(&s, &t);
+            {
+                let mut view = c.snapshot.lock().unwrap();
+                view.daughters[0].delete = Some([0; 32]);
+                view.undisposed.insert(1, false);
+                if !undisposed {
+                    view.daughters[0].deleted = true;
+                    view.undisposed.remove(&1);
+                }
+            }
+            let task = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            push_second(&c, &t);
+            c.event.notify_one();
+            let began = tokio::time::Instant::now();
+            let mut next = None;
+            for _ in 0..3 * 3600 / PAUSE {
+                tokio::time::sleep(Duration::from_secs(PAUSE)).await;
+                c.snapshot.lock().unwrap().block_time += PAUSE;
+                c.event.notify_one();
+                if s.lock().unwrap().plans.len() == 2 {
+                    next = Some(began.elapsed().as_secs());
+                    break;
+                }
+            }
+            task.abort();
+            // The console cannot reconstruct operations after a crash. Only a
+            // confirmed deletion releases the turn early (S6).
+            if undisposed {
+                assert!(next.is_some_and(|at| at >= 1800 - PAUSE));
+            } else {
+                assert_eq!(next, Some(PAUSE));
+            }
+            assert!(c
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|send| !send.answer.starts_with(b"TDD1")));
+            println!(
+                "S6 restart, cancelled order undisposed={undisposed}: \
+                 the next order starts at {next:?} s"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_selection_releases_the_ordered_machine() {
+    let s = state(vec![Attempt::Success]);
+    s.lock().unwrap().selection_locked = true;
+    let m = daughter_module(s.clone(), target(1), Some(TENANT));
+    let c = Arc::new(daughter_chain(facts()));
+    let (_, deleted, signed) =
+        disposal_steps::cancelled(m, s, c, Some(DeployStep::Start), Some(HOUR * 2), |_| {}).await;
+    assert!(deleted.iter().any(|(call, _)| call == "delete-machine:123"));
+    assert_eq!(signed[0].1, 0);
+}
+
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn paid_end_after_an_accepted_timeout_releases_the_ordered_machine() {
+    let s = state(vec![Attempt::Success; 3]);
+    s.lock().unwrap().selection_locked = true;
+    s.lock().unwrap().console_step = Some((Some(DeployStep::Start), Some(HOUR * 2)));
+    let t = target(1);
+    let m = daughter_module(s.clone(), t.clone(), Some(TENANT));
+    let c = ended_after_a_timeout(&m, &t).await;
+    s.lock().unwrap().selection_locked = false;
+    step(&m, &c).await;
+    assert_eq!(
+        deletions(&s)
+            .iter()
+            .filter(|call| *call == "delete-machine:123")
+            .count(),
+        2
+    );
+}
+
+/// Shared machine, measured from the first deployment. The last column is the
+/// deployed second delivery less its 285 s provisioning time (D5, T section 22).
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn accepted_cleanup_does_not_cost_the_next_order_a_retry() {
+    use tokio::time::{sleep, Instant};
+    for (close, placed, latest) in [
+        (1180, 40, 1805),
+        (1210, 40, 1805),
+        (1750, 40, 1945),
+        (1780, 40, 1975),
+        (2085, 2090, 2280),
+    ] {
+        let s = state(vec![Attempt::Success, Attempt::Success]);
+        let t = target(1);
+        let m = pinned(&s, &t);
+        let began = Instant::now();
+        let (_, _, _, c) = delivered_by(s.clone(), t.clone(), m.clone()).await;
+        let c = Arc::new(c);
+        c.snapshot.lock().unwrap().daughters[0].buyer = BuyerOrder::Active { ends_at: u64::MAX };
+        s.lock().unwrap().stop_locked = true;
+        let task = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+        for at in 1..=latest {
+            sleep(Duration::from_secs(1)).await;
+            if at == placed {
+                push_second(&c, &t);
+            }
+            if at == close {
+                let mut view = c.snapshot.lock().unwrap();
+                view.daughters[0].buyer = BuyerOrder::Closed;
+                view.daughters[0].delete = view.daughters[0].recorded;
+            }
+            if at == close + 10 {
+                s.lock().unwrap().selection_locked = true;
+            }
+            if at == close + 70 {
+                s.lock().unwrap().selection_locked = false;
+            }
+            c.event.notify_one();
+            if s.lock().unwrap().plans.len() == 2 {
+                break;
+            }
+        }
+        task.abort();
+        let console = s.lock().unwrap();
+        assert_eq!(console.plans.len(), 2, "closed at {close}");
+        assert!(began.elapsed().as_secs() <= latest);
+        assert!(console.calls.iter().any(|call| call == "reuse:123"));
+    }
+}
+
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn no_signed_deletion_before_the_first_selection_inspection() {
+    let (s, t) = (state(vec![Attempt::Success]), target(1));
+    s.lock().unwrap().selection_locked = true;
+    let m = pinned(&s, &t);
+    let c = Arc::new(daughter_chain(facts()));
+    let (_, _, signed) = disposal_steps::cancelled(
+        m,
+        s.clone(),
+        c,
+        Some(DeployStep::Start),
+        Some(HOUR * 2),
+        |_| s.lock().unwrap().selection_locked = false,
+    )
+    .await;
+    assert!((90..=100).contains(&signed[0].2));
+}
+
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn failed_selection_read_does_not_extend_the_second_delivery() {
+    let s = state(vec![Attempt::Success; 3]);
+    s.lock().unwrap().fail_selection_read = true;
+    let t = target(1);
+    let m = pinned(&s, &t);
+    let c = ended_after_failure(&m, &t, "provider_error").await;
+    tokio::time::advance(crate::orders::MACHINE_INTERVAL).await;
+    step(&m, &c).await;
+    let (answer, _) = tda2(&c).pop().unwrap();
+    assert_eq!(answer.order, 2);
+    assert!(matches!(answer.body, AnswerBody::Success { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_ordered_deletion_waits_for_the_retry_after_selection() {
+    let s = state(vec![Attempt::Success]);
+    s.lock().unwrap().fail_deletes = true;
+    s.lock().unwrap().selection_locked = true;
+    let m = daughter_module(s.clone(), target(1), Some(TENANT));
+    let c = Arc::new(daughter_chain(facts()));
+    let (_, deleted, _) =
+        disposal_steps::cancelled(m, s, c, Some(DeployStep::Start), Some(HOUR * 2), |_| {}).await;
+    let mut requests = deleted
+        .iter()
+        .filter(|(call, _)| call == "delete-machine:123");
+    let first = requests.next().unwrap().1;
+    let second = requests.next().unwrap().1;
+    assert_eq!(second - first, RETRY.as_secs());
 }

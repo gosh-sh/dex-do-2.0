@@ -71,6 +71,24 @@ pub struct Session {
 /// Records console-authenticated progress in process memory before a task can fail.
 /// Resource identifiers come only from this deployment's authenticated receipts.
 pub trait DeployProgress: Send + Sync {
+    /// At a console boundary, stop before the next mutation if requested.
+    fn finish_requested(&self) -> bool {
+        false
+    }
+
+    /// Report a requested stop only after all earlier mutations are terminal
+    /// and all authenticated receipts have been recorded.
+    fn finished(&self) {}
+
+    /// The HTTP exchange in flight is the only wait that survives cancellation.
+    fn exchanging(&self, _active: bool) {}
+
+    /// A mutation with no receipt yet cannot be proved by an empty listing.
+    fn changing(&self) {}
+
+    /// An accepted machine operation now needs an unlocked inspection.
+    fn accepted(&self) {}
+
     fn record(&self, step: DeployStep, machine_id: Option<&str>, image_id: Option<&str>);
 }
 
@@ -127,6 +145,17 @@ pub trait ConsolePlugin: Send + Sync {
         session: &Session,
         machine_id: &str,
     ) -> Result<(), PluginError>;
+    /// Stop during an attempt, reporting the same call boundaries as deployment.
+    async fn stop_observed(
+        &self,
+        net: &Origins,
+        session: &Session,
+        machine_id: &str,
+        _observer: &dyn DeployProgress,
+    ) -> Result<(), PluginError> {
+        self.stop(net, session, machine_id).await
+    }
+
     /// Check reuse eligibility without mutating the exact machine.
     async fn check_reuse(
         &self,
@@ -223,22 +252,13 @@ pub enum DeployStep {
 }
 
 /// Technical section 3.5: the kernel names of the candidates for the state
-/// disk, in their byte order, from `sys_block` (`/sys/block`) and `dev`
-/// (`/dev`): the whole disks that the provider presents, on any bus, that are
-/// neither removable nor read-only, begin with `TMSTATE1` or hold no
-/// partition, and are not the cloud-init medium, `sr0` (the init reads it). A
+/// disk, in their byte order, from `sys_block` (`/sys/block`). These are
+/// the whole disks that the provider presents, on any bus, that are neither
+/// removable nor read-only, excluding the cloud-init medium `sr0`. A
 /// disk that the provider presents has a `device`; loop and RAM disks have none.
 /// A disk has a device number, its `dev`; the kernel lists each path of a
 /// multipath NVMe disk hidden, without one and without a node, beside the disk.
-/// A partition of a disk is a child entry of its directory with a `partition`
-/// file; the disk the VM boots from always holds one, and a sealed slot 0 may
-/// parse as one. Only a disk with a partition is read. One whose node the
-/// caller may not open is none of its candidates: the init runs as root, and
-/// the miner opens only the candidates that the init handed to it.
-pub fn state_disk_candidates(
-    sys_block: &std::path::Path,
-    dev: &std::path::Path,
-) -> std::io::Result<Vec<String>> {
+pub fn state_disk_candidates(sys_block: &std::path::Path) -> std::io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(sys_block)? {
         let path = entry?.path();
@@ -248,31 +268,11 @@ pub fn state_disk_candidates(
         let set = |flag: &str| -> std::io::Result<bool> {
             Ok(std::fs::read_to_string(path.join(flag))?.trim() == "1")
         };
-        let partitioned = || -> std::io::Result<bool> {
-            for child in std::fs::read_dir(&path)? {
-                if child?.path().join("partition").exists() {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        };
-        let sealed = || -> std::io::Result<bool> {
-            let mut head = [0; 8];
-            match std::fs::File::open(dev.join(name)) {
-                Ok(mut disk) => std::io::Read::read_exact(&mut disk, &mut head)?,
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Ok(false)
-                }
-                Err(error) => return Err(error),
-            }
-            Ok(&head == b"TMSTATE1")
-        };
         if name != "sr0"
             && path.join("device").exists()
             && path.join("dev").exists()
             && !set("removable")?
             && !set("ro")?
-            && (!partitioned()? || sealed()?)
         {
             names.push(name.to_owned());
         }

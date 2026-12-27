@@ -185,6 +185,8 @@ pub type SaleCapacity = (u64, BTreeMap<(String, String), Allocation>);
 /// One combined observation; unknown parts are `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
+    /// T §9.1: only an explicit true confirms that the miner seals its state.
+    pub sealed: bool,
     pub owner_bound: bool,
     /// T §9.2, §14: the miner's stored owner binding proof; the owner keeps it to restore this
     /// exact instance (`Config::restore`).
@@ -827,6 +829,7 @@ impl SellerClient {
                 unresolved: None,
             }),
         };
+        let mut pause = crate::Pause::default();
         let (status, input) = loop {
             let status = admin.status().await?;
             // T §9.3, §14 step 3: fresh evidence, retried while the miner is not ready.
@@ -851,10 +854,19 @@ impl SellerClient {
             };
             let envelope: EvidenceEnvelope = serde_json::from_value(evidence)
                 .map_err(|_| Error::Identity("malformed evidence".into()))?;
-            let collateral = vendor
-                .collateral(&envelope)
-                .await
-                .map_err(|failure| unavailable(failure.into()))?;
+            let collateral = match vendor.collateral(&envelope).await {
+                Ok(value) => value,
+                Err(Failure::Transient(reason)) => {
+                    eprintln!("retrying vendor read after a pause: {reason}");
+                    pause.next().await;
+                    let update = read_chain(&*chain).await;
+                    now = now.max(update.block_time_ms / 1000);
+                    read.block_ms = read.block_ms.max(update.block_time_ms);
+                    read.events.extend(update.events);
+                    continue;
+                }
+                Err(failure) => return Err(unavailable(failure.into())),
+            };
             let context = VerificationContext {
                 now_seconds: now,
                 expected_nonce: nonce,
@@ -1370,6 +1382,7 @@ impl SellerClient {
             .find(|e| e.name == "tee.registration" && e.data["miner_pubkey"] == miner)
             .and_then(|e| e.data["expires_at"].as_u64());
         Ok(Status {
+            sealed: status["sealed"] == true,
             owner_bound: binding.is_some(),
             binding,
             registration,

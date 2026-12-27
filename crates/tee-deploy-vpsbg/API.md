@@ -79,6 +79,10 @@ The plugin reads progress only from the record of the server or image.
    `locked` is `false`, `state.amd_sev_level` is 3 and `ip_addresses` is not
    empty. A `status` other than `processing` and `active`, or a changed set of
    addresses, is an error.
+   For an existing miner server, the module first posts to the same reinstall
+   endpoint with the current OS image ID and a fresh password, without launch data.
+   It waits for the server to unlock and checks its identity and image before upload.
+   Inspection and restart never reinstall the disk.
 3. The UKI is uploaded. Its SHA-256 is computed by the plugin; the API answers
    with the size only.
 4. For a daughter, `hostname` must be the order label. The plugin sends the

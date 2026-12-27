@@ -99,6 +99,7 @@ def main():
     parser.add_argument("--provider", type=int, default=1, help="the entry of the hosting list, by default the shared machine")
     parser.add_argument("--price", type=int, default=5_000_000, help="the price of that entry in SHELL base units")
     parser.add_argument("work", nargs="?", type=Path, default=Path.home() / ".local/share/dex-do-shellnet")
+    parser.add_argument("--unadmitted", action="store_true", help="Test refusal of an unknown release")
     options = parser.parse_args()
     listed = json.loads((HERE / "contracts.json").read_text())
     market = {entry["name"]: entry["address"] for entry in listed["market"]}
@@ -109,7 +110,7 @@ def main():
     if options.wait:
         order = before or sys.exit(f"{wallet} has no order")
     else:
-        call = "0x" + order_call(contract, listed["miner_release"], options.provider, options.price).hex()
+        call = "0x" + order_call(contract, "00" * 32 if options.unadmitted else listed["miner_release"], options.provider, options.price).hex()
         sdk = Path(os.environ.get("AVM_SDK") or sys.exit("set AVM_SDK to the unpacked AVM SDK bundle"))
         refused = refusals(wait(lambda: events(api, wallet)), contract)
         sent = subprocess.run(
