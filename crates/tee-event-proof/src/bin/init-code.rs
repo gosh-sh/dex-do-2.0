@@ -11,6 +11,8 @@ struct Request {
     event: Event,
     network_id: Option<String>,
     system_minters: Vec<Minter>,
+    #[serde(default)]
+    retired_system_minters: Vec<Vec<Minter>>,
 }
 
 #[derive(Deserialize)]
@@ -29,18 +31,26 @@ fn id(value: &str) -> Result<[u8; 32], hex::FromHexError> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let request: Request = serde_json::from_reader(io::stdin().lock())?;
-    let minters = request
-        .system_minters
-        .iter()
-        .map(|minter| {
-            Ok(SystemMinter {
-                address: (id(&minter.dapp_id)?, id(&minter.account_id)?),
-                selected_code_id: id(&minter.selected_code_id)?,
-                currency_id: minter.currency_id,
+    let decode = |list: &[Minter]| {
+        list.iter()
+            .map(|minter| {
+                Ok(SystemMinter {
+                    address: (id(&minter.dapp_id)?, id(&minter.account_id)?),
+                    selected_code_id: id(&minter.selected_code_id)?,
+                    currency_id: minter.currency_id,
+                })
             })
-        })
-        .collect::<Result<Vec<_>, hex::FromHexError>>()?;
-    let network = Network::new(request.network_id.as_deref().map(id).transpose()?, &minters)
+            .collect::<Result<Vec<_>, hex::FromHexError>>()
+    };
+    let minters = decode(&request.system_minters)?;
+    let retired = request
+        .retired_system_minters
+        .iter()
+        .map(|list| decode(list))
+        .collect::<Result<Vec<_>, _>>()?;
+    let network_id = request.network_id.as_deref().map(id).transpose()?;
+    let network = Network::new(network_id, &minters)
+        .and_then(|network| network.with_retired(network_id, &retired))
         .map_err(|error| format!("{error:?}"))?;
     let event = request.event;
     if event.event_name != "avm.account.init" {

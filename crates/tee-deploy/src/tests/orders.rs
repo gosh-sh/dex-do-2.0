@@ -4311,3 +4311,28 @@ async fn an_order_onto_a_pinned_machine_deletes_no_image_of_another_provider() {
     let deleted: Vec<_> = calls.iter().filter(|c| c.starts_with("delete-")).collect();
     assert_eq!(deleted, ["delete-image:123-1"]);
 }
+
+/// Replay the module's proved frames into an empty view, including after a restart.
+#[test]
+fn the_bridge_upgrade_keeps_order_53_visible() {
+    use tee_seller::network::{EventProof, Start};
+    let path = std::path::Path::new("../../shellnet/network");
+    let facts = include_bytes!("../../../../shellnet/network/network.json");
+    let read = |file: &str| {
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(format!("../tee-event-proof/tests/fixtures/{file}.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let start = Start::read(facts, path, path).unwrap();
+        let mut view = ChainSnapshot::default();
+        for i in [1, 2, 5, 11] {
+            let block = read(&format!("block{i}"));
+            let row = read(&format!("row{i}"));
+            let record = start.proof.record(&row, &block).unwrap();
+            crate::events::decode_event(&record, &chain_inputs(), None, &mut view).unwrap();
+        }
+        assert!(view.orders.iter().any(|order| order.order == 53));
+    }
+}

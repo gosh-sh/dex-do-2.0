@@ -39,6 +39,7 @@ pub enum Refusal {
 /// The AVM config of the network whose events are proven.
 pub struct Network {
     snapshot: avm_config::ConfigSnapshot,
+    retired: Vec<avm_config::ConfigSnapshot>,
 }
 
 /// `node/src/config/avm_snapshot.rs:8-11`: the profile of the node version that the network runs,
@@ -64,7 +65,22 @@ impl Network {
         let schema = avm_config::fixtures::active_event_schema_profile();
         let snapshot = avm_config::snapshot(config, schema.clone(), schema.schema_hash)
             .map_err(|_| Refusal::Malformed("network config"))?;
-        Ok(Self { snapshot })
+        Ok(Self {
+            snapshot,
+            retired: Vec::new(),
+        })
+    }
+
+    /// Historical configurations are trusted network inputs for archived blocks only.
+    pub fn with_retired(
+        mut self,
+        network_id: Option<[u8; 32]>,
+        lists: &[Vec<SystemMinter>],
+    ) -> Result<Self, Refusal> {
+        for list in lists {
+            self.retired.push(Self::new(network_id, list)?.snapshot);
+        }
+        Ok(self)
     }
 }
 
@@ -244,7 +260,13 @@ fn prove_with<T>(
     if avm_block::verify_avm_block_commitment(part, AvmBlockCommitment(leaves[9])).is_err() {
         return Err(Refusal::AvmPartMismatch);
     }
-    let parsed = avm_block::parse_avm_block_part(part, &network.snapshot)
+    // AVM wire header v1: bytes 8..40 name the config. The SDK checks it
+    // again together with the rest of the header and the entire block part.
+    let snapshot = std::iter::once(&network.snapshot)
+        .chain(&network.retired)
+        .find(|snapshot| part.get(8..40) == Some(snapshot.config_hash.as_slice()))
+        .ok_or(Refusal::Malformed("AVM block part"))?;
+    let parsed = avm_block::parse_avm_block_part(part, snapshot)
         .map_err(|_| Refusal::Malformed("AVM block part"))?;
     let records = parsed
         .apply_segment
@@ -254,8 +276,8 @@ fn prove_with<T>(
     for (index, record) in records.iter().enumerate() {
         let decoded = avm_event_capnp_codec::decode_capnp_event(
             record,
-            &network.snapshot.event_schema_profile,
-            &network.snapshot.config,
+            &snapshot.event_schema_profile,
+            &snapshot.config,
         )
         .map_err(|_| Refusal::Malformed("AVM event"))?;
         let event = event_row(&block_id, decoded);

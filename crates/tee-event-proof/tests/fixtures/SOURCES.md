@@ -32,3 +32,9 @@ for currencies 1, 2 and 3, whose address and code follow from its pinned build (
   ```graphql
   { blockchain { block(hash: "3950ae411734e09fdb3be613396168db2c51e92b974e78c9963b33b0e3d6d6f5") { block_id seq_no thread_id data block_merkle_tree_leaves attestations { block_id parent_block_id envelope_hash target_type aggregated_signature signature_occurrences } } } }
   ```
+
+## Shellnet bridge upgrade
+
+Saved Block Manager responses from 27 December 2026. Each rowN.json is paired
+with blockN.json by block ID. Pair 1 precedes the bridge update at 16:14:35 UTC.
+Pairs 2, 5 and 11 follow it. Row 11 is deploy.order 53.

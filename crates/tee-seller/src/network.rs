@@ -2705,6 +2705,17 @@ pub fn wallet_public(wallet: &[u8]) -> Result<[u8; 32], String> {
 pub struct AvmProof(tee_event_proof::Network);
 
 impl AvmProof {
+    fn with_retired(
+        self,
+        network_id: Option<[u8; 32]>,
+        lists: &[Vec<tee_event_proof::SystemMinter>],
+    ) -> Result<Self, String> {
+        self.0
+            .with_retired(network_id, lists)
+            .map(Self)
+            .map_err(|_| "invalid network".to_owned())
+    }
+
     /// The network of this AVM network id (`None` is the default one) and system minters.
     pub fn new(
         network_id: Option<[u8; 32]>,
@@ -2761,6 +2772,8 @@ struct Inputs {
     node: String,
     network_id: Option<String>,
     system_minters: Vec<Minter>,
+    #[serde(default)]
+    retired_system_minters: Vec<Vec<Minter>>,
     time_to_produce_block_millis: u64,
     max_message_execution_fuel: u64,
     fuel_per_shell: u64,
@@ -2900,17 +2913,23 @@ impl Start {
             .iter()
             .map(|root| hex::decode(root).map_err(|_| invalid()))
             .collect::<Result<Vec<_>, _>>()?;
-        let minters = inputs
-            .system_minters
-            .iter()
-            .map(|minter| {
-                Ok(tee_event_proof::SystemMinter {
-                    address: (hex32(&minter.dapp_id)?, hex32(&minter.account_id)?),
-                    selected_code_id: hex32(&minter.selected_code_id)?,
-                    currency_id: minter.currency_id,
+        let decode = |list: &[Minter]| {
+            list.iter()
+                .map(|minter| {
+                    Ok(tee_event_proof::SystemMinter {
+                        address: (hex32(&minter.dapp_id)?, hex32(&minter.account_id)?),
+                        selected_code_id: hex32(&minter.selected_code_id)?,
+                        currency_id: minter.currency_id,
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+                .collect::<Result<Vec<_>, String>>()
+        };
+        let minters = decode(&inputs.system_minters)?;
+        let retired = inputs
+            .retired_system_minters
+            .iter()
+            .map(|list| decode(list))
+            .collect::<Result<Vec<_>, _>>()?;
         let network_id = inputs.network_id.as_deref().map(hex32).transpose()?;
         if !["snp", "tdx"].contains(&inputs.platform.as_str())
             || inputs.time_to_produce_block_millis == 0
@@ -2958,7 +2977,9 @@ impl Start {
         Ok(Self {
             sandbox: SandboxInputs::read(image, &gosh, &packages)?,
             nitro_verifier_wasms: nitro_artifacts(image)?,
-            proof: Arc::new(AvmProof::new(network_id, &minters)?),
+            proof: Arc::new(
+                AvmProof::new(network_id, &minters)?.with_retired(network_id, &retired)?,
+            ),
             settings,
             platform: inputs.platform,
             fees,

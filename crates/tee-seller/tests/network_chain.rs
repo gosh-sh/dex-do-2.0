@@ -3346,6 +3346,28 @@ fn the_network_inputs_may_still_name_a_bk_set() {
     assert!(read(&json).is_ok());
 }
 
+/// A fresh market view reopens the historical and active blocks with the measured inputs.
+#[test]
+fn the_market_proof_replays_both_sides_of_the_bridge_upgrade() {
+    let path = Path::new("../../shellnet/network");
+    let facts = include_bytes!("../../../shellnet/network/network.json");
+    for _ in 0..2 {
+        let start = Start::read(facts, path, path).unwrap();
+        let read = |file: &str| {
+            serde_json::from_slice::<Value>(
+                &fs::read(format!("../tee-event-proof/tests/fixtures/{file}.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        for i in [1, 2, 5, 11] {
+            let block = read(&format!("block{i}"));
+            let row = read(&format!("row{i}"));
+            assert!(start.proof.record(&row, &block).is_some());
+            assert!(start.proof.prove_message(&row, &block).is_some());
+        }
+    }
+}
+
 /// T §3.5, §15: an image without `verifier.wasm` has no verifier executable; a `verifier.wasm`
 /// that cannot be read fails the start, and is not taken as absent.
 #[test]
