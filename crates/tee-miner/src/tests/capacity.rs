@@ -1409,3 +1409,32 @@ async fn t13_upstream_overlap_of_the_same_trial_promotes() {
     assert_eq!(status["profiles"][DUMMY]["slots"]["max"], 2);
     assert_eq!(status["profiles"][DUMMY]["probe"]["canonical"]["ok"], true);
 }
+
+/// T §9.1: only removed reservations can name a compact endpoint.
+#[test]
+fn p8_unknown_endpoint_is_accounting_only() {
+    let reference = format!("sha256 {}", "ab".repeat(32));
+    let shape = |id: &str, requested: Value, offered: Value, reserved: Value| {
+        crate::sale_capacity_shape(&json!({"config_seq":13,"models":{"canonical":{
+            DUMMY:{"requested":1,"reserved":0,"offered":0,"active":0},
+            id:{"requested":requested,"reserved":reserved,"offered":offered,"active":0}
+        }}}))
+    };
+    assert!(shape(&reference, json!(0), json!(0), json!(2)));
+    for bad in [
+        "sha256 ab",
+        &reference.to_uppercase(),
+        &format!("{reference}0"),
+        &reference.replace('a', "g"),
+    ] {
+        assert!(!shape(bad, json!(0), json!(0), json!(2)));
+    }
+    for (requested, offered, reserved) in [(1, 0, 2), (0, 1, 2), (0, 0, 0)] {
+        assert!(!shape(
+            &reference,
+            json!(requested),
+            json!(offered),
+            json!(reserved)
+        ));
+    }
+}

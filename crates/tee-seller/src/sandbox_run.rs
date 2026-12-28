@@ -935,6 +935,19 @@ impl Lifecycle {
                 // continuity (Security Protocol S5); on the module route with the module
                 // operator's proved recheck of the original order.
                 let lost = self.work.get(order).is_none_or(|w| w.lost);
+                if placed.is_none() {
+                    if let Ok(Found::Placed(found)) = hosting.find(&rental).await {
+                        placed = Some(*found);
+                        self.set(
+                            order,
+                            Phase::Active {
+                                placed: placed.clone(),
+                                ends_at,
+                                close,
+                            },
+                        );
+                    }
+                }
                 if let Some(current) = placed.as_ref().filter(|_| !lost) {
                     if close.is_none() && market.now_s() < ends_at {
                         let recovered = self.work.get(order).is_some_and(|w| w.committed.is_some());
@@ -1037,7 +1050,21 @@ impl Lifecycle {
         let work = &self.work[order];
         let delivered = work.delivered;
         let closed = work.closed;
-        let pending = delivered.is_none() && !closed;
+        // Sandbox §5: a verified delivery fixes the paid end independently of
+        // placement recovery. A hosting failure cannot make this order pending again.
+        if let (Some(delivery), false) = (delivered, closed) {
+            self.slots.restore(*order, Stage::Active);
+            self.set(
+                order,
+                Phase::Active {
+                    placed: None,
+                    ends_at: delivery.ends_at,
+                    close: None,
+                },
+            );
+            return Ok(false);
+        }
+        let pending = !closed;
         let (stage, phase) = match hosting.find(&work.rental).await? {
             // Nothing holds the slot that a call of an earlier run held.
             Found::None if pending => {
@@ -1062,24 +1089,14 @@ impl Lifecycle {
                     release: None,
                 },
             ),
-            Found::Placed(placed) => match (delivered, closed) {
-                (Some(delivered), false) => (
-                    Stage::Active,
-                    Phase::Active {
-                        placed: Some(*placed),
-                        ends_at: delivered.ends_at,
-                        close: None,
-                    },
-                ),
-                _ => (
-                    Stage::Cleanup,
-                    Phase::Cleanup {
-                        placed: Some(*placed),
-                        created: false,
-                        release: None,
-                    },
-                ),
-            },
+            Found::Placed(placed) => (
+                Stage::Cleanup,
+                Phase::Cleanup {
+                    placed: Some(*placed),
+                    created: false,
+                    release: None,
+                },
+            ),
         };
         // Test builds: a restart loses the time of the reservation; the newest verified event of a
         // pending order is its creation.
@@ -1112,9 +1129,6 @@ impl Lifecycle {
         };
         let next = match phase {
             Phase::Active { .. } if !closed => return,
-            // A delivered rental was ordered, also by an earlier run: it is active once the route
-            // shows its placement.
-            Phase::Provision | Phase::Ordered if !closed => return self.set(order, Phase::Ordered),
             Phase::Cleanup { .. } | Phase::Done => return,
             ref live => {
                 if let (Some(d), false) = (delivered, closed) {
@@ -1128,7 +1142,10 @@ impl Lifecycle {
                     self.slots.closed(order);
                     Phase::Cleanup {
                         placed: placed_of(live),
-                        created: matches!(live, Phase::Ordered),
+                        created: matches!(
+                            live,
+                            Phase::Ordered | Phase::Active { placed: None, .. }
+                        ),
                         release: None,
                     }
                 }

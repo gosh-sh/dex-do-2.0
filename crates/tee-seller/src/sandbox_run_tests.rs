@@ -2146,12 +2146,14 @@ async fn a_restart_during_the_paid_term_ends_no_rental_without_a_known_placement
             ("attempt", true),
             ("retired", false),
             ("nothing", false),
+            ("cold", false),
+            ("cold", true),
         ] {
             let case = format!("{:?} {first} {close}", placed.placement);
             let a = order(0x44);
             let (market, hosting) = fresh(std::slice::from_ref(&a));
             let id = sbc3::rental_correlation(&release().network, &a.order, &SELLER_WALLET);
-            if first != "nothing" {
+            if !matches!(first, "nothing" | "cold") {
                 hosting.state().attempts.push(id);
             }
             let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
@@ -2171,6 +2173,10 @@ async fn a_restart_during_the_paid_term_ends_no_rental_without_a_known_placement
             run.steps(3).await;
             runs(&run);
             if close {
+                if first == "cold" {
+                    // The attempt becomes visible before closure, the placement only after.
+                    hosting.state().attempts.push(id);
+                }
                 market.event(closed(&a.order));
                 run.steps(2).await;
                 assert_eq!(run.life.used(), 1, "{case}");
@@ -3751,4 +3757,25 @@ async fn a_failed_policy_read_before_the_final_session_stalls_no_order() {
         run.steps(4).await;
         assert_delivered_once(&market, &hosting, &a);
     }
+}
+
+/// Sandbox §5: a delivery fixes the paid end even while the hosting route
+/// cannot recover the placement. Closing does not require provisioning again.
+#[tokio::test]
+async fn a_delivered_order_without_a_placement_still_closes_at_expiry() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().attempts.push(sbc3::rental_correlation(
+        &release().network,
+        &a.order,
+        &SELLER_WALLET,
+    ));
+    market.event(delivered(&a.order, 3_700));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(3).await;
+    assert_eq!(market.sends("sandbox.close"), 0);
+    market.state().now = 3_700;
+    run.steps(3).await;
+    assert_eq!(market.sends("sandbox.close"), 1);
+    assert_eq!(hosting.state().provisions, 0);
 }

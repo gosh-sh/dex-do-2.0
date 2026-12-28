@@ -1859,3 +1859,85 @@ fn p8_only_the_outcome_of_a_sell_frees_its_slots() {
     event(&mut s, SELLER_WALLET, "tee.call.failed", data);
     assert_eq!(sell_at(&mut s, NOW).unwrap().body["add_slots"], 4);
 }
+
+/// P3, P8, T §9.1: discovery can precede the first config of a new miner.
+/// A failed close leaves the previous key's open deal in the same slot.
+#[test]
+fn p3_p8_a_new_miner_counts_a_deal_read_before_config() {
+    let mut s = test_seller();
+    s.check_clock(NOW * 1000, NOW * 1000).unwrap();
+    let model_hash = hex::encode(Sha256::digest(MODEL.as_bytes()));
+    event(
+        &mut s,
+        BOOK,
+        "tee.book.created",
+        json!({"model_hash":model_hash,"flags":0}),
+    );
+
+    let mut fields = deal_fields(STREAM);
+    fields["miner_pubkey"] = json!(hex::encode([0x79; 32]));
+    event(&mut s, BOOK, "tee.stream.deployed", pack(&fields));
+    event(&mut s, STREAM, "tee.stream.funded", json!({"amount":1000}));
+    let bytes = serde_json::to_vec(&config()).unwrap();
+    s.configure(&bytes).unwrap();
+    let snapshot = s.0.sale_capacity(13);
+    let pairs = &snapshot["sale_capacity"]["models"][MODEL];
+    assert_eq!(pairs[PROVIDER]["reserved"], 1);
+    assert_eq!(pairs.as_object().unwrap().len(), 1);
+    assert_eq!(
+        snapshot["sale_capacity"]["models"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// P3, P8, T §9.1: recovery without the endpoint still consumes local slots.
+#[test]
+fn p8_unknown_endpoint_survives_removal_and_restart() {
+    let other = "https://other.example/v1";
+    let digest = unnamed(&endpoint_digest(PROVIDER));
+    let mut cold = config();
+    cold["models"][MODEL][other] = cold["models"][MODEL][PROVIDER].take();
+    cold["models"][MODEL]
+        .as_object_mut()
+        .unwrap()
+        .remove(PROVIDER);
+    for _ in 0..2 {
+        let mut s = test_seller();
+        s.check_clock(NOW * 1000, NOW * 1000).unwrap();
+        event(
+            &mut s,
+            BOOK,
+            "tee.book.created",
+            json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0}),
+        );
+        for stream in [STREAM, [0x67; 64]] {
+            let mut fields = deal_fields(stream);
+            fields["miner_pubkey"] = json!(hex::encode([0x79; 32]));
+            event(&mut s, BOOK, "tee.stream.deployed", pack(&fields));
+            event(&mut s, stream, "tee.stream.funded", json!({"amount":1000}));
+        }
+        for (seq, data, name) in [
+            (13, cold.clone(), digest.as_str()),
+            (14, config(), PROVIDER),
+            (15, cold.clone(), PROVIDER),
+        ] {
+            s.configure(&serde_json::to_vec(&data).unwrap()).unwrap();
+            let body = s.0.sale_capacity(seq);
+            let pairs = &body["sale_capacity"]["models"][MODEL];
+            assert_eq!(pairs[name]["reserved"], 2);
+            assert_eq!(
+                pairs.as_object().unwrap().len(),
+                if seq == 14 { 1 } else { 2 }
+            );
+            assert_eq!(s.0.reservations(&s.0.program()).total, 2);
+            if seq != 14 {
+                assert_eq!(pairs[name]["requested"], 0);
+                assert_eq!(pairs[name]["offered"], 0);
+                assert_eq!(pairs[other]["reserved"], 0);
+            }
+        }
+    }
+}

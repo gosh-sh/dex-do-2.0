@@ -6434,3 +6434,33 @@ async fn seller_book_replay_keeps_open_work_and_retires_ended_streams() {
     assert!(follows(open));
     assert!(!follows(ended));
 }
+
+#[tokio::test]
+async fn a_silent_block_manager_cannot_block_a_node_read() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let memory = Memory::new();
+    let origin = format!("https://{}", silent.local_addr().unwrap());
+    let chain = NetworkChain::new(
+        settings(origin, authority().0, &memory.0),
+        &[BOOK],
+        &[PARAMETERS],
+        Arc::new(Proof::default()),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let (held, other, result, account) = tokio::time::timeout(Duration::from_secs(22), async {
+        tokio::join!(
+            silent.accept(),
+            silent.accept(),
+            chain.newest_block(),
+            chain.account_data(&BOOK)
+        )
+    })
+    .await
+    .expect("silent Block Manager stalled a node read");
+    let _socket = held.unwrap();
+    let _account_socket = other.unwrap();
+    assert_eq!(account.unwrap_err(), "cannot reach the Block Manager");
+    assert_eq!(result.unwrap_err(), "cannot reach the Block Manager");
+    assert!(started.elapsed() >= Duration::from_secs(15));
+}

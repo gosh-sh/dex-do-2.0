@@ -1065,7 +1065,11 @@ fn answered(
             Ok((request, Answer::Stream(Stream { head, rest })))
         }
         (request, _) => Err(match failed.lock().unwrap().take() {
-            Some(error @ Error::NoFunds { .. }) if request.is_none() => error,
+            Some(error @ (Error::NoFunds { .. } | Error::NoOffer | Error::Transport))
+                if request.is_none() =>
+            {
+                error
+            }
             _ => Error::NoAnswer(request),
         }),
     }

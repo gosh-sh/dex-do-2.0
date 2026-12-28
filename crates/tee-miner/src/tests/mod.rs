@@ -108,6 +108,7 @@ mod response_timeout;
 mod router;
 mod sandbox_sign;
 mod sealing;
+mod sell_progress;
 mod seller_e2e;
 mod seller_endpoints;
 mod seller_offer;

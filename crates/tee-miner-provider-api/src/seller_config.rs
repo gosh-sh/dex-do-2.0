@@ -284,3 +284,41 @@ mod tests {
         assert_eq!(config.models["m"][url].context_length, None);
     }
 }
+
+/// P8, T section 9.1. Only these words cross the socket into public status.
+#[derive(Clone, Copy, Debug, serde::Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SaleBlock {
+    Config,
+    Report,
+    Stale,
+    Standing,
+    Terms,
+    Reconcile,
+    Claim,
+    Registration,
+    Credentials,
+    Model,
+    Slots,
+    Probe,
+    Running,
+    Failed,
+    ProbeAuth,
+    ProbeQuota,
+    #[serde(rename = "probe_429")]
+    Probe429,
+    #[serde(rename = "probe_4xx")]
+    Probe4xx,
+    #[serde(rename = "probe_5xx")]
+    Probe5xx,
+    Book,
+    BookRead,
+    Wallet,
+    Market,
+    Ending,
+    Context,
+    Protection,
+    Withdrawal,
+    Sell,
+    Demand,
+}

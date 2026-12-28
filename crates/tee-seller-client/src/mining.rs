@@ -780,46 +780,49 @@ impl SellerClient {
         };
         let mut changed = self.changed.clone();
         self.queue_refusal().await;
-        let sending = self.wallet_nonce.sending.lock().await;
-        let nonce = {
-            let mut view = self.view();
-            // P19: a cancelled call that the wallet may still execute precedes the next one.
-            if let Some(prior) = view.mining.as_ref().filter(|prior| prior.sent.is_none()) {
-                return Err(unresolved(prior.nonce));
-            }
-            if self.task.is_finished() {
-                return Err(Error::Unavailable("the event reader stopped".into()));
-            }
-            let nonce = self.wallet_nonce.next(view.block_ms);
-            let nonce = nonce.ok_or(Error::Unavailable("no next wallet nonce".into()))?;
-            view.mining = Some(MiningSend {
-                nonce,
-                ..MiningSend::default()
-            });
-            nonce
+        let (nonce, submitted) = loop {
+            let sending = self.wallet_nonce.sending.lock().await;
+            let (nonce, block) = {
+                let mut view = self.view();
+                // P19: a cancelled call that the wallet may still execute precedes the next one.
+                if let Some(prior) = view.mining.as_ref().filter(|prior| prior.sent.is_none()) {
+                    return Err(unresolved(prior.nonce));
+                }
+                if self.task.is_finished() {
+                    return Err(Error::Unavailable("the event reader stopped".into()));
+                }
+                let nonce = self.wallet_nonce.next(view.block_ms);
+                let nonce = nonce.ok_or(Error::Unavailable("no next wallet nonce".into()))?;
+                view.mining = Some(MiningSend {
+                    nonce,
+                    ..MiningSend::default()
+                });
+                (nonce, view.block_ms)
+            };
+            let submitted = self
+                .chain
+                .wallet_send(&self.seller.wallet_key, nonce, call.clone())
+                .await;
+            drop(sending);
+            let Err(SendError::Refused(reason)) = &submitted else {
+                break (nonce, submitted);
+            };
+            self.view().mining = None;
+            self.wait_after_refusal(&mut changed, block, nonce, reason)
+                .await?;
         };
-        let submitted = self
-            .chain
-            .wallet_send(&self.seller.wallet_key, nonce, call)
-            .await;
-        drop(sending);
         // A chain that says that it ran the call is right, also when a later nonce came first.
         let ran = submitted.is_ok();
-        match submitted {
-            Err(SendError::Refused(text)) => {
-                self.view().mining = None;
-                return Err(Error::Refused(text));
+        if let Err(SendError::Unknown {
+            message_hash: Some(hash),
+            node: Some(node),
+        }) = submitted
+        {
+            if let Some(send) = &mut self.view().mining {
+                send.queued = Some((node, hash));
             }
-            Err(SendError::Unknown {
-                message_hash: Some(hash),
-                node: Some(node),
-            }) => {
-                if let Some(send) = &mut self.view().mining {
-                    send.queued = Some((node, hash));
-                }
-            }
-            _ => {}
         }
+
         loop {
             if !ran {
                 if let Some(text) = self.queue_refusal().await {

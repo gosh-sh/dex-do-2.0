@@ -82,7 +82,7 @@
       "use": "Checks the deployment module"
     }
   ],
-  "miner_release": "79df659abab4003e11dd614f49980bb37d92dc2eb97097eff849764aec348504",
+  "miner_release": "40bc8988f12a7c635f4eb51ef3ad3f2d5a06c0a8b8fc89089d66c11fc0c36d91",
   "contracts": [
     {
       "name": "wallet",

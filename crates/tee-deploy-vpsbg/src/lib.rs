@@ -377,6 +377,32 @@ impl ConsolePlugin for Vpsbg {
     }
 }
 
+// A console account can serve several independent queues. Keep the
+// reservation across every await, including cancellation during selection.
+// Conservatively protect a matching name even across different accounts.
+static UPLOADING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Upload(String);
+
+impl Upload {
+    fn reserve(name: String) -> Self {
+        UPLOADING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(name.clone());
+        Self(name)
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let mut names = UPLOADING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = names.iter().position(|name| name == &self.0) {
+            names.swap_remove(index);
+        }
+    }
+}
+
 impl Vpsbg {
     #[allow(clippy::too_many_arguments)]
     async fn deploy_labeled(
@@ -396,6 +422,7 @@ impl Vpsbg {
             machine_id: None,
             image_id: None,
         })?;
+        let _upload = Upload::reserve(order_image_name(label.digest));
         self.deploy_workflow(
             net,
             session,
@@ -525,7 +552,19 @@ impl Vpsbg {
                 || IMAGE_BASENAME.to_owned(),
                 |(_, label)| order_image_name(label.digest),
             );
-            let receipt = console.upload_bytes(image, &basename, &digest).await?;
+            // Free slots take the ordinary path, even if the listing is down.
+            let receipt = match console.upload_bytes(image, &basename, &digest).await {
+                Err(PluginError::Provider(422))
+                    if label.is_some() && console.pinned_server() == Some(server_id) =>
+                {
+                    if !console.reclaim_order_images().await.unwrap_or(false) {
+                        return Err(PluginError::Provider(422));
+                    }
+                    console.check_deployment()?;
+                    console.upload_bytes(image, &basename, &digest).await?
+                }
+                result => result?,
+            };
             let image_id = positive_id(&receipt["id"])
                 .ok_or_else(|| invalid_response("API upload response has no positive image ID"))?;
             console.check_deployment()?;
@@ -1024,6 +1063,57 @@ impl<'a> Console<'a> {
             }
             tokio::time::sleep(wait.every).await;
         }
+    }
+
+    // Only a full account needs a slot. The snapshot also covers orders
+    // whose workers have not started yet after a restart.
+    async fn reclaim_order_images(&self) -> Result<bool, PluginError> {
+        let images = self.images().await?;
+        let mut seen = BTreeSet::new();
+        let mut unused = Vec::new();
+        for image in &images {
+            let id = positive_id(&image["id"])
+                .ok_or_else(|| invalid_response("invalid boot image ID"))?;
+            if !seen.insert(id) {
+                return Err(invalid_response("duplicate boot image ID"));
+            }
+            if let (Some(false), Some(name)) = (image["in_use"].as_bool(), image["name"].as_str()) {
+                unused.push((id, name));
+            }
+        }
+        let Some(labels) = self
+            .observer
+            .and_then(DeployProgress::reclaimable_order_labels)
+        else {
+            return Ok(false);
+        };
+        let eligible: BTreeSet<_> = labels
+            .iter()
+            .filter(|label| order_hostname(label).is_ok())
+            .map(|label| order_image_name(label))
+            .collect();
+        for (id, name) in unused {
+            if !eligible.contains(name)
+                || UPLOADING
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|n| n == name)
+            {
+                continue;
+            }
+            self.check_deployment()?;
+            self.request(
+                Method::DELETE,
+                format!("/v1/measured-boot-images/{id}"),
+                Vec::new(),
+                None,
+                &[204],
+            )
+            .await?;
+            return Ok(!self.image_present(id).await?);
+        }
+        Ok(false)
     }
 
     async fn upload_bytes(

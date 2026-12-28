@@ -117,6 +117,14 @@ pub(crate) async fn infer(
         miner.activate_restored(&profile).await;
     }
     let session = session().ok_or_else(ApiError::not_ready)?;
+    if profile
+        .probe
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .credential_refused
+    {
+        return Err(ApiError::not_ready());
+    }
     let (model, reported) = profile
         .model_entry(&input.model)
         .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "model_not_enabled"))?;
@@ -364,13 +372,25 @@ async fn probe_group(
     let admitted_all = group.len() == additional;
     // An admitted member that ended without a certified answer is a failure
     // of the provider; an unfinished overlap or a partial admission is not.
+    let mut failure_class = None;
     let mut member_failed = false;
     let mut members = Vec::new();
     let mut intervals = Vec::new();
     let mut first = None;
     for (request_id, task) in group {
         let finished = task.await.ok();
-        member_failed |= !finished.as_ref().is_some_and(|finished| finished.certified);
+        if !finished.as_ref().is_some_and(|finished| finished.certified) {
+            use tee_miner_provider_api::seller_config::SaleBlock;
+            member_failed = true;
+            failure_class.get_or_insert(match finished.as_ref().map(|f| f.certificate.code) {
+                Some(401 | 403) => SaleBlock::ProbeAuth,
+                Some(402) => SaleBlock::ProbeQuota,
+                Some(429) => SaleBlock::Probe429,
+                Some(400..=499) => SaleBlock::Probe4xx,
+                Some(500..=599) => SaleBlock::Probe5xx,
+                _ => SaleBlock::Failed,
+            });
+        }
         if let Some(interval) = finished
             .as_ref()
             .and_then(|finished| finished.upstream_interval)
@@ -408,6 +428,7 @@ async fn probe_group(
             profile.limit.store(level, Ordering::SeqCst);
             profile.slots.add_permits(level - limit);
         }
+        probes.credential_refused = false;
         probes.qualified.insert(canonical.clone());
     } else if retained && (!current || !higher || invalidated) && !members.is_empty() {
         probes.qualified.remove(&canonical);
@@ -448,6 +469,9 @@ async fn probe_group(
             }
             None => failed(request_id),
         };
+        if let Some(class) = failure_class {
+            probes.latest[canonical.as_str()]["failure"] = json!(class);
+        }
         probes
             .kept
             .insert(canonical.clone(), members)
@@ -1911,6 +1935,7 @@ impl Run {
             {
                 let mut probes = profile.probe.lock().unwrap_or_else(|e| e.into_inner());
                 if certificate.code == 401 {
+                    probes.credential_refused = true;
                     probes.qualified.clear();
                     let running = probes.running.clone();
                     probes.invalidated.extend(running);

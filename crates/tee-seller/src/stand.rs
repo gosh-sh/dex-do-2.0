@@ -1329,6 +1329,11 @@ fn decode_field(
     })
 }
 
+/// T §9.1. Expose the exact seller socket body to the miner's stand tests.
+pub fn capacity_observation(seller: &crate::Seller, seq: u64) -> serde_json::Value {
+    seller.0.sale_capacity(seq)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

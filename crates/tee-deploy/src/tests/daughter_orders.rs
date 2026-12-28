@@ -4138,7 +4138,8 @@ mod disposal_steps {
                 }
                 c.event.notify_one();
                 tokio::time::sleep(Duration::from_secs(1799)).await;
-                assert_eq!(s.lock().unwrap().plans.len(), 1);
+                // Only another order on this machine waits for the console lock.
+                assert_eq!(s.lock().unwrap().plans.len(), if other { 2 } else { 1 });
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 worker.abort();
                 assert_eq!(

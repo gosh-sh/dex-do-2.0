@@ -29,6 +29,12 @@ A second start on the same `state` is refused while the first one runs. Do not s
 
 Give a client its base URL from the table and the name of the model on the market. Any API key works; the program ignores it. The settings of ten coding tools are [below](#settings-of-coding-tools).
 
+## When a call has no answer
+
+Chat Completions, Responses and Messages return HTTP 404 when no seller offers the requested model. The message names the model. The error code is `model_not_found` in the API's error object. Check the model name and the current offers before sending another request.
+
+If sellers offer the model but none answers, the program returns HTTP 502. A request already sent may have run. The server reports the outcome in words and keeps the retry instructions of each API.
+
 ## Deals and costs
 
 - One conversation is one deal. Its key is the header `x-session-id`, or the `session_id` of the body of an OpenAI API; also the header `session-id` for the Responses API and `x-claude-code-session-id` for the Messages API. Without one it is the first system message with the first other message. A client that changes neither stays in its deal, also after a restart with the same `state`.

@@ -308,11 +308,13 @@ To write an application, start with the [buyer SDK](../crates/tee-buyer/README.m
 
 ## Order a miner on the shared machine
 
-One AMD SEV-SNP server serves everyone. A deployment module in an AWS Nitro enclave reads the orders of the test market
-and installs the miner on that server. The module runs generation 25 with hosting number 17.
+When another miner replaces yours on the shared machine, `sell_on_network` uses your seller wallet to withdraw the former miner's standing offers before exiting, including on restart with the saved binding, unless the wallet has registered a newer miner.
 
-- Miner release: `79df659abab4003e11dd614f49980bb37d92dc2eb97097eff849764aec348504`
-- Sandbox release: `17e0c48abae6abad182ab0a2b6f5fc3f1efc3b51ea4653ecc3f3f8930eb5998b`
+One AMD SEV-SNP server serves everyone. A deployment module in an AWS Nitro enclave reads the orders of the test market
+and installs the miner on that server. The module runs generation 26 with hosting number 18.
+
+- Miner release: `40bc8988f12a7c635f4eb51ef3ad3f2d5a06c0a8b8fc89089d66c11fc0c36d91`
+- Sandbox release: `8b0067f7242e4644557ec1ebf7f9ff6b03ee5667a78788127b13d657f64886fa`
 
 ```sh
 python3 -I shellnet/order_miner.py
@@ -350,6 +352,12 @@ Look at the miner with `curl -k https://<address>:8700/v1/status`. Its certifica
 `-k`. The [seller SDK](../crates/tee-seller-client/README.md) checks the attestation, binds the miner to your key and
 publishes offers. Bind the miner at once: the first key that binds it owns it until the next deployment. The SDK refuses
 a miner that somebody else has bound.
+
+To see why a configured model has no offer, read the reason next to its exact ID:
+
+```sh
+curl -ksSf "https://MINER:8700/v1/status" | python3 -I shellnet/status.py --miner-status -
+```
 
 The order contract is described in [its README](../contracts/miner-order/README.md) and the machine images in
 [deploy](../deploy/README.md). To deploy on your own machine instead, you need a server with AMD SEV-SNP, your own
@@ -396,7 +404,8 @@ cp "$AVM_SDK/bin/avm-local-stand" ~/.local/share/dex-do-shellnet/network/
 cp "$AVM_SDK/profiles/wasmtime-release-profile.v1" ~/.local/share/dex-do-shellnet/network/wasmtime-profile
 ```
 
-After a new miner release, run `git pull` and make the copy again.
+After a new miner release, run `git pull` and make the copy again before your next order. A miner that already runs keeps
+the copy that you made for its order: the new policy names only the new release.
 
 The builds above produce `contract.wasm`, `contract.acab` and `contract.descriptor` in each contract's `target/avm`;
 their BLAKE3 hashes are the WASM hashes of the status table. Shellnet's SNP verifier accepts Milan firmware

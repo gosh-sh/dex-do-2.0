@@ -520,6 +520,7 @@ impl NetworkChain {
         let response = self
             .client
             .post(format!("{}/graphql", self.settings.block_manager))
+            .timeout(std::time::Duration::from_secs(15))
             .json(&json!({"query": query, "variables": variables}))
             .send()
             .await
@@ -600,6 +601,47 @@ impl NetworkChain {
     pub fn with_client(mut self, client: reqwest::Client) -> Self {
         self.client = client;
         self
+    }
+
+    /// P19: wait for a fresh chain read only after a definitive node refusal.
+    pub async fn retry_block(&self, nonce: u64, reason: &str) -> u64 {
+        eprintln!(
+            "Wallet refused nonce {nonce} ({reason}), waiting for a newer block before retrying."
+        );
+        let mut previous = self.newest_block().await.ok();
+        loop {
+            tokio::time::sleep(self.block_production()).await;
+            if let Ok((height, seconds)) = self.newest_block().await {
+                if previous.is_some_and(|(last, _)| height > last) {
+                    return seconds.saturating_mul(1000);
+                }
+                previous.get_or_insert((height, seconds));
+            }
+        }
+    }
+
+    /// W1: for calls whose nonce is assigned here. A queued or unknown result
+    /// leaves the original nonce in the caller's reconciliation path.
+    pub async fn send_operator_call(
+        &self,
+        wallet: &[u8],
+        mut nonce: u64,
+        call: WalletCall,
+    ) -> (u64, Result<(), SendError>) {
+        loop {
+            let result = self.wallet_send(wallet, nonce, call.clone()).await;
+            let Err(SendError::Refused(reason)) = &result else {
+                return (nonce, result);
+            };
+            if !crate::retry_wallet_refusal(reason) {
+                return (nonce, result);
+            }
+            let block = self.retry_block(nonce, reason).await;
+            let Some(next) = nonce.checked_add(1) else {
+                return (nonce, result);
+            };
+            nonce = next.max(block);
+        }
     }
 
     /// The height and the time of the newest block (P10).
@@ -1918,6 +1960,15 @@ impl Chain for NetworkChain {
         })
     }
 
+    async fn operator_send(
+        &self,
+        wallet: &[u8],
+        nonce: u64,
+        call: WalletCall,
+    ) -> (u64, Result<(), SendError>) {
+        self.send_operator_call(wallet, nonce, call).await
+    }
+
     async fn wallet_send(
         &self,
         wallet: &[u8],
@@ -2382,7 +2433,7 @@ impl NetworkChain {
                 body: json!({}),
                 value: funding - held,
             };
-            let sent = self.wallet_send(wallet, now, call).await;
+            let (_, sent) = self.send_operator_call(wallet, now, call).await;
             self.reached(
                 &address,
                 sent,
@@ -2533,6 +2584,7 @@ impl NetworkChain {
         let response = self
             .client
             .get(format!("{}/v2/account", self.settings.block_manager))
+            .timeout(std::time::Duration::from_secs(15))
             .query(&[
                 ("account_id", hex::encode(&address[32..])),
                 ("dapp_id", hex::encode(&address[..32])),

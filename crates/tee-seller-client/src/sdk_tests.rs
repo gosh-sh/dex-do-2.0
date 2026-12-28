@@ -42,7 +42,7 @@ struct Miner {
     ),
     spki: [u8; 32],
     /// The SPKI the connection reports, when it differs from the manifest's.
-    connection_spki: Option<[u8; 32]>,
+    connection_spki: Mutex<Option<[u8; 32]>>,
     state: Mutex<MinerState>,
 }
 
@@ -60,6 +60,7 @@ enum Next {
 
 #[derive(Default)]
 struct MinerState {
+    offline: bool,
     operator: Option<[u8; 32]>,
     binding: Value,
     last_seq: u64,
@@ -84,7 +85,7 @@ impl Miner {
             sign: SigningKey::generate(&mut OsRng),
             kem: X25519HkdfSha256::gen_keypair(&mut OsRng),
             spki: [0x77; 32],
-            connection_spki: None,
+            connection_spki: Mutex::new(None),
             state: Mutex::default(),
         }
     }
@@ -210,7 +211,10 @@ impl OperatorApi for Miner {
         self.state()
             .requests
             .push((method.clone(), path.to_owned()));
-        let spki_sha256 = Some(self.connection_spki.unwrap_or(self.spki));
+        if self.state().offline {
+            return Err("connection failed".into());
+        }
+        let spki_sha256 = Some(self.connection_spki.lock().unwrap().unwrap_or(self.spki));
         let ok = |body: Value| Answer {
             status: 200,
             body: serde_json::to_vec(&body).unwrap(),
@@ -261,6 +265,7 @@ struct Feed {
     balance: Mutex<Option<u128>>,
     send_wait: Mutex<Option<Arc<tokio::sync::Notify>>>,
     send_error: Mutex<Option<tee_seller::SendError>>,
+    advance: std::sync::atomic::AtomicU64,
     queue_seen: tokio::sync::Notify,
     queue_refusal: Mutex<Option<String>>,
     /// The seller's Sandbox service has no account yet.
@@ -280,6 +285,7 @@ impl Feed {
             balance: Mutex::default(),
             send_wait: Mutex::default(),
             send_error: Mutex::default(),
+            advance: Default::default(),
             queue_seen: tokio::sync::Notify::new(),
             queue_refusal: Mutex::default(),
             no_service: false.into(),
@@ -341,7 +347,7 @@ impl Chain for Feed {
         let events = self.updates.lock().await.recv().await.ok_or("closed")?;
         Ok(ChainUpdate {
             events,
-            block_time_ms: snp::NOW * 1000,
+            block_time_ms: snp::NOW * 1000 + self.advance.load(SeqCst),
         })
     }
     async fn lookup_deal(&self, _: [u8; 64]) -> Result<ChainUpdate, String> {
@@ -538,7 +544,7 @@ async fn connect_sends_nothing_to_a_foreign_or_unattested_miner() {
     let foreign = Miner::new();
     foreign.state().operator = Some(SigningKey::generate(&mut OsRng).verifying_key().to_bytes());
     let other_spki = Miner {
-        connection_spki: Some([0x78; 32]),
+        connection_spki: Mutex::new(Some([0x78; 32])),
         ..Miner::new()
     };
     for miner in [foreign, other_spki] {
@@ -1811,4 +1817,241 @@ async fn sandbox_identical_configurations_require_the_original_native_nonce() {
             .unwrap(),
         Ok(wanted),
     );
+}
+
+#[tokio::test]
+async fn retry_config_only_after_a_new_block() {
+    for reason in ["NonceReplay", "MessageExpired"] {
+        let owner = SigningKey::generate(&mut OsRng);
+        let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
+        let client = connect(&miner, &feed, &owner).await.unwrap();
+        let service = tee_seller::sandbox::service_address(&release(), &wallet_key()).unwrap();
+        let wanted = sandbox_settings();
+        *feed.send_error.lock().unwrap() = Some(tee_seller::SendError::Refused(reason.into()));
+        let task = tokio::spawn(async move { client.configure_sandboxes(wanted).await });
+        let (first, _) = feed.sent("sandbox.configure", 0).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        assert_eq!(feed.count("sandbox.configure"), 1);
+        feed.advance.store(10, std::sync::atomic::Ordering::SeqCst);
+        feed.push(vec![]);
+        let (next, _) = feed.sent("sandbox.configure", 1).await;
+        assert!(next > first);
+        feed.push(vec![
+            sandbox_sent(service, next, wanted),
+            sandbox_configured(service, wanted, Some(next)),
+        ]);
+        assert_eq!(task.await.unwrap(), Ok(wanted));
+    }
+}
+
+#[tokio::test]
+async fn permanent_wallet_refusals_return_the_original_reason_once() {
+    for reason in [
+        "AccountKeyNotAllowed",
+        "InvalidUserSignature",
+        "AuthIdentityMismatch",
+        "BmTokenRequired",
+        "InvalidBmToken",
+        "TokenExpiredOrRevoked",
+        "InvalidExternalTime",
+        "ExternalValueNotAllowed",
+        "ReservedBitsNonZero",
+        "cannot pay the external: RouteRequiresFee",
+        "cannot pay the external: InsufficientBalance",
+        "InsufficientBalance",
+        "invalid wallet call",
+        "invalid wallet key",
+        "the AVM SDK did not start: unavailable",
+        "unknown refusal",
+    ] {
+        let owner = SigningKey::generate(&mut OsRng);
+        let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
+        let client = connect(&miner, &feed, &owner).await.unwrap();
+        *feed.send_error.lock().unwrap() = Some(tee_seller::SendError::Refused(reason.into()));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.configure_sandboxes(sandbox_settings()),
+        )
+        .await
+        .expect(reason);
+        assert_eq!(result, Err(Error::Refused(reason.into())));
+        assert_eq!(feed.count("sandbox.configure"), 1);
+    }
+}
+#[tokio::test]
+async fn replacement_terminates_status_and_secret_calls() {
+    let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
+    let owner = SigningKey::generate(&mut OsRng);
+    let client = connect(&miner, &feed, &owner).await.unwrap();
+    client.status().await.unwrap();
+
+    *miner.connection_spki.lock().unwrap() = Some([0x78; 32]);
+    assert!(matches!(client.status().await, Err(Error::Identity(_))));
+    assert!(matches!(
+        client
+            .set_provider(ENDPOINT, Some(Zeroizing::new("key".into())))
+            .await,
+        Err(Error::Identity(_))
+    ));
+}
+
+async fn replaced_feed() -> (Arc<Miner>, Arc<Feed>, SigningKey) {
+    let owner = SigningKey::generate(&mut OsRng);
+    let (old, feed) = (Arc::new(Miner::new()), Feed::new());
+    let client = connect(&old, &feed, &owner).await.unwrap();
+    drop(client);
+    let mut next = Miner::new();
+    next.spki = [0x79; 32];
+    next.state().binding = old.state().binding.clone();
+    let key = hex::encode(old.sign.verifying_key().to_bytes());
+    let mut rows = vec![event(
+        WALLET,
+        "tee.registration",
+        json!({"miner_pubkey":key}),
+    )];
+    for (book, provider) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+        rows.push(event([book;64], "tee.offer.stored", json!({
+            "seller_wallet":hex::encode(WALLET),"miner_pubkey":key,
+            "provider":hex::encode([provider;32]),"expires_at":snp::NOW + u64::from(provider != 2 || book != 2),
+        })));
+    }
+    rows.push(event(
+        [2; 64],
+        "tee.stream.deployed",
+        json!({"seller_wallet":hex::encode(WALLET)}),
+    ));
+    rows.push(event([3;64],"tee.offer.stored",json!({"seller_wallet":hex::encode(WALLET),
+        "miner_pubkey":hex::encode([9;32]),"provider":hex::encode([1;32]),"expires_at":snp::NOW+100})));
+    rows.push(wallet_sent(snp::NOW * 1000 + 123));
+    feed.push(rows);
+    (Arc::new(next), feed, owner)
+}
+
+#[tokio::test]
+async fn replacement_restart_withdraws_three_live_offers_even_with_an_open_deal() {
+    let (miner, feed, owner) = replaced_feed().await;
+    let run = connect(&miner, &feed, &owner);
+    let answers = async {
+        let mut last = snp::NOW * 1000 + 123;
+        for (i, (book, provider)) in [(1, 1), (1, 2), (2, 1)].into_iter().enumerate() {
+            let (nonce, call) = feed.sent("withdraw", i).await;
+            assert!(nonce > last);
+            last = nonce;
+            assert_eq!(call.to, [book; 64]);
+            assert!(call.send_body(0).is_ok());
+            assert_eq!(
+                call.body,
+                json!({"provider":format!("sha256 {}",hex::encode([provider;32]))})
+            );
+            feed.push(vec![event(
+                [book; 64],
+                "tee.offer.deleted",
+                json!({
+                    "seller_wallet":hex::encode(WALLET),"provider":hex::encode([provider;32])
+                }),
+            )]);
+        }
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(run, answers)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Error::Identity(_))));
+}
+
+#[tokio::test]
+async fn replacement_newer_registration_leaves_the_wallet_alone() {
+    let (miner, feed, owner) = replaced_feed().await;
+    feed.push(vec![event(
+        WALLET,
+        "tee.registration",
+        json!({"miner_pubkey":hex::encode([9;32])}),
+    )]);
+    assert!(matches!(
+        connect(&miner, &feed, &owner).await,
+        Err(Error::Identity(_))
+    ));
+    assert!(feed.sends.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replacement_refusal_does_not_stop_the_next_book() {
+    let (miner, feed, owner) = replaced_feed().await;
+    let run = connect(&miner, &feed, &owner);
+    let outcomes = async {
+        let (first, call) = feed.sent("withdraw", 0).await;
+        feed.push(vec![event(
+            WALLET,
+            "tee.call.failed",
+            json!({"to":hex::encode(call.to),"nonce":first,"status":1801}),
+        )]);
+        let (second, _) = feed.sent("withdraw", 1).await;
+        assert!(second > first);
+        feed.push(vec![
+            event(
+                WALLET,
+                "tee.registration",
+                json!({"miner_pubkey":hex::encode([9;32])}),
+            ),
+            event(
+                [1; 64],
+                "tee.offer.deleted",
+                json!({"seller_wallet":hex::encode(WALLET),"provider":hex::encode([2;32])}),
+            ),
+        ]);
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(run, outcomes)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Error::Identity(_))));
+    assert_eq!(feed.sends.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn replacement_only_a_changed_peer_key_starts_cleanup() {
+    let owner = SigningKey::generate(&mut OsRng);
+    let (miner, feed) = (Arc::new(Miner::new()), Feed::new());
+    let mut client = connect(&miner, &feed, &owner).await.unwrap();
+    let key = hex::encode(miner.sign.verifying_key().to_bytes());
+    let offer = event(
+        [5; 64],
+        "tee.offer.stored",
+        json!({"seller_wallet":hex::encode(WALLET),"miner_pubkey":key,
+ "provider":hex::encode([6;32]),"expires_at":snp::NOW+100}),
+    );
+    feed.push(vec![offer]);
+    client.status().await.unwrap();
+    client.finish_replacement().await;
+    miner.state().offline = true;
+    assert!(matches!(client.status().await, Err(Error::Unavailable(_))));
+    client.finish_replacement().await;
+    assert!(!feed
+        .sends
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, call)| call.method == "withdraw"));
+    miner.state().offline = false;
+    *miner.connection_spki.lock().unwrap() = Some([0x79; 32]);
+    assert!(matches!(client.status().await, Err(Error::Identity(_))));
+    let finish = client.finish_replacement();
+    let outcome = async {
+        feed.push(vec![]);
+        let (nonce, call) = feed.sent("withdraw", 0).await;
+        assert_eq!(call.to, [5; 64]);
+        feed.push(vec![event(
+            WALLET,
+            "tee.call.failed",
+            json!({"to":hex::encode(call.to),"nonce":nonce,"status":1801}),
+        )]);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(finish, outcome)
+    })
+    .await
+    .unwrap();
 }

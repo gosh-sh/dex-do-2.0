@@ -217,7 +217,10 @@ fn t9_1_sale_capacity_reports_the_actual_p8_counts_and_each_change() {
     assert!(sent(s.tick()).is_empty());
     // The event view is too stale for P8: the allocation is unavailable.
     s.set_monotonic_ms(u64::MAX / 2);
-    assert_eq!(sent(s.tick()), [json!({ "sale_capacity": null })]);
+    assert_eq!(
+        sent(s.tick()),
+        [json!({ "sale_capacity": null,"sale_seq":5,"sale_blocked":{MODEL:"stale"} })]
+    );
 }
 /// P8: a deal accepted before its pair's sale demand fell to zero is kept,
 /// served and still reserved.
@@ -912,4 +915,143 @@ fn p10_concurrent_admissions_never_exceed_the_record_bound() {
 fn p10_the_largest_record_bounds_the_seller_state() {
     let record = certificate_record(&json!({"preimage":"aa","sig":"bb","extra":"x".repeat(4096)}));
     assert_eq!(record, json!({"preimage":"aa","sig":"bb"}));
+}
+
+/// P8: the diagnostic follows the real tick even when no count changes.
+#[test]
+fn sale_blocked_conditional_gates() {
+    fn reason(s: &mut Seller) -> Value {
+        let body = s.capacity_turn(1);
+        body["sale_blocked"][MODEL].clone()
+    }
+    let base = || {
+        let mut s = test_seller();
+        read(&s, &TestClock::default(), NOW_MS, NOW_MS).unwrap();
+        market_state(&mut s);
+        s
+    };
+    let mut s = base();
+    assert_eq!(reason(&mut s), "sell");
+    let mut s = base();
+    s.0.program().market = None;
+    assert_eq!(reason(&mut s), "market");
+    let mut s = base();
+    let mut quiet = status(256, 4, true);
+    quiet["profiles"][PROVIDER]["probe"][MODEL] = Value::Null;
+    s.update_status(quiet).unwrap();
+    s.0.capacity_applied(1, Value::Null);
+    let _ = s.tick();
+    assert!(s.0.program().probe_claims.contains_key(PROVIDER));
+    let mut limited = status(2, 2, true);
+    limited["slots"]["max"] = json!(2);
+    limited["slots"]["busy"] = json!(0);
+    s.update_status(limited).unwrap();
+    assert_eq!(reason(&mut s), "claim");
+    let mut s = base();
+    s.0.unpaid(UNPAID);
+    assert_eq!(reason(&mut s), "wallet");
+    let mut s = base();
+    s.0.program().books_ready.clear();
+    s.0.book_read(MODEL, false);
+    assert_eq!(reason(&mut s), "book_read");
+    s.0.book_read(MODEL, true);
+    assert_eq!(reason(&mut s), "book");
+    let mut s = base();
+    s.0.program().critical.insert(NOW);
+    assert_eq!(reason(&mut s), "ending");
+    let mut s = base();
+    s.0.program().probes_reconciled = false;
+    assert_eq!(reason(&mut s), "reconcile");
+    let mut s = base();
+    let mut limited = config();
+    limited["models"][MODEL][PROVIDER]["deals"] = json!(0);
+    s.configure(&serde_json::to_vec(&limited).unwrap()).unwrap();
+    assert_eq!(reason(&mut s), "demand");
+    let mut s = base();
+    s.0.book_offers(MODEL)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .get_mut(PROVIDER)
+        .unwrap()
+        .withdrawn_at_start = false;
+    assert_eq!(reason(&mut s), "withdrawal");
+    let mut s = ready();
+    let mut changed = config();
+    changed["models"][MODEL][PROVIDER]["prices"][0] = json!(2_000_000);
+    s.configure(&serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert_eq!(reason(&mut s), "terms");
+    // T section 10.9, X6: this exact signed version has lost its authority.
+    let mut s = ready();
+    {
+        let offers = s.0.book_offers(MODEL).unwrap();
+        let mut states = offers.lock().unwrap();
+        let state = states.get_mut(PROVIDER).unwrap();
+        state.protected = Some(ProtectedOffer {
+            signed_at: state.active.as_ref().unwrap().signed_at,
+            time: AppraisalTime {
+                chain_time: NOW,
+                policy_selection: [0; 32],
+                policy_effective_at: 0,
+                release_id: [0; 32],
+                measurements_sha256: [0; 32],
+            },
+            registration: [0; 32],
+            valid_until: NOW,
+        });
+        state.funds = Some(0);
+    }
+    assert_eq!(reason(&mut s), "protection");
+    let mut s = ready();
+    s.0.book_offers(MODEL)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .get_mut(PROVIDER)
+        .unwrap()
+        .funds = None;
+    assert_eq!(reason(&mut s), "standing");
+    let mut s = base();
+    let mut limited = config();
+    limited["models"][MODEL][PROVIDER]["context_length"] = json!(CONTEXT_LENGTH + 1);
+    s.configure(&serde_json::to_vec(&limited).unwrap()).unwrap();
+    assert_eq!(reason(&mut s), "context");
+}
+
+#[test]
+fn sale_blocked_probe_states() {
+    for (probe, expected) in [
+        (Value::Null, "probe"),
+        (json!({"ok":false,"at":null}), "running"),
+        (json!({"ok":false,"at":NOW}), "failed"),
+        (
+            json!({"ok":false,"at":NOW,"failure":"probe_auth"}),
+            "probe_auth",
+        ),
+        (
+            json!({"ok":false,"at":NOW,"failure":"probe_quota"}),
+            "probe_quota",
+        ),
+        (
+            json!({"ok":false,"at":NOW,"failure":"probe_429"}),
+            "probe_429",
+        ),
+        (
+            json!({"ok":false,"at":NOW,"failure":"probe_4xx"}),
+            "probe_4xx",
+        ),
+        (
+            json!({"ok":false,"at":NOW,"failure":"probe_5xx"}),
+            "probe_5xx",
+        ),
+    ] {
+        let mut s = test_seller();
+        read(&s, &TestClock::default(), NOW_MS, NOW_MS).unwrap();
+        market_state(&mut s);
+        let mut input = status(256, 4, true);
+        input["profiles"][PROVIDER]["probe"][MODEL] = probe;
+        s.update_status(input).unwrap();
+        let body = s.capacity_turn(1);
+        assert_eq!(body["sale_blocked"][MODEL], expected);
+    }
 }

@@ -172,6 +172,16 @@ impl Provider {
         self.ended.lock().unwrap().get(label).copied()
     }
 
+    /// Count ordinary calls separately from recovery groups.
+    pub(super) fn buyer_calls(&self) -> usize {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.body["messages"] == json!([]))
+            .count()
+    }
+
     pub(super) fn completion_count(&self) -> usize {
         self.completions.lock().unwrap().len()
     }
@@ -1666,16 +1676,6 @@ async fn uncertifiable_responses_carry_failure_certificates_with_zero_tokens() {
             4,
             503,
         ),
-        // The provider refuses the seller's credentials (section 10.6, step 5).
-        (
-            "unauthorized",
-            vec![
-                Step::Head(401, "application/json"),
-                Step::Bytes(br#"{"error":{"code":401,"message":"no auth"}}"#.to_vec()),
-            ],
-            4,
-            401,
-        ),
         // Section 10.6, step 13: a status other than 200 is never invoiced,
         // even with a body that would be invoiced under 200; the parser reads
         // only a 200 response, so no token is seen.
@@ -1690,6 +1690,16 @@ async fn uncertifiable_responses_carry_failure_certificates_with_zero_tokens() {
             ],
             4,
             201,
+        ),
+        // The provider refuses the seller's credentials (section 10.6, step 5).
+        (
+            "unauthorized",
+            vec![
+                Step::Head(401, "application/json"),
+                Step::Bytes(br#"{"error":{"code":401,"message":"no auth"}}"#.to_vec()),
+            ],
+            4,
+            401,
         ),
     ];
     // Section 12.3: `code` is the provider's status when it answered; a
@@ -2105,15 +2115,6 @@ async fn forwarded_provider_bytes_never_carry_the_working_key() {
             SSE,
         ),
         (
-            "echo_status",
-            vec![
-                Step::Head(401, ECHO_TYPE),
-                Step::Bytes(echo.to_string().into_bytes()),
-            ],
-            401,
-            "application/json; echo=[REDACTED]",
-        ),
-        (
             "echo_split",
             vec![
                 Step::Head(200, SSE),
@@ -2124,6 +2125,15 @@ async fn forwarded_provider_bytes_never_carry_the_working_key() {
             ],
             200,
             SSE,
+        ),
+        (
+            "echo_status",
+            vec![
+                Step::Head(401, ECHO_TYPE),
+                Step::Bytes(echo.to_string().into_bytes()),
+            ],
+            401,
+            "application/json; echo=[REDACTED]",
         ),
     ];
     for (index, (name, script, status, content_type)) in cases.into_iter().enumerate() {
@@ -2183,13 +2193,6 @@ async fn groq_forwarded_bytes_and_raw_never_carry_the_api_key() {
             GROQ_JSON,
         ),
         (
-            "echo_status",
-            false,
-            vec![Step::Head(401, ECHO_TYPE), Step::Bytes(body)],
-            401,
-            "application/json; echo=[REDACTED]",
-        ),
-        (
             "echo_split",
             true,
             vec![
@@ -2201,6 +2204,13 @@ async fn groq_forwarded_bytes_and_raw_never_carry_the_api_key() {
             ],
             200,
             GROQ_SSE,
+        ),
+        (
+            "echo_status",
+            false,
+            vec![Step::Head(401, ECHO_TYPE), Step::Bytes(body)],
+            401,
+            "application/json; echo=[REDACTED]",
         ),
     ];
     for (index, (name, stream, script, status, content_type)) in cases.into_iter().enumerate() {
@@ -2298,9 +2308,9 @@ async fn encoded_provider_response_is_a_provider_error() {
     let transfer = "application/json\r\ntransfer-encoding: gzip";
     let cases = [
         ("gzip_200", 200, gzip, 502),
-        ("gzip_401", 401, gzip, 401),
         ("identity", 200, identity, 200),
         ("gzip_transfer", 200, transfer, 502),
+        ("gzip_401", 401, gzip, 401),
     ];
     for (index, (name, status, head, code)) in cases.into_iter().enumerate() {
         stand.providers[0].script(
@@ -2595,6 +2605,7 @@ async fn prepare_and_send_failures_return_status_four_certificates() {
     }
     assert!(provider.tool_requests().is_empty());
 
+    assert_eq!(stand.finish_claim(ROUTER, "m1", 2).await["ok"], true);
     provider.script("hang_up", vec![]);
     let response = stand.stream([0x85; 32], "hang_up").await;
     let id = request_id(&response);

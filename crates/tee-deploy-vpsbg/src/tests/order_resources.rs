@@ -77,6 +77,10 @@ async fn recorded_legacy_name_stays_exact_and_does_not_match_the_new_image_form(
 struct CapturedProgress(Mutex<Vec<ProgressRecord>>);
 
 impl DeployProgress for CapturedProgress {
+    fn reclaimable_order_labels(&self) -> Option<Vec<String>> {
+        Some(vec!["0123456789abcdef".repeat(4), "e".repeat(64)])
+    }
+
     fn record(&self, step: DeployStep, machine_id: Option<&str>, image_id: Option<&str>) {
         self.0.lock().unwrap().push((
             step,
@@ -786,10 +790,78 @@ async fn pinned(dummy: &Dummy) -> (tee_miner_provider_api::Origins, crate::Sessi
     (net, session)
 }
 
-/// A new miner order on the pinned machine replaces the disk before uploading the UKI.
 #[tokio::test]
 #[cfg(feature = "test-existing-machine")]
-async fn a_new_miner_order_on_the_pinned_server_reinstalls_once_before_upload() {
+async fn another_provider_cannot_sweep_an_upload_before_attachment() {
+    use tee_miner_provider_api::OrderLabel;
+    let earlier = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    let image = "/state/measured_boot/kernel_image";
+    let detached = changed(earlier.clone(), image, json!(null));
+    let mut clean = detached.clone();
+    clean["state"]["cloud_init_installing"] = json!(true);
+
+    let dummy = Dummy::start(vec![
+        Reply::json(earlier.clone()),
+        Reply::json(earlier.clone()),
+        Reply::json(earlier),
+        Reply::json(json!({"id":123})),
+        Reply::json(detached),
+        Reply::json(json!({"id":123})),
+        Reply::json(clean.clone()),
+        Reply::json(json!({"id":456,"size":UKI.len()})),
+        Reply::json(clean),
+        Reply::json(json!([{"id":456,"name":"oeeeeeeeeeeeeeeeeeee","in_use":false}])),
+        Reply::raw(204, b""),
+        Reply::json(json!([])),
+    ])
+    .await;
+    let (net, session) = pinned(&dummy).await;
+    let mut profile = profile();
+    profile.id = "vpsbg-own".into();
+    profile.params = json!({"plan":{"server_id":124}});
+    let (second, _) = Vpsbg
+        .activate(
+            &net,
+            &profile,
+            zeroize::Zeroizing::new(TOKEN.as_bytes().to_vec()),
+        )
+        .await
+        .unwrap();
+    let label = OrderLabel {
+        digest: &"e".repeat(64),
+        daughter_locator: None,
+    };
+    let plan = json!({});
+    let progress = CapturedProgress::default();
+    let first = Vpsbg.deploy_labeled(
+        &net,
+        &session,
+        UKI,
+        &plan,
+        label,
+        &progress,
+        crate::Inspections::NOW,
+    );
+    tokio::pin!(first);
+    // Pause on the inspection after the upload, before selection.
+    tokio::select! {
+        _ = &mut first => panic!("early deployment"),
+        () = dummy.wait_for_requests(9) => {}
+    }
+    assert!(dummy
+        .requests()
+        .iter()
+        .any(|r| r.method == "POST" && r.target.ends_with("-images")));
+    let mut other = crate::Console::new(&net, &second).unwrap();
+    other.observer = Some(&progress);
+    other.reclaim_order_images().await.unwrap();
+    assert!(!dummy.requests().iter().any(|r| r.method == "DELETE"));
+    assert_eq!(dummy.requests().last().unwrap().method, "GET");
+}
+
+#[tokio::test]
+#[cfg(feature = "test-existing-machine")]
+async fn a_full_account_reclaims_only_an_unused_closed_image() {
     use tee_miner_provider_api::OrderLabel;
     let earlier = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
     let image = "/state/measured_boot/kernel_image";
@@ -805,6 +877,16 @@ async fn a_new_miner_order_on_the_pinned_server_reinstalls_once_before_upload() 
         Reply::json(detached),
         Reply::json(json!({"id":123})),
         Reply::json(clean.clone()),
+        Reply::status(422, json!({})),
+        Reply::json(json!([
+            {"id":11,"name":"o0123456789abcdef012","in_use":false},
+            {"id":12,"name":"o1123456789abcdef012","in_use":true},
+            {"id":13,"name":"foreign","in_use":false},
+            {"id":14,"name":"o0123456789abcdef01z","in_use":false},
+            {"id":15,"name":"o2123456789abcdef012","in_use":false}
+        ])),
+        Reply::raw(204, b""),
+        Reply::json(json!([])),
         Reply::json(json!({"id":456,"size":UKI.len()})),
         Reply::json(clean),
         Reply::json(json!({"id":123})),
@@ -830,6 +912,12 @@ async fn a_new_miner_order_on_the_pinned_server_reinstalls_once_before_upload() 
         .unwrap();
     assert_eq!(machine.image_id.as_deref(), Some(IMAGE_ID));
     let requests = dummy.requests();
+    let deletes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "DELETE")
+        .map(|r| r.target.as_str())
+        .collect();
+    assert_eq!(deletes, ["/v1/measured-boot-images/11"]);
     let posts: Vec<_> = requests
         .iter()
         .filter(|r| r.method == "POST")
@@ -840,6 +928,7 @@ async fn a_new_miner_order_on_the_pinned_server_reinstalls_once_before_upload() 
         [
             "/v1/servers/123/measured-boot",
             "/v1/servers/123/reinstall",
+            "/v1/measured-boot-images",
             "/v1/measured-boot-images",
             "/v1/servers/123/measured-boot",
         ]

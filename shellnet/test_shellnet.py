@@ -57,6 +57,11 @@ class Status(unittest.TestCase):
         self.assertFalse(status.healthy(self.collected(state="absent")))
         self.assertFalse(status.healthy(self.collected(node="no answer (HTTP 0)")))
 
+    def test_an_unreadable_book_is_down_even_with_active_accounts_and_nodes(self):
+        failed = dict(self.collected(), book=False)
+        self.assertFalse(status.healthy(failed))
+        self.assertIn("Book proof failed", status.render(failed))
+
     def test_block_is_replaced_once(self):
         block = status.render(self.collected())
         page = (HERE / "README.md").read_text()
@@ -118,6 +123,30 @@ class OrderMiner(unittest.TestCase):
         self.assertEqual(order_miner.last_order(listed, self.WALLET), 1)
         self.assertIsNone(order_miner.last_order(listed, self.WALLET, 1))
         self.assertIsNone(order_miner.last_order(None, self.WALLET))
+
+    def test_only_a_proven_refusal_retries_an_order(self):
+        def answer(status, code=None):
+            error = dict(code=code, message="NonceReplay") if code else None
+            return mock.Mock(stdout=json.dumps(dict(outcome=dict(status=status, error=error))).encode(), returncode=0)
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(order_miner.time, "sleep"), \
+                mock.patch.object(order_miner, "newest", side_effect=[(1, 50), (1, 50), (2, 51)]), \
+                mock.patch.object(order_miner.subprocess, "run", side_effect=[answer("refused", "INVALID_MESSAGE"), answer("consumed")]) as run:
+            order_miner.send_order("api", Path(work), ["stand"])
+            self.assertEqual(run.call_count, 2)
+            self.assertGreaterEqual(int(run.call_args.args[0][-1]), 51000)
+            self.assertEqual(order_miner.newest.call_count, 3)
+            for status in ("not_final", "lost", "failed"):
+                with mock.patch.object(order_miner.subprocess, "run", return_value=answer(status)) as submit, self.assertRaises(SystemExit):
+                    order_miner.send_order("api", Path(work), ["stand"])
+                submit.assert_called_once()
+            for status, code, reason in (("refused", "INVALID_MESSAGE", "cannot pay the external: InsufficientBalance"),
+                                         ("failed", "MESSAGE_REJECTED", "AccountKeyNotAllowed")):
+                refusal = mock.Mock(stdout=json.dumps(dict(outcome=dict(status=status, error=dict(
+                    code=code, message=reason)))).encode(), returncode=1)
+                with mock.patch.object(order_miner.subprocess, "run", return_value=refusal) as submit, \
+                        self.assertRaisesRegex(SystemExit, reason):
+                    order_miner.send_order("api", Path(work), ["stand"])
+                submit.assert_called_once()
 
     def test_a_failed_attempt_is_not_the_answer(self):
         code = b"hosting_refused".ljust(32, b"\0").hex()

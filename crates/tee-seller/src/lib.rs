@@ -52,5 +52,6 @@ pub use state::{
 };
 pub use tee_miner_provider_api::StreamFormat;
 pub use transport::{
-    wallet_nonce, Chain, ChainUpdate, NativeAccount, Runtime, SandboxRun, SendError, TlsIdentity,
+    retry_wallet_refusal, wallet_nonce, Chain, ChainUpdate, NativeAccount, Runtime, SandboxRun,
+    SendError, TlsIdentity,
 };

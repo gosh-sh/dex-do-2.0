@@ -108,6 +108,8 @@ pub(crate) struct Probes {
     /// passed; a pending or failed higher trial keeps this prior
     /// qualification, a failed ordinary probe or a removal ends it.
     pub qualified: BTreeSet<String>,
+    /// Market P2: refuse inference until a fresh credential or successful recovery.
+    pub credential_refused: bool,
 }
 
 impl Probes {

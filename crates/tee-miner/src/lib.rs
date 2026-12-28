@@ -279,6 +279,7 @@ fn provider_limit(max_concurrent: Option<usize>, local: usize) -> usize {
 
 #[derive(Default)]
 struct SaleCapacity {
+    reasons: Option<(u64, BTreeMap<String, seller_config::SaleBlock>)>,
     applied: Option<u64>,
     observation: Value,
 }
@@ -948,12 +949,19 @@ impl Miner {
 
     /// Section 9.1: loss of the sale observation does not unapply the P2
     /// config. Keep its sequence for claim validation under section 10.9.
-    pub(crate) fn set_sale_capacity(&self, observation: Value) {
+    pub(crate) fn set_sale_capacity(&self, body: Value) {
+        let observation = body["sale_capacity"].clone();
+        let reasons = body["sale_seq"].as_u64().and_then(|seq| {
+            serde_json::from_value(body["sale_blocked"].clone())
+                .ok()
+                .map(|map| (seq, map))
+        });
         {
             let mut capacity = self.sale_capacity.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(seq) = observation["config_seq"].as_u64() {
                 capacity.applied = capacity.applied.max(Some(seq));
             }
+            capacity.reasons = reasons;
             capacity.observation = observation;
         }
         self.reconcile_probe_selection();
@@ -1270,7 +1278,7 @@ impl Miner {
 
     /// Technical section 9.1; a tool sees the same status (section 10.1).
     fn status(&self) -> Value {
-        let (mut status, tool_data) = {
+        let (mut status, tool_data, selected) = {
             let identity = self.identity.read().unwrap_or_else(|e| e.into_inner());
             let common = core::identity_status(
                 &self.keys,
@@ -1290,7 +1298,12 @@ impl Miner {
                     )
                 })
                 .collect();
-            (common, tool_data)
+            let selected = identity
+                .tool_data
+                .get("seller")
+                .and_then(|data| data.get("config"))
+                .and_then(|entry| seller_config::validate(&entry.bytes).ok());
+            (common, tool_data, selected)
         };
         let free = self.slots.available_permits();
         let profiles: BTreeMap<_, _> = self.profile_list().into_iter().map(|profile| {
@@ -1321,16 +1334,38 @@ impl Miner {
         // T §9.1: an observation of another sequence than the accepted
         // seller `config` is stale and shown as unavailable.
         let accepted = tool_data.get("seller").and_then(|data| data.get("config"));
-        let observation = self
-            .sale_capacity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .observation
-            .clone();
+        let report = self.sale_capacity.lock().unwrap_or_else(|e| e.into_inner());
+        let observation = &report.observation;
         status["sale_capacity"] = match accepted {
-            Some(seq) if observation["config_seq"].as_u64() == Some(*seq) => observation,
+            Some(seq) if observation["config_seq"].as_u64() == Some(*seq) => observation.clone(),
             _ => Value::Null,
         };
+        let mut blocked = BTreeMap::new();
+        if let (Some(seq), Some(config)) = (accepted, selected) {
+            for (model, pairs) in &config.models {
+                if pairs.keys().any(|provider| {
+                    status["sale_capacity"]["models"][model][provider]["offered"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0)
+                }) {
+                    continue;
+                }
+                let fallback = if report.applied == Some(*seq) {
+                    seller_config::SaleBlock::Report
+                } else {
+                    seller_config::SaleBlock::Config
+                };
+                let reason = report
+                    .reasons
+                    .as_ref()
+                    .filter(|(id, _)| id == seq)
+                    .and_then(|(_, map)| map.get(model))
+                    .copied()
+                    .unwrap_or(fallback);
+                blocked.insert(model.clone(), reason);
+            }
+        }
+        status["sale_blocked"] = json!(blocked);
         status
     }
 
@@ -1991,6 +2026,7 @@ async fn grant(
         miner.release_probes(old);
         {
             let mut probe = old.probe.lock().unwrap_or_else(|e| e.into_inner());
+            probe.credential_refused = false;
             for (_, outcome) in probe.claims.values_mut() {
                 if outcome.is_some() {
                     *outcome = Some(false);
@@ -2644,10 +2680,21 @@ pub(crate) async fn admitted_input(
         ["release_view"] if body["release_view"].is_null() => {
             return Ok(Admitted::ClearReleaseView);
         }
-        ["sale_capacity"] => {
+        ["sale_capacity"] | ["sale_blocked", "sale_capacity", "sale_seq"] => {
+            if keys.len() > 1
+                && (!body["sale_seq"].is_u64()
+                    || (!body["sale_capacity"].is_null()
+                        && body["sale_capacity"]["config_seq"] != body["sale_seq"])
+                    || serde_json::from_value::<BTreeMap<String, seller_config::SaleBlock>>(
+                        body["sale_blocked"].clone(),
+                    )
+                    .is_err())
+            {
+                return Err(ApiError::malformed());
+            }
             let observation = body["sale_capacity"].clone();
             return if observation.is_null() || sale_capacity_shape(&observation) {
-                Ok(Admitted::SaleCapacity(observation))
+                Ok(Admitted::SaleCapacity(Value::Object(body)))
             } else {
                 Err(ApiError::malformed())
             };
@@ -2722,6 +2769,20 @@ pub(crate) async fn admitted_input(
     Ok(Admitted::Releases(input))
 }
 
+/// M P3, P8, T §9.1: recovery can precede knowledge of the endpoint.
+/// Its compact reference is only a reservation key, never a profile id.
+fn removed_reservation(provider: &str, counts: &Value) -> bool {
+    counts["requested"] == 0
+        && counts["offered"] == 0
+        && counts["reserved"].as_u64().is_some_and(|n| n > 0)
+        && provider.strip_prefix("sha256 ").is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+}
+
 /// T §9.1: `{config_seq:u64,models:{model:{provider:{requested,reserved,
 /// offered,active}}}}`, each count a u32 or `null` when the seller cannot
 /// establish it.
@@ -2739,7 +2800,7 @@ fn sale_capacity_shape(observation: &Value) -> bool {
             models.values().all(|pairs| {
                 pairs.as_object().is_some_and(|pairs| {
                     pairs.iter().all(|(provider, counts)| {
-                        profile_id(provider)
+                        (profile_id(provider) || removed_reservation(provider, counts))
                             && counts.as_object().is_some_and(|counts| {
                                 let mut names: Vec<&str> =
                                     counts.keys().map(String::as_str).collect();

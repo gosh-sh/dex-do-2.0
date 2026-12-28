@@ -702,6 +702,7 @@ struct Program {
     config: Option<Config>,
     /// P2: how often `config` changed `address`.
     address_changes: u64,
+    unreadable_books: BTreeSet<String>,
     status: Value,
     /// P8: the admissions of each profile that `status` already counts.
     counted: BTreeMap<String, u64>,
@@ -1076,6 +1077,10 @@ impl Program {
     fn now(&self) -> u64 {
         self.guest_ms / 1000
     }
+    fn wallet_unpaid(&self) -> bool {
+        self.unpaid_at
+            .is_some_and(|at| self.view_block_ms.unwrap_or(0) <= at)
+    }
     fn registered(&self, now: u64) -> bool {
         self.registration
             .as_ref()
@@ -1380,11 +1385,11 @@ pub(crate) struct Shared {
 }
 
 /// The seller program's state with one owner; `Runtime` shares it among
-/// its tasks. The interface's guest clock is in memory: its caller states the
+/// its tasks. The façade's guest clock is in memory: its caller states the
 /// guest clock at each chain read.
 pub struct Seller(pub(crate) Shared, MemoryClock);
 
-/// The interface's guest clock in Unix milliseconds and its monotonic clock.
+/// The façade's guest clock in Unix milliseconds and its monotonic clock.
 #[derive(Default)]
 pub(crate) struct MemoryClock(AtomicU64, AtomicU64);
 impl GuestClock for MemoryClock {
@@ -1418,7 +1423,7 @@ impl Seller {
     pub fn update_status(&mut self, status: Value) -> Result<(), SellerError> {
         self.0.update_status(status)
     }
-    /// P10: the interface's monotonic clock reads `ms` from now on.
+    /// P10: the façade's monotonic clock reads `ms` from now on.
     pub fn set_monotonic_ms(&mut self, ms: u64) {
         self.1 .1.store(ms, SeqCst);
     }
@@ -1447,7 +1452,7 @@ impl Seller {
         self.1 .0.store(guest_ms, SeqCst);
         self.0.apply_read(block_time_ms, events, &self.1)
     }
-    /// The guest time of the last chain read: the interface's uses of the
+    /// The guest time of the last chain read: the façade's uses of the
     /// clock act at it.
     fn now(&self) -> u64 {
         self.0.program().now()
@@ -1490,6 +1495,19 @@ impl Seller {
     pub fn signed_offer(&mut self, model: &str, reply: Value) -> Result<(), SellerError> {
         self.0.signed_offer(model, reply, self.now(), self.mono())
     }
+    /// Run the normal reporting turn after the initial socket acknowledgement.
+    pub fn capacity_turn(&mut self, seq: u64) -> Value {
+        let first = self.0.sale_capacity(seq);
+        self.0.capacity_applied(seq, first.clone());
+        self.tick()
+            .into_iter()
+            .find_map(|action| match action {
+                Action::SaleCapacity { body } => Some(body),
+                _ => None,
+            })
+            .unwrap_or(first)
+    }
+
     pub fn tick(&mut self) -> Vec<Action> {
         self.0.tick(self.now(), self.mono())
     }
@@ -1537,6 +1555,7 @@ impl Shared {
             program: Mutex::new(Program {
                 config: None,
                 address_changes: 0,
+                unreadable_books: BTreeSet::new(),
                 status: Value::Null,
                 counted: BTreeMap::new(),
                 status_read_sequence: 0,
@@ -2408,6 +2427,14 @@ impl Shared {
     }
     /// P7: the next step for the model's book from its actual native account. An absent book
     /// is funded once with the approved starting amount. Read the account again while it is absent.
+    pub(crate) fn book_read(&self, model: &str, success: bool) {
+        let mut program = self.program();
+        if success {
+            program.unreadable_books.remove(model);
+        } else {
+            program.unreadable_books.insert(model.to_owned());
+        }
+    }
     pub(crate) fn book_step(&self, model: &str, account: BookAccount, funding: u128) -> BookStep {
         let mut program = self.program();
         match account {
@@ -2809,10 +2836,7 @@ impl Shared {
     /// P19: the node refused an external message as unpaid, and the event
     /// view has no newer block since.
     pub(crate) fn wallet_unpaid(&self) -> bool {
-        let program = self.program();
-        program
-            .unpaid_at
-            .is_some_and(|at| program.view_block_ms.unwrap_or(0) <= at)
+        self.program().wallet_unpaid()
     }
 
     /// The event view applies one chain update: its guest clock (P13), then
@@ -4464,6 +4488,8 @@ impl Shared {
             })
             .collect();
         // P8: one common local pool for the offers of all Books.
+        use tee_miner_provider_api::seller_config::SaleBlock as Block;
+        let mut blocked = BTreeMap::new();
         let mut reservations = self.reservations(&program);
         let pool = self.set_pool(&program, &reservations);
         // M P8: each provider limit also bounds its own sum. After the miner
@@ -4501,6 +4527,7 @@ impl Shared {
                     .min(self.pool_slots(&program, &reservations, &pool, model, provider));
                 let terms = self.offer_terms(&program, model, provider, now, mono_ms, free);
                 book_eligible |= terms.is_some();
+                let has_terms = terms.is_some();
                 let desired = terms.filter(|_| program.books_ready.contains(model));
                 // P8, P19: a `sell` of this provider in flight or queued; the
                 // offers of other providers are other effects (P19).
@@ -4557,6 +4584,105 @@ impl Shared {
                     .as_ref()
                     .is_some_and(|a| a.miner != self.identities.miner);
                 let waiting = program.withdraw_waiting(&book, provider, state.stored.is_some());
+                // P8: only the first configured endpoint supplies a reason.
+                // A funded offer on any endpoint removes it below.
+                if config.is_some()
+                    && program.capacity_seq.is_some()
+                    && !blocked.contains_key(model)
+                {
+                    let pair = reservations
+                        .pairs
+                        .get(&(model.clone(), provider.clone()))
+                        .copied()
+                        .unwrap_or_default();
+                    let profile = &program.status["profiles"][provider];
+                    let probe = &profile["probe"][model];
+                    let reason = if program.market.is_none() {
+                        Block::Market
+                    } else if !program.clock_set || !program.view_serves_new_deals(mono_ms) {
+                        Block::Stale
+                    } else if reservations.standing_unknown {
+                        Block::Standing
+                    } else if pair.offered > 0 && pair.terms_mismatch {
+                        Block::Terms
+                    } else if program.ending {
+                        Block::Ending
+                    } else if !registered {
+                        Block::Registration
+                    } else if program.wallet_unpaid() {
+                        Block::Wallet
+                    } else if profile.is_null() {
+                        Block::Credentials
+                    } else if profile["ready"] != true {
+                        if probe["failure"] == "probe_auth" {
+                            Block::ProbeAuth
+                        } else {
+                            Block::Credentials
+                        }
+                    } else if !profile["models"]
+                        .as_array()
+                        .is_some_and(|models| models.iter().any(|id| id == model))
+                    {
+                        Block::Model
+                    } else if !program.probes_reconciled {
+                        Block::Reconcile
+                    } else if reservations.unknown {
+                        Block::Standing
+                    } else if cap == 0 {
+                        Block::Demand
+                    } else if !program.qualified(provider, model)
+                        && !probe.is_null()
+                        && probe["at"].is_null()
+                    {
+                        Block::Running
+                    } else if free == 0 && !program.probe_claims.is_empty() {
+                        Block::Claim
+                    } else if free == 0 {
+                        Block::Slots
+                    } else if !program.qualified(provider, model) {
+                        if probe.is_null() {
+                            Block::Probe
+                        } else {
+                            serde_json::from_value(probe["failure"].clone())
+                                .unwrap_or(Block::Failed)
+                        }
+                    } else if !has_terms
+                        && program.status["profiles"][provider]["context_lengths"][model]
+                            .as_u64()
+                            .is_some_and(|actual| {
+                                config
+                                    .and_then(|pair| pair.context_length)
+                                    .is_some_and(|limit| u64::from(limit) > actual)
+                            })
+                    {
+                        Block::Context
+                    } else if !has_terms || !protected_current {
+                        Block::Protection
+                    } else if program.unreadable_books.contains(model)
+                        && !program.books_ready.contains(model)
+                    {
+                        Block::BookRead
+                    } else if !program.books_ready.contains(model) {
+                        Block::Book
+                    } else if !state.withdrawn_at_start
+                        || waiting
+                        || foreign
+                        || state.withdraw_again.is_some()
+                    {
+                        Block::Withdrawal
+                    } else if state.funds.is_none() {
+                        Block::Standing
+                    } else if lifetime.is_none() || fee.is_none() {
+                        Block::Market
+                    } else if over_limit {
+                        Block::Slots
+                    } else if !eligible {
+                        Block::Terms
+                    } else {
+                        Block::Sell
+                    };
+                    blocked.insert(model.clone(), reason);
+                }
                 // B §2: any observed loss of idle availability ends the claim
                 // of this stored version.
                 state.idle &= eligible
@@ -4692,11 +4818,26 @@ impl Shared {
         // T §9.1: the miner gets the counts whenever they change, and `null`
         // while the event view is too stale for P8.
         if let Some(seq) = program.capacity_seq {
-            let body = if program.view_serves_new_deals(mono_ms) {
+            let mut body = if program.view_serves_new_deals(mono_ms) {
                 observation(&program, &reservations, seq)
             } else {
                 json!({ "sale_capacity": null })
             };
+            for (model, pairs) in program.config.iter().flat_map(|config| &config.models) {
+                if pairs.keys().any(|provider| {
+                    body["sale_capacity"]["models"][model][provider]["offered"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0)
+                }) {
+                    blocked.remove(model);
+                } else {
+                    blocked.entry(model.clone()).or_insert(Block::Config);
+                }
+            }
+            if !blocked.is_empty() {
+                body["sale_seq"] = json!(seq);
+                body["sale_blocked"] = json!(blocked);
+            }
             if program.capacity_sent.as_ref() != Some(&body) {
                 program.capacity_sent = Some(body.clone());
                 actions.push(Action::SaleCapacity { body });
@@ -4796,14 +4937,38 @@ impl Shared {
             .values()
             .any(|deal| !deal.state().failed)
     }
+    /// P3, P8, T §9.1: discovery may precede the first config. Count the
+    /// frozen deal under the names learned for its Book and endpoint digest.
+    fn reservation_pair(&self, deal: &Deal) -> (String, String) {
+        let model = if deal.model.starts_with(UNNAMED) {
+            self.book_model(&deal.book)
+        } else {
+            None
+        };
+        let provider = deal
+            .provider
+            .strip_prefix(UNNAMED)
+            .and_then(|digest| decode_hex::<32>(digest).ok())
+            .map(|digest| self.provider_of(&digest));
+        (
+            model.unwrap_or_else(|| deal.model.clone()),
+            provider.unwrap_or_else(|| deal.provider.clone()),
+        )
+    }
+    fn reserves_pair(&self, deal: &Deal, model: &str, provider: &str) -> bool {
+        if deal.provider.starts_with(UNNAMED) || deal.model.starts_with(UNNAMED) {
+            let (name, endpoint) = self.reservation_pair(deal);
+            name == model && endpoint == provider
+        } else {
+            deal.model == model && deal.provider == provider
+        }
+    }
     fn open_deals(&self) -> BTreeMap<(String, String), u64> {
         let mut counts = BTreeMap::new();
         for deal in self.directory().deals.values() {
             let state = deal.state();
             if state.fee_counted && state.ends_at.is_none() && !state.failed {
-                *counts
-                    .entry((deal.model.clone(), deal.provider.clone()))
-                    .or_default() += 1;
+                *counts.entry(self.reservation_pair(deal)).or_default() += 1;
             }
         }
         counts
@@ -4814,7 +4979,7 @@ impl Shared {
             .deals
             .values()
             .filter(|deal| {
-                deal.model == model && deal.provider == provider && {
+                self.reserves_pair(deal, model, provider) && {
                     let state = deal.state();
                     state.fee_counted && state.ends_at.is_none() && !state.failed
                 }
@@ -4905,10 +5070,7 @@ impl Shared {
             let state = deal.state();
             let active = state.pending.values().filter(|p| !p.submitted).count() as u64;
             if state.fee_counted && state.ends_at.is_none() && !state.failed || active > 0 {
-                let pair = all
-                    .pairs
-                    .entry((deal.model.clone(), deal.provider.clone()))
-                    .or_default();
+                let pair = all.pairs.entry(self.reservation_pair(deal)).or_default();
                 pair.deals += 1;
                 pair.active += active;
             }

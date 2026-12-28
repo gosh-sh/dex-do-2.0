@@ -1016,6 +1016,44 @@ fn pinned_modules(state: Arc<Mutex<State>>, machines: &[(&str, u64)]) -> Arc<Dep
 /// (D4) and deploys once the interval has passed.
 #[cfg(feature = "test-certificates")]
 #[tokio::test(start_paused = true)]
+async fn a_second_profile_of_the_same_pinned_machine_waits_for_its_turn() {
+    use crate::orders::MACHINE_INTERVAL;
+    let s = state(vec![Attempt::Success, Attempt::Success]);
+    let m = pinned_modules(s.clone(), &[("dummy", 123), ("alias", 123)]);
+    let c = Chain::new(vec![order(1)]);
+    step(&m, &c).await;
+    assert_eq!(s.lock().unwrap().plans, [json!({"server_id":123})]);
+    assert_eq!(c.decoded().len(), 1);
+    let calls = s.lock().unwrap().calls.len();
+    c.snapshot.lock().unwrap().orders.push(DeployOrder {
+        provider: "alias".into(),
+        ..order(2)
+    });
+    for wait in [Duration::ZERO, MACHINE_INTERVAL - Duration::from_secs(1)] {
+        tokio::time::advance(wait).await;
+        step(&m, &c).await;
+        assert_eq!(
+            s.lock().unwrap().calls.len(),
+            calls,
+            "an order within the interval reached the console"
+        );
+        assert_eq!(
+            c.decoded().len(),
+            1,
+            "an order within the interval was answered"
+        );
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    step(&m, &c).await;
+    let decoded = c.decoded();
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[1].order, 2);
+    assert!(matches!(decoded[1].body, AnswerBody::Success { .. }));
+    assert_eq!(s.lock().unwrap().plans.len(), 2);
+}
+
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
 async fn a_pinned_machine_takes_one_deployment_attempt_per_interval() {
     use crate::orders::MACHINE_INTERVAL;
     let s = state(vec![Attempt::Success, Attempt::Success]);
@@ -1220,6 +1258,57 @@ async fn deliver_pinned(m: &Deployment, c: &Chain, s: &Mutex<State>, number: u64
     c.acknowledge();
     tokio::time::advance(crate::orders::MACHINE_INTERVAL).await;
     finds() - before
+}
+
+/// Reconstruct both queues before either worker starts. An unanswered order
+/// on another profile is protected even before its first local attempt.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn image_cleanup_needs_the_complete_view_after_restart() {
+    let m = pinned_module(state(vec![]));
+    let inputs = chain_inputs();
+    let mut second = order(2);
+    second.provider = "sandbox".into();
+    let chain = Chain::new(vec![order(1), second]);
+    assert!(m.reclaimable_order_labels(&inputs).is_none());
+    {
+        let mut view = chain.snapshot.lock().unwrap();
+        view.operator = Some(OPERATOR);
+        view.challenge_s = Some(10);
+        view.prior_sends = None;
+    }
+    m.read_view(&chain, &inputs).await.unwrap().unwrap();
+    assert!(m.reclaimable_order_labels(&inputs).is_none());
+    chain.snapshot.lock().unwrap().prior_sends = Some(vec![]);
+    m.read_view(&chain, &inputs).await.unwrap().unwrap();
+    assert_eq!(m.reclaimable_order_labels(&inputs), Some(vec![]));
+    chain.fail_snapshot.store(true, Ordering::Relaxed);
+    assert!(m.read_view(&chain, &inputs).await.is_err());
+    assert!(m.reclaimable_order_labels(&inputs).is_none());
+}
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn delivered_label_is_reclaimable_while_the_next_profile_is_open() {
+    let console = state(vec![Attempt::Success]);
+    let m = pinned_module(console.clone());
+    let c = Chain::new(vec![]);
+    let inputs = chain_inputs();
+    deliver_pinned(&m, &c, &console, 1).await;
+    let mut second = order(2);
+    second.provider = "sandbox".into();
+    {
+        let mut next = c.snapshot.lock().unwrap();
+        next.orders.push(second);
+        next.operator = Some(OPERATOR);
+        next.challenge_s = Some(10);
+        next.block_height += 1;
+        next.block_time += crate::orders::MACHINE_INTERVAL.as_secs();
+    }
+    m.read_view(&c, &inputs).await.unwrap().unwrap();
+    assert_eq!(
+        m.reclaimable_order_labels(&inputs),
+        Some(vec![crate::orders::order_label(&order_contract(), 1)])
+    );
 }
 
 /// Test builds: each deployment onto the pinned existing machine leaves the image that the
@@ -4464,4 +4553,82 @@ fn the_bridge_upgrade_keeps_order_53_visible() {
         }
         assert!(view.orders.iter().any(|order| order.order == 53));
     }
+}
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn independent_providers_start_while_another_attempt_hangs() {
+    for (first, second) in [("sandbox", "own"), ("own", "sandbox")] {
+        let s = state(vec![Attempt::Hang("123"), Attempt::SuccessOn("124")]);
+        let m = pinned_modules(s.clone(), &[(first, 123), (second, 124), ("alias", 123)]);
+        m.on_network.store(true, Ordering::Relaxed);
+        let c = Arc::new(Chain::new(vec![DeployOrder {
+            provider: first.into(),
+            ..order(1)
+        }]));
+        prime_live(&m, &c).await;
+        let worker = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+        settle().await;
+        assert_eq!(s.lock().unwrap().plans.len(), 1);
+        for (number, provider) in [(2, first), (3, second), (4, "alias")] {
+            c.snapshot.lock().unwrap().orders.push(DeployOrder {
+                provider: provider.into(),
+                ..order(number)
+            });
+        }
+        c.event.notify_one();
+        settle().await;
+        worker.abort();
+        assert_eq!(
+            s.lock().unwrap().plans,
+            [json!({"server_id":123}), json!({"server_id":124})]
+        );
+        assert_eq!(c.decoded().iter().map(|a| a.order).collect::<Vec<_>>(), [3]);
+    }
+}
+
+/// D4: the provider retry deadline belongs to the failed machine. Another
+/// machine stays in its first attempt across that deadline.
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn a_request_retry_runs_while_a_second_machine_is_still_booting() {
+    let s = state(vec![
+        Attempt::Fail(DeployStep::Request, None, None),
+        Attempt::Hang("124"),
+        Attempt::SuccessOn("123"),
+    ]);
+    let m = pinned_modules(s.clone(), &[("own", 123), ("sandbox", 124)]);
+    m.on_network.store(true, Ordering::Relaxed);
+    let c = Arc::new(Chain::new(vec![DeployOrder {
+        provider: "own".into(),
+        ..order(1)
+    }]));
+    prime_live(&m, &c).await;
+    let worker = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+    settle().await;
+    assert_eq!(c.decoded().len(), 1);
+    c.acknowledge();
+    c.snapshot.lock().unwrap().orders.push(DeployOrder {
+        provider: "sandbox".into(),
+        ..order(2)
+    });
+    c.event.notify_one();
+    settle().await;
+    tokio::time::advance(RETRY - Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(s.lock().unwrap().plans.len(), 2);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    worker.abort();
+    assert_eq!(
+        s.lock().unwrap().plans,
+        [
+            json!({"server_id":123}),
+            json!({"server_id":124}),
+            json!({"server_id":123})
+        ]
+    );
+    let results = c.decoded();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[1].order, 1);
+    assert!(matches!(results[1].body, AnswerBody::Success { .. }));
 }

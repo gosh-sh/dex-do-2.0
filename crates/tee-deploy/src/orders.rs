@@ -8,7 +8,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use axum::http::StatusCode;
-use futures_util::FutureExt;
+use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc, time::Duration};
@@ -527,6 +527,34 @@ pub(crate) struct OrderState {
     pass: Option<Instant>,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ConsoleQueue {
+    Provider(String),
+    Pinned(String),
+}
+
+impl OrderState {
+    fn deadline(&self) -> Option<Instant> {
+        self.orders
+            .values()
+            .flat_map(|order| {
+                [
+                    order.next_attempt,
+                    order.next_cleanup,
+                    order.waits.and_then(|wait| match wait {
+                        #[cfg(feature = "test-certificates")]
+                        MachineWait::Until(at) => Some(at),
+                        #[cfg(feature = "test-certificates")]
+                        MachineWait::Chain => None,
+                    }),
+                    order.ends,
+                ]
+            })
+            .flatten()
+            .min()
+    }
+}
+
 /// The session for console work on an order's resources: a daughter uses the verified
 /// active session (canon change C6.1, daughter console scope); a miner order keeps that of
 /// its earlier attempt.
@@ -689,7 +717,7 @@ async fn delete_labelled(
                         &provider.net,
                         session,
                         id,
-                        &ConsoleProgress(&cleanup),
+                        &ConsoleProgress(&cleanup, None),
                     ),
                 )
                 .await;
@@ -845,9 +873,17 @@ struct Progress {
     boot: [u8; 32],
 }
 
-struct ConsoleProgress<'a>(&'a std::sync::Mutex<Progress>);
+struct ConsoleProgress<'a>(
+    &'a std::sync::Mutex<Progress>,
+    Option<(&'a Deployment, &'a ChainInputs)>,
+);
 
 impl DeployProgress for ConsoleProgress<'_> {
+    fn reclaimable_order_labels(&self) -> Option<Vec<String>> {
+        let (module, inputs) = self.1?;
+        module.reclaimable_order_labels(inputs)
+    }
+
     fn finish_requested(&self) -> bool {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.ending || state.defer_poll && state.inspect_at.is_some()
@@ -897,7 +933,7 @@ impl Deployment {
     ) -> Result<(), String> {
         let mut state = self.orders.lock().await;
         let snapshot = self.read_view(chain, inputs).await??;
-        self.process_view(chain, inputs, &snapshot, &mut state)
+        self.process_view(chain, inputs, snapshot, &mut state, None)
             .await
     }
 
@@ -1057,12 +1093,21 @@ impl Deployment {
         }
     }
 
+    // Profiles for the same pinned machine share its serial queue.
+    fn console_queue(&self, name: &str) -> ConsoleQueue {
+        match self.providers.get(name).and_then(pinned_machine) {
+            Some(id) => ConsoleQueue::Pinned(id),
+            None => ConsoleQueue::Provider(name.to_owned()),
+        }
+    }
+
     async fn process_view(
         &self,
         chain: &dyn DeploymentChain,
         inputs: &ChainInputs,
-        snapshot: &ChainSnapshot,
+        mut snapshot: Arc<ChainSnapshot>,
         state: &mut OrderState,
+        mut updates: Option<tokio::sync::watch::Receiver<Arc<ChainSnapshot>>>,
     ) -> Result<(), String> {
         if !state.snapshot_seen {
             // Classify every startup order before processing can fail or defer.
@@ -1087,10 +1132,100 @@ impl Deployment {
         let order_contract = inputs.order_contract(&operator);
         state
             .orders
-            .retain(|(contract, _), _| *contract == order_contract);
-        // D3: a refusal in this read is a native result this pass acts on, never a later timer.
+            .retain(|(address, _), _| *address == order_contract);
+        // Keep one serial pass per provider. A busy pass owns its orders until
+        // completion and catches up from the newest accepted view afterwards.
+        let mut running = FuturesUnordered::new();
+        let mut busy = std::collections::BTreeSet::new();
+        let mut failure = None;
+        let mut reading_due = false;
+        loop {
+            let mut groups = BTreeMap::new();
+            for event in &snapshot.orders {
+                if event.order_contract != order_contract
+                    || busy.contains(&self.console_queue(&event.provider))
+                {
+                    continue;
+                }
+                let group = groups
+                    .entry(self.console_queue(&event.provider))
+                    .or_insert_with(OrderState::default);
+                let key = (order_contract, event.order);
+                if let Some(order) = state.orders.remove(&key) {
+                    group.orders.insert(key, order);
+                }
+            }
+            for (provider, mut group) in groups {
+                busy.insert(provider.clone());
+                #[cfg(feature = "test-certificates")]
+                {
+                    group.serving = state.serving;
+                    group.pass = state.pass;
+                }
+                let view = snapshot.clone();
+                let owner = &operator;
+                running.push(async move {
+                    let result = self
+                        .process_provider(chain, inputs, owner, &view, &provider, &mut group)
+                        .await;
+                    (provider, group, view, result)
+                });
+            }
+            #[cfg(feature = "test-certificates")]
+            {
+                state.pass = Some(Instant::now());
+            }
+            loop {
+                if running.is_empty() {
+                    return failure.map_or(Ok(()), Err);
+                }
+                tokio::select! {
+                    biased;
+                    Some((provider, group, view, result)) = running.next() => {
+                        state.orders.extend(group.orders);
+                        busy.remove(&provider);
+                        if let Err(error) = result {
+                            failure = Some(error);
+                        }
+                        if !running.is_empty() && !Arc::ptr_eq(&view, &snapshot) {
+                            break;
+                        }
+                    }
+                    _ = async { updates.as_mut().unwrap().changed().await }, if updates.is_some() => {
+                        snapshot = updates.as_mut().unwrap().borrow_and_update().clone();
+                        reading_due = false;
+                        break;
+                    }
+                    _ = async {
+                        if let Some(at) = state.deadline() {
+                            tokio::time::sleep_until(at).await;
+                        } else {
+                            std::future::pending().await
+                        }
+                    }, if updates.is_some() && !reading_due => {
+                        self.orders_changed.notify_one();
+                        // Keep polling active attempts during the new chain read.
+                        reading_due = true;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn process_provider(
+        &self,
+        chain: &dyn DeploymentChain,
+        inputs: &ChainInputs,
+        operator: &[u8; 32],
+        snapshot: &ChainSnapshot,
+        provider: &ConsoleQueue,
+        state: &mut OrderState,
+    ) -> Result<(), String> {
         explain_refusals(snapshot, state);
-        let events = snapshot.orders.iter();
+        let events = snapshot.orders.iter().filter(|event| {
+            event.order_contract == inputs.order_contract(operator)
+                && &self.console_queue(&event.provider) == provider
+        });
         // Test builds: orders take turns on a pinned machine as they came (`Order::turn`), after
         // the work left for the delivered ones.
         #[cfg(feature = "test-certificates")]
@@ -1110,23 +1245,20 @@ impl Deployment {
             events
         };
         for event in events {
-            if event.order_contract != order_contract {
-                continue;
-            }
             let key = (event.order_contract, event.order);
             let mut order = state.orders.remove(&key).unwrap_or_default();
-            order.waits = self.occupied(inputs, &operator, snapshot, state, event);
+            order.waits = self.occupied(inputs, operator, snapshot, state, event);
             let disposal = self.disposal_view(event);
             let current = disposal.as_deref().unwrap_or(snapshot);
             let mut result = self
-                .process_order(chain, inputs, &operator, current, event, &mut order)
+                .process_order(chain, inputs, operator, current, event, &mut order)
                 .await;
             // A request accepted during provisioning goes through the same D5
             // reconciliation and signed disposal as a request seen on restart.
             if disposal.is_none() && order.daughter.is_some() {
                 if let Some(latest) = self.disposal_view(event) {
                     result = self
-                        .process_order(chain, inputs, &operator, &latest, event, &mut order)
+                        .process_order(chain, inputs, operator, &latest, event, &mut order)
                         .await;
                 }
             }
@@ -1147,18 +1279,22 @@ impl Deployment {
             let processed = {
                 let mut state = self.orders.lock().await;
                 match self.read_view(chain.as_ref(), &inputs).await {
-                    Ok(Ok(snapshot)) => tokio::select! {
-                        biased;
-                        processed = self.process_view(
-                            chain.as_ref(),
-                            &inputs,
-                            &snapshot,
-                            &mut state,
-                        ) => processed,
-                        ended = self.follow_view(chain.as_ref(), &inputs, &mut followed) => {
-                            return Err(ended.to_owned());
+                    Ok(Ok(snapshot)) => {
+                        let (publish, updates) = tokio::sync::watch::channel(snapshot.clone());
+                        tokio::select! {
+                            biased;
+                            processed = self.process_view(
+                                chain.as_ref(),
+                                &inputs,
+                                snapshot,
+                                &mut state,
+                                Some(updates),
+                            ) => processed,
+                            ended = self.follow_view(chain.as_ref(), &inputs, &mut followed, publish) => {
+                                return Err(ended.to_owned());
+                            }
                         }
-                    },
+                    }
                     Ok(Err(ended)) => return Err(ended.to_owned()),
                     Err(error) => Err(error),
                 }
@@ -1174,24 +1310,7 @@ impl Deployment {
                 // D4: only provider pacing has a deadline, the paid end of a daughter (D5), and in
                 // test builds the wait for the machine; a refused answer goes again on the chain
                 // read that follows its refusal (D3).
-                state
-                    .orders
-                    .values()
-                    .flat_map(|order| {
-                        [
-                            order.next_attempt,
-                            order.next_cleanup,
-                            order.waits.and_then(|wait| match wait {
-                                #[cfg(feature = "test-certificates")]
-                                MachineWait::Until(at) => Some(at),
-                                #[cfg(feature = "test-certificates")]
-                                MachineWait::Chain => None,
-                            }),
-                            order.ends,
-                        ]
-                    })
-                    .flatten()
-                    .min()
+                state.deadline()
             };
             tokio::select! {
                 // Keep backoff cancellable by credentials and earlier retry deadlines.
@@ -1230,17 +1349,23 @@ impl Deployment {
         chain: &dyn DeploymentChain,
         inputs: &ChainInputs,
         followed: &mut bool,
+        publish: tokio::sync::watch::Sender<Arc<ChainSnapshot>>,
     ) -> &'static str {
         let mut read_failed = false;
         loop {
             tokio::select! {
                 _ = self.next_chain_event(chain) => {},
+                _ = self.orders_changed.notified() => {},
                 _ = tokio::time::sleep(DEPLOY_RETRY), if read_failed => {},
             }
             *followed = true;
             match self.read_view(chain, inputs).await {
                 Ok(Err(ended)) => return ended,
-                read => read_failed = read.is_err(),
+                Ok(Ok(view)) => {
+                    publish.send_replace(view);
+                    read_failed = false;
+                }
+                Err(_) => read_failed = true,
             }
         }
     }
@@ -1637,7 +1762,7 @@ impl Deployment {
                     && !snapshot.daughter_orders.contains(&other.order)
                     && !self.daughters.contains_key(&other.release_id);
                 if other.order_contract != event.order_contract
-                    || other.provider != event.provider
+                    || self.console_queue(&other.provider) != self.console_queue(&event.provider)
                     || other.order == event.order
                     || !miner && !snapshot.undisposed.contains_key(&other.order)
                 {
@@ -1730,6 +1855,24 @@ impl Deployment {
     }
 
     /// Test builds: when `order` may next deploy under the `MACHINE_INTERVAL` of its provider;
+    /// Profiles that address the same pinned server also share the interval
+    /// after a delivery, an unchanged attempt or a confirmed disposal.
+    #[cfg(feature = "test-certificates")]
+    fn machine_clock<'a>(
+        &'a self,
+        provider: &'a crate::Provider,
+    ) -> &'a std::sync::Mutex<Option<Instant>> {
+        let Some(id) = pinned_machine(provider) else {
+            return &provider.last_machine;
+        };
+        // BTreeMap iteration gives every alias the same representative.
+        let first = self
+            .providers
+            .values()
+            .find(|p| pinned_machine(p).as_ref() == Some(&id));
+        &first.unwrap_or(provider).last_machine
+    }
+
     /// `None` when it may now, and then an `attempt` that begins now is recorded.
     #[cfg(feature = "test-certificates")]
     fn machine_due(&self, provider: &str, order: &mut Order, attempt: bool) -> Option<Instant> {
@@ -1737,8 +1880,8 @@ impl Deployment {
         if !self.on_network() {
             pinned_machine(provider)?;
         }
-        let mut last = provider
-            .last_machine
+        let mut last = self
+            .machine_clock(provider)
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
@@ -1759,8 +1902,8 @@ impl Deployment {
     fn machine_unchanged(&self, provider: &str, order: &mut Order) {
         let now = Instant::now();
         if let (Some(_), Some(provider)) = (order.started.take(), self.providers.get(provider)) {
-            *provider
-                .last_machine
+            *self
+                .machine_clock(provider)
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) =
                 now.checked_sub(MACHINE_INTERVAL - DEPLOY_RETRY);
@@ -1773,8 +1916,8 @@ impl Deployment {
     #[cfg(feature = "test-certificates")]
     fn moved_on(&self, provider: &str, started: Option<Instant>) -> bool {
         self.providers.get(provider).is_some_and(|provider| {
-            let last = provider
-                .last_machine
+            let last = self
+                .machine_clock(provider)
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             pinned_machine(provider).is_some() && (started.is_none() || started != *last)
@@ -2176,8 +2319,8 @@ impl Deployment {
                 (&mut order.started, self.providers.get(&event.provider))
             {
                 *started = Instant::now();
-                *provider
-                    .last_machine
+                *self
+                    .machine_clock(provider)
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = Some(*started);
             }
@@ -2227,6 +2370,11 @@ impl Deployment {
         else {
             return;
         };
+        // The account-wide plugin checks the complete view and concurrent
+        // uploads. A second per-profile walk could bypass both protections.
+        if provider.plugin.name() == "vpsbg" {
+            return;
+        }
         let plan = provider.profile.params.get("plan");
         if plan.and_then(|plan| plan.get("server_id")).is_none() {
             return;
@@ -2316,6 +2464,55 @@ impl Deployment {
         }
     }
 
+    pub(super) fn reclaimable_order_labels(&self, inputs: &ChainInputs) -> Option<Vec<String>> {
+        if self
+            .order_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_error
+            .is_some()
+        {
+            return None;
+        }
+        let operator = self.core.owner_account()?;
+        let view = {
+            let accepted = self.event_view.lock().unwrap_or_else(|e| e.into_inner());
+            if !accepted.is_fresh() {
+                return None;
+            }
+            accepted.snapshot.clone()?
+        };
+        view.prior_sends.as_ref()?;
+        if view.daughter_manifest_mismatch || view.operator != Some(operator) {
+            return None;
+        }
+        let mut closed = Vec::new();
+        let mut open = std::collections::BTreeSet::new();
+        for order in &view.orders {
+            let label = order_label(&order.order_contract, order.order);
+            if view.daughter_orders.contains(&order.order) {
+                let facts = view
+                    .daughters
+                    .iter()
+                    .find(|f| daughter::matches_order(f, order))?;
+                if facts.deleted || facts.buyer.ended(view.block_time) {
+                    closed.push(label);
+                    continue;
+                }
+            } else if checked_results(&view, order, inputs, &operator)
+                .iter()
+                .any(|answer| answer.kind == 0)
+            {
+                closed.push(label);
+                continue;
+            }
+            open.insert(label[..19].to_owned());
+        }
+        // The adapter truncates digests. Even one open order wins a collision.
+        closed.retain(|label| !open.contains(&label[..19]));
+        Some(closed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn attempt(
         &self,
@@ -2366,7 +2563,10 @@ impl Deployment {
         } else {
             None
         };
-        let observer = ConsoleProgress(progress);
+        let observer = ConsoleProgress(
+            progress,
+            cfg!(feature = "test-certificates").then_some((self, inputs)),
+        );
         let mut wrong_hosts = 0;
         // One deadline for the whole attempt, also across wrong-host replacements.
         let deadline = Instant::now() + PROVIDER_RESPONSE;
@@ -2858,8 +3058,8 @@ impl Deployment {
             && order.last.as_ref().is_none_or(|last| last.kind != 0)
         {
             if let Some(started) = order.started.take() {
-                let mut last = provider
-                    .last_machine
+                let mut last = self
+                    .machine_clock(provider)
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 if *last == Some(started) {

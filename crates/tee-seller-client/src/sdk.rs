@@ -9,6 +9,8 @@
 //! the chain report. It keeps one complete current `config` (P2): the collateral refresh of the
 //! client merges into it and never restores an older `models` value.
 
+mod replacement;
+
 use crate::{
     operator::{attested, secret_request},
     read_chain, run_observed, CollateralInput, Failure, Miner, OperatorApi, Seller, Vendor,
@@ -208,6 +210,8 @@ pub struct Status {
     pub slots: Option<(u64, u64)>,
     /// The applied `config_seq` and the allocation of each (model, endpoint).
     pub sale: Option<SaleCapacity>,
+    /// T section 9.1: configured models with no current offer.
+    pub sale_blocked: BTreeMap<String, String>,
     /// T §9.1, M P8: the slots of the one shared qualified limit that no pair has reserved:
     /// `slots.max` less every pair's distinct reservations; `None` while either is unknown.
     /// A snapshot, not a reservation; provider limits are each endpoint's `ModelInfo::slots`.
@@ -481,7 +485,9 @@ impl View {
 /// The operator requests of one client: the shared monotonic secret sequence (T §9.4) and the
 /// complete current `config` (P2).
 pub(crate) struct Admin {
+    replaced: std::sync::atomic::AtomicBool,
     api: Arc<dyn OperatorApi>,
+    tls: Option<[u8; 32]>,
     ip: IpAddr,
     owner: SigningKey,
     sign: [u8; 32],
@@ -520,15 +526,51 @@ fn refused(status: u16, body: &[u8]) -> Error {
     }
 }
 
+fn transport(error: String) -> Error {
+    if error == crate::operator::REPLACED {
+        Error::Identity(error)
+    } else {
+        Error::Unavailable(error)
+    }
+}
+
 impl Admin {
+    async fn answer(
+        &self,
+        ip: IpAddr,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<crate::Answer, String> {
+        let result = self.api.request(ip, method, path, body).await;
+        if let Some(pin) = self.tls {
+            let replaced = match &result {
+                Err(reason) => reason == crate::operator::REPLACED,
+                Ok(answer) => answer.spki_sha256.is_some_and(|key| key != pin),
+            };
+            if replaced {
+                self.replaced
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(crate::operator::REPLACED.into());
+            }
+            if result
+                .as_ref()
+                .is_ok_and(|answer| answer.spki_sha256.is_none())
+            {
+                return Err("missing TLS peer key".into());
+            }
+        }
+        result
+    }
+
     async fn request(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, Error> {
-        let answer = self.api.request(self.ip, method, path, body).await;
-        let answer = answer.map_err(Error::Unavailable)?;
+        let answer = self.answer(self.ip, method, path, body).await;
+        let answer = answer.map_err(transport)?;
         if answer.status != 200 {
             return Err(refused(answer.status, &answer.body));
         }
@@ -566,10 +608,15 @@ impl Admin {
         .map_err(Error::Invalid)?;
         state.seq = seq;
         let answer = self
-            .api
-            .request(self.ip, Method::POST, "/v1/secrets", Some(&request))
+            .answer(self.ip, Method::POST, "/v1/secrets", Some(&request))
             .await
-            .map_err(|error| Error::Unresolved(format!("{kind} {target} seq {seq}: {error}")))?;
+            .map_err(|error| {
+                if error == crate::operator::REPLACED {
+                    Error::Identity(error)
+                } else {
+                    Error::Unresolved(format!("{kind} {target} seq {seq}: {error}"))
+                }
+            })?;
         if answer.status != 200 {
             let body = json_of(&answer.body);
             match body["error"]["code"].as_str() {
@@ -640,10 +687,15 @@ impl Miner for Admin {
     async fn attest(&self, ip: IpAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure> {
         let body = json!({"nonce":hex::encode(nonce)});
         let answer = self
-            .api
-            .request(ip, Method::POST, "/v1/attest", Some(&body))
+            .answer(ip, Method::POST, "/v1/attest", Some(&body))
             .await
-            .map_err(Failure::Transient)?;
+            .map_err(|error| {
+                if error == crate::operator::REPLACED {
+                    Failure::Final(error)
+                } else {
+                    Failure::Transient(error)
+                }
+            })?;
         attested(
             http::StatusCode::from_u16(answer.status).map_err(|_| "bad status")?,
             &answer.body,
@@ -817,7 +869,14 @@ impl SellerClient {
             "owner_contract":{"dapp_id":hex::encode(&wallet[..32]),
                 "account_id":hex::encode(&wallet[32..])},
             "owner_pubkey":hex::encode(owner_pubkey)});
+        let original = restore.as_ref().and_then(|proof| {
+            let miner = hex32(&proof["miner_pubkey"])?;
+            expected["miner_pubkey"] = proof["miner_pubkey"].clone();
+            bound(proof, &expected, miner).then_some(miner)
+        });
         let mut admin = Admin {
+            replaced: false.into(),
+            tls: None,
             api,
             ip,
             owner,
@@ -831,16 +890,14 @@ impl SellerClient {
         };
         let mut pause = crate::Pause::default();
         let (status, input) = loop {
-            let status = admin.status().await?;
             // T §9.3, §14 step 3: fresh evidence, retried while the miner is not ready.
             let mut nonce = [0; 32];
             OsRng.fill_bytes(&mut nonce);
             let body = json!({"nonce":hex::encode(nonce)});
             let answer = admin
-                .api
-                .request(ip, Method::POST, "/v1/attest", Some(&body))
+                .answer(ip, Method::POST, "/v1/attest", Some(&body))
                 .await
-                .map_err(unavailable)?;
+                .map_err(transport)?;
             let status_code = http::StatusCode::from_u16(answer.status)
                 .map_err(|_| Error::Unavailable("bad status".into()))?;
             let Some(evidence) = attested(status_code, &answer.body)
@@ -885,8 +942,49 @@ impl SellerClient {
                     "the manifest is not this connection's".into(),
                 ));
             }
+            if admin.tls.is_none() {
+                if let Some(api) = admin
+                    .api
+                    .pinned(spki.unwrap())
+                    .map_err(Error::Unavailable)?
+                {
+                    admin.api = api;
+                }
+            }
+            admin.tls = spki;
+            // A restart has no pinned connection. Compare fresh verified evidence with
+            // the owner's signed binding before asking the replacement for its status.
+            if let Some(old) = original.filter(|old| *old != verified.miner_pubkey) {
+                if read
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        e.source == wallet
+                            && e.name == "tee.registration"
+                            && e.data["miner_pubkey"] == hex::encode(old)
+                    })
+                    .is_some_and(|e| hex32(&e.data["tls_spki_sha256"]) == spki)
+                {
+                    return Err(Error::Identity(
+                        "different signing key on the same connection".into(),
+                    ));
+                }
+                let nonces = crate::WalletNonce::default();
+                nonces.observe(&read.events, &wallet);
+                let mut view = View::default();
+                view.observe(&read.events, read.block_ms, &wallet, None);
+                if view.offers.is_empty() {
+                    println!("offers withdrawn: 0, refused: 0");
+                } else {
+                    replacement::withdraw(&*chain, &seller, old, view, &nonces, &seller.models)
+                        .await;
+                }
+                return Err(Error::Identity(crate::operator::REPLACED.into()));
+            }
             admin.sign = verified.miner_pubkey;
             admin.kem = hex32(&manifest["kem"]).ok_or(Error::Identity("no kem".into()))?;
+            let status = admin.status().await?;
             expected["miner_pubkey"] = json!(hex::encode(verified.miner_pubkey));
             // W3, T §10.5: a seller wallet key the measured seller published is the designated
             // one.
@@ -1200,6 +1298,28 @@ impl SellerClient {
         Ok(offers)
     }
 
+    // P2, P19: only a definitive ingress refusal releases a reserved send.
+    pub(crate) async fn wait_after_refusal(
+        &self,
+        changed: &mut tokio::sync::watch::Receiver<u64>,
+        block: u64,
+        nonce: u64,
+        reason: &str,
+    ) -> Result<(), Error> {
+        if !tee_seller::retry_wallet_refusal(reason) {
+            return Err(Error::Refused(reason.into()));
+        }
+        eprintln!(
+            "Wallet refused nonce {nonce} ({reason}), waiting for a newer block before retrying."
+        );
+        while self.view.lock().unwrap().block_ms <= block {
+            if changed.changed().await.is_err() {
+                return Err(Error::Unavailable("the event reader stopped".into()));
+            }
+        }
+        Ok(())
+    }
+
     /// Submit the existing Service configuration and wait for its observed effect or refusal.
     /// A service that is not deployed yet is `Unavailable` and nothing is sent.
     /// Dropping the future leaves its nonce under observation in this client. A later call
@@ -1238,65 +1358,70 @@ impl SellerClient {
         if let Some(nonce) = prior {
             self.reconcile_sandbox_queue(nonce).await;
         }
-        let sending = self.wallet_nonce.sending.lock().await;
-        let nonce = {
-            let mut view = self.view.lock().unwrap();
-            if let Some(prior) = &view.sandbox_submission {
-                match &prior.outcome {
-                    // P19, W1: a send that the wallet executed precedes the next one.
-                    None if !prior.ambiguous && view.sandbox_sends.contains_key(&prior.nonce) => {
-                        view.sandbox_submission = None
+        let (nonce, submitted) = loop {
+            let sending = self.wallet_nonce.sending.lock().await;
+            let (nonce, block) = {
+                let mut view = self.view.lock().unwrap();
+                if let Some(prior) = &view.sandbox_submission {
+                    match &prior.outcome {
+                        // P19, W1: a send that the wallet executed precedes the next one.
+                        None if !prior.ambiguous
+                            && view.sandbox_sends.contains_key(&prior.nonce) =>
+                        {
+                            view.sandbox_submission = None
+                        }
+                        None => return Err(sandbox_unresolved(prior.nonce)),
+                        Some(Err(text)) => {
+                            let error = Error::Refused(text.clone());
+                            view.sandbox_submission = None;
+                            return Err(error);
+                        }
+                        Some(Ok(_)) => view.sandbox_submission = None,
                     }
-                    None => return Err(sandbox_unresolved(prior.nonce)),
-                    Some(Err(text)) => {
-                        let error = Error::Refused(text.clone());
-                        view.sandbox_submission = None;
-                        return Err(error);
-                    }
-                    Some(Ok(_)) => view.sandbox_submission = None,
                 }
-            }
-            if self.task.is_finished() {
-                return Err(Error::Unavailable("the event reader stopped".into()));
-            }
-            // W1: reserve the nonce and the original business input before the first await.
-            let nonce = self
-                .wallet_nonce
-                .next(view.block_ms)
-                .ok_or(Error::Unavailable("no next wallet nonce".into()))?;
-            view.sandbox_submission = Some(SandboxSubmission {
-                nonce,
-                config,
-                queued: None,
-                ambiguous: false,
-                outcome: None,
-            });
-            nonce
+                if self.task.is_finished() {
+                    return Err(Error::Unavailable("the event reader stopped".into()));
+                }
+                // W1: reserve the nonce and the original business input before the first await.
+                let nonce = self
+                    .wallet_nonce
+                    .next(view.block_ms)
+                    .ok_or(Error::Unavailable("no next wallet nonce".into()))?;
+                view.sandbox_submission = Some(SandboxSubmission {
+                    nonce,
+                    config,
+                    queued: None,
+                    ambiguous: false,
+                    outcome: None,
+                });
+                (nonce, view.block_ms)
+            };
+            let submitted = self
+                .chain
+                .wallet_send(&self.seller.wallet_key, nonce, call.clone())
+                .await;
+            drop(sending);
+            let Err(SendError::Refused(reason)) = &submitted else {
+                break (nonce, submitted);
+            };
+            self.view.lock().unwrap().sandbox_submission = None;
+            self.wait_after_refusal(&mut changed, block, nonce, reason)
+                .await?;
         };
-        let submitted = self
-            .chain
-            .wallet_send(&self.seller.wallet_key, nonce, call)
-            .await;
-        drop(sending);
-        match submitted {
-            Err(SendError::Refused(text)) => {
-                self.view.lock().unwrap().sandbox_submission = None;
-                return Err(Error::Refused(text));
-            }
-            Err(SendError::Unknown {
-                message_hash: Some(hash),
-                node: Some(node),
-            }) => {
-                self.view
-                    .lock()
-                    .unwrap()
-                    .sandbox_submission
-                    .as_mut()
-                    .unwrap()
-                    .queued = Some((node, hash));
-            }
-            _ => {}
+        if let Err(SendError::Unknown {
+            message_hash: Some(hash),
+            node: Some(node),
+        }) = submitted
+        {
+            self.view
+                .lock()
+                .unwrap()
+                .sandbox_submission
+                .as_mut()
+                .unwrap()
+                .queued = Some((node, hash));
         }
+
         loop {
             self.reconcile_sandbox_queue(nonce).await;
             {
@@ -1393,6 +1518,12 @@ impl SellerClient {
             config_seq: status["tool_data"]["seller"]["config"].as_u64(),
             slots: slots["max"].as_u64().zip(slots["busy"].as_u64()),
             sale,
+            sale_blocked: status["sale_blocked"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(model, reason)| Some((model.clone(), reason.as_str()?.to_owned())))
+                .collect(),
             available,
             sandbox,
             sandbox_pending_nonce: view

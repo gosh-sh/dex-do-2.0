@@ -98,23 +98,41 @@ fn save(file: &PathBuf, binding: &Value, models: &Value) -> Result<(), String> {
 }
 
 /// Keeps the client running, whose collateral the registration needs, and prints each new state.
-async fn watch(client: &SellerClient) -> ! {
+fn failed(error: tee_seller_client::sdk::Error, order: u64) -> String {
+    match error {
+        tee_seller_client::sdk::Error::Identity(reason)
+            if reason == "the miner TLS key changed" =>
+        {
+            format!("this server now runs another miner: your miner of order {order} was replaced")
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+async fn watch(client: &SellerClient, order: u64) -> Result<(), String> {
     let mut last = String::new();
     loop {
         // Before the registration there is no sale capacity, so a failed read is a state.
         let status = client.status().await;
+        if let Err(error @ tee_seller_client::sdk::Error::Identity(_)) = status {
+            return Err(failed(error, order));
+        }
         let offers = client.offers().await;
+        if let Err(tee_seller_client::sdk::Error::Identity(_)) = &offers {
+            return Err(failed(offers.unwrap_err(), order));
+        }
         let now = match status {
             Ok(Status {
                 sealed,
                 registration,
                 stopped,
                 sale,
+                sale_blocked,
                 sandbox,
                 rentals,
                 ..
             }) => format!(
-                "sealed {sealed}, registration {registration:?}, stopped {stopped:?}, sale {sale:?}, \
+                "sealed {sealed}, registration {registration:?}, stopped {stopped:?}, sale {sale:?}, sale_blocked {sale_blocked:?}, \
                  offers {offers:?}, sandbox {sandbox:?}, rentals {rentals:?}"
             ),
             Err(error) => format!("{error:?}"),
@@ -231,7 +249,7 @@ async fn main() -> Result<(), String> {
         address: None,
         verifier_wasm: start.verifier_wasm,
     };
-    let client = SellerClient::connect(
+    let mut client = SellerClient::connect(
         Config {
             seller,
             network: gosh,
@@ -254,13 +272,32 @@ async fn main() -> Result<(), String> {
         Arc::new(Https::new()?),
     )
     .await
-    .map_err(|error| format!("{error:?}"))?;
-    let status = client.status().await.map_err(|e| format!("{e:?}"))?;
+    .map_err(|error| failed(error, inputs.order))?;
+    let result = run(&client, &inputs, &saved, &mut models, command, rest).await;
+    if result.is_err() {
+        client.finish_replacement().await;
+    }
+    result
+}
+
+async fn run(
+    client: &SellerClient,
+    inputs: &Inputs,
+    saved: &PathBuf,
+    models: &mut Value,
+    command: &str,
+    rest: &[String],
+) -> Result<(), String> {
+    let failed = |error| failed(error, inputs.order);
+    let status = client.status().await.map_err(failed)?;
     println!(
         "connected: owner bound {}, registration {:?}",
         status.owner_bound, status.registration
     );
     println!("sealed {}", status.sealed);
+    for (model, reason) in &status.sale_blocked {
+        println!("sale_blocked {model:?} {reason}");
+    }
     if !status.sealed {
         eprintln!(
             "Warning: miner state is not sealed. A restart can lose the keys and owner binding."
@@ -269,11 +306,11 @@ async fn main() -> Result<(), String> {
     if command == "status" && rest.is_empty() {
         return Ok(());
     }
-    let save = |models: &Value| save(&saved, &json!(status.binding), models);
-    save(&models)?;
+    let save = |models: &Value| save(saved, &json!(status.binding), models);
+    save(models)?;
     let endpoint = inputs.endpoint.clone();
-    let failed = |error| format!("{error:?}");
-    match (command.as_str(), rest) {
+
+    match (command, rest) {
         ("models", []) => {
             let key = provider_key(&inputs.api_key)?;
             let models = client.set_provider(&endpoint, Some(key)).await;
@@ -286,7 +323,7 @@ async fn main() -> Result<(), String> {
             let prices = prices.try_into().map_err(|_| "three prices are required")?;
             let slots = slots.parse().map_err(|_| "invalid slots")?;
             models[model][&endpoint] = json!({"prices":prices,"deals":slots});
-            save(&models)?;
+            save(models)?;
             // Without the key the miner discovers no model of the endpoint and offers nothing.
             let known = client.models().await.map_err(failed)?;
             if !known.iter().any(|m| m.endpoint == endpoint && m.ready) {
@@ -307,7 +344,7 @@ async fn main() -> Result<(), String> {
                 .await
                 .map_err(failed)?;
             println!("{sale:?}");
-            watch(&client).await;
+            watch(client, inputs.order).await?;
         }
         ("sandbox", [off]) if off == "off" => {
             let current = status.sandbox.ok_or("no Sandbox configuration")?;
@@ -315,7 +352,10 @@ async fn main() -> Result<(), String> {
                 enabled: false,
                 ..current
             };
-            println!("{:?}", client.configure_sandboxes(config).await);
+            println!(
+                "{:?}",
+                client.configure_sandboxes(config).await.map_err(failed)?
+            );
         }
         ("sandbox", [profile, price, slots]) => {
             let profile: Vec<u64> = profile.split(',').filter_map(|p| p.parse().ok()).collect();
@@ -334,18 +374,22 @@ async fn main() -> Result<(), String> {
             };
             let config = client.configure_sandboxes(config).await.map_err(failed)?;
             println!("{config:?}");
-            watch(&client).await;
+            watch(client, inputs.order).await?;
         }
         ("withdraw", [model]) => {
             let sale = client.withdraw(model, &endpoint).await.map_err(failed)?;
             println!("{sale:?}");
             let pair = (model.clone(), endpoint.clone());
             let (reserved, keep_key) = loop {
+                let status = client.status().await;
+                if matches!(status, Err(tee_seller_client::sdk::Error::Identity(_))) {
+                    status.as_ref().map_err(|e| failed(e.clone()))?;
+                }
                 if let Ok(Status {
                     sale: Some(capacity),
                     config_seq,
                     ..
-                }) = client.status().await
+                }) = status
                 {
                     if let Some(result) = withdrawn(&capacity, config_seq, &pair) {
                         break result;
@@ -354,8 +398,8 @@ async fn main() -> Result<(), String> {
                 println!("waiting for withdrawal of {model} at {endpoint}");
                 tokio::time::sleep(Duration::from_secs(5)).await;
             };
-            remove_pair(&mut models, model, &endpoint);
-            save(&models)?;
+            remove_pair(models, model, &endpoint);
+            save(models)?;
             if reserved > 0 {
                 println!("withdrawn: {model} at {endpoint} still has {reserved} reserved slots for open deals or pending settlement");
             } else {

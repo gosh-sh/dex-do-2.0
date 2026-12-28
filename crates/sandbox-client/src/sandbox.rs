@@ -134,16 +134,15 @@ fn queued(sent: &std::result::Result<(), tee_seller::SendError>) -> Option<(Stri
 #[async_trait]
 impl Chain for Network {
     async fn fund(&self, to: &A64, value: u128) -> (Submission, Option<(String, String)>) {
-        use tee_seller::Chain as _;
         let call = tee_seller::WalletCall {
             to: *to,
             method: "receive".into(),
             body: serde_json::json!({}),
             value,
         };
-        let sent = self
+        let (_, sent) = self
             .chain
-            .wallet_send(&self.wallet_key, now_ms(), call)
+            .send_operator_call(&self.wallet_key, now_ms(), call)
             .await;
         let queued = queued(&sent);
         (outcome(sent), queued)
@@ -169,11 +168,9 @@ impl Chain for Network {
     }
 
     async fn close(&self, order: &A64) -> (Submission, Option<u64>, Option<(String, String)>) {
-        use tee_seller::Chain as _;
-        let nonce = now_ms();
-        let sent = self
+        let (nonce, sent) = self
             .chain
-            .wallet_send(&self.wallet_key, nonce, close_call(order))
+            .send_operator_call(&self.wallet_key, now_ms(), close_call(order))
             .await;
         let queued = queued(&sent);
         (outcome(sent), Some(nonce), queued)

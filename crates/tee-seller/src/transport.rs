@@ -77,6 +77,11 @@ pub enum SendError {
         node: Option<String>,
     },
 }
+/// Retry only when a later block and a fresh nonce can resolve the refusal.
+pub fn retry_wallet_refusal(reason: &str) -> bool {
+    matches!(reason, "NonceReplay" | "MessageExpired")
+}
+
 impl SendError {
     /// A message that may run but whose hash and node are not known.
     pub fn unknown() -> Self {
@@ -181,6 +186,17 @@ pub trait Chain: Send + Sync {
         nonce_ms: u64,
         call: WalletCall,
     ) -> Result<(), SendError>;
+    /// W1: operator calls report the actual nonce, including after a
+    /// definitive refusal. The network adapter waits for a new block.
+    async fn operator_send(
+        &self,
+        wallet: &[u8],
+        nonce: u64,
+        call: WalletCall,
+    ) -> (u64, Result<(), SendError>) {
+        (nonce, self.wallet_send(wallet, nonce, call).await)
+    }
+
     /// P19, AVM SDK `statuses-and-errors.md`: one `network-status` read of the message
     /// `message_hash` at `node`, the node that queued it; the node's text when the message left
     /// the queue without being consumed. Any other answer decides nothing.
@@ -1162,10 +1178,9 @@ impl Runtime {
             return not_sent;
         };
         *nonce = next_nonce;
-        Submission::of(
-            next_nonce,
-            self.chain.wallet_send(wallet, next_nonce, call).await,
-        )
+        let (actual, sent) = self.chain.operator_send(wallet, next_nonce, call).await;
+        *nonce = actual;
+        Submission::of(actual, sent)
     }
 
     /// P1: the wallet key, once the miner's tool data gave it.
@@ -1389,6 +1404,7 @@ impl Runtime {
             // another deploy go out.
             Action::Book { model } => {
                 let account = self.chain.book_account(model).await;
+                self.seller.book_read(model, account.is_ok());
                 let account = account.map_err(|_| SellerError::not_ready())?;
                 let funding = match account {
                     BookAccount::Absent => self.chain.book_init_funding().await,

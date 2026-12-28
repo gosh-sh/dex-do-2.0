@@ -185,7 +185,11 @@ fn error(status: u16, message: &str) -> Value {
         504 => "timeout_error",
         _ => "api_error",
     };
-    json!({"type": "error", "error": {"type": kind, "message": message}})
+    let mut body = json!({"type": "error", "error": {"type": kind, "message": message}});
+    if status == 404 {
+        body["error"]["code"] = json!("model_not_found");
+    }
+    body
 }
 
 /// One event of a Messages stream.
@@ -302,4 +306,19 @@ pub fn routes() -> Router<Arc<Client>> {
         answered.unwrap_or_else(|(status, message)| openai::reply(status, &error(status, &message)))
     };
     Router::new().route("/v1/messages", post(answer))
+}
+
+#[cfg(test)]
+#[test]
+fn an_unsold_model_uses_the_messages_error_format() {
+    let (status, message) = openai::no_answer(&tee_buyer::sdk::Error::NoOffer, "absent-model");
+    let body = error(status, &message);
+    assert_eq!(status, 404);
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "not_found_error");
+    assert_eq!(body["error"]["code"], "model_not_found");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("absent-model"));
 }

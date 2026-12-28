@@ -266,12 +266,12 @@ impl OrderingChain for SandboxMarket {
         let _ = self.chain.init_wallet(seed).await;
     }
     async fn call(&self, seed: &[u8; 32], nonce: u64, call: WalletCall) -> Submission {
-        use crate::Chain;
         let seed = zeroize::Zeroizing::new(hex::encode(seed));
-        Submission::of(
-            nonce,
-            self.chain.wallet_send(seed.as_bytes(), nonce, call).await,
-        )
+        let (actual, sent) = self
+            .chain
+            .send_operator_call(seed.as_bytes(), nonce, call)
+            .await;
+        Submission::of(actual, sent)
     }
     async fn not_consumed(&self, node: &str, message_hash: &str) -> bool {
         Market::not_consumed(self, node, message_hash).await

@@ -10,7 +10,7 @@ The addresses come from contracts.json. The state, the code and the SHELL
 balance of each account come from Shellnet's `GET /v2/account` and the state of
 each node from `GET /v2/avm/messages/<hash>`, all read at the moment of the run.
 The exit code is 1 when an account is not active or no node answers. Standard
-library only.
+library only. The Action supplies the seller's latest Book proof result.
 """
 
 import argparse
@@ -140,7 +140,8 @@ def collect(listed, account=read_account, node=read_node):
 
 def healthy(status):
     accounts = [entry for group in ("system", "market", "contracts") for entry in status[group]]
-    return all(entry["state"] == "active" for entry in accounts) and any(n["state"] == "up" for n in status["nodes"])
+    return (status.get("book", True) and all(entry["state"] == "active" for entry in accounts)
+            and any(n["state"] == "up" for n in status["nodes"]))
 
 
 def shown(entry):
@@ -159,6 +160,8 @@ def render(status):
              *(f"| `{node['url']}` | {node['state']} |" for node in status["nodes"]), "",
              "### System contracts", "", "| Contract | Account | State | Use |", "|---|---|---|---|",
              *(f"| {e['name']} | `{shown(e)}` | {e['state']} | {e['use']} |" for e in status["system"]), ""]
+    if "book" in status:
+        lines[0] += " Book proof verified." if status["book"] else " **Book proof failed.**"
     if status["market"]:
         lines += ["### The test market", "", "| Contract | Address | State | Use |", "|---|---|---|---|",
                   *(f"| {e['name']} | `{shown(e)}` | {e['state']} | {e['use']} |" for e in status["market"]), ""]
@@ -194,8 +197,19 @@ def main():
     output.add_argument("--json", action="store_true", help="print JSON")
     output.add_argument("--write", action="store_true", help="update the status block of the page")
     output.add_argument("--refresh", action="store_true", help="update the block for a change or after six hours")
+    output.add_argument("--miner-status", type=argparse.FileType("r"),
+                        help="print sale blockers from a miner status JSON file or stdin (-)")
+    parser.add_argument("--book", choices=("success", "failure"), help="seller proof check outcome")
     args = parser.parse_args()
+    if args.miner_status:
+        blocked = json.load(args.miner_status).get("sale_blocked")
+        if not isinstance(blocked, dict):
+            parser.error("sale_blocked missing from miner status")
+        print(json.dumps(blocked, ensure_ascii=True, sort_keys=True))
+        return 0
     status = collect(json.loads((HERE / "contracts.json").read_text()))
+    if args.book:
+        status["book"] = args.book == "success"
     if args.write or args.refresh:
         page, block = PAGE.read_text(), render(status)
         updated = replace_block(page, block)

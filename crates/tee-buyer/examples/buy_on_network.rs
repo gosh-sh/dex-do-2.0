@@ -39,7 +39,7 @@ use tee_market_api::BOOK_FEE;
 use tee_seller::{k1, network::NetworkChain, Event};
 
 const USAGE: &str =
-    "usage: buy_on_network CONFIG offers MODEL | chat MODEL MAX_TOKENS [TEXT] | close MODEL";
+    "usage: buy_on_network CONFIG offers MODEL | chat MODEL MAX_TOKENS [TEXT] | close MODEL | bill MODEL STREAM";
 
 /// W1: a message can run until 300 s after its nonce.
 const UNCONFIRMED: &str =
@@ -487,6 +487,7 @@ enum Command {
     Offers,
     Chat(u32, Option<String>),
     Close,
+    Bill([u8; 64]),
 }
 
 #[tokio::main]
@@ -497,6 +498,11 @@ async fn main() -> Result<(), String> {
     };
     let command = match (command.as_str(), rest) {
         ("offers", []) => Command::Offers,
+        ("bill", [stream]) => {
+            let mut address = [0; 64];
+            hex::decode_to_slice(stream, &mut address).map_err(|_| USAGE)?;
+            Command::Bill(address)
+        }
         ("close", []) => Command::Close,
         ("chat", [max_tokens, text @ ..]) if text.len() < 2 => {
             let max_tokens = max_tokens.parse().map_err(|_| "invalid MAX_TOKENS")?;
@@ -509,7 +515,7 @@ async fn main() -> Result<(), String> {
     let book = k1::book(&network.packages, &network.gosh, model);
     // What `close` waits for, before the client drops the deals that have ended meanwhile.
     let mut open = deals(&config.state, model, &book)?;
-    let spends = !matches!(command, Command::Offers);
+    let spends = matches!(command, Command::Close | Command::Chat(..));
     let Opened {
         client,
         chain,
@@ -529,6 +535,24 @@ async fn main() -> Result<(), String> {
     let trouble = || chain.send_error().or_else(|| chain.view_error());
     let news = client.news(trouble, block, |line| eprintln!("{line}"));
     let since = client.view().now;
+    // S5: a replacement can finish the previous deal before close reads its record.
+    if let Command::Bill(stream) = command {
+        if stream[..32] != book[..32] {
+            return Err("the stream belongs to another Book".into());
+        }
+        chain.follow(stream);
+        let wallet = client.wallet().await.0;
+        let address = hex::encode(stream);
+        while !client
+            .view()
+            .of_deal(book, stream)
+            .any(|event| event.name == "tee.stream.funded")
+        {
+            pause(&mut seconds, chain.view_error()).await;
+        }
+        println!("{}", paid(&client, (wallet, book), &address, block).await);
+        return Ok(());
+    }
     let (wallet, before) = client.wallet().await;
     eprintln!(
         "wallet {}:{}, balance {}",

@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{atomic::AtomicBool, Arc};
 
 /// The port of the operator API (T §8.1).
 const OPERATOR_PORT: u16 = 8700;
@@ -91,6 +92,12 @@ pub struct Answer {
 /// the request is a `GET`.
 #[async_trait]
 pub trait OperatorApi: Send + Sync {
+    /// Bind subsequent requests to the verified key before sending HTTP data.
+    /// In-memory transports may rely on the additional answer check.
+    fn pinned(&self, _pin: [u8; 32]) -> Result<Option<Arc<dyn OperatorApi>>, String> {
+        Ok(None)
+    }
+
     async fn request(
         &self,
         ip: IpAddr,
@@ -102,7 +109,9 @@ pub trait OperatorApi: Send + Sync {
 
 /// The operator API over HTTPS on TCP 8700 of the machine's address (T §8.1, §9), which reports
 /// the leaf key of each connection.
-pub struct Https(reqwest::Client);
+pub struct Https(reqwest::Client, Arc<AtomicBool>);
+
+pub(crate) const REPLACED: &str = "the miner TLS key changed";
 
 impl Https {
     pub fn new() -> Result<Self, String> {
@@ -113,7 +122,10 @@ impl Https {
             reqwest::Certificate::from_der(TEST_CA).map_err(|_| "the test CA is invalid")?,
         );
         let client = client.build();
-        Ok(Self(client.map_err(|_| "cannot build the HTTPS client")?))
+        Ok(Self(
+            client.map_err(|_| "cannot build the HTTPS client")?,
+            Arc::default(),
+        ))
     }
 }
 
@@ -127,6 +139,16 @@ fn spki_sha256(certificate: &[u8]) -> Option<[u8; 32]> {
 
 #[async_trait]
 impl OperatorApi for Https {
+    fn pinned(&self, pin: [u8; 32]) -> Result<Option<Arc<dyn OperatorApi>>, String> {
+        let changed = Arc::new(AtomicBool::new(false));
+        let client = crate::https_client()
+            .tls_info(true)
+            .use_preconfigured_tls(pinned_tls(pin, changed.clone())?)
+            .build()
+            .map_err(|_| "cannot build the pinned HTTPS client")?;
+        Ok(Some(Arc::new(Self(client, changed))))
+    }
+
     async fn request(
         &self,
         ip: IpAddr,
@@ -140,7 +162,13 @@ impl OperatorApi for Https {
             Some(body) => request.json(body),
             None => request,
         };
+        if self.1.load(Ordering::Acquire) {
+            return Err(REPLACED.into());
+        }
         let response = request.send().await;
+        if self.1.load(Ordering::Acquire) {
+            return Err(REPLACED.into());
+        }
         let response = response.map_err(|_| format!("{url} is unavailable"))?;
         let spki_sha256 = response
             .extensions()
@@ -239,5 +267,91 @@ impl Miner for Operator {
                 Err(Failure::of(status, text))
             }
         }
+    }
+}
+
+use rustls::{
+    client::{
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        WebPkiServerVerifier,
+    },
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    DigitallySignedStruct, SignatureScheme,
+};
+
+/// T §8.1 and §14. Keep IP certificate validation and require the attested key
+/// in the same handshake, before the first byte of the operator request.
+#[derive(Debug)]
+struct Pinned {
+    pin: [u8; 32],
+    changed: Arc<AtomicBool>,
+    verifier: Arc<WebPkiServerVerifier>,
+}
+
+fn pinned_tls(pin: [u8; 32], changed: Arc<AtomicBool>) -> Result<rustls::ClientConfig, String> {
+    #[cfg(not(feature = "test-certificates"))]
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[cfg(feature = "test-certificates")]
+    let roots = {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CA))
+            .map_err(|_| "invalid test CA")?;
+        roots
+    };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|_| "invalid trust roots")?;
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "invalid TLS versions")?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned {
+            pin,
+            changed,
+            verifier,
+        }))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if spki_sha256(leaf) != Some(self.pin) {
+            self.changed.store(true, Ordering::Release);
+            return Err(rustls::CertificateError::ApplicationVerificationFailure.into());
+        }
+        self.verifier
+            .verify_server_cert(leaf, chain, name, ocsp, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verifier
+            .verify_tls12_signature(message, cert, signature)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verifier
+            .verify_tls13_signature(message, cert, signature)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.verifier.supported_verify_schemes()
     }
 }

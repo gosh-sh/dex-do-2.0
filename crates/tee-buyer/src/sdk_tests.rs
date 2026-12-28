@@ -3870,3 +3870,18 @@ async fn a_second_start_on_one_state_is_refused() {
     assert!(!failed.starts_with(text), "{failed}");
     assert!(!left.exists());
 }
+
+/// C1-C4: a call that found no offer has no seller to wait for.
+#[tokio::test]
+async fn no_offer_for_the_requested_model() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, _) = chain();
+    let running = client(&chain, disk.path()).await;
+    let body = json!({"model":"unsold-model","messages":[]});
+    assert_eq!(
+        running.call(body.clone(), None).await.err(),
+        Some(Error::NoOffer)
+    );
+    assert_eq!(running.chat(body, None).await.err(), Some(Error::NoOffer));
+    assert!(orders(&chain).is_empty());
+}

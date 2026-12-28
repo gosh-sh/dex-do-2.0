@@ -1391,6 +1391,19 @@ pub trait Wallet: Send + Sync {
     ) -> bool {
         false
     }
+
+    /// W1: None only on a native refusal after waiting for a newer block.
+    /// The caller must sign a fresh authorization covering the new nonce pair.
+    async fn submit_reserved(
+        &self,
+        nonce: u64,
+        to: [u8; 64],
+        method: &str,
+        fields: Vec<u8>,
+        value: u128,
+    ) -> Option<bool> {
+        Some(self.send_at(nonce, to, method, fields, value).await)
+    }
 }
 
 /// Extensions X7.1: the measured buyer's one-use authorization of a covered B4.
@@ -2628,6 +2641,15 @@ impl Buyer {
             .filter(|_| !reopen)
             .map(|(old, ..)| old.offer());
         let offers = self.eligible(&view, &key.1, &body, protected_call);
+        // C1-C4: only the initial selection can report an absent offer.
+        if offers.is_empty() && answered.is_none() && avoid.is_empty() && resume.is_none() {
+            *failed.lock().unwrap() = Some(if view.now == 0 {
+                sdk::Error::Transport
+            } else {
+                sdk::Error::NoOffer
+            });
+            return (None, Reply::Nothing);
+        }
         let mut left: Vec<_> = offers
             .iter()
             .map(|(offer, _)| offer)
@@ -3254,11 +3276,13 @@ impl Buyer {
 
     /// W1, G11: the deal's begun `next`, whose record keeps its nonce before it goes out.
     pub(crate) async fn send_funding(&self, deal: &Arc<Open>, fundings: u128, value: u128) -> Sent {
+        let mut reservation = (fundings, None);
         let mut allocated = |nonce| {
             let mut kept = false;
             self.set_topped(deal, |topped| {
-                if *topped == Some((fundings, None)) {
-                    *topped = Some((fundings, Some(nonce)));
+                if *topped == Some(reservation) {
+                    reservation = (fundings, Some(nonce));
+                    *topped = Some(reservation);
                     kept = true;
                 }
             });
@@ -3759,12 +3783,12 @@ impl Buyer {
         kept: &Kept,
         value: u128,
         allocated: &mut (dyn FnMut(u64) -> bool + Send),
-    ) -> Sent {
+    ) -> Option<Sent> {
         let Some((first, fuel)) = self.wallet.reserve(2).await else {
-            return Sent::Refused;
+            return Some(Sent::Refused);
         };
         let Some(nonce) = first.checked_add(1) else {
-            return Sent::Refused;
+            return Some(Sent::Refused);
         };
         let mut id = [0; 32];
         rand_core::OsRng.fill_bytes(&mut id);
@@ -3789,34 +3813,34 @@ impl Buyer {
             authorization_id: id,
         };
         let Some((lease, authorize)) = cover.authorize(&purchase) else {
-            return Sent::Refused;
+            return Some(Sent::Refused);
         };
         let to_order = self
             .wallet
-            .send_at(first, lease, "sandbox.authorize_order", authorize, 0)
-            .await;
+            .submit_reserved(first, lease, "sandbox.authorize_order", authorize, 0)
+            .await?;
         if !to_order {
-            return Sent::Refused;
+            return Some(Sent::Refused);
         }
         let purchase_sha256 = sandbox_records::Record::sha256(&purchase);
         let mut view = self.view.lock().unwrap().clone();
         while !self.referral_installed(book, &id, &purchase_sha256).await {
             if self.failed(&view, lease, first).await {
-                return Sent::Refused;
+                return Some(Sent::Refused);
             }
             view = self.read_after(&view).await;
         }
         if !allocated(nonce) {
-            return Sent::Refused;
+            return Some(Sent::Refused);
         }
         if self
             .wallet
-            .send_at(nonce, book, "market.order", fields, value)
-            .await
+            .submit_reserved(nonce, book, "market.order", fields, value)
+            .await?
         {
-            Sent::Unknown(Some(nonce))
+            Some(Sent::Unknown(Some(nonce)))
         } else {
-            Sent::Refused
+            Some(Sent::Refused)
         }
     }
 
@@ -4006,8 +4030,16 @@ impl Buyer {
             };
             let sent = match cover {
                 Some(cover) => {
-                    self.covered_order(&*cover, book, offer, &kept, value, &mut allocated)
-                        .await
+                    // The authorization binds both nonces. Only definitive ingress
+                    // refusal permits replacing the pair while this order is pending.
+                    loop {
+                        if let Some(sent) = self
+                            .covered_order(&*cover, book, offer, &kept, value, &mut allocated)
+                            .await
+                        {
+                            break sent;
+                        }
+                    }
                 }
                 None => {
                     let fields = order(offer, &kept.keys);

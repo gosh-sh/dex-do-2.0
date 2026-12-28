@@ -141,24 +141,33 @@ impl NetworkWallet {
         // W1, P13: one nonce order, `max(clock_ms, previous_nonce + 1)` over the buyer's clock,
         // which a chain read right before each nonce sets; nothing is sent before it is set.
         let mut last = self.nonce.lock().await;
-        let funds = self.chain.account_rent(&self.address);
-        let (funds, newest) = tokio::join!(funds, self.chain.newest_block_time());
-        self.clock.read(newest.ok()?.checked_mul(1000)?);
-        let nonce = wallet_nonce(*last, self.clock.now_ms()?).ok()?;
-        // W1, G11: a call that the wallet cannot pay is not sent; an unknown balance refuses nothing.
-        if funds.is_ok_and(|funds| self.chain.shortfall(funds, value, nonce).is_some()) {
-            return None;
+        loop {
+            let funds = self.chain.account_rent(&self.address);
+            let (funds, newest) = tokio::join!(funds, self.chain.newest_block_time());
+            self.clock.read(newest.ok()?.checked_mul(1000)?);
+            let nonce = wallet_nonce(*last, self.clock.now_ms()?).ok()?;
+            // W1, G11: a call that the wallet cannot pay is not sent; an unknown balance refuses nothing.
+            if funds.is_ok_and(|funds| self.chain.shortfall(funds, value, nonce).is_some()) {
+                return None;
+            }
+            let key = self.key.lock().unwrap().clone()?;
+            if !allocated(nonce) {
+                return None;
+            }
+            *last = nonce;
+            *self.sent.lock().unwrap() = nonce;
+            // A definitive native refusal had no effect; any other answer leaves the outcome to the
+            // wallet's events.
+            let result = self.chain.send(key.as_bytes(), nonce, &body[4..]).await;
+            if let Err(SendError::Refused(reason)) = &result {
+                if !tee_seller::retry_wallet_refusal(reason) {
+                    return None;
+                }
+                self.chain.retry_block(nonce, reason).await;
+                continue;
+            }
+            return self.keep(nonce, result).then_some(nonce);
         }
-        let key = self.key.lock().unwrap().clone()?;
-        if !allocated(nonce) {
-            return None;
-        }
-        *last = nonce;
-        *self.sent.lock().unwrap() = nonce;
-        // A definitive native refusal had no effect; any other answer leaves the outcome to the
-        // wallet's events.
-        let result = self.chain.send(key.as_bytes(), nonce, &body[4..]).await;
-        self.keep(nonce, result).then_some(nonce)
     }
 
     /// Drops the Wallet's key copy: nothing is signed after it.
@@ -397,21 +406,41 @@ impl Wallet for NetworkWallet {
         fields: Vec<u8>,
         value: u128,
     ) -> bool {
+        self.submit_reserved(nonce, to, method, fields, value)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn submit_reserved(
+        &self,
+        nonce: u64,
+        to: [u8; 64],
+        method: &str,
+        fields: Vec<u8>,
+        value: u128,
+    ) -> Option<bool> {
         let fuel = u128::from(self.chain.fuel_fee_shells());
         let body = tee_seller::send_body(&to, tee_seller::method_id(method), value, fuel, &fields);
         let _serial = self.nonce.lock().await;
         let Some(key) = self.key.lock().unwrap().clone() else {
-            return false;
+            return Some(false);
         };
         {
             let mut sent = self.sent.lock().unwrap();
             if *sent >= nonce {
-                return false;
+                return Some(false);
             }
             *sent = nonce;
         }
         let result = self.chain.send(key.as_bytes(), nonce, &body[4..]).await;
-        self.keep(nonce, result)
+        if let Err(SendError::Refused(reason)) = &result {
+            if !tee_seller::retry_wallet_refusal(reason) {
+                return Some(false);
+            }
+            self.chain.retry_block(nonce, reason).await;
+            return None;
+        }
+        Some(self.keep(nonce, result))
     }
 }
 

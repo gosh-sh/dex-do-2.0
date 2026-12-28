@@ -60,6 +60,46 @@ def events(api, address):
              {field["name"]: field["value"] for field in edge["node"]["fields"]}) for edge in edges]
 
 
+def newest(api):
+    """The same Block Manager block fields as the operator wallet adapter."""
+    query = "{ blockchain { blocks(last: 1) { edges { node { height gen_utime } } } } }"
+    req = urllib.request.Request(f"{api}/graphql", json.dumps(dict(query=query)).encode(),
+                                 {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as reply:
+            row = json.load(reply)["data"]["blockchain"]["blocks"]["edges"][0]["node"]
+            return int(row["height"]), int(row["gen_utime"])
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None
+
+
+def send_order(api, work, command):
+    """P19: only a native refusal proves that a new ingress nonce is safe."""
+    nonce = None
+    while True:
+        args = command if nonce is None else [*command, "--nonce", str(nonce)]
+        sent = subprocess.run(args, stdout=subprocess.PIPE, check=False)
+        (work / "order.json").write_bytes(sent.stdout)
+        try:
+            outcome = json.loads(sent.stdout)["outcome"]
+            status = outcome["status"]
+            reason = (outcome.get("error") or {}).get("message")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            status = reason = None
+        if status == "consumed" and not sent.returncode:
+            return
+        # A later nonce heals only these two; the seller programs repeat the same ones.
+        if status not in ("refused", "failed") or reason not in ("NonceReplay", "MessageExpired"):
+            sys.exit(f"the network did not take the order ({status}: {reason}); see {work / 'order.json'}")
+        print("Order refused by the node, waiting for a newer block before retrying.", flush=True)
+        height, _ = wait(lambda: newest(api))
+        def advanced():
+            block = newest(api)
+            return block[1] if block and block[0] > height else None
+        seconds = wait(advanced)
+        nonce = max((nonce or 0) + 1, seconds * 1000, time.time_ns() // 1000000)
+
+
 def wait(read):
     while (found := read()) is None:
         time.sleep(3)
@@ -113,16 +153,13 @@ def main():
         call = "0x" + order_call(contract, "00" * 32 if options.unadmitted else listed["miner_release"], options.provider, options.price).hex()
         sdk = Path(os.environ.get("AVM_SDK") or sys.exit("set AVM_SDK to the unpacked AVM SDK bundle"))
         refused = refusals(wait(lambda: events(api, wallet)), contract)
-        sent = subprocess.run(
+        send_order(api, options.work,
             [sdk / "bin/avm-local-stand", "network-call",
              "--endpoint", os.environ.get("AVM_ENDPOINT", "https://shellnet-3.testbk.ackinacki.org"),
              "--wasmtime-profile", sdk / "profiles/wasmtime-release-profile.v1", "--key", options.work / "wallet.key",
              "--address", wallet, "--acab", HERE.parent / "contracts/wallet/target/avm/contract.acab",
              "--method", "wallet.send", "--args-json", json.dumps(call),
-             "--fuel-fee-shells", "100000"], stdout=subprocess.PIPE, check=False)
-        (options.work / "order.json").write_bytes(sent.stdout)
-        if sent.returncode or json.loads(sent.stdout)["outcome"]["status"] != "consumed":
-            sys.exit(f"the network did not take the call; see {options.work / 'order.json'}")
+             "--fuel-fee-shells", "100000"])
         print(f"the order is sent from {wallet}", flush=True)
         while (order := last_order(events(api, contract), wallet, before)) is None:
             for nonce, status in refusals(events(api, wallet), contract).items():

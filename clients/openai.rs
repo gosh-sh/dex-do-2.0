@@ -25,13 +25,34 @@ pub fn reply(status: u16, body: &Value) -> Response {
 }
 
 /// A call without an answer.
-pub fn no_answer(error: &Error) -> (u16, String) {
-    (502, format!("no seller answered: {error:?}"))
+pub fn no_answer(error: &Error, model: &str) -> (u16, String) {
+    let message = match error {
+        Error::NoOffer => return (404, format!("No seller offers the model '{model}'.")),
+        Error::NoAnswer(None) => format!("No seller answered the request for '{model}'."),
+        Error::NoAnswer(Some(_)) => {
+            format!("No seller answered the request for '{model}'. The request may have run.")
+        }
+        Error::Transport => "The market could not be reached.".into(),
+        Error::NoFunds { .. } => "The buyer wallet has insufficient funds.".into(),
+        Error::Failed => "The order could not be completed.".into(),
+        Error::Invalid => "The request is invalid.".into(),
+        Error::UnknownSession => "The session is unknown.".into(),
+        Error::Unavailable => "The selected offer is unavailable.".into(),
+        Error::Insufficient { .. } => "The payment is below the minimum.".into(),
+        Error::Pending => "An earlier payment is still pending.".into(),
+        Error::Closed => "The deal is closing.".into(),
+    };
+    (502, message)
 }
 
 /// An error in the format of the OpenAI APIs.
 pub fn error(status: u16, message: String) -> Response {
-    let error = json!({"message": message, "type": "api_error", "param": null, "code": null});
+    let (kind, code) = if status == 404 {
+        ("invalid_request_error", Some("model_not_found"))
+    } else {
+        ("api_error", None)
+    };
+    let error = json!({"message": message, "type": kind, "param": null, "code": code});
     reply(status, &json!({ "error": error }))
 }
 
@@ -103,8 +124,9 @@ pub async fn call(
     chat: Value,
     session: Option<&str>,
 ) -> Result<(String, Answer), (u16, String)> {
+    let model = chat["model"].as_str().unwrap_or_default().to_owned();
     let called = client.call(chat, session).await;
-    let (request, answer) = called.map_err(|error| no_answer(&error))?;
+    let (request, answer) = called.map_err(|error| no_answer(&error, &model))?;
     match &answer {
         Answer::Json(200, body) if !body["error"].is_null() => return Err((502, reason(body))),
         _ => {}
@@ -175,11 +197,12 @@ async fn chat(State(client): State<Arc<Client>>, headers: HeaderMap, body: Bytes
         Ok(body) => body,
         Err(reason) => return error(400, reason.to_string()),
     };
+    let model = body["model"].as_str().unwrap_or_default().to_owned();
     match client.call(body, session_id(&headers)).await {
         Ok((_, Answer::Stream(stream))) => event_stream(unchanged(stream)),
         Ok((_, Answer::Json(status, body))) => reply(status, &body),
         Err(reason) => {
-            let (status, message) = no_answer(&reason);
+            let (status, message) = no_answer(&reason, &model);
             error(status, message)
         }
     }
@@ -194,4 +217,28 @@ pub fn routes(models: &[String]) -> Router<Arc<Client>> {
     Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/models", get(async move || reply(200, &models)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unsold_model_and_no_answer_have_different_errors() {
+        let (status, message) = no_answer(&Error::NoOffer, "absent-model");
+        assert_eq!(status, 404);
+        assert!(message.contains("absent-model"));
+        let response = error(status, message);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "model_not_found");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+
+        let (status, message) = no_answer(&Error::NoAnswer(None), "sold-model");
+        assert_eq!(status, 502);
+        assert_eq!(message, "No seller answered the request for 'sold-model'.");
+    }
 }

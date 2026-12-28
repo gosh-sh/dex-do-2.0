@@ -71,6 +71,12 @@ pub struct Session {
 /// Records console-authenticated progress in process memory before a task can fail.
 /// Resource identifiers come only from this deployment's authenticated receipts.
 pub trait DeployProgress: Send + Sync {
+    /// Closed orders of this market, excluding all open orders across profiles.
+    /// Without that view the console must leave unclaimed images alone.
+    fn reclaimable_order_labels(&self) -> Option<Vec<String>> {
+        None
+    }
+
     /// At a console boundary, stop before the next mutation if requested.
     fn finish_requested(&self) -> bool {
         false

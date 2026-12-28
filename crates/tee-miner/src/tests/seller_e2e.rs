@@ -427,7 +427,7 @@ impl GuestClock for SellerTestClock {
 }
 
 struct SellerHarness {
-    provider: ProviderProcess,
+    provider: Option<ProviderProcess>,
     _temporary: TempDir,
     _sockets: SocketDirectory,
     tasks: Vec<JoinHandle<()>>,
@@ -868,11 +868,6 @@ impl SellerHarness {
         controlled: Option<Arc<ControlledChain>>,
     ) -> Self {
         let two = specs.iter().any(|d| d.model == SECOND);
-        let models: Vec<&str> = if two {
-            vec!["canonical", SECOND]
-        } else {
-            vec!["canonical"]
-        };
         let shared = specs
             .iter()
             .any(|d| d.model == "canonical" && d.provider == fixture::SECOND_PROVIDER);
@@ -881,6 +876,23 @@ impl SellerHarness {
         } else {
             MinerSide::start(chunks, two).await
         };
+        Self::start_on(side, specs, controlled).await
+    }
+
+    async fn start_on(
+        side: MinerSide,
+        specs: Vec<DealSpec>,
+        controlled: Option<Arc<ControlledChain>>,
+    ) -> Self {
+        let two = specs.iter().any(|d| d.model == SECOND);
+        let models: Vec<&str> = if two {
+            vec!["canonical", SECOND]
+        } else {
+            vec!["canonical"]
+        };
+        let shared = specs
+            .iter()
+            .any(|d| d.model == "canonical" && d.provider == fixture::SECOND_PROVIDER);
         let mut pairs: Vec<_> = models.iter().map(|&m| (m, profile_of(m))).collect();
         if shared {
             pairs.push(("canonical", fixture::SECOND_PROVIDER));
@@ -1095,7 +1107,7 @@ impl SellerHarness {
             ..
         } = side;
         Self {
-            provider: provider.unwrap(),
+            provider,
             _temporary,
             _sockets,
             tasks,
@@ -1475,7 +1487,7 @@ async fn c4_a_busy_or_failed_seller_moves_the_same_request_to_another_seller() {
     let (closed, next) = send(&first, 2).await;
     assert!(matches!(closed, Answer::Error(410, _)));
     assert_eq!(next, Some(Next::NewDeal));
-    first.provider.0.kill().unwrap();
+    first.provider.as_mut().unwrap().0.kill().unwrap();
     let (failed, next) = send(&first, 3).await;
     assert!(matches!(failed, Answer::Error(502, _)));
     assert_eq!(next, Some(Next::Move));
@@ -1509,7 +1521,7 @@ async fn c5_busy_broken_and_refused_requests_give_the_buyer_their_certificate() 
     let mut response = h.request(2).json(&body).send().await.unwrap();
     assert_eq!(response.status(), 200);
     let mut stream = response.chunk().await.unwrap().unwrap().to_vec();
-    h.provider.0.kill().unwrap();
+    h.provider.as_mut().unwrap().0.kill().unwrap();
     while let Some(chunk) = response.chunk().await.unwrap() {
         stream.extend_from_slice(&chunk);
     }
@@ -3269,4 +3281,44 @@ async fn p8_a_renewal_recheck_runs_through_the_real_miner_before_the_renewal() {
     );
     assert!(recheck["at"].as_u64().unwrap() / 1000 > signed_at);
     assert!(before["at"].as_u64().unwrap() / 1000 <= signed_at);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_key_stops_the_next_buyer_request() {
+    use router::Step;
+    let provider = Arc::new(router::Provider::default());
+    let deal = DealSpec {
+        stream: fixture::STREAM,
+        model: "canonical",
+        provider: fixture::PROVIDER,
+        length: 4096,
+        funds: 1_000_000,
+    };
+    let side = MinerSide::scripted(provider.clone()).await;
+    let h = SellerHarness::start_on(side, vec![deal], None).await;
+    let body = json!({"model":"canonical","messages":[],"stream":true});
+    h.view_applied().await;
+    let first = h.request(1).json(&body).send().await.unwrap();
+    assert_eq!(first.status(), 200);
+    first.bytes().await.unwrap();
+    h.wait_call_where(|c| c.method == "invoice" && c.body["n"] == 1)
+        .await;
+    provider.probe_script(
+        "deepseek/deepseek-chat-v3.1",
+        vec![
+            Step::Head(401, "application/json"),
+            Step::Bytes(br#"{"error":{"message":"refused"}}"#.to_vec()),
+        ],
+    );
+    let denied = h.request(2).json(&body).send().await.unwrap();
+    assert_eq!(denied.status(), 401);
+    denied.bytes().await.unwrap();
+    h.wait_call_where(|c| c.method == "refusal" && c.body["n"] == 2)
+        .await;
+    let count = provider.buyer_calls();
+    let next = h.request(3).json(&body).send().await.unwrap();
+    assert_eq!(
+        (next.status().as_u16(), provider.buyer_calls()),
+        (503, count)
+    );
 }

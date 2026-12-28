@@ -115,7 +115,7 @@ impl Endpoints {
         self.send_config_bytes(&serde_json::to_vec(&config).unwrap())
             .await
     }
-    async fn send_config_bytes(&self, config: &[u8]) -> reqwest::Response {
+    pub(super) async fn send_config_bytes(&self, config: &[u8]) -> reqwest::Response {
         let status = self.status().await;
         let seq = {
             let mut seq = self.seq.lock().unwrap();
