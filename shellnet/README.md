@@ -18,7 +18,7 @@ Everything on Shellnet is a test and its SHELL is free.
 Run `python3 -I shellnet/status.py` for the status at this moment. The block below is its last saved output.
 
 <!-- status:begin -->
-**Checked at 2026-12-29 11:41 UTC:** 32 of 32 accounts active, 5 of 5 nodes up. Book proof verified.
+**Checked at 2026-12-29 15:40 UTC:** 32 of 32 accounts active, 3 of 5 nodes up. Book proof verified.
 
 ### Nodes
 
@@ -26,8 +26,8 @@ Run `python3 -I shellnet/status.py` for the status at this moment. The block bel
 |---|---|
 | `https://shellnet-0.testbk.ackinacki.org` | up |
 | `https://shellnet-1.testbk.ackinacki.org` | up |
-| `https://shellnet-2.testbk.ackinacki.org` | up |
-| `https://shellnet-3.testbk.ackinacki.org` | up |
+| `https://shellnet-2.testbk.ackinacki.org` | no answer (HTTP 502) |
+| `https://shellnet-3.testbk.ackinacki.org` | no answer (HTTP 502) |
 | `https://shellnet-4.testbk.ackinacki.org` | up |
 
 ### System contracts
