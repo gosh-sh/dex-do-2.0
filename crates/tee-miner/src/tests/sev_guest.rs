@@ -117,6 +117,9 @@ async fn t7_1_the_snp_evidence_of_a_vlek_report_carries_the_hosts_vlek_in_cert_c
     assert_eq!(attest_with_host(report, page.clone(), data).await, frozen);
     // No VLEK entry, a VLEK that ends past the page, a VLEK after the zero GUID, and a page without
     // a zero GUID.
+    let mut overflow = page.clone();
+    overflow[40..44].copy_from_slice(&(u32::MAX - 7).to_le_bytes());
+    overflow[44..48].copy_from_slice(&16u32.to_le_bytes());
     let mut beyond = page;
     beyond[44..48].copy_from_slice(&4096u32.to_le_bytes());
     let mut after_end = vec![0; 4096];
@@ -128,6 +131,7 @@ async fn t7_1_the_snp_evidence_of_a_vlek_report_carries_the_hosts_vlek_in_cert_c
         vec![],
         vec![0; 4096],
         host_page(&[(ARK_GUID, ARK)]),
+        overflow,
         beyond,
         after_end,
         vec![0x11; 4096],
@@ -299,15 +303,20 @@ async fn legacy_v1_snp_source_envelope_matches_both_frozen_uki_cases() {
     let miner = miner(Arc::new(attestor));
     for challenge in ["5a", "5b"] {
         let (_, _, expected) = fixture(challenge);
+        let current = miner.manifest_snapshot().0;
+        let manifest = json!({"kem":current["kem"],"operator":current["operator"],"sign":current["sign"],"tools":current["tools"],"v":1});
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        assert_eq!(
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
+            expected["key_manifest"]
+        );
         let response = axum::response::IntoResponse::into_response(
-            crate::core::attest(
+            crate::core::attest_bytes(
                 &miner.keys,
-                &miner.identity,
                 &miner.attestation_lock,
                 miner.attestor.as_ref(),
                 decode32(expected["nonce"].as_str().unwrap()),
-                Duration::from_secs(30),
-                None,
+                (&bytes, sha2::Sha256::digest(&bytes).into()),
             )
             .await
             .map(axum::Json),
@@ -319,7 +328,7 @@ async fn legacy_v1_snp_source_envelope_matches_both_frozen_uki_cases() {
         let evidence: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(status, 200);
         // These genuine historical reports bind the exact v1 manifest.
-        // Exercise the shared legacy path; Miner itself requires v2.
+        // Replay the frozen bytes through the attestor without issuing a new v1 identity.
         assert_eq!(evidence, expected);
     }
 }
@@ -366,7 +375,7 @@ async fn snp_open_or_ioctl_failure_uses_the_existing_503_envelope() {
 }
 
 #[tokio::test]
-async fn snp_source_timeout_preserves_serialization_until_the_ioctl_returns() {
+async fn a_caller_that_leaves_keeps_the_snp_source_serialized_until_the_ioctl_returns() {
     let (release, waiting) = std::sync::mpsc::channel();
     let waiting = Mutex::new(waiting);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -386,24 +395,15 @@ async fn snp_source_timeout_preserves_serialization_until_the_ioctl_returns() {
         Ok(fixture("5a").0)
     });
     let miner = miner(Arc::new(attestor));
-    assert_eq!(
-        *miner.attestation_timeout.read().unwrap(),
-        Duration::from_secs(30)
-    );
-    *miner.attestation_timeout.write().unwrap() = Duration::from_millis(50);
     let first_miner = miner.clone();
     let first =
         tokio::spawn(async move { post_attest(first_miner, &hex::encode([0x5a; 32])).await });
     tokio::time::timeout(Duration::from_secs(1), entered.notified())
         .await
         .unwrap();
-    let (status, body) = tokio::time::timeout(Duration::from_secs(1), first)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_unavailable(status, &body);
-
-    *miner.attestation_timeout.write().unwrap() = Duration::from_secs(1);
+    // The first caller leaves while the source works; the second waits.
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
     let second = tokio::spawn(async move { post_attest(miner, &hex::encode([0x5a; 32])).await });
     let overlapped = tokio::time::timeout(Duration::from_millis(50), entered.notified())
         .await
@@ -415,7 +415,7 @@ async fn snp_source_timeout_preserves_serialization_until_the_ioctl_returns() {
         .unwrap();
     assert!(
         !overlapped,
-        "a timed-out ioctl must still hold source serialization"
+        "an ioctl whose caller left must still hold source serialization"
     );
     assert_eq!(status, 200);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -494,4 +494,70 @@ fn sigterm_exits_successfully_while_snp_call_is_held() {
     };
     assert_eq!(status.code(), Some(0));
     assert!(shutdown_started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn vcek_evidence_has_only_the_report_chain_configuration_and_uki_data() {
+    let (report, data, _) = fixture("5a");
+    let bytes = attest_with_host(report.clone(), vec![], data).await;
+    let document: Value = rmp_serde::from_slice(&bytes).unwrap();
+    assert_eq!(
+        document,
+        json!({
+            "version":1,
+            "platform":{"kind":"sev-snp","data":{"report":report,"cert_chain":[],"mr_config":"{}"}},
+            "stack":{"kind":"uki","data":{"report_data":data.to_vec()}}
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_late_attestation_still_delivers_the_provider_answer() {
+    for delay in [29, 31] {
+        let called = Arc::new(AtomicUsize::new(0));
+        let calls = called.clone();
+        let attestor = DstackAttestor::new_for_test(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                Ok(vec![0x42, 0x71])
+            })
+        });
+        let miner = miner(Arc::new(attestor));
+        let nonce = hex::encode([0x83; 32]);
+        let start = tokio::time::Instant::now();
+        let (status, body) = post_attest(miner, &nonce).await;
+        let elapsed = start.elapsed().as_secs();
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        assert_eq!(elapsed, delay);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["attestation"], "4271");
+    }
+}
+
+/// Rule 75b8a38c. Keep the signed Milan report intact and flip only the
+/// final bit of the accompanying leaf signature. The guest transports both
+/// versions even though the retained CRL cannot qualify this old leaf.
+#[tokio::test]
+async fn milan_vlek_signature_damage_survives_the_guest_reader() {
+    const REPORT: &[u8] =
+        include_bytes!("../../../../tests/tee-verifier/fixtures/trustee/milan_vlek_report.bin");
+    const LEAF: &[u8] =
+        include_bytes!("../../../../tests/tee-verifier/fixtures/trustee/milan_vlek.der");
+    let data = REPORT[0x50..0x90].try_into().unwrap();
+    let mut damaged = LEAF.to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    for leaf in [LEAF, damaged.as_slice()] {
+        let page = host_page(&[(VLEK_GUID, leaf)]);
+        let wire = attest_with_host(REPORT.to_vec(), page, data).await;
+        let document: Value = rmp_serde::from_slice(&wire).unwrap();
+        let platform = &document["platform"]["data"];
+        assert_eq!(platform["report"], json!(REPORT));
+        assert_eq!(
+            platform["cert_chain"],
+            json!([leaf]),
+            "75b8a38c: preserve the host VLEK"
+        );
+        assert_eq!(document["stack"]["data"]["report_data"], json!(&data[..]));
+    }
 }

@@ -8,6 +8,8 @@ const ID: u64 = 7;
 const OPENED: u32 = 1_000_000;
 const CLOSES: u32 = OPENED + tee_market_api::VOTE_PERIOD_S;
 const N: u128 = MIN_BALLOT;
+const POPULATION_ROUTE: u128 = POPULATION_FUEL + tee_market_api::DELIVERY_FEE;
+const GOVERNANCE_EXTRA: u128 = (POPULATION_ROUTE - MINING_ROUTE) + (RESULT_ROUTE - MINING_ROUTE);
 
 fn terms() -> MiningVoteInit {
     MiningVoteInit {
@@ -61,7 +63,7 @@ fn call(from: Address, method: u64, body: Vec<u8>, time: u32) -> Call {
     );
     call.balance = vec![
         (NACKL_CURRENCY_ID, 100 * N),
-        (SHELL_CURRENCY_ID, 100 * ROOT_REPLY),
+        (SHELL_CURRENCY_ID, 100 * tee_market_api::ROOT_REPLY_FUNDING),
     ];
     call
 }
@@ -79,7 +81,10 @@ fn ballot(n: u8, id: u64, choice: u8, _locked: u128, extra: u128, time: u32) -> 
         .to_body(),
         time,
     );
-    call.value = vec![(NACKL_CURRENCY_ID, extra), (SHELL_CURRENCY_ID, ROOT_REPLY)];
+    call.value = vec![
+        (NACKL_CURRENCY_ID, extra),
+        (SHELL_CURRENCY_ID, tee_market_api::ROOT_REPLY_FUNDING),
+    ];
     call
 }
 
@@ -97,7 +102,7 @@ fn reclaim(n: u8, id: u64, choice: u8, amount: u128, time: u32) -> Call {
         .to_body(),
         time,
     );
-    call.value = vec![(SHELL_CURRENCY_ID, ROOT_REPLY)];
+    call.value = vec![(SHELL_CURRENCY_ID, tee_market_api::ROOT_REPLY_FUNDING)];
     call
 }
 
@@ -108,7 +113,9 @@ fn finalize(time: u32) -> Call {
         common::abi_bytes(&[]),
         time,
     );
-    call.value = vec![(SHELL_CURRENCY_ID, VOTE_FINALIZE_FUNDING)];
+    call.value = vec![(SHELL_CURRENCY_ID, FINALIZE_FUNDING)];
+    // Native extra already includes this separate governance reserve.
+    call.balance[1].1 += GOVERNANCE_EXTRA;
     call
 }
 
@@ -123,6 +130,7 @@ fn population_callback(query: &MessageOutput, locked: u128, time: u32) -> Call {
         tee_market_api::VotePopulation { id: ID, locked }.to_body(),
         time,
     );
+    answer.balance[1].1 += RESULT_ROUTE - MINING_ROUTE;
     answer.callback = Some(CallbackHeader {
         cause_msg_hash: [9; 32],
         cause_address: avm(child(ID)),
@@ -142,7 +150,7 @@ fn ok(state: &[u8], call: Call) -> (Vec<u8>, MessageOutput) {
             output.outbound_intents[0].method_id,
             method::ROOT_VOTE_POPULATION
         );
-        assert_eq!(output.outbound_intents[0].fuel_fee_shells, MINING_FUEL);
+        assert_eq!(output.outbound_intents[0].fuel_fee_shells, POPULATION_FUEL);
         let mut answer = population_callback(&output, 22 * N, time);
         answer.balance = balance;
         let shell = answer
@@ -152,7 +160,7 @@ fn ok(state: &[u8], call: Call) -> (Vec<u8>, MessageOutput) {
             .unwrap();
         shell.1 = shell
             .1
-            .checked_sub(ROOT_FEE + ROOT_REPLY + MINING_ROUTE + tee_market_api::CALLBACK_FEE)
+            .checked_sub(ROOT_FEE + ROOT_REPLY + POPULATION_ROUTE + tee_market_api::CALLBACK_FEE)
             .unwrap();
         output = testing::call::<MiningVote>(&pending, answer);
     }
@@ -188,6 +196,15 @@ fn reply(output: &MessageOutput, to: Address, method: u64, nackl: u128) -> VoteR
             .map(|v| v.amount)
             .sum::<u128>(),
         nackl
+    );
+    assert_eq!(
+        message
+            .extra
+            .iter()
+            .filter(|v| v.currency_id == SHELL_CURRENCY_ID)
+            .map(|v| v.amount)
+            .sum::<u128>(),
+        ROOT_REPLY
     );
     VoteResult::from_body(&message.body).unwrap()
 }
@@ -320,7 +337,7 @@ fn the_result_precedes_reclaim_and_the_last_return_sweeps_only_the_remainder() {
     assert_eq!(message.destination, avm(root()));
     assert_eq!(message.method_id, method::ROOT_VOTE_DECIDED);
     assert_eq!(message.extra, common::shell(ROOT_FEE));
-    assert_eq!(message.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(message.fuel_fee_shells, RESULT_FUEL);
     assert_eq!(
         MiningVoteDecision::from_body(&message.body).unwrap(),
         MiningVoteDecision {
@@ -336,7 +353,7 @@ fn the_result_precedes_reclaim_and_the_last_return_sweeps_only_the_remainder() {
     let mut ack = result_callback(&output, 0);
     ack.balance = vec![
         (NACKL_CURRENCY_ID, 5 * N),
-        (SHELL_CURRENCY_ID, 100 * ROOT_REPLY),
+        (SHELL_CURRENCY_ID, 100 * tee_market_api::ROOT_REPLY_FUNDING),
     ];
     let (raw, acknowledged) = ok(&raw, ack);
     assert!(data(&raw).result_applied);
@@ -356,7 +373,10 @@ fn the_result_precedes_reclaim_and_the_last_return_sweeps_only_the_remainder() {
     let mut last = reclaim(4, ID, CHOICE_NO, N, CLOSES);
     last.balance = vec![
         (NACKL_CURRENCY_ID, 3 * N),
-        (SHELL_CURRENCY_ID, ROOT_REPLY),
+        (
+            SHELL_CURRENCY_ID,
+            tee_market_api::ROOT_REPLY_FUNDING + MINING_ROUTE,
+        ),
         (3, 7),
     ];
     let (raw, returned) = ok(&raw, last);
@@ -375,10 +395,16 @@ fn the_result_precedes_reclaim_and_the_last_return_sweeps_only_the_remainder() {
     };
     assert_eq!(
         payment.extra,
-        [CurrencyAmount {
-            currency_id: NACKL_CURRENCY_ID,
-            amount: N,
-        }]
+        [
+            CurrencyAmount {
+                currency_id: NACKL_CURRENCY_ID,
+                amount: N,
+            },
+            CurrencyAmount {
+                currency_id: SHELL_CURRENCY_ID,
+                amount: ROOT_REPLY,
+            }
+        ]
     );
     assert_eq!(sweep.fuel_fee_shells, MINING_FUEL);
     assert_eq!(
@@ -391,10 +417,6 @@ fn the_result_precedes_reclaim_and_the_last_return_sweeps_only_the_remainder() {
             CurrencyAmount {
                 currency_id: NACKL_CURRENCY_ID,
                 amount: 2 * N
-            },
-            CurrencyAmount {
-                currency_id: SHELL_CURRENCY_ID,
-                amount: ROOT_REPLY - 2 * MINING_ROUTE
             },
             CurrencyAmount {
                 currency_id: 3,
@@ -415,7 +437,10 @@ fn an_empty_proposal_sweeps_after_its_result_and_batches_native_currency_entries
     let raw = fresh();
     refused(&raw, finalize(CLOSES - 1), status::NOT_READY);
     let mut close = finalize(CLOSES);
-    close.balance = vec![(SHELL_CURRENCY_ID, 5 * ROOT_REPLY)];
+    // The test's previous free balance is unchanged: add only the dedicated
+    // population and decision reserves which the new feature consumes.
+    let available = 5 * tee_market_api::ROOT_REPLY_FUNDING + GOVERNANCE_EXTRA;
+    close.balance = vec![(SHELL_CURRENCY_ID, available)];
     close.balance.extend((3..=11).map(|id| (id, 1)));
     let (raw, output) = ok(&raw, close);
     let [decision] = &output.outbound_intents[..] else {
@@ -425,7 +450,7 @@ fn an_empty_proposal_sweeps_after_its_result_and_batches_native_currency_entries
     let mut ack = result_callback(&output, 0);
     ack.balance = vec![(
         SHELL_CURRENCY_ID,
-        2 * ROOT_REPLY - 2 * MINING_ROUTE - 2 * tee_market_api::CALLBACK_FEE,
+        available - POPULATION_ROUTE - RESULT_ROUTE - 2 * tee_market_api::CALLBACK_FEE,
     )];
     ack.balance.extend((3..=11).map(|id| (id, 1)));
     let (raw, output) = ok(&raw, ack);
@@ -447,7 +472,11 @@ fn an_empty_proposal_sweeps_after_its_result_and_batches_native_currency_entries
         .collect();
     let mut expected = vec![(
         SHELL_CURRENCY_ID,
-        2 * ROOT_REPLY - 4 * MINING_ROUTE - 2 * tee_market_api::CALLBACK_FEE,
+        available
+            - 2 * MINING_ROUTE
+            - POPULATION_ROUTE
+            - RESULT_ROUTE
+            - 2 * tee_market_api::CALLBACK_FEE,
     )];
     expected.extend((3..=11).map(|id| (id, 1)));
     assert_eq!(balances, expected);
@@ -589,7 +618,7 @@ fn result_callback(output: &MessageOutput, code: u32) -> Call {
         output.outbound_intents[0].method_id,
         method::ROOT_VOTE_DECIDED
     );
-    assert_eq!(output.outbound_intents[0].fuel_fee_shells, MINING_FUEL);
+    assert_eq!(output.outbound_intents[0].fuel_fee_shells, RESULT_FUEL);
     let mut ack = call(
         root(),
         output.callback_intents[0].handler_method_id,
@@ -695,7 +724,7 @@ fn a_population_answer_without_dispatch_funding_keeps_its_decision() {
     let query = testing::call::<MiningVote>(&raw, finalize(CLOSES));
     assert_eq!(query.status_code, 0);
     let pending = testing::state(&query);
-    let required = ROOT_FEE + MINING_ROUTE + tee_market_api::CALLBACK_FEE;
+    let required = ROOT_FEE + RESULT_ROUTE + tee_market_api::CALLBACK_FEE;
     let mut answer = population_callback(&query, 10 * N, CLOSES);
     answer.balance = vec![
         (NACKL_CURRENCY_ID, 4 * N),
@@ -733,7 +762,7 @@ fn a_population_answer_without_dispatch_funding_keeps_its_decision() {
         (message.destination, message.method_id),
         (avm(root()), method::ROOT_VOTE_DECIDED)
     );
-    assert_eq!(message.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(message.fuel_fee_shells, RESULT_FUEL);
     assert_eq!(message.extra, common::shell(ROOT_FEE));
     assert_eq!(
         MiningVoteDecision::from_body(&message.body).unwrap(),
@@ -756,6 +785,10 @@ fn a_population_answer_without_dispatch_funding_keeps_its_decision() {
     refused(&testing::state(&dispatch), perform, status::CLOSED);
 }
 
+mod fixed_terms;
+mod refused_messages;
+mod whole_addresses;
+
 #[test]
 fn custody_may_return_before_the_result_ack_but_the_sweep_waits() {
     let (raw, _) = ok(&fresh(), ballot(3, ID, CHOICE_YES, 0, N, OPENED));
@@ -771,14 +804,17 @@ fn custody_may_return_before_the_result_ack_but_the_sweep_waits() {
         (avm(root()), method::ROOT_VOTE_DECIDED)
     );
     let mut last = reclaim(3, ID, CHOICE_YES, N, CLOSES);
-    last.balance = vec![(NACKL_CURRENCY_ID, N), (SHELL_CURRENCY_ID, 3 * ROOT_REPLY)];
+    last.balance = vec![
+        (NACKL_CURRENCY_ID, N),
+        (SHELL_CURRENCY_ID, 3 * tee_market_api::ROOT_REPLY_FUNDING),
+    ];
     let (empty, returned) = ok(&pending, last);
     assert_eq!(data(&empty).held, 0);
     assert!(reply(&returned, boost(3), method::BOOSTS_RECLAIM_RESULT, N).accepted);
     assert_eq!(returned.outbound_intents.len(), 1);
 
     let mut ack = result_callback(&decision, 0);
-    ack.balance = vec![(SHELL_CURRENCY_ID, ROOT_REPLY)];
+    ack.balance = vec![(SHELL_CURRENCY_ID, tee_market_api::ROOT_REPLY_FUNDING)];
     let (done, terminal) = ok(&empty, ack);
     assert!(data(&done).result_applied);
     let [sweep] = &terminal.outbound_intents[..] else {
@@ -788,6 +824,118 @@ fn custody_may_return_before_the_result_ack_but_the_sweep_waits() {
         (sweep.destination, sweep.method_id),
         (avm(root()), method::ROOT_VOTE_FUNDS)
     );
-    assert_eq!(sweep.extra, common::shell(ROOT_REPLY - MINING_ROUTE));
+    assert_eq!(
+        sweep.extra,
+        common::shell(tee_market_api::ROOT_REPLY_FUNDING - MINING_ROUTE)
+    );
     assert_eq!(sweep.fuel_fee_shells, MINING_FUEL);
+}
+
+mod attached_ballots;
+mod closing;
+mod removal;
+
+mod event_sizes;
+
+#[test]
+fn explicit_early_yes_closes_only_on_authoritative_root_ack_and_keeps_custody() {
+    let (raw, _) = ok(&fresh(), ballot(3, ID, CHOICE_YES, 0, 6 * N, OPENED));
+    let (raw, _) = ok(&raw, ballot(4, ID, CHOICE_NO, 0, 2 * N, OPENED + 1));
+    let before = data(&raw);
+    // Native reader fixture for the canonical Root's complete locked snapshot.
+    let event = EventIntent {
+        input_index: 0,
+        kind: EventKind::Internal,
+        event_class: tee_market_api::ROOT_TOTAL_LOCKED_CLASS,
+        event_name: event::ROOT_TOTAL_LOCKED.into(),
+        topics: vec![root().0.to_vec()],
+        fields_binary: common::event_fields(&[("total_locked", EventValue::U128(10 * N))]),
+    };
+    let mut request = finalize(OPENED + 2);
+    request.value = vec![(SHELL_CURRENCY_ID, EARLY_FINALIZE_FUNDING)];
+    let early = testing::call_with_events::<MiningVote>(&raw, request, &[(root(), event)]);
+    assert_eq!(early.status_code, 0, "{early:?}");
+    let [decision] = early.outbound_intents.as_slice() else {
+        panic!("one result, no population call")
+    };
+    assert_eq!(decision.method_id, method::ROOT_VOTE_EARLY_DECIDED);
+    assert_eq!(decision.destination, avm(root()));
+    assert_eq!(decision.extra, common::shell(ROOT_FEE));
+    assert_eq!(decision.fuel_fee_shells, RESULT_FUEL);
+    let body = MiningVoteDecision::from_body(&decision.body).unwrap();
+    assert_eq!(
+        (body.id, body.accepted, body.yes, body.no, body.supply),
+        (ID, true, 6 * N, 2 * N, 10 * N)
+    );
+    assert_eq!(early.callback_intents.len(), 1);
+    let pending = testing::applied(&raw, &early);
+    let p = data(&pending);
+    assert!(p.awaiting_result && !p.decided && !p.result_dispatched && !p.result_applied);
+    assert!(p.population.is_none());
+    assert_eq!((p.yes, p.no, p.held), (before.yes, before.no, before.held));
+    // The Root's actual committed population may differ from the block-start
+    // observation. Its native successful typed ACK supplies the real value.
+    let answer = population_callback(&early, 11 * N, OPENED + 3);
+    let ack = testing::call::<MiningVote>(&pending, answer);
+    assert_eq!(ack.status_code, 0, "{ack:?}");
+    assert!(ack.outbound_intents.is_empty());
+    let closed = testing::applied(&pending, &ack);
+    let s = data(&closed);
+    assert!(s.decided && s.result_dispatched && s.result_applied && !s.awaiting_result);
+    assert_eq!(s.population, Some(11 * N));
+    assert_eq!((s.yes, s.no, s.held), (before.yes, before.no, before.held));
+    // Original deadline and ordinary accepted reclaim continue unchanged.
+    let (returned, out) = ok(&closed, reclaim(3, ID, CHOICE_YES, 6 * N, CLOSES));
+    assert!(reply(&out, boost(3), method::BOOSTS_RECLAIM_RESULT, 6 * N).accepted);
+    assert_eq!(data(&returned).held, 2 * N);
+}
+
+#[test]
+fn ordinary_funded_vote_and_reclaim_deliver_existing_reply_fee_to_boosts() {
+    for mode in [StateOutputMode::FullReplace, StateOutputMode::DataPatchList] {
+        let raw = fresh();
+        let mut ballot = ballot(3, ID, CHOICE_YES, 0, N, OPENED);
+        ballot.mode = mode;
+        assert_eq!(ballot.value[1].1, tee_market_api::ROOT_REPLY_FUNDING);
+        let accepted = testing::call::<MiningVote>(&raw, ballot);
+        assert_eq!(accepted.status_code, 0);
+        assert_eq!(accepted.outbound_intents.len(), 1);
+        assert!(reply(&accepted, boost(3), method::BOOSTS_VOTE_RESULT, 0).accepted);
+        let raw = testing::applied(&raw, &accepted);
+        assert_eq!((data(&raw).yes, data(&raw).held), (N, N));
+        let (raw, decision) = ok(&raw, finalize(CLOSES));
+        let (raw, _) = ok(&raw, result_callback(&decision, 0));
+        assert!(data(&raw).result_applied);
+        let mut last = reclaim(3, ID, CHOICE_YES, N, CLOSES);
+        last.mode = mode;
+        let shell = 10 * tee_market_api::ROOT_REPLY_FUNDING;
+        last.balance = vec![(NACKL_CURRENCY_ID, N), (SHELL_CURRENCY_ID, shell)];
+        assert_eq!(last.value[0].1, tee_market_api::ROOT_REPLY_FUNDING);
+        let returned = testing::call::<MiningVote>(&raw, last);
+        assert_eq!(returned.status_code, 0);
+        assert!(reply(&returned, boost(3), method::BOOSTS_RECLAIM_RESULT, N).accepted);
+        let [payment, sweep] = returned.outbound_intents.as_slice() else {
+            panic!("return and sweep")
+        };
+        assert_eq!(
+            payment
+                .extra
+                .iter()
+                .filter(|v| v.currency_id == SHELL_CURRENCY_ID)
+                .map(|v| v.amount)
+                .sum::<u128>(),
+            ROOT_REPLY
+        );
+        assert_eq!(
+            (sweep.destination, sweep.method_id),
+            (avm(root()), method::ROOT_VOTE_FUNDS)
+        );
+        assert_eq!(
+            sweep.extra,
+            common::shell(shell - tee_market_api::ROOT_REPLY_FUNDING - MINING_ROUTE)
+        );
+        assert_eq!(sweep.fuel_fee_shells, MINING_FUEL);
+        let done = data(&testing::applied(&raw, &returned));
+        assert_eq!((done.yes, done.no, done.held), (N, 0, 0));
+    }
 }

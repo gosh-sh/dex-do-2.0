@@ -1,5 +1,11 @@
 //! Offline acceptance of the fixed-origin, per-attempt SNP VCEK lookup.
 
+#[path = "vcek_target.rs"]
+mod vcek_target;
+
+#[path = "vcek_list_bound.rs"]
+mod vcek_list_bound;
+
 use super::super::{
     vcek_fixture::{file, Fault, Fixture, Product, Target, NOW as VCEK_NOW},
     vcek_peer::ReplyMode,
@@ -14,11 +20,11 @@ struct Case {
     fixture: Fixture,
     fault: Fault,
     reply: ReplyMode,
+    list: ReplyMode,
     adjust: fn(&mut DeploymentInputs),
     spki: Option<[u8; 32]>,
     trust_kds: bool,
-    deadline: Duration,
-    wait_for_miner: bool,
+    pause: Duration,
 }
 
 impl Case {
@@ -28,12 +34,12 @@ impl Case {
             fixture,
             fault: Fault::None,
             reply: ReplyMode::Der(fixture.leaf()),
+            list: ReplyMode::Status(404),
             adjust: |_| {},
             spki: None,
             trust_kds: true,
-            // The production readiness round (technical section 22.1).
-            deadline: Duration::from_secs(300),
-            wait_for_miner: false,
+
+            pause: Duration::from_secs(10),
         }
     }
 
@@ -71,37 +77,11 @@ impl Case {
     }
 }
 
-struct DelayedTransport {
-    inner: Arc<HttpFixtureTransport>,
-    entered: AtomicBool,
-    release: tokio::sync::Semaphore,
-    gated: bool,
-}
-
-#[async_trait]
-impl MinerTransport for DelayedTransport {
-    async fn attest(&self, address: &str, nonce: [u8; 32]) -> Result<MinerAttestation, String> {
-        self.entered.store(true, Ordering::SeqCst);
-        if self.gated {
-            self.release
-                .acquire()
-                .await
-                .map_err(|_| "local miner gate closed".to_owned())?
-                .forget();
-        }
-        self.inner.attest(address, nonce).await
-    }
-    async fn daughter_boot(&self, _: &str, _: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
-        unreachable!("the module called a daughter")
-    }
-}
-
 struct VcekHarness {
     api: Harness,
     kds: Arc<KdsPeer>,
     module: Arc<Deployment>,
     original_inputs: Vec<u8>,
-    delayed: Arc<DelayedTransport>,
 }
 
 impl VcekHarness {
@@ -151,24 +131,18 @@ impl VcekHarness {
             seen: Mutex::new(vec![]),
         });
         let attestor = Arc::new(FixtureAttestor::default());
-        let delayed = Arc::new(DelayedTransport {
-            inner: transport.clone(),
-            entered: AtomicBool::new(false),
-            release: tokio::sync::Semaphore::new(0),
-            gated: case.wait_for_miner,
-        });
         let input = case.inputs();
         let original_inputs = serde_json::to_vec(&(&input.policy, &input.collateral)).unwrap();
-        let kds = Arc::new(KdsPeer::start(case.reply).await);
+        let kds = Arc::new(KdsPeer::start_with_list(case.reply, case.list).await);
         let mut controls = options(kds.client_for_console_with_trust(&console, case.trust_kds));
         controls.now_seconds = VCEK_NOW;
-        controls.poll_interval = case.deadline;
+        controls.poll_interval = case.pause;
         controls.nonces = vec![[0x5a; 32], [0x5b; 32], [0x5c; 32], [0x5d; 32]];
         let module = Deployment::new_for_test(
             input,
             vec![Box::new(crate::tests::console::TestConsole)],
             attestor.clone(),
-            delayed.clone(),
+            transport.clone(),
             Origins::new,
             controls,
         )
@@ -200,7 +174,6 @@ impl VcekHarness {
             kds,
             module,
             original_inputs,
-            delayed,
         }
     }
 
@@ -236,7 +209,7 @@ impl VcekHarness {
         assert_eq!(seen.len(), count);
         assert_eq!(self.api.miner.count(), count);
         for (index, (address, nonce)) in seen.iter().enumerate() {
-            assert_eq!(address, MACHINE_ADDRESS);
+            assert_eq!(address.ip().to_string(), MACHINE_ADDRESS);
             assert_eq!(*nonce, [0x5a + index as u8; 32]);
         }
     }
@@ -247,14 +220,23 @@ impl VcekHarness {
 
     fn lookup_target(&self, expected: &str, count: usize) {
         let seen = self.kds.requests.lock().unwrap();
+        let (lists, vceks): (Vec<_>, Vec<_>) = seen
+            .iter()
+            .partition(|request| request.target.ends_with("/crl"));
         assert_eq!(
-            seen.len(),
+            vceks.len(),
             count,
-            "one KDS GET per failed supplied-VCEK verification"
+            "one VCEK GET per failed supplied-VCEK verification"
         );
+        assert!(vceks.iter().all(|request| request.target == expected));
+        // Each lookup that obtained a VCEK asked for the list of the same product once.
+        assert!(lists.is_empty() || lists.len() == count);
+        let product = expected.split('/').nth(3).unwrap_or_default();
+        for request in lists {
+            assert_eq!(request.target, format!("/vcek/v1/{product}/crl"));
+        }
         for request in seen.iter() {
             assert_eq!(request.method, "GET");
-            assert_eq!(request.target, expected);
             assert!(request.body.is_empty());
             assert_eq!(
                 request.headers.get("host").map(String::as_str),
@@ -280,12 +262,40 @@ impl VcekHarness {
         self.unchanged_authority();
     }
 
+    /// The exact requests of `count` lookups that obtained a VCEK, in order.
+    fn lookups_with_list(&self, fixture: Fixture, count: usize) {
+        let list = format!("/vcek/v1/{}/crl", fixture.product.name());
+        let expected = [fixture.request_target(), list].join(" ");
+        let seen = self.kds.requests.lock().unwrap();
+        let seen: Vec<_> = seen.iter().map(|request| &request.target[..]).collect();
+        assert_eq!(seen.join(" "), vec![expected; count].join(" "));
+    }
+
     async fn rejected(&self, lookup_count: usize, fixture: Fixture) {
         self.api.activate().await;
-        order_failure(self.api.deploy().await, "provider_error");
+        let answer = self.api.deploy().await;
+        assert!(matches!(
+            &answer.body,
+            crate::answer::AnswerBody::Failure {
+                step: crate::answer::Step::Certify,
+                ..
+            }
+        ));
+        order_failure(answer, "provider_error");
         assert_eq!(self.stops(), 0);
         self.miner_attempts(1);
         self.lookup(fixture, lookup_count);
+    }
+
+    /// T §22.4: a recheck of the machine whose lookup failed answers `502 provider_error` with no
+    /// DeployCert, hands no answer to the chain and stops nothing.
+    async fn refused_recheck(&self, fixture: Fixture) {
+        read_view(&self.module, delivered()).await;
+        assert_error(self.recheck().await, 502, "provider_error").await;
+        assert!(self.module.rechecks.lock().unwrap().is_empty());
+        assert_eq!(self.stops(), 0);
+        self.miner_attempts(2);
+        self.lookup(fixture, 2);
     }
 
     fn certificate(&self, status: &Value, response: &Value, fixture: Fixture) {
@@ -350,6 +360,7 @@ async fn new_chip_and_reported_tcb_deploy_then_recheck_without_shared_cache() {
             assert_eq!(deployed[field], rechecked[field]);
         }
         harness.lookup(fixture, 2);
+        harness.lookups_with_list(fixture, 2);
         harness.miner_attempts(2);
         assert_eq!(harness.stops(), 0);
     }
@@ -365,6 +376,7 @@ async fn each_product_uses_its_exact_hwid_and_reported_tcb_url() {
         let body = order_success(harness.api.deploy().await);
         harness.certificate(&status, &body, fixture);
         harness.lookup(fixture, 1);
+        harness.lookups_with_list(fixture, 1);
         harness.miner_attempts(1);
         assert_eq!(harness.stops(), 0);
     }
@@ -430,6 +442,10 @@ fn the_supplied_collateral_is_that_of_the_reports_product() {
     assert_eq!(selected(&input, Product::Milan, Fault::None), Some(0));
     assert_eq!(selected(&input, Product::Genoa, Fault::None), Some(1));
     assert_eq!(selected(&input, Product::Turin, Fault::None), Some(2));
+    // Of two packaged collaterals that name the product, the first one is supplied.
+    input.collateral.push(input.collateral[1].clone());
+    assert_eq!(selected(&input, Product::Genoa, Fault::None), Some(1));
+    input.collateral.pop();
     assert_eq!(selected(&input, Product::Genoa, Fault::Version2), None);
     assert_eq!(selected(&input, Product::Genoa, Fault::Dstack), Some(0));
     input.collateral.remove(1);
@@ -475,14 +491,16 @@ async fn reported_tcb_fields_are_hints_and_never_replace_policy_checks() {
     // LAUNCH_TCB.microcode is 3, below the policy floor of 4, while the URL hint
     // remains REPORTED_TCB.microcode=4. Full verification still refuses it, and
     // the refused floor makes it a wrong host (T §22.2): each machine of
-    // the attempt is stopped until the attempt fails at the limit.
-    let limit = crate::orders::WRONG_HOST_LIMIT as usize;
+    // the attempt is stopped before its replacement.
     let harness = VcekHarness::start(case).await;
     harness.api.activate().await;
-    order_failure(harness.api.deploy().await, "policy_rejected");
-    assert_eq!(harness.stops(), limit);
-    harness.miner_attempts(limit);
-    harness.lookup(fixture, limit);
+    let job = launch_deploy(&harness);
+    observed(&job, || harness.stops() == 1).await;
+    job.abort();
+    let _ = job.await;
+    assert_eq!(harness.stops(), 1);
+    harness.miner_attempts(1);
+    harness.lookup(fixture, 1);
 
     let mut case = Case::new(Product::Turin, Target::NewChip);
     case.fault = Fault::ZeroFmc;
@@ -612,6 +630,86 @@ async fn other_initial_verifier_errors_do_not_fetch_or_stop() {
         let fixture = case.fixture;
         VcekHarness::start(case).await.rejected(0, fixture).await;
     }
+}
+
+/// T §22.2, wrong host: "A refusal of the report's launch (VMPL, the guest `POLICY`, the signing key
+/// type, the masked chip key, a TCB format of another product) is no wrong host, and neither is a
+/// row that names an FMC for a product without one or the reverse." The verifier reads the format
+/// from the signed report's own product, so only the row can name another one.
+#[tokio::test]
+async fn a_masked_key_and_a_turin_row_without_fmc_are_no_wrong_host() {
+    let mut masked = Case::new(Product::Genoa, Target::Packaged);
+    masked.fault = Fault::MaskedFlag;
+    let mut row = Case::new(Product::Turin, Target::Packaged);
+    row.adjust = |input| input.policy.snp.platforms[0].min_reported_tcb.fmc = None;
+    for case in [masked, row] {
+        assert_eq!(
+            case.first_result().unwrap_err(),
+            VerifyError::PolicyRejected
+        );
+        let fixture = case.fixture;
+        VcekHarness::start(case).await.rejected(0, fixture).await;
+    }
+}
+
+/// T §22.4: "TDX and VLEK verification keep their existing supplied-collateral paths": TDX evidence
+/// that fails its first verification asks AMD for nothing.
+#[tokio::test]
+async fn tdx_evidence_that_fails_causes_no_lookup() {
+    let mut case = Case::new(Product::Genoa, Target::NewChip);
+    case.fault = Fault::Tdx;
+    assert!(case.first_result().is_err());
+    let fixture = case.fixture;
+    let harness = VcekHarness::start(case).await;
+    harness.rejected(0, fixture).await;
+    assert_eq!(harness.kds.connections.load(Ordering::SeqCst), 0);
+}
+
+/// T §22.2: the module stops the machine of the wrong host that `job` got, and goes on to order
+/// another one for its miner.
+async fn stopped_as_a_wrong_host(
+    harness: &VcekHarness,
+    job: JoinHandle<crate::answer::Answer>,
+    case: &str,
+) {
+    observed(&job, || {
+        let requests = harness.api.console.requests.lock().unwrap();
+        requests
+            .iter()
+            .skip_while(|r| r.method != "POST" || r.target != "/v1/servers/123/stop")
+            .any(|r| r.method == "GET" && r.target == "/v1/servers/123")
+    })
+    .await;
+    job.abort();
+    let _ = job.await;
+    assert_eq!(harness.stops(), 1, "{case}");
+}
+
+/// T §22.4: the lookup is "followed by one complete verification with the original policy and
+/// current validation time": a grace that ends while the lookup runs refuses the host, and one that
+/// still holds a second later admits it.
+#[tokio::test]
+async fn the_verification_after_the_lookup_uses_the_time_after_the_lookup() {
+    for (passed, admitted) in [(9, true), (10, false)] {
+        crate::tests::CLOCK_STEP.set(0);
+        let mut case = Case::new(Product::Genoa, Target::NewChip);
+        case.adjust = |input| grace(input, Some(VCEK_NOW + 10));
+        let harness = VcekHarness::start(case).await;
+        harness.api.activate().await;
+        let job = launch_deploy(&harness);
+        observed(&job, || harness.kds.count() > 0).await;
+        crate::tests::CLOCK_STEP.set(passed);
+        if admitted {
+            let answer = order_success(job.await.unwrap());
+            let certificate = answer["deploy_cert"]["preimage"].as_str().unwrap();
+            let deployed_at = hex::encode((VCEK_NOW + passed).to_be_bytes());
+            assert!(certificate.ends_with(&deployed_at));
+            assert_eq!(harness.stops(), 0);
+        } else {
+            stopped_as_a_wrong_host(&harness, job, "a grace that ended").await;
+        }
+    }
+    crate::tests::CLOCK_STEP.set(0);
 }
 
 fn turin_policy(input: &mut DeploymentInputs) {
@@ -746,12 +844,10 @@ fn an_out_of_date_host_within_its_grace_is_admitted() {
 /// below it after the lookup, a report version, a required CURRENT_MIT_VECTOR,
 /// LAUNCH_MIT_VECTOR or PLATFORM_INFO bit, or `OutOfDate` without a rule,
 /// without a grace end or at its end. Deployment stops each such machine after
-/// confirmation and replaces it, and after `WRONG_HOST_LIMIT` machines answers
-/// `policy_rejected`; recheck answers `502 provider_error` and stops nothing.
+/// confirmation and replaces it. Recheck stops nothing.
 /// The console double serves the same host for every machine.
 #[tokio::test]
-async fn wrong_host_machines_are_stopped_only_on_deploy_until_the_limit() {
-    let limit = crate::orders::WRONG_HOST_LIMIT as usize;
+async fn wrong_host_machines_are_stopped_only_on_deploy() {
     let mut product = Case::new(Product::Milan, Target::NewChip);
     product.adjust = turin_policy;
     let mut stepping = Case::new(Product::Genoa, Target::NewChip);
@@ -794,7 +890,15 @@ async fn wrong_host_machines_are_stopped_only_on_deploy_until_the_limit() {
         input.policy.snp.platforms[0].stepping = Some(1);
         input.collateral.reverse();
     };
+    let mut version_only = Case::new(Product::Genoa, Target::NewChip);
+    version_only.fault = Fault::Version2;
+    version_only.adjust = |input| {
+        let row = &mut input.policy.snp.platforms[0];
+        row.allowed_report_versions = vec![3, 4, 5];
+        row.stepping = None;
+    };
     let cases = [
+        (version_only, 0),
         (product, 0),
         (foreign, 0),
         (absent, 0),
@@ -847,10 +951,18 @@ async fn wrong_host_machines_are_stopped_only_on_deploy_until_the_limit() {
         let fixture = case.fixture;
         let harness = VcekHarness::start(case).await;
         harness.api.activate().await;
+        let first = harness.api.console.count();
         assert_error(harness.recheck().await, 502, "provider_error").await;
+        {
+            let requests = harness.api.console.requests.lock().unwrap();
+            assert!(requests.len() > first);
+            assert!(requests[first..].iter().all(
+                |r| r.method == "GET" && r.target.split('?').next() == Some("/v1/servers/123")
+            ));
+        }
         assert_eq!(harness.stops(), 0);
-        order_failure(harness.api.deploy().await, "policy_rejected");
-        assert_eq!(harness.stops(), limit, "case {index}");
+        let job = launch_deploy(&harness);
+        stopped_as_a_wrong_host(&harness, job, &format!("case {index}")).await;
         let requests = harness.api.console.requests.lock().unwrap();
         let stop = requests
             .iter()
@@ -865,8 +977,8 @@ async fn wrong_host_machines_are_stopped_only_on_deploy_until_the_limit() {
             "a wrong-host shutdown is confirmed"
         );
         drop(requests);
-        harness.lookup(fixture, lookups * (1 + limit));
-        harness.miner_attempts(1 + limit);
+        harness.lookup(fixture, lookups * 2);
+        harness.miner_attempts(2);
     }
 }
 
@@ -957,22 +1069,26 @@ async fn malformed_wrong_chip_wrong_tcb_and_wrong_issuer_responses_fail_closed()
         ReplyMode::Der(trailing),
         ReplyMode::Der(file("genoa-vcek-a.der")),
         ReplyMode::Der(file("milan-vcek-b.der")),
+        ReplyMode::DerStatus(203, file("genoa-vcek-b.der")),
+        ReplyMode::DerStatus(404, file("genoa-vcek-b.der")),
         ReplyMode::Status(204),
         ReplyMode::Status(404),
-        ReplyMode::Status(429),
-        ReplyMode::Status(503),
     ] {
         let mut case = Case::new(Product::Genoa, Target::NewChip);
         case.reply = reply;
         let fixture = case.fixture;
-        VcekHarness::start(case).await.rejected(1, fixture).await;
+        let harness = VcekHarness::start(case).await;
+        harness.rejected(1, fixture).await;
+        harness.refused_recheck(fixture).await;
     }
     // The chip is identical in this pair; only its reported microcode TCB is
     // new, so the packaged old-TCB leaf must still fail after the one GET.
     let mut case = Case::new(Product::Genoa, Target::NewTcb);
     case.reply = ReplyMode::Der(file("genoa-vcek-a.der"));
     let fixture = case.fixture;
-    VcekHarness::start(case).await.rejected(1, fixture).await;
+    let harness = VcekHarness::start(case).await;
+    harness.rejected(1, fixture).await;
+    harness.refused_recheck(fixture).await;
 }
 
 #[tokio::test]
@@ -983,12 +1099,47 @@ async fn redirect_and_untrusted_kds_tls_never_expand_the_origin() {
     let fixture = case.fixture;
     VcekHarness::start(case).await.rejected(1, fixture).await;
     assert_eq!(destination.count(), 0);
+    // A peer without a trusted certificate is no answer of the KDS: it is asked again and gets no
+    // request.
     let mut case = Case::new(Product::Genoa, Target::NewChip);
     case.trust_kds = false;
+    case.pause = Duration::from_millis(500);
     let fixture = case.fixture;
     let harness = VcekHarness::start(case).await;
-    harness.rejected(0, fixture).await;
-    assert_eq!(harness.kds.connections.load(Ordering::SeqCst), 1);
+    harness.api.activate().await;
+    let job = launch_deploy(&harness);
+    observed(&job, || harness.kds.connections.load(Ordering::SeqCst) >= 2).await;
+    job.abort();
+    harness.lookup(fixture, 0);
+    assert_eq!(harness.stops(), 0);
+}
+
+/// Technical section 22.4: a KDS that does not answer fails no attempt; the miner is asked again
+/// with a fresh challenge, and one lookup follows its evidence.
+#[tokio::test]
+async fn an_unavailable_kds_is_asked_again() {
+    for status in [408, 429, 503] {
+        let mut case = Case::new(Product::Genoa, Target::NewChip);
+        let ReplyMode::Der(der) = case.reply.clone() else {
+            unreachable!()
+        };
+        case.reply = ReplyMode::DerAfter(status, der);
+        case.pause = Duration::from_secs(1);
+        let fixture = case.fixture;
+        let harness = VcekHarness::start(case).await;
+        let state = harness.api.activate().await;
+        let body = order_success(harness.api.deploy().await);
+        harness.certificate(&state, &body, fixture);
+        // Only the lookup that obtained the VCEK asks for the list.
+        let of_list = |target: &str| target.ends_with("/crl");
+        let mut seen = std::mem::take(&mut *harness.kds.requests.lock().unwrap());
+        assert_eq!(seen.iter().filter(|r| of_list(&r.target)).count(), 1);
+        seen.retain(|r| !of_list(&r.target));
+        *harness.kds.requests.lock().unwrap() = seen;
+        harness.lookup(fixture, 2);
+        harness.miner_attempts(2);
+        assert_eq!(harness.stops(), 0);
+    }
 }
 
 #[tokio::test]
@@ -1029,6 +1180,131 @@ async fn expired_or_revoked_packaged_issuers_remain_unusable_after_fetch() {
         let fixture = case.fixture;
         VcekHarness::start(case).await.rejected(1, fixture).await;
     }
+}
+
+fn list_file(name: &str) -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/tee-verifier/fixtures/synthetic-kds-crl")
+            .join(name),
+    )
+    .unwrap()
+}
+
+/// The issuer and the VCEK of `synthetic-kds-crl`, packaged with the list `crl`.
+fn package_list(input: &mut DeploymentInputs, crl: &str) {
+    let Collateral::Snp(collateral) = &mut input.collateral[0] else {
+        unreachable!()
+    };
+    collateral.ark_der = list_file("genoa-ark.der");
+    collateral.intermediate_der = list_file("genoa-ask.der");
+    collateral.vek_der = list_file("genoa-vcek-a.der");
+    collateral.crls_der = vec![list_file(crl)];
+    input.policy.snp.platforms[0].ark_sha256 = Sha256::digest(&collateral.ark_der).into();
+}
+
+/// Technical section 22.4: a genuine AMD list is current only under the ARK that signed it, from
+/// its `thisUpdate` until before its `nextUpdate`, and only with its exact bytes.
+#[test]
+fn a_genuine_list_is_current_under_its_ark_within_its_dates() {
+    const ARK: &[u8] = include_bytes!("../../../../tests/tee-verifier/fixtures/sev8/ark_milan.der");
+    const ASK: &[u8] = include_bytes!("../../../../tests/tee-verifier/fixtures/sev8/ask_milan.der");
+    const CRL: &[u8] =
+        include_bytes!("../../../../tests/tee-verifier/fixtures/sev8/amd_milan_2026_10_27.crl.der");
+    // 2026-10-27 06:27:15 and 2026-12-09 01:00:00 UTC.
+    let (start, end) = (1_793_082_435, 1_796_778_000);
+    let current = crate::snp_vcek::crl_is_current;
+    assert!(current(ARK, CRL, start) && current(ARK, CRL, end - 1));
+    assert!(!current(ARK, CRL, start - 1) && !current(ARK, CRL, end));
+    assert!(!current(ASK, CRL, start) && !current(b"", CRL, start));
+    assert!(!current(ARK, b"", start) && !current(ARK, &CRL[1..], start));
+    let mut changed = CRL.to_vec();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(!current(ARK, &changed, start));
+}
+
+/// A lookup under a packaged list that has ended or still holds, and AMD's answer for the list.
+fn list_case(target: Target, ended: bool, list: ReplyMode) -> Case {
+    let mut case = Case::new(Product::Genoa, target);
+    case.adjust = if ended {
+        |input| package_list(input, "crl-expired.der")
+    } else {
+        |input| package_list(input, "crl-current.der")
+    };
+    case.reply = ReplyMode::Der(list_file(match target {
+        Target::NewChip => "genoa-vcek-b.der",
+        _ => "genoa-vcek-a.der",
+    }));
+    case.list = list;
+    assert_eq!(
+        case.first_result().unwrap_err(),
+        VerifyError::InvalidSnpEvidence
+    );
+    case
+}
+
+async fn certified_with_list(case: Case) {
+    let fixture = case.fixture;
+    let harness = VcekHarness::start(case).await;
+    let status = harness.api.activate().await;
+    let body = order_success(harness.api.deploy().await);
+    harness.certificate(&status, &body, fixture);
+    harness.lookup(fixture, 1);
+    harness.lookups_with_list(fixture, 1);
+    harness.miner_attempts(1);
+    assert_eq!(harness.stops(), 0);
+}
+
+async fn refused_with_list(case: Case) {
+    let fixture = case.fixture;
+    let harness = VcekHarness::start(case).await;
+    harness.rejected(1, fixture).await;
+    harness.lookups_with_list(fixture, 1);
+}
+
+/// Technical section 22.4: after the end of the packaged list the machine is certified with AMD's
+/// current one, also when the packaged VCEK is the machine's own.
+#[tokio::test]
+async fn an_ended_packaged_list_gives_way_to_amds_current_one() {
+    for target in [Target::Packaged, Target::NewChip] {
+        let list = ReplyMode::Der(list_file("crl-current.der"));
+        certified_with_list(list_case(target, true, list)).await;
+    }
+}
+
+/// Technical section 22.4: a list that the packaged ARK did not sign or that is not valid now, and
+/// a list that did not come, leave the packaged one, which decides as without the request.
+#[tokio::test]
+async fn an_unusable_fetched_list_leaves_the_packaged_one_to_decide() {
+    let current = list_file("crl-current.der");
+    let mut trailing = current.clone();
+    trailing.push(0);
+    for list in [
+        ReplyMode::Der(list_file("crl-other-key.der")),
+        ReplyMode::Der(list_file("crl-other-product.der")),
+        ReplyMode::Der(list_file("crl-expired.der")),
+        ReplyMode::Der(list_file("crl-not-yet-valid.der")),
+        ReplyMode::Der(trailing),
+        ReplyMode::Der(current[..current.len() - 1].to_vec()),
+        ReplyMode::DerStatus(203, current.clone()),
+        ReplyMode::DerStatus(404, current),
+        ReplyMode::Der(vec![]),
+        ReplyMode::Status(404),
+        ReplyMode::Status(503),
+        ReplyMode::Redirect("https://kdsintf.amd.com/vcek/v1/Genoa/other".into()),
+        ReplyMode::Oversized(tee_miner_verifier::MAX_CRL_BYTES + 1),
+    ] {
+        certified_with_list(list_case(Target::NewChip, false, list.clone())).await;
+        refused_with_list(list_case(Target::NewChip, true, list)).await;
+    }
+}
+
+/// Technical section 22.4: a current list that revokes the machine's issuer replaces the packaged
+/// one, which does not name it, and the machine is refused.
+#[tokio::test]
+async fn a_revocation_in_the_fetched_list_refuses_the_machine() {
+    let list = ReplyMode::Der(list_file("crl-revoked.der"));
+    refused_with_list(list_case(Target::NewChip, false, list)).await;
 }
 
 fn other_release(input: &mut DeploymentInputs) {
@@ -1104,33 +1380,26 @@ fn launch_deploy(harness: &VcekHarness) -> JoinHandle<crate::answer::Answer> {
     tokio::spawn(async move { deploy_order(module, "vpsbg").await })
 }
 
+/// Technical section 22.7: no time ends a lookup that stays open, and no second one goes out
+/// beside it.
 #[tokio::test(start_paused = true)]
-async fn lookup_header_and_body_waits_are_bounded_only_by_the_readiness_round() {
+async fn an_open_lookup_has_no_time_of_its_own_and_no_second_beside_it() {
     for mode in [ReplyMode::HoldHeaders, ReplyMode::HoldBody] {
-        let hold_body = matches!(mode, ReplyMode::HoldBody);
         let mut case = Case::new(Product::Genoa, Target::NewChip);
         case.reply = mode;
-        let fixture = case.fixture;
+        let (fixture, pause) = (case.fixture, case.pause);
         let harness = VcekHarness::start(case).await;
         harness.api.activate().await;
-        let start = tokio::time::Instant::now();
         let job = launch_deploy(&harness);
-        observed(&job, || {
-            harness.kds.count() == 1 && (!hold_body || harness.kds.body_sent.load(Ordering::SeqCst))
-        })
-        .await;
-        tokio::time::advance(Duration::from_millis(299_990)).await;
+        observed(&job, || harness.kds.count() == 1).await;
         for _ in 0..100 {
-            tokio::task::yield_now().await;
+            tokio::time::advance(pause).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
         }
-        assert!(
-            !job.is_finished(),
-            "the lookup has a time of its own below the readiness round"
-        );
-        tokio::time::advance(Duration::from_millis(20)).await;
-        observed(&job, || job.is_finished()).await;
-        order_failure(job.await.unwrap(), "provider_error");
-        assert!(tokio::time::Instant::now() - start <= Duration::from_millis(300_010));
+        assert!(!job.is_finished(), "the lookup has a time of its own");
+        job.abort();
         harness.lookup(fixture, 1);
         harness.miner_attempts(1);
         assert_eq!(harness.stops(), 0);
@@ -1138,42 +1407,9 @@ async fn lookup_header_and_body_waits_are_bounded_only_by_the_readiness_round() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn lookup_cannot_outlive_the_remaining_certification_budget() {
-    let mut case = Case::new(Product::Genoa, Target::NewChip);
-    case.reply = ReplyMode::HoldBody;
-    case.deadline = Duration::from_secs(10);
-    case.wait_for_miner = true;
-    let fixture = case.fixture;
-    let harness = VcekHarness::start(case).await;
-    harness.api.activate().await;
-    let start = tokio::time::Instant::now();
-    let job = launch_deploy(&harness);
-    observed(&job, || harness.delayed.entered.load(Ordering::SeqCst)).await;
-    // The readiness round already runs before attest() is called.
-    // Spend six seconds there, then perform the real HTTPS miner/KDS exchange.
-    tokio::time::advance(Duration::from_secs(6)).await;
-    assert!(!job.is_finished());
-    harness.delayed.release.add_permits(1);
-    observed(&job, || harness.kds.body_sent.load(Ordering::SeqCst)).await;
-    assert_eq!(tokio::time::Instant::now() - start, Duration::from_secs(6));
-    tokio::time::advance(Duration::from_millis(3_990)).await;
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
-    assert!(!job.is_finished());
-    tokio::time::advance(Duration::from_millis(20)).await;
-    observed(&job, || job.is_finished()).await;
-    order_failure(job.await.unwrap(), "provider_error");
-    assert!(tokio::time::Instant::now() - start <= Duration::from_millis(10_010));
-    harness.lookup(fixture, 1);
-    harness.miner_attempts(1);
-    assert_eq!(harness.stops(), 0);
-}
-
-#[tokio::test(start_paused = true)]
 async fn oversize_chunk_is_rejected_without_waiting_for_end_of_body() {
     let mut case = Case::new(Product::Genoa, Target::NewChip);
-    case.reply = ReplyMode::Oversized;
+    case.reply = ReplyMode::Oversized(16_385);
     let fixture = case.fixture;
     let harness = VcekHarness::start(case).await;
     harness.api.activate().await;
@@ -1189,6 +1425,42 @@ async fn oversize_chunk_is_rejected_without_waiting_for_end_of_body() {
     harness.lookup(fixture, 1);
     harness.miner_attempts(1);
     assert_eq!(harness.stops(), 0);
+}
+
+/// Technical section 22.4: a list that does not come waits no longer than the readiness round, and
+/// one above the verifier's bound ends at once; the packaged list then decides.
+#[tokio::test(start_paused = true)]
+async fn a_list_that_does_not_end_is_bounded_and_leaves_the_packaged_one() {
+    for (list, held) in [
+        (ReplyMode::HoldHeaders, true),
+        (ReplyMode::HoldBody, true),
+        (
+            ReplyMode::Oversized(tee_miner_verifier::MAX_CRL_BYTES + 1),
+            false,
+        ),
+    ] {
+        let case = list_case(Target::NewChip, false, list);
+        let (fixture, pause) = (case.fixture, case.pause);
+        let harness = VcekHarness::start(case).await;
+        harness.api.activate().await;
+        let job = launch_deploy(&harness);
+        if held {
+            observed(&job, || harness.kds.count() == 2).await;
+            for _ in 0..100 {
+                tokio::time::advance(pause).await;
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert!(!job.is_finished(), "the list has a time of its own");
+            job.abort();
+            continue;
+        }
+        observed(&job, || job.is_finished()).await;
+        order_success(job.await.unwrap());
+        harness.lookups_with_list(fixture, 1);
+        harness.miner_attempts(1);
+    }
 }
 
 #[tokio::test]
@@ -1209,6 +1481,7 @@ async fn certify_diagnostics_distinguishes_resolver_local_refusal_and_get_failur
             address: MACHINE_ADDRESS.into(),
             running: true,
             image_id: None,
+            launch_sha256: None,
         };
         assert_eq!(
             harness
@@ -1217,6 +1490,7 @@ async fn certify_diagnostics_distinguishes_resolver_local_refusal_and_get_failur
                     "vpsbg",
                     &crate::tests::support::unused_session(),
                     machine,
+                    8700,
                     None
                 )
                 .await
@@ -1243,5 +1517,133 @@ async fn certify_diagnostics_distinguishes_resolver_local_refusal_and_get_failur
         };
         assert!(records.iter().any(|v| v["stage"] == expected));
         task.abort();
+    }
+}
+
+/// T §22.2: a Turin row without a stepping beside a Milan row of stepping 1.
+#[test]
+fn wrong_host_stepping_counts_only_at_the_row_of_the_reports_product() {
+    let turin = Fixture::new(Product::Turin, Target::Packaged);
+    let milan = Fixture::new(Product::Milan, Target::Packaged);
+    let mut policy = turin.policy([0x71; 32]);
+    let mut row = milan.policy([0x71; 32]).snp.platforms.remove(0);
+    row.stepping = Some(1);
+    policy.snp.platforms.push(row);
+    let collateral = [turin.collateral(), milan.collateral()];
+    for (fixture, stepping, expected) in [
+        (turin, 0, false),
+        (turin, 1, false),
+        (turin, 7, false),
+        (milan, 1, false),
+        (milan, 2, true),
+    ] {
+        let mut evidence = fixture.evidence([0x5a; 32], [0x33; 32], Fault::None);
+        let mut document: Value = rmp_serde::from_slice(&evidence.attestation).unwrap();
+        let report = &mut document["platform"]["data"]["report"];
+        report[0] = json!(5);
+        report[0x18a] = json!(stepping);
+        evidence.attestation = crate::tests::tls_fixture::messagepack(&document);
+        assert_eq!(
+            crate::snp_vcek::unadmitted_host(&evidence, &policy, &collateral),
+            expected,
+            "stepping {stepping}"
+        );
+    }
+}
+
+/// T §22.2: a version that the first row refuses and a second one allows is no wrong host.
+#[tokio::test]
+async fn a_report_version_that_only_a_second_row_allows_is_certified() {
+    let first_row_alone = genoa(|input| {
+        input.policy.snp.platforms[0].allowed_report_versions = vec![2];
+    });
+    let mut both = Case::new(Product::Genoa, Target::Packaged);
+    both.adjust = |input| {
+        let row = input.policy.snp.platforms[0].clone();
+        input.policy.snp.platforms[0].allowed_report_versions = vec![2];
+        input.policy.snp.platforms.push(row);
+    };
+    let harness = VcekHarness::start(first_row_alone).await;
+    harness.api.activate().await;
+    let job = launch_deploy(&harness);
+    stopped_as_a_wrong_host(&harness, job, "the first row alone").await;
+    let fixture = both.fixture;
+    let harness = VcekHarness::start(both).await;
+    let status = harness.api.activate().await;
+    let deployed = order_success(harness.api.deploy().await);
+    harness.certificate(&status, &deployed, fixture);
+    assert_eq!(harness.stops(), 0);
+}
+
+/// T §22.2: the packaged policy judges the guest and the host the same under a fetched VCEK.
+#[tokio::test]
+async fn a_fetched_vcek_changes_no_refusal_of_a_guest_policy_or_host_state() {
+    type Adjust = fn(&mut DeploymentInputs);
+    let cases: [(Adjust, &str); 2] = [
+        (
+            // The report has 131072.
+            |input| input.policy.snp.platforms[0].guest_policy = Some(131_073),
+            "provider_error",
+        ),
+        (
+            |input| input.policy.snp.platforms[0].required_platform_info = 1 << 63,
+            "policy_rejected",
+        ),
+    ];
+    for (adjust, code) in cases {
+        for target in [Target::Packaged, Target::NewChip] {
+            let mut case = Case::new(Product::Genoa, target);
+            assert!(matches!(target, Target::NewChip) || case.first_result().is_ok());
+            case.adjust = adjust;
+            let fixture = case.fixture;
+            let harness = VcekHarness::start(case).await;
+            harness.api.activate().await;
+            if code == "policy_rejected" {
+                let job = launch_deploy(&harness);
+                stopped_as_a_wrong_host(&harness, job, code).await;
+            } else {
+                order_failure(harness.api.deploy().await, code);
+            }
+            let attempts = harness.api.miner.count();
+            let fetched = matches!(target, Target::NewChip);
+            harness.lookup(fixture, if fetched { attempts } else { 0 });
+            harness.unchanged_authority();
+        }
+    }
+}
+
+#[tokio::test]
+async fn version_two_with_no_stepping_uses_the_packaged_authority_only() {
+    let mut case = Case::new(Product::Genoa, Target::Packaged);
+    case.fault = Fault::Version2;
+    case.adjust = |input| {
+        let row = &mut input.policy.snp.platforms[0];
+        row.allowed_report_versions = vec![2, 3];
+        row.stepping = None;
+    };
+    let fixture = case.fixture;
+    let harness = VcekHarness::start(case).await;
+    let status = harness.api.activate().await;
+    let result = order_success(harness.api.deploy().await);
+    harness.certificate(&status, &result, fixture);
+    harness.lookup(fixture, 0);
+    assert_eq!(harness.kds.count(), 0);
+    assert_eq!(harness.stops(), 0);
+}
+
+#[tokio::test]
+async fn closed_metadata_and_a_bad_report_cannot_be_rescued_on_recheck() {
+    for (fault, lookups) in [(Fault::TurinTail, 0), (Fault::BadSignature, 1)] {
+        let mut case = Case::new(Product::Turin, Target::NewChip);
+        case.fault = fault;
+        let fixture = case.fixture;
+        let harness = VcekHarness::start(case).await;
+        harness.rejected(lookups, fixture).await;
+        read_view(&harness.module, delivered()).await;
+        assert_error(harness.recheck().await, 502, "provider_error").await;
+        assert!(harness.module.rechecks.lock().unwrap().is_empty());
+        assert_eq!(harness.stops(), 0);
+        harness.miner_attempts(2);
+        harness.lookup(fixture, 2 * lookups);
     }
 }

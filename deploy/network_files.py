@@ -6,12 +6,18 @@ K3 and GOSH Sandbox Extensions X14). `network.json` (technical section 3.5)
 provides the Block Manager, its trust roots and the K1 account identities."""
 import base64
 import hashlib
+import http.client
+import itertools
 import json
 from pathlib import Path
 import re
+import socket
 import ssl
-import subprocess
 import sys
+import time
+from decimal import Decimal
+from threading import TIMEOUT_MAX
+import urllib.error
 import urllib.request
 
 REPO = Path(__file__).resolve().parents[1]
@@ -21,11 +27,9 @@ import market_codec as m  # noqa: E402
 CODE = "query($dapp: String!, $account: String!) { blockchain { avm_account(dapp_id: $dapp, account_id: $account) " \
        "{ code_hash } } }"
 EVENTS = "query($dapp: String, $account: String, $name: String, $after: String) { blockchain { " \
-         "avm_events(src_dapp_id: $dapp, src_account: $account, event_name: $name, after: $after) " \
+         "avm_events(src_dapp_id: $dapp, src_account: $account, event_name: $name, first: 1000, after: $after) " \
          "{ edges { node { event_name src_dapp_id src_account lt seq block_id tx_hash time kind event_class topics " \
          "fields { name type value } } } pageInfo { endCursor hasNextPage } } } }"
-BLOCK = "query($hash: String!) { blockchain { block(hash: $hash) { block_id data " \
-        "block_merkle_tree_leaves } } }"
 ADMITTED = "tee.daughter_release.admitted"
 INIT = "avm.account.init"
 SELECTED = "tee.code.selected"
@@ -59,24 +63,68 @@ def data_fields(event):
     return values
 
 
+def block_managers(facts):
+    origins = facts.get("block_managers")
+    if (not isinstance(origins, list) or not origins or
+            any(not isinstance(url, str) or not url for url in origins)):
+        raise ValueError("invalid Block Manager list")
+    return origins
+
+
+def limit_pause(retry_after, attempt):
+    """The peer may lengthen the growing pause. Split delays too large for the system clock."""
+    text = str(retry_after or "").strip()
+    seconds = max(attempt, int(Decimal(text))) if text.isascii() and text.isdecimal() else attempt
+    while seconds > TIMEOUT_MAX:
+        time.sleep(TIMEOUT_MAX)
+        seconds -= int(TIMEOUT_MAX)
+    time.sleep(seconds)
+
+
+def connected(*args):
+    """Enable keep-alive with the operating system defaults."""
+    made = socket.create_connection(*args)
+    made.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    return made
+
+
+class Https(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        def connection(host, **options):
+            made = http.client.HTTPSConnection(host, **options)
+            made._create_connection = connected
+            return made
+        return self.do_open(connection, request, context=self._context)
+
+
+def init_package(event):
+    """The package of the code that an account's Init names."""
+    fields = event.get("fields")
+    if event.get("kind") != "EXTERNAL" or not isinstance(fields, list):
+        raise ValueError(f"invalid {INIT} event")
+    found = [field.get("value") for field in fields
+             if isinstance(field, dict) and field.get("name") == "package" and field.get("type") == "data"]
+    if len(found) != 1 or not hex32(found[0]):
+        raise ValueError(f"invalid {INIT} package")
+    return found[0]
+
+
 class Network:
     def __init__(self, facts):
         self.facts = facts
-        self.url = facts["block_manager"] + "/graphql"
+        self.urls = [server + "/graphql" for server in facts["block_managers"]]
         self.accounts = m.K1.from_shared_init(bytes.fromhex(facts["gosh"]), bytes.fromhex(facts["packages"]))
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         for root in facts["roots"]:
             self.tls.load_verify_locations(cadata=bytes.fromhex(root))
+        self.open = urllib.request.build_opener(Https(context=self.tls)).open
 
     def read(self, query, member, address, **variables):
         """The object `member` that the query about the account `address` returns; a failed read is an error."""
         dapp, account = address.split(":")
         body = json.dumps({"query": query, "variables": {"dapp": dapp, "account": account, **variables}}).encode()
-        request = urllib.request.Request(self.url, body, {"Content-Type": "application/json",
-                                                          "User-Agent": "network-files"})
         try:
-            with urllib.request.urlopen(request, timeout=120, context=self.tls) as response:
-                reply = json.load(response)
+            reply = self.answer(body)
             if reply.get("errors"):
                 raise ValueError(reply["errors"])
             found = reply["data"]["blockchain"][member]
@@ -84,7 +132,31 @@ class Network:
                 raise ValueError(f"no {member}")
             return found
         except (OSError, ValueError, LookupError, TypeError, AttributeError) as error:
-            raise ValueError(f"cannot read the network at {self.url}: {error}") from error
+            raise ValueError(f"cannot read the network at {', '.join(self.urls)}: {error}") from error
+
+    def answer(self, body):
+        """The JSON answer. No answer (HTTP 5xx, a broken connection, a cut body) says nothing about the files: the
+        read goes to the next Block Manager until there is one, and above the network's limit (HTTP 429) after its
+        pause. A refusal ends it once each Block Manager gave one."""
+        refused = set()
+        for attempt, url in enumerate(itertools.cycle(self.urls), 1):
+            request = urllib.request.Request(url, body, {"Content-Type": "application/json",
+                                                         "User-Agent": "network-files"})
+            try:
+                with self.open(request) as response:
+                    return json.load(response)
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                code = getattr(error, "code", None)
+                if code == 429:
+                    limit_pause(error.headers.get("retry-after"), attempt)
+                    continue
+                if code is not None and code < 500:
+                    refused.add(url)
+                    if len(refused) == len(self.urls):
+                        raise
+                if attempt % 30 == 5:
+                    print(f"the Block Manager does not answer ({error}), waiting for it", file=sys.stderr, flush=True)
+                time.sleep(attempt)
 
     def check_verifier(self, platform, executables):
         """One of the packaged `executables` is the current code of the verifier account of `platform`."""
@@ -119,27 +191,6 @@ class Network:
                 raise ValueError(f"invalid {name} cursor for {address}")
             seen.add(after)
 
-    def init_code(self, address, event):
-        block_id = event.get("block_id")
-        if not hex32(block_id):
-            raise ValueError(f"invalid Nitro verifier Init block for {address}")
-        block = self.read(BLOCK, "block", address, hash=block_id)
-        try:
-            # Init gives a selection ID. The native linked deploy input supplies its CodeHash.
-            decoded = subprocess.run(
-                ["cargo", "run", "--frozen", "--quiet", "--manifest-path",
-                 str(REPO / "crates/tee-event-proof/Cargo.toml"), "--bin", "init-code"],
-                input=json.dumps({"event": event, "block": block,
-                                  "network_id": self.facts.get("network_id"),
-                                  "system_minters": self.facts.get("system_minters", [])}),
-                cwd=REPO, check=True, text=True, stdout=subprocess.PIPE)
-        except (OSError, subprocess.CalledProcessError) as error:
-            raise ValueError(f"cannot open the Nitro verifier Init for {address}: {error}") from error
-        code = decoded.stdout.strip()
-        if not hex32(code):
-            raise ValueError(f"invalid Nitro verifier Init code for {address}")
-        return code
-
     def check_nitro_history(self, executables):
         address = self.accounts.verifier(m.NITRO)
         current = self.check_verifier(m.NITRO, executables)
@@ -148,9 +199,12 @@ class Network:
         if len(init) != 1:
             raise ValueError(f"missing or repeated Nitro verifier Init for {address}")
         last = selection_order(init[0])
-        code = self.init_code(address, init[0])
-        if code not in packaged:
-            raise ValueError(f"the network's Nitro verifier {address} initially selected unpackaged code {code}")
+        # K1: the package of a code is the BLAKE3 of its tag and the code hash.
+        package = init_package(init[0])
+        code = next((code for code in packaged
+                     if m.blake3(b"AVM_CODE_PACKAGE" + bytes.fromhex(code)).hex() == package), None)
+        if code is None:
+            raise ValueError(f"the network's Nitro verifier {address} initially selected the unpackaged code package {package}")
         for event in self.events(address, SELECTED):
             order = selection_order(event)
             if order <= last:

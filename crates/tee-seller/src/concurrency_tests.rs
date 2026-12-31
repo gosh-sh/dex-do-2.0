@@ -11,7 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MODELS: [&str; 4] = [MODEL, "second", "third", "fourth"];
+const MODELS: [&str; 4] = [MODEL, "second", "third", LONGEST];
+/// K1: a name that fills the field of the Book.
+const LONGEST: &str = match std::str::from_utf8(&[b'm'; 128]) {
+    Ok(name) => name,
+    Err(_) => panic!(),
+};
 const BOOKS: [[u8; 64]; 4] = [BOOK, [0x28; 64], [0x29; 64], [0x2a; 64]];
 /// G8 with L = 100 and prices (1, 0.25, 2) SHELL: reserve 200, commission 1,
 /// a report route and a payout route.
@@ -64,6 +69,7 @@ fn book_of(i: usize) -> [u8; 64] {
 fn event(source: [u8; 64], name: &str, data: Value) -> Event {
     static ID: AtomicU64 = AtomicU64::new(1);
     Event {
+        chain_order: String::new(),
         id: ID.fetch_add(1, SeqCst).to_be_bytes().to_vec(),
         source,
         name: name.into(),
@@ -139,7 +145,7 @@ fn seller(deals: usize) -> (Arc<Shared>, Vec<Vec<Event>>) {
         event(PARAMETERS, "tee.params.market", json!({"market":market()})),
         event(
             SELLER_WALLET,
-            "tee.registration",
+            "tee.registration_v2",
             registration(NOW, NOW + 86400),
         ),
     ];
@@ -148,7 +154,7 @@ fn seller(deals: usize) -> (Arc<Shared>, Vec<Vec<Event>>) {
         setup.push(event(
             BOOKS[m],
             "tee.book.created",
-            json!({"model_hash":hash,"flags":0}),
+            json!({"model_hash":hash,"flags":0,"model_name":model}),
         ));
     }
     for e in setup {
@@ -169,6 +175,7 @@ fn seller(deals: usize) -> (Arc<Shared>, Vec<Vec<Event>>) {
             fields["buyer_pubkey"] = json!(hex::encode(buyer_key(i).verifying_key().to_bytes()));
             let events = vec![
                 event(book_of(i), "tee.stream.deployed", pack(&fields)),
+                event(book_of(i), "tee.stream.rates", rates(&fields)),
                 event(
                     stream(i),
                     "tee.stream.funded",
@@ -196,7 +203,7 @@ fn request(i: usize, n: u64, model: &str) -> BuyerRequest {
         body: serde_json::to_vec(&json!({"model":model,"messages":[],"stream":true})).unwrap(),
     }
 }
-/// The miner's TMU3 certificate of request `n` of deal `i` for its model.
+/// The miner's TMU5 certificate of request `n` of deal `i` for its model.
 fn certificate_of(i: usize, n: u64, status: u8) -> Value {
     let cert = certificate(stream(i), n, status);
     let mut preimage = hex::decode(cert["preimage"].as_str().unwrap()).unwrap();
@@ -212,6 +219,18 @@ fn completion(n: u64) -> u8 {
 /// The amount an invoice of request `n` pays; its commission is 1 (G8).
 fn paid(n: u64) -> u64 {
     150 + n % 50
+}
+
+/// K1: the buyer sends the provider's whole name, and the deal has the first 128 bytes of it.
+#[test]
+fn k1_a_request_with_a_longer_model_name_is_served_by_the_deal_of_its_market_name() {
+    let (s, _) = seller(4);
+    let admitted = s
+        .admit(request(3, 1, &format!("{LONGEST}-2026")), NOW, 0)
+        .unwrap();
+    assert_eq!(admitted.model, LONGEST);
+    let other = s.admit(request(2, 1, &format!("{LONGEST}-2026")), NOW, 0);
+    assert_eq!(other.unwrap_err().code, "unknown_deal");
 }
 
 #[test]
@@ -488,14 +507,14 @@ fn p18_many_threads_keep_every_count_exact_over_64_deals_in_4_books() {
     let groups: Vec<Vec<usize>> = (0..4).map(|g| (g * 16..g * 16 + 16).collect()).collect();
     let started = Instant::now();
     let kept: Vec<Kept> = thread::scope(|scope| {
-        // Meanwhile a request path reads known deals again, the dispatch
+        // Meanwhile the view replays known deals, the dispatch
         // ticks and the tool state is saved; the guest clock keeps step
         // with the monotonic clock (P13).
         let background = scope.spawn(|| {
             let mut i = 0;
             while !stop.load(SeqCst) {
                 let guest_ms = NOW * 1000 + started.elapsed().as_millis() as u64;
-                s.apply_read(NOW * 1000, reads[i % DEALS].clone(), &at(guest_ms))
+                s.apply_update(NOW * 1000, reads[i % DEALS].clone(), &at(guest_ms))
                     .unwrap();
                 assert!(s.knows_handover(&stream(i % DEALS)));
                 s.tick(NOW, 0);
@@ -523,7 +542,10 @@ fn p18_many_threads_keep_every_count_exact_over_64_deals_in_4_books() {
             (kept.fundings, Some(keep() + kept.funded - kept.spent)),
             "deal {d}"
         );
-        assert_eq!(state.closed, kept.closed, "deal {d}");
+        // Below the window of S1 a number is closed by `floor` alone.
+        let floor = state.floor;
+        let closed: BTreeSet<_> = kept.closed.iter().copied().filter(|n| *n > floor).collect();
+        assert_eq!(state.closed, closed, "deal {d}");
         // P10, S1: a number at most the highest admitted one less 1,024 is
         // closed by that alone and kept no longer.
         let highest = kept.used.last().copied().unwrap_or(0);
@@ -539,7 +561,11 @@ fn p18_many_threads_keep_every_count_exact_over_64_deals_in_4_books() {
             state.pending.is_empty() && state.unsent.is_empty(),
             "deal {d}"
         );
-        assert_eq!(s.free_money(&state), TARGET, "deal {d}");
+        assert_eq!(
+            s.free_money(deal.rates.get().unwrap(), false, &state),
+            TARGET,
+            "deal {d}"
+        );
     }
     // P8: each order took one handover fee from its own book's funds count,
     // and the slots count every admission of its profile.
@@ -713,6 +739,88 @@ fn t10_9_a_probe_group_is_claimed_only_from_unpromised_slots_and_held_until_its_
     );
 }
 
+/// T §10.9: a probe group without an answer is claimed anew under another
+/// identifier, each time after a longer pause, so a recovered provider is asked
+/// again and a slow one still passes. The slots are counted once.
+#[test]
+fn t10_9_a_silent_probe_group_is_claimed_anew() {
+    let (s, _) = seller(0);
+    s.update_status(slots(4, 1)).unwrap();
+    for (i, model) in MODELS.into_iter().enumerate() {
+        let offers = s.book_offers(model).unwrap();
+        let mut offers = lock(&offers);
+        let offer = offers.get_mut(profile_of(i)).unwrap();
+        offer.funds = Some(0);
+        offer.stored = None;
+        offer.withdrawn_at_start = true;
+    }
+    // The miner accepted the applied config (T section 9.1).
+    s.capacity_applied(1, Value::Null);
+    let first = claims(s.tick(NOW, 0));
+    assert_eq!(first.len(), 1);
+    let held = first[0].clone();
+    let provider = &held["probe_claim"]["provider"];
+    let asked = |mono_ms: u64| {
+        s.claims_due();
+        let mut asked = claims(s.tick(NOW, mono_ms));
+        asked.retain(|claim| claim["probe_claim"]["provider"] == *provider);
+        asked
+    };
+    let total = s.reservations(&s.program()).total;
+    assert_eq!(asked(14_999), std::slice::from_ref(&held));
+    let twice = asked(15_000);
+    assert_eq!((twice.len(), &twice[0]), (2, &held));
+    let anew = twice[1].clone();
+    let (old, new) = (&held["probe_claim"], &anew["probe_claim"]);
+    assert_ne!(new["id"], old["id"]);
+    for field in ["model", "total", "slots"] {
+        assert_eq!(new[field], old[field]);
+    }
+    let answer = |claim: &Value, done: bool| {
+        s.probe_claim_answer(
+            claim,
+            &json!({"probe_claim":{"id":claim["probe_claim"]["id"],"done":done,"ok":false}}),
+        );
+    };
+    // The miner defers the new claim while the group before it ends.
+    answer(&anew, true);
+    assert_eq!(s.reservations(&s.program()).total, total);
+    assert_eq!(asked(44_999), std::slice::from_ref(&held));
+    // The group before it had ended already, so the new claim runs.
+    let twice = asked(45_000);
+    assert_eq!(twice.len(), 2);
+    answer(&twice[1], false);
+    assert_eq!(asked(45_001), std::slice::from_ref(&twice[1]));
+    assert_eq!(s.reservations(&s.program()).total, total);
+    answer(&twice[1], true);
+    assert!(s.reservations(&s.program()).total < total);
+    // The group ended, so the pauses of the provider's next one start anew.
+    let mut next = None;
+    for round in 1..9 {
+        let mut status = slots(4, 1);
+        for profile in status["profiles"].as_object_mut().unwrap().values_mut() {
+            for probe in profile["probe"].as_object_mut().unwrap().values_mut() {
+                probe["request_id"] = json!(hex::encode([round; 16]));
+            }
+        }
+        let read = s.begin_status_read().unwrap();
+        s.update_status_from_read(read, status).unwrap();
+        for claim in claims(s.tick(NOW, 45_002)) {
+            if claim["probe_claim"]["provider"] == *provider {
+                next = Some(claim);
+            } else {
+                answer(&claim, true);
+            }
+        }
+        if next.is_some() {
+            break;
+        }
+    }
+    let next = next.expect("the provider is probed again");
+    assert_eq!(asked(60_001), std::slice::from_ref(&next));
+    assert_eq!(asked(60_002).len(), 2);
+}
+
 #[test]
 fn t10_9_old_or_pending_probe_is_not_renewal_evidence() {
     let (s, _) = seller(0);
@@ -797,6 +905,55 @@ fn t10_9_a_deferred_claim_waits_for_a_newer_probe_of_each_pair() {
     once.sort_by_key(|pair| pair.1.to_string());
     once.dedup();
     assert_eq!(once.len(), claimed.len(), "{claimed:?}");
+}
+
+/// T section 10.9: a provider that slows down under a higher trial fails it every time. Its
+/// recovery passes, but starts no second trial: the next one waits for a later group of the
+/// pair, as of a renewal, and until the slot that the provider has shown is taken. It goes half
+/// of the way to the level that failed.
+#[test]
+fn t10_9_a_failed_trial_is_not_claimed_again_after_its_own_recovery() {
+    let (s, _) = seller(0);
+    // Without a registration no offer holds the provider's place, so its recovery can run.
+    s.program().registration.take();
+    let mut status = slots(4, 1);
+    status["profiles"][PROVIDER]["models"] = json!([MODEL]);
+    status["profiles"][SECOND_PROVIDER]["ready"] = json!(false);
+    s.update_status(status.clone()).unwrap();
+    without_offers(&s);
+    let mut groups = 0;
+    // Status reads of a miner whose higher groups all fail and whose other groups all pass.
+    let mut run = |status: &mut Value| {
+        let mut totals = Vec::new();
+        for _ in 0..8 {
+            for claim in claims(s.tick(NOW, 0)) {
+                let claimed = &claim["probe_claim"];
+                let ok = claimed["total"] == 1;
+                groups += 1;
+                totals.push(claimed["total"].as_u64().unwrap());
+                status["profiles"][PROVIDER]["probe"][MODEL] = json!({"ok":ok,
+                    "request_id":hex::encode([0x20 + groups; 16]),"at":(NOW + 1) * 1000});
+                s.probe_claim_answer(
+                    &claim,
+                    &json!({"probe_claim":{"id":claimed["id"],"done":true,"ok":ok}}),
+                );
+            }
+            let read = s.begin_status_read().unwrap();
+            s.update_status_from_read(read, status.clone()).unwrap();
+        }
+        totals
+    };
+    let first = run(&mut status);
+    assert_eq!(first.len(), 2, "{first:?}");
+    assert!(first[0] > 1 && first[1] == 1, "{first:?}");
+    // A later group of the pair is the next trigger.
+    status["profiles"][PROVIDER]["probe"][MODEL]["request_id"] = json!(hex::encode([0x1f; 16]));
+    let read = s.begin_status_read().unwrap();
+    s.update_status_from_read(read, status.clone()).unwrap();
+    assert!(run(&mut status).is_empty());
+    assert!(s.claim_extra(PROVIDER));
+    let second = run(&mut status);
+    assert_eq!(second, [2], "{first:?}");
 }
 
 /// T section 10.9, M P8: after a start, a probe group of the earlier start
@@ -1122,24 +1279,25 @@ fn p10_a_malformed_event_in_the_middle_of_a_batch_is_skipped() {
     let applied = s.apply_update(NOW * 1000, batch, &FakeClock::default());
     assert_eq!(funded(0), Some(before + 2));
     assert!(applied.is_ok());
-    // The request path: a deal's read with a malformed funding keeps the
+    // The event view: a deal's read with a malformed funding keeps the
     // deployment and the handover.
     let mut fields = deal_fields(stream(1));
     fields["provider"] = json!(profile_of(1));
     fields["buyer_pubkey"] = json!(hex::encode(buyer_key(1).verifying_key().to_bytes()));
+    s.observe(event(book_of(1), "tee.stream.deployed", pack(&fields)))
+        .unwrap();
     let read = vec![
-        event(book_of(1), "tee.stream.deployed", pack(&fields)),
         event(stream(1), "tee.stream.funded", json!({"amount":"many"})),
         event(stream(1), "tee.stream.handover", handover()),
     ];
-    let applied = s.apply_read(NOW * 1000, read, &at(NOW * 1000));
+    let applied = s.apply_update(NOW * 1000, read, &at(NOW * 1000));
     assert!(s.knows_handover(&stream(1)));
     assert_eq!(funded(1), Some(0));
     assert!(applied.is_ok());
 }
 
 #[test]
-fn p15_a_deal_read_on_the_request_path_gets_no_close_until_the_event_view_applies_it() {
+fn p15_only_a_live_funded_deal_gets_a_close() {
     let (s, _) = seller(1);
     let closes = || -> Vec<[u8; 64]> {
         s.tick(NOW, 0)
@@ -1151,7 +1309,7 @@ fn p15_a_deal_read_on_the_request_path_gets_no_close_until_the_event_view_applie
             .collect()
     };
     // A restarted seller program whose event view did not replay these two
-    // deals; `stream_idle_s` passed since their deployments, and the book
+    // deals; the seller's silence passed since their deployments, and the book
     // ended deal 1 before the restart.
     let deployment = |i| {
         let mut fields = deal_fields(stream(i));
@@ -1165,7 +1323,7 @@ fn p15_a_deal_read_on_the_request_path_gets_no_close_until_the_event_view_applie
         "seller_wallet":hex::encode(SELLER_WALLET),"handover":true});
     let read = NOW * 1000;
     let clock = at(read);
-    s.apply_read(
+    s.apply_update(
         read,
         vec![
             deployment(1),
@@ -1175,20 +1333,9 @@ fn p15_a_deal_read_on_the_request_path_gets_no_close_until_the_event_view_applie
         &clock,
     )
     .unwrap();
-    let open = deployment(2);
-    s.apply_read(
-        read,
-        vec![
-            open.clone(),
-            event(stream(2), "tee.stream.handover", handover()),
-        ],
-        &clock,
-    )
-    .unwrap();
-    assert_eq!(closes(), Vec::<[u8; 64]>::new());
     // P15 holds once the event view applies the open deal's deployment and
     // its first funding (B5).
-    s.observe(open).unwrap();
+    s.observe(deployment(2)).unwrap();
     let mut funded = event(stream(2), "tee.stream.funded", json!({"amount":"1000"}));
     funded.block_time = NOW - 4000;
     s.observe(funded).unwrap();
@@ -1202,7 +1349,7 @@ fn p15_a_deal_read_on_the_request_path_gets_no_close_until_the_event_view_applie
 fn g8_free_money_follows_the_actual_stream_balance() {
     let (s, _) = seller(1);
     let deal = s.deal(&stream(0)).unwrap();
-    let free = || s.free_money(&deal.state());
+    let free = || s.free_money(deal.rates.get().unwrap(), false, &deal.state());
     assert_eq!(free(), TARGET);
     for n in 1..=50 {
         let (status, amount) = if n % 2 == 0 { (3, 0) } else { (1, 0) };
@@ -1277,8 +1424,64 @@ fn g8_a_top_up_racing_admissions_of_its_deal_never_overserves() {
         let deal = s.deal(&stream(0)).unwrap();
         let state = deal.state();
         assert_eq!(state.funding_count, before + 1, "round {round}");
-        assert_eq!(s.free_money(&state), TARGET + TOP_UP - (COVERED + 4) * COST);
+        assert_eq!(
+            s.free_money(deal.rates.get().unwrap(), false, &state),
+            TARGET + TOP_UP - (COVERED + 4) * COST
+        );
     }
+}
+
+/// P10, C2, G8: the first money of a deal at the prices and fees of the market covers one request
+/// at a time. Those sent beside it are `402 not_covered` and hold nothing, and the money of a
+/// top-up admits the next one while the first still runs.
+#[test]
+fn p10_a_fresh_deal_of_the_market_covers_one_request_at_a_time() {
+    use tee_market_api::{economics, CALLBACK_FEE, FEE_UNIT, INIT_FEE};
+    let (mut s, _) = seller(0);
+    Arc::get_mut(&mut s).unwrap().fees = Fees::market();
+    let mut fields = deal_fields(stream(0));
+    fields["buyer_pubkey"] = json!(hex::encode(buyer_key(0).verifying_key().to_bytes()));
+    fields["prices"] = json!([1_000_000_000, 500_000_000, 4_000_000_000_u64]);
+    fields["context_length"] = json!(131_072);
+    for event in [
+        event(book_of(0), "tee.stream.deployed", pack(&fields)),
+        event(book_of(0), "tee.stream.rates", rates(&fields)),
+        event(stream(0), "tee.stream.funded", json!({"amount":"0"})),
+        event(stream(0), "tee.stream.handover", handover()),
+    ] {
+        s.observe(event).unwrap();
+    }
+    let deal = s.deal(&stream(0)).unwrap();
+    let rates = deal.rates.get().unwrap();
+    // C2: one million tokens at the highest price, with the fees of the opening.
+    let opening = economics::checked_min_opening_money_for_rates(rates, 4 * FEE_UNIT, 50).unwrap();
+    let balance = opening
+        - INIT_FEE
+        - CALLBACK_FEE
+        - economics::stream_deploy_route_for_rates(rates)
+        - economics::stream_opening_routes_for_rates(rates);
+    s.stream_balance(&stream(0), Some(balance));
+    let free = || s.free_money(rates, false, &deal.state());
+    let ask = |n| {
+        let mut request = request(0, n, model_of(0));
+        let body = json!({"model":model_of(0),"messages":[],"stream":true,"max_tokens":400});
+        request.body = serde_json::to_vec(&body).unwrap();
+        s.admit(request, NOW, 0)
+            .map(|admitted| admitted.cost)
+            .map_err(|refused| (refused.status, refused.code))
+    };
+    // 130,672 input and 400 output tokens, their commission, the report and the payout.
+    let cost = 132_272_000 + 661_360 + 3 * FEE_UNIT + 2 * FEE_UNIT;
+    let before = free();
+    assert!((cost..2 * cost).contains(&before), "{before}");
+    assert_eq!(ask(1), Ok(cost));
+    for n in 2..=10 {
+        assert_eq!(ask(n), Err((402, "not_covered")), "request {n}");
+    }
+    assert_eq!(free(), before - cost, "a refused request holds nothing");
+    s.stream_balance(&stream(0), Some(balance + cost));
+    assert_eq!(ask(11), Ok(cost));
+    assert_eq!(ask(12), Err((402, "not_covered")));
 }
 
 /// G8, S3: a balance that covers the G3 requests only without what the
@@ -1288,7 +1491,10 @@ fn g8_the_streams_invoice_keep_is_not_free_money() {
     let (s, _) = seller(1);
     let deal = s.deal(&stream(0)).unwrap();
     s.stream_balance(&stream(0), Some(TARGET));
-    assert_eq!(s.free_money(&deal.state()), 0);
+    assert_eq!(
+        s.free_money(deal.rates.get().unwrap(), false, &deal.state()),
+        0
+    );
     let refused = s.admit(request(0, 1, model_of(0)), NOW, 0).unwrap_err();
     assert_eq!((refused.status, refused.code), (402, "not_covered"));
     s.stream_balance(&stream(0), Some(keep() + COST - 1));
@@ -1301,8 +1507,9 @@ fn g8_the_streams_invoice_keep_is_not_free_money() {
 fn invoice_report_seller(price: u64) -> Arc<Shared> {
     let (mut seller, _) = seller(0);
     let fees = &mut Arc::get_mut(&mut seller).unwrap().fees;
-    fees.payout = Fees::MARKET.payout;
-    fees.invoice_report = Fees::MARKET.invoice_report;
+    fees.payout = Fees::market().payout;
+    // A deal that itself pays for the report of its invoice.
+    fees.invoice_report = tee_market_api::ROUTE;
     let stream = stream(0);
     let mut fields = deal_fields(stream);
     fields["buyer_pubkey"] = json!(hex::encode(buyer_key(0).verifying_key().to_bytes()));
@@ -1311,6 +1518,7 @@ fn invoice_report_seller(price: u64) -> Arc<Shared> {
     set_backing(&seller, model_of(0), profile_of(0), DEAL_NETWORK_FEE);
     for event in [
         event(book_of(0), "tee.stream.deployed", pack(&fields)),
+        event(book_of(0), "tee.stream.rates", rates(&fields)),
         event(stream, "tee.stream.funded", json!({"amount":"0"})),
         event(stream, "tee.stream.handover", handover()),
     ] {
@@ -1323,7 +1531,7 @@ fn invoice_report_seller(price: u64) -> Arc<Shared> {
 fn g8_invoice_report_positive_payment_is_required_for_admission() {
     let s = invoice_report_seller(1_000_000);
     let pre_report_cost = 1 + 1 + tee_market_api::PAYOUT_FEE;
-    let balance = 60_008;
+    let balance = tee_market_api::economics::invoice_keep() + pre_report_cost;
     assert_eq!(balance, keep() + pre_report_cost);
     s.stream_balance(&stream(0), Some(balance));
     let refused = s.admit(request(0, 1, model_of(0)), NOW, 0).unwrap_err();
@@ -1339,7 +1547,7 @@ fn g8_invoice_report_positive_payment_is_required_for_admission() {
 #[test]
 fn g8_invoice_report_zero_payment_is_required_for_admission() {
     let s = invoice_report_seller(0);
-    let balance = 50_005;
+    let balance = tee_market_api::economics::invoice_keep();
     assert_eq!(balance, keep());
     s.stream_balance(&stream(0), Some(balance));
     let refused = s.admit(request(0, 1, model_of(0)), NOW, 0).unwrap_err();
@@ -1355,7 +1563,7 @@ fn g8_invoice_report_is_counted_for_a_restored_invoice() {
     let s = invoice_report_seller(0);
     s.restore_state(&json!({"unsent":[{
         "stream":hex::encode(stream(0)), "n":1, "method":"invoice",
-        "cert":certificate_of(0, 1, 1), "cost":"0", "nonce":null
+        "cert":certificate_of(0, 1, 1), "cost":"0", "sequence":1,"completed_ms":0,"due":false,"nonce":null,"settled":false
     }]}))
     .unwrap();
 
@@ -1397,8 +1605,6 @@ fn set_backing(s: &Shared, model: &str, provider: &str, backing: u128) {
         terms: Some(StoredTerms {
             backing,
             expires_at: NOW + 300,
-            prices: [0; 3],
-            context_length: 1,
         }),
     });
 }
@@ -1456,10 +1662,12 @@ fn p8_first_and_recovery_claims_at_one_before_registration() {
     assert!(claims(s.tick(NOW, 0)).is_empty());
 
     status["profiles"][PROVIDER]["probe"][MODEL] =
-        json!({"request_id":hex::encode([9;16]),"ok":false,"at":NOW * 1000});
+        json!({"request_id":hex::encode([9;16]),"ok":false,"at":NOW * 1000 + 1});
     let read = s.begin_status_read().unwrap();
     s.update_status_from_read(read, status).unwrap();
-    let next = claims(s.tick(NOW, 0));
+    // At least a second after the failure.
+    assert!(claims(s.tick(NOW + 1, 0)).is_empty());
+    let next = claims(s.tick(NOW + 2, 0));
     assert_eq!(next.len(), 1);
     assert_ne!(next[0]["probe_claim"]["id"], claim["id"]);
     assert_eq!(next[0]["probe_claim"]["total"], 1);
@@ -1521,8 +1729,15 @@ fn t10_9_a_first_probe_does_not_take_a_live_deals_only_provider_permit() {
     s.capacity_applied(1, s.sale_capacity(1));
     s.update_status_from_read(s.begin_status_read().unwrap(), status)
         .unwrap();
-    assert_eq!(s.reservations(&s.program()).providers[PROVIDER], 1);
-    assert!(claims(s.tick(NOW, 0)).is_empty());
+    let held = || s.reservations(&s.program()).providers[endpoint_host(PROVIDER)];
+    assert_eq!(held(), 1);
+    // The only claim is a group of the passed pair for a higher level, which
+    // takes no slot of the host.
+    for claim in claims(s.tick(NOW, 0)) {
+        let claim = &claim["probe_claim"];
+        assert!(claim["model"] == MODEL && claim["total"].as_u64() > Some(1));
+    }
+    assert_eq!(held(), 1);
 }
 
 /// T section 10.9, M P8: a provider whose probes keep failing does not
@@ -1540,19 +1755,20 @@ fn t10_9_a_failing_provider_does_not_starve_the_next_one() {
         .unwrap();
     let mut selected = Vec::new();
     for round in 1..=4u8 {
-        let first = claims(s.tick(NOW, 0));
+        let now = NOW + 2 * u64::from(round);
+        let first = claims(s.tick(now, 0));
         assert_eq!(first.len(), 1, "{round}: {first:?}");
         let claim = &first[0]["probe_claim"];
         let id = claim["id"].clone();
         let provider = claim["provider"].as_str().unwrap().to_owned();
         selected.push(provider.clone());
         status["profiles"][provider.as_str()]["probe"][claim["model"].as_str().unwrap()] = json!({
-            "request_id":hex::encode([round;16]),"ok":false,"at":NOW * 1000 + u64::from(round)
+            "request_id":hex::encode([round;16]),"ok":false,"at":now * 1000 + u64::from(round)
         });
         s.update_status_from_read(s.begin_status_read().unwrap(), status.clone())
             .unwrap();
         s.claims_due();
-        assert_eq!(claims(s.tick(NOW, 0)), first);
+        assert_eq!(claims(s.tick(now, 0)), first);
         s.probe_claim_answer(
             &first[0],
             &json!({"probe_claim":{"id":id,"done":true,"ok":false}}),
@@ -1589,4 +1805,452 @@ fn t10_9_a_terminal_claim_answer_asks_for_a_fresh_status_read() {
         &json!({"probe_claim":{"id":id,"done":true,"ok":false}}),
     );
     assert!(s.probing());
+}
+
+/// P3, T section 10.9: a model that a probe group found gone stays so until a group passes; a
+/// provider that only fails says nothing about it.
+#[test]
+fn p3_a_dropped_model_is_back_once_its_probe_passes() {
+    let (s, _) = seller(0);
+    s.program().registration.take();
+    without_offers(&s);
+    let mut status = slots(4, 1);
+    status["profiles"][PROVIDER]["models"] = json!([MODEL]);
+    status["profiles"][SECOND_PROVIDER]["ready"] = json!(false);
+    let mut dropped = Vec::new();
+    for (n, end) in ["fails", "gone", "fails", "ok"].iter().enumerate() {
+        status["profiles"][PROVIDER]["probe"][MODEL] = json!({"ok":false,
+            "request_id":hex::encode([n as u8; 16]),"at":(NOW + 1) * 1000});
+        let read = s.begin_status_read().unwrap();
+        s.update_status_from_read(read, status.clone()).unwrap();
+        let claim = claims(s.tick(NOW, 0)).remove(0);
+        let mut reply = json!({"id":claim["probe_claim"]["id"],"done":true,"ok":false});
+        reply[*end] = json!(true);
+        s.probe_claim_answer(&claim, &json!({"probe_claim":reply}));
+        dropped.push(s.program().dropped(PROVIDER, MODEL));
+    }
+    assert_eq!(dropped, [false, true, true, false]);
+}
+
+/// P3, P8: without a free slot a pair that is not qualified runs one probe in the slot of its own
+/// deal, once that deal runs no request; a failing pair without a deal does not hold it back. The
+/// slot goes back at each end of the probe, and the deal is served, or closed with a gone model.
+#[test]
+fn p8_an_unqualified_pair_probes_in_the_slot_of_its_own_idle_deal() {
+    // The deal holds the last slot of the machine, then the one of its provider.
+    for (machine, limit) in [(1, 4), (4, 1)] {
+        let (s, _) = seller(1);
+        without_offers(&s);
+        let mut status = slots(machine, limit);
+        let profiles = status["profiles"].as_object_mut().unwrap();
+        profiles.remove(SECOND_PROVIDER);
+        let mut show = |probe: Value| {
+            let older = json!({"ok":false,"request_id":hex::encode([1; 16]),"at":1});
+            status["profiles"][PROVIDER]["probe"] = json!({MODEL:probe,(MODELS[1]):older});
+            let read = s.begin_status_read().unwrap();
+            s.update_status_from_read(read, status.clone()).unwrap();
+        };
+        let group =
+            |n: u8, ok: bool| json!({"ok":ok,"request_id":hex::encode([n; 16]),"at":NOW * 1000});
+        let admit = |n| {
+            let admitted = s.admit(request(0, n, MODEL), NOW, 0);
+            admitted.map_err(|e| (e.status, e.code))
+        };
+        let probes = || claims(s.tick(NOW + 2, 0));
+        let ends = |claim: &Value, end: &str| {
+            let mut reply = json!({"id":claim["probe_claim"]["id"],"done":true,"ok":false});
+            reply[end] = json!(true);
+            s.probe_claim_answer(claim, &json!({"probe_claim":reply}));
+        };
+        let held = || s.reservations(&s.program()).total;
+
+        let running = admit(1).unwrap();
+        show(Value::Null);
+        assert!(probes().is_empty(), "a request runs in the slot");
+        s.delivered(&running);
+        for (n, end) in [(2, "deferred"), (3, "failed")] {
+            let claim = probes().remove(0);
+            let probe = &claim["probe_claim"];
+            assert_eq!((&probe["model"], held()), (&json!(MODEL), 1));
+            assert_eq!((&probe["total"], &probe["slots"]), (&json!(1), &json!(1)));
+            assert!(probes().is_empty(), "one probe");
+            assert_eq!(admit(n).err(), Some((429, "busy")));
+            ends(&claim, end);
+            s.delivered(&admit(n).unwrap());
+            show(Value::Null);
+        }
+        show(group(2, false));
+        assert_eq!(admit(4).err(), Some((503, "not_ready")));
+        ends(&probes().remove(0), "ok");
+        show(group(3, true));
+        s.delivered(&admit(4).unwrap());
+        show(Value::Null);
+        let deal = s.deal(&stream(0)).unwrap();
+        assert!(!s.program().removed(&deal));
+        ends(&probes().remove(0), "gone");
+        assert!(s.program().removed(&deal));
+        assert_eq!(held(), 1);
+    }
+}
+
+/// P8: a probe takes the slot of one of two deals of its pair, and the other deal is served. A deal
+/// that ends meanwhile leaves its slot to the probe until the outcome.
+#[test]
+fn p8_a_probe_takes_the_slot_of_one_of_two_deals_of_its_pair() {
+    let (s, _) = seller(5);
+    without_offers(&s);
+    let mut status = slots(5, 3);
+    status["profiles"][PROVIDER]["probe"][MODEL] = Value::Null;
+    let read = s.begin_status_read().unwrap();
+    s.update_status_from_read(read, status).unwrap();
+    let held = || s.reservations(&s.program()).total;
+    let admit = |i, n| s.admit(request(i, n, MODEL), NOW, 0);
+    let running = admit(0, 1).unwrap();
+    let claim = claims(s.tick(NOW, 0)).remove(0);
+    assert_eq!(held(), 5);
+    let busy = admit(4, 1).err().unwrap();
+    assert_eq!((busy.status, busy.code), (429, "busy"));
+    s.delivered(&running);
+    admit(0, 2).unwrap();
+    let closing = json!({"requested_at":NOW + 1200});
+    s.observe(event(stream(4), "tee.stream.closing", closing))
+        .unwrap();
+    assert_eq!(held(), 5);
+    let reply = json!({"id":claim["probe_claim"]["id"],"done":true,"ok":true});
+    s.probe_claim_answer(&claim, &json!({"probe_claim":reply}));
+    assert_eq!(held(), 4);
+}
+
+/// P8, T section 10.9: a seller program that starts while the probe of an earlier start still runs
+/// in the only slot, which its deal holds, starts no second one. Once the status shows the end, the
+/// deal is served, or its slot takes the next probe.
+#[test]
+fn p8_a_start_during_a_probe_in_the_slot_of_a_deal_waits_for_its_end() {
+    for passed in [true, false] {
+        let (s, _) = seller(1);
+        without_offers(&s);
+        s.program().probes_reconciled = false;
+        let mut status = slots(1, 1);
+        let profiles = status["profiles"].as_object_mut().unwrap();
+        profiles.remove(SECOND_PROVIDER);
+        let mut show = |probe: Value| {
+            status["profiles"][PROVIDER]["probe"] = json!({ MODEL: probe });
+            let read = s.begin_status_read().unwrap();
+            s.update_status_from_read(read, status.clone()).unwrap();
+        };
+        let probes = || claims(s.tick(NOW + 2, 0));
+        let admit = |n| {
+            let admitted = s.admit(request(0, n, MODEL), NOW, 0);
+            admitted.map_err(|e| (e.status, e.code))
+        };
+        show(json!({"ok":false,"request_id":null,"at":null}));
+        assert!(probes().is_empty(), "the earlier probe runs");
+        show(json!({"ok":passed,"request_id":hex::encode([2;16]),"at":NOW * 1000}));
+        if passed {
+            admit(1).unwrap();
+            continue;
+        }
+        assert_eq!(admit(1).err(), Some((503, "not_ready")));
+        let claim = probes().remove(0);
+        let probe = &claim["probe_claim"];
+        assert_eq!((&probe["total"], &probe["slots"]), (&json!(1), &json!(1)));
+        let reply = json!({"id":probe["id"],"done":true,"ok":true});
+        s.probe_claim_answer(&claim, &json!({"probe_claim":reply}));
+        show(json!({"ok":true,"request_id":hex::encode([3;16]),"at":NOW * 1000}));
+        admit(1).unwrap();
+    }
+}
+
+/// T section 10.9: a provider refuses for a while after a trial above what it bears. The recovery
+/// takes several probes, and its pass starts no second trial.
+#[test]
+fn t10_9_a_failed_trial_is_not_claimed_again_after_a_slow_recovery() {
+    let (s, _) = seller(0);
+    // Without a registration no offer holds the place of the provider.
+    s.program().registration.take();
+    without_offers(&s);
+    let mut status = slots(4, 1);
+    status["profiles"][PROVIDER]["models"] = json!([MODEL]);
+    status["profiles"][SECOND_PROVIDER]["ready"] = json!(false);
+    s.update_status(status.clone()).unwrap();
+    let mut totals = Vec::new();
+    for _ in 0..12 {
+        for claim in claims(s.tick(NOW, 0)) {
+            let claimed = &claim["probe_claim"];
+            totals.push(claimed["total"].as_u64().unwrap());
+            let ok = totals.len() == 4;
+            status["profiles"][PROVIDER]["probe"][MODEL] = json!({"ok":ok,
+                "request_id":hex::encode([totals.len() as u8; 16]),"at":(NOW + 1) * 1000});
+            s.probe_claim_answer(
+                &claim,
+                &json!({"probe_claim":{"id":claimed["id"],"done":true,"ok":ok}}),
+            );
+        }
+        let read = s.begin_status_read().unwrap();
+        s.update_status_from_read(read, status.clone()).unwrap();
+    }
+    assert!(totals[0] > 1 && totals[1..] == [1, 1, 1], "{totals:?}");
+}
+
+#[test]
+fn invoice_keep_is_outside_admission_even_after_many_small_payments() {
+    let (s, _) = seller(1);
+    let deal = s.deal(&stream(0)).unwrap();
+    let floor = tee_market_api::economics::invoice_keep();
+    let mut balance = floor;
+    let free = || s.free_money(deal.rates.get().unwrap(), false, &deal.state());
+    for n in 1..=400 {
+        s.stream_balance(&stream(0), Some(balance));
+        assert_eq!(free(), balance - floor);
+        if free() < COST {
+            let refused = s.admit(request(0, n, MODEL), NOW, 0).unwrap_err();
+            assert_eq!((refused.status, refused.code), (402, "not_covered"));
+            let added = 2 * COST - free();
+            s.observe(event(
+                stream(0),
+                "tee.stream.funded",
+                json!({"amount":added.to_string()}),
+            ))
+            .unwrap();
+            balance += added;
+            s.stream_balance(&stream(0), Some(balance));
+        }
+        let admitted = s.admit(request(0, n, MODEL), NOW, 0).unwrap();
+        assert_eq!(free(), balance - floor - COST);
+        let calls = s
+            .finish(&admitted, Some(certificate_of(0, n, 1)), true, None)
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "invoice");
+        s.observe(event(
+            book_of(0),
+            "tee.request.closed",
+            closed(stream(0), n, 1, paid(n)),
+        ))
+        .unwrap();
+        balance -= u128::from(paid(n)) + 1 + REPORT + PAYOUT;
+        assert!(balance >= floor);
+        s.stream_balance(&stream(0), Some(balance));
+        assert_eq!(free(), balance - floor);
+    }
+    // Even after days without a request the first fresh read excludes the floor.
+    for days in [1, 3, 10] {
+        s.stream_balance(&stream(0), Some(floor + days));
+        assert_eq!(
+            s.free_money(deal.rates.get().unwrap(), false, &deal.state()),
+            days
+        );
+    }
+    s.stream_balance(&stream(0), Some(floor - 1));
+    assert_eq!(
+        s.free_money(deal.rates.get().unwrap(), false, &deal.state()),
+        0
+    );
+}
+
+#[test]
+fn published_buyer_and_cheap_hour_are_served() {
+    for balance in [6_311_585, 6_393_905, 7_875_845, 999_999_999, 1_000_000_206] {
+        let (s, _) = seller(1);
+        s.stream_balance(&stream(0), Some(keep() + balance));
+        s.admit(request(0, 1, MODEL), NOW, 0).unwrap();
+    }
+    // A minute between invoices. Each read includes the preceding work and native rent.
+    let (s, _) = seller(1);
+    for minute in 0..=60u64 {
+        let balance = keep() + 1_000_482_380 - u128::from(minute) * (736 * 60 + 24_000);
+        s.stream_balance(&stream(0), Some(balance));
+        let n = minute + 1;
+        let now = NOW + minute * 60;
+        s.check_clock(now * 1000, &at(now * 1000)).unwrap();
+        let admitted = s.admit(request(0, n, MODEL), now, 0).unwrap();
+        s.finish(&admitted, Some(certificate_of(0, n, 1)), true, None)
+            .unwrap();
+        let settled = closed(stream(0), n, 1, paid(n));
+        s.observe(Event {
+            block_time: now,
+            ..event(book_of(0), "tee.request.closed", settled)
+        })
+        .unwrap();
+    }
+    let (s, _) = seller(1);
+    let stream = stream(0);
+
+    let deal = s.deal(&stream).unwrap();
+    let silent = deal.state().last_message + SELLER_SILENCE_S;
+    let ends = |at| {
+        let close = |a: &Action| matches!(a, Action::Wallet(call) if call.to == stream && call.method == "close");
+        s.tick(at, 0).iter().any(close)
+    };
+    s.stream_balance(&stream, Some(7_875_845));
+    assert!(!ends(NOW));
+    s.program().newest_block_ms = Some((silent + 1) * 1000);
+    assert!(ends(silent + 1));
+    assert!(!ends(silent + 1));
+}
+
+#[test]
+fn an_old_admission_keeps_its_money_across_two_equal_reads() {
+    let (s, _) = seller(3);
+    let deal = s.deal(&stream(0)).unwrap();
+    let free = || s.free_money(deal.rates.get().unwrap(), false, &deal.state());
+    let read = keep() + 2 * COST;
+    s.stream_balance(&stream(0), Some(read));
+    assert_eq!(free(), 2 * COST);
+    let first = s.admit(request(0, 1, MODEL), NOW, 0).unwrap();
+    assert_eq!(first.cost, COST);
+    for _ in 0..2 {
+        s.stream_balance(&stream(0), Some(read));
+        assert_eq!(free(), COST);
+    }
+    let second = s.admit(request(0, 2, MODEL), NOW, 0).unwrap();
+    assert_eq!(second.cost, COST);
+    assert_eq!(free(), 0);
+    let denied = s.admit(request(0, 3, MODEL), NOW, 0).unwrap_err();
+    assert_eq!(denied.code, "not_covered");
+    assert_eq!(denied.status, 402);
+}
+
+/// T 10.9: the pause after the failed groups of these tests, of which none cost money, is over.
+const FAILED_MS: u64 = (NOW - 60) * 1000;
+fn recovery_seller() -> Arc<Shared> {
+    let (s, _) = seller(0);
+    without_offers(&s);
+    for pairs in s.program().config.as_mut().unwrap().models.values_mut() {
+        for pair in pairs.values_mut() {
+            pair.deals = 1;
+        }
+    }
+    s
+}
+
+#[test]
+fn model_recovery_preserves_offers() {
+    let s = recovery_seller();
+    let mut status = slots(50, 25);
+    status["profiles"][PROVIDER]["probe"][MODEL] =
+        json!({"ok":false,"at":FAILED_MS,"request_id":hex::encode([8;16])});
+    s.update_status(status.clone()).unwrap();
+    let actions = s.tick(NOW, 0);
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::SignOffer {model, ..} if model == "second")));
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, Action::SignOffer {model, ..} if model == MODEL)));
+    let claim = claims(actions).remove(0);
+    assert_eq!(claim["probe_claim"]["model"], MODEL);
+    assert_eq!(claim["probe_claim"]["total"], 1);
+    assert_eq!(claim["probe_claim"]["slots"], 1);
+    let id = &claim["probe_claim"]["id"];
+    s.probe_claim_answer(
+        &claim,
+        &json!({"probe_claim":{"id":id,"done":true,"ok":true}}),
+    );
+    status["profiles"][PROVIDER]["probe"][MODEL] =
+        json!({"ok":true,"at":NOW * 1000+1,"request_id":hex::encode([9;16])});
+    s.update_status_from_read(s.begin_status_read().unwrap(), status)
+        .unwrap();
+    assert!(s
+        .tick(NOW, 1)
+        .iter()
+        .any(|a| matches!(a, Action::SignOffer {model, ..} if model == MODEL)));
+}
+
+#[test]
+fn model_recovery_leaves_room_for_growth() {
+    let s = recovery_seller();
+    s.program().registration.take();
+    let mut status = slots(50, 1);
+    status["profiles"][SECOND_PROVIDER]["ready"] = json!(false);
+    for n in 0..2 {
+        status["profiles"][PROVIDER]["probe"][MODEL] =
+            json!({"ok":false,"at":FAILED_MS+n,"request_id":format!("{n:032x}")});
+        let read = s.begin_status_read().unwrap();
+        s.update_status_from_read(read, status.clone()).unwrap();
+        let mut selected = claims(s.tick(NOW, n));
+        assert_eq!(selected.len(), 1, "{n}");
+        let claim = selected.remove(0);
+        let body = &claim["probe_claim"];
+        if n == 0 {
+            assert_eq!(body["model"], "second");
+            assert!(body["total"].as_u64().unwrap() > 1);
+        } else {
+            assert_eq!(body["model"], MODEL);
+            assert_eq!(body["total"], 1);
+        }
+        s.probe_claim_answer(
+            &claim,
+            &json!({"probe_claim":{"id":body["id"],"done":true,"ok":false}}),
+        );
+    }
+}
+
+/// T 10.9: after a start, a model that always fails does not keep the provider from its higher
+/// trial, whichever of the two is claimed first; the failed pair is asked again all the same.
+#[test]
+fn a_model_that_always_fails_does_not_stop_growth() {
+    for (failing, passing) in [(MODEL, "second"), ("second", MODEL)] {
+        let s = recovery_seller();
+        s.program().registration.take();
+        let mut status = slots(50, 1);
+        status["profiles"][SECOND_PROVIDER]["ready"] = json!(false);
+        status["profiles"][PROVIDER]["probe"] = Value::Null;
+        let mut seen = Vec::new();
+        for n in 0..8 {
+            let read = s.begin_status_read().unwrap();
+            s.update_status_from_read(read, status.clone()).unwrap();
+            for claim in claims(s.tick(NOW, n)) {
+                let body = &claim["probe_claim"];
+                let model = body["model"].as_str().unwrap().to_owned();
+                let (total, ok) = (body["total"].as_u64().unwrap(), model == passing);
+                status["profiles"][PROVIDER]["probe"][&model] =
+                    json!({"ok":ok,"at":FAILED_MS + n,"request_id":format!("{:032x}", n + 1)});
+                if ok && total > 1 {
+                    status["profiles"][PROVIDER]["slots"] =
+                        json!({"max":total,"busy":0,"free":total});
+                }
+                s.probe_claim_answer(
+                    &claim,
+                    &json!({"probe_claim":{"id":body["id"],"done":true,"ok":ok}}),
+                );
+                seen.push((model, total));
+            }
+        }
+        let trials = seen.iter().filter(|(_, total)| *total > 1).count();
+        assert_eq!(trials, 1, "{seen:?}");
+        let repeats = seen.iter().filter(|(model, _)| model == failing).count();
+        assert!(repeats > 1, "{seen:?}");
+    }
+}
+
+/// P10: an open deal keeps its closed numbers only inside the window of
+/// 1,024, and of a chain that serves each event once the ids of the last two
+/// updates are kept, in which an event counts once.
+#[test]
+fn p10_what_is_settled_leaves_the_memory() {
+    let (s, _) = seller(1);
+    let deal = s.deal(&stream(0)).unwrap();
+    let funded = || deal.state().funding_count;
+    for n in 1..=3 * REQUEST_WINDOW {
+        s.seen_turn();
+        s.observe(event(
+            book_of(0),
+            "tee.request.closed",
+            closed(stream(0), n, 1, 0),
+        ))
+        .unwrap();
+        let before = funded();
+        let funding = event(stream(0), "tee.stream.funded", json!({"amount":"1"}));
+        s.observe(funding.clone()).unwrap();
+        s.observe(funding.clone()).unwrap();
+        s.seen_turn();
+        s.observe(funding).unwrap();
+        assert_eq!(funded(), before + 1);
+    }
+    let state = deal.state();
+    assert_eq!(state.closed.len() as u64, REQUEST_WINDOW);
+    assert!(state.closed_for(1));
+    let seen = s.seen();
+    assert!(seen.now.len() + seen.before.len() <= 2);
 }

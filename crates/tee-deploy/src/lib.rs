@@ -10,6 +10,7 @@ mod diagnostics;
 mod events;
 #[cfg(any(test, feature = "test-stand"))]
 pub mod local_stand;
+#[cfg(test)]
 #[allow(dead_code, clippy::all)]
 #[rustfmt::skip]
 mod event_log_capnp;
@@ -19,6 +20,7 @@ pub mod orders;
 /// K4: the one shared parser of the seller program.
 #[path = "../../tee-seller/src/policy_opening.rs"]
 pub mod policy_opening;
+pub mod registration;
 pub mod runtime;
 mod snp_vcek;
 
@@ -32,6 +34,7 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
+use ed25519_dalek::SigningKey;
 use futures_util::StreamExt;
 use rand_core::{OsRng, RngCore};
 use sandbox_records::Record;
@@ -41,7 +44,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -49,7 +52,10 @@ use tee_miner::{
     core::{Core, CredentialTarget, OwnerBindingRequest, SecretInput},
     Attestor,
 };
-use tee_miner_provider_api::{ConsolePlugin, Machine, Origins, PluginError, Profile, Session};
+use tee_miner_provider_api::attested_tls::{self, spki_sha256};
+use tee_miner_provider_api::{
+    daughter_locator, ConsolePlugin, Machine, Origins, PluginError, Profile, Session,
+};
 use tee_miner_provider_api::{DeployFailure, DeployStep};
 use tee_miner_verifier::{
     verify_attestation, Collateral, EvidenceEnvelope, HardwareIdentity, VerificationContext,
@@ -109,6 +115,7 @@ impl PackagedManifest {
 /// Trusted image-owned inputs, never supplied by an HTTP request.
 pub struct DeploymentInputs {
     pub profiles_json: Vec<u8>,
+    /// The miner releases of the image; the last one is the current one.
     pub releases: Vec<Release>,
     pub daughters: Vec<DaughterRelease>,
     pub policy: VerificationPolicy,
@@ -133,20 +140,26 @@ pub struct MinerAttestation {
     pub peer_certificate: Vec<u8>,
 }
 
-/// Trusted construction-time capability. Implementations authenticate HTTPS
-/// for the exact supplied IP and return that response connection's certificate.
+/// Trusted construction-time capability. Implementations use HTTPS to the
+/// exact supplied address and return that response connection's certificate.
 /// Runtime requests cannot install an implementation or its trust policy.
 #[async_trait]
 pub trait MinerTransport: Send + Sync {
-    async fn attest(&self, address: &str, nonce: [u8; 32]) -> Result<MinerAttestation, String>;
+    async fn attest(
+        &self,
+        address: SocketAddr,
+        nonce: [u8; 32],
+    ) -> Result<MinerAttestation, String>;
 
-    /// `POST /v1/sandbox/attest` `{stage:"boot",challenge}` on the daughter's port 8700
+    /// `POST /v1/sandbox/attest` `{stage:"boot",challenge}` at the daughter's address
     /// (GOSH Sandbox Interfaces §§2, 4.2): the response body and that response connection's
-    /// leaf DER.
+    /// leaf DER. The daughter gives a connection only to a known client (§4): `key` is the
+    /// module's `sign` key.
     async fn daughter_boot(
         &self,
-        address: &str,
+        address: SocketAddr,
         challenge: [u8; 32],
+        key: &SigningKey,
     ) -> Result<(Vec<u8>, Vec<u8>), String>;
 }
 
@@ -155,9 +168,11 @@ const INVALID_CONNECTED_RESPONSE: &str = "invalid connected miner response";
 /// module accepts (technical section 22.1); it reads no more of a larger one.
 const MAX_CONNECTED_RESPONSE_BYTES: usize = 64 * 1024;
 
+type ClientTls = rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>;
+
 pub struct HttpsMinerTransport {
-    client: reqwest::Client,
-    port: u16,
+    tls: ClientTls,
+    socket: Option<PathBuf>,
     #[cfg(any(test, feature = "test-certificates"))]
     diagnostics: Option<diagnostics::Diagnostics>,
 }
@@ -171,38 +186,33 @@ impl HttpsMinerTransport {
         value: impl FnOnce() -> Value,
     ) {
         if let Some(sink) = &self.diagnostics {
-            sink.record(stage, nonce, value());
+            sink.record(stage, nonce, value);
         }
     }
-    #[cfg(test)]
-    fn with_roots(roots: rustls::RootCertStore, port: u16) -> Result<Self, String> {
-        Self::with_tls(
-            tls13()?.with_root_certificates(roots).with_no_client_auth(),
-            port,
-            None,
-        )
+    /// HTTPS to the server with the attested TLS key `pin`, or to any one, whose certificate the
+    /// caller compares with the attested key (technical section 8.1). With `socket` every
+    /// connection goes to the byte relay there, which carries it on (technical section 22).
+    pub fn new(pin: Option<[u8; 32]>, socket: Option<&Path>) -> Result<Self, String> {
+        Ok(Self {
+            tls: attested_tls::client(pin)?,
+            socket: socket.map(Path::to_owned),
+            #[cfg(any(test, feature = "test-certificates"))]
+            diagnostics: None,
+        })
     }
 
-    /// The same checks with every connection made to the byte relay at
-    /// `socket`, which carries it to the miner (technical section 22).
-    pub fn through(roots: rustls::RootCertStore, socket: &Path) -> Result<Self, String> {
-        Self::with_tls(
-            tls13()?.with_root_certificates(roots).with_no_client_auth(),
-            8700,
-            Some(socket),
-        )
-    }
-
-    /// Applies this transport's fixed TLS and HTTP restrictions to `tls`.
-    fn with_tls(
-        mut tls: rustls::ClientConfig,
-        port: u16,
-        socket: Option<&Path>,
-    ) -> Result<Self, String> {
+    /// The client of one request, with this transport's fixed TLS and HTTP restrictions; it proves
+    /// `key` if there is one.
+    fn client(&self, key: Option<&SigningKey>) -> Result<reqwest::Client, String> {
+        let tls = self.tls.clone();
+        let mut tls = match key {
+            Some(key) => tee_seller::client_key::proving(tls, key),
+            None => tls.with_no_client_auth(),
+        };
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         tls.resumption = rustls::client::Resumption::disabled();
         tls.enable_early_data = false;
-        let mut builder = reqwest::Client::builder()
+        let mut builder = tee_miner_provider_api::watched_client()
             .use_preconfigured_tls(tls)
             .tls_info(true)
             .https_only(true)
@@ -215,49 +225,25 @@ impl HttpsMinerTransport {
             .no_brotli()
             .no_deflate()
             .no_zstd();
-        if let Some(socket) = socket {
-            builder = builder.unix_socket(socket);
+        if let Some(socket) = &self.socket {
+            builder = builder.unix_socket(socket.as_path());
         }
-        let client = builder
+        builder
             .build()
-            .map_err(|_| "cannot initialize miner HTTPS transport")?;
-        Ok(Self {
-            client,
-            port,
-            #[cfg(any(test, feature = "test-certificates"))]
-            diagnostics: None,
-        })
+            .map_err(|_| "cannot initialize miner HTTPS transport".to_owned())
     }
-
-    #[cfg(test)]
-    fn new_for_test(roots: Vec<Vec<u8>>, port: u16) -> Result<Self, String> {
-        let mut store = rustls::RootCertStore::empty();
-        for der in roots {
-            store
-                .add(rustls::pki_types::CertificateDer::from(der))
-                .map_err(|_| "invalid test TLS root")?;
-        }
-        Self::with_roots(store, port)
-    }
-}
-
-/// A TLS 1.3-only client configuration over the ring provider.
-fn tls13() -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, String> {
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| "cannot configure miner TLS".to_owned())
 }
 
 #[async_trait]
 impl MinerTransport for HttpsMinerTransport {
-    async fn attest(&self, address: &str, nonce: [u8; 32]) -> Result<MinerAttestation, String> {
-        let ip: IpAddr = address
-            .parse()
-            .map_err(|_| "invalid miner address".to_owned())?;
-        let endpoint = format!("https://{}/v1/attest", SocketAddr::new(ip, self.port));
+    async fn attest(
+        &self,
+        address: SocketAddr,
+        nonce: [u8; 32],
+    ) -> Result<MinerAttestation, String> {
         let response = self
-            .client
-            .post(endpoint)
+            .client(None)?
+            .post(format!("https://{address}/v1/attest"))
             .json(&json!({"nonce":hex::encode(nonce)}))
             .header(header::CONNECTION, "close")
             .send()
@@ -301,7 +287,8 @@ impl MinerTransport for HttpsMinerTransport {
                     nonce,
                     || json!({"status":200,"body_length":body.len()}),
                 );
-                INVALID_CONNECTED_RESPONSE.to_owned()
+                // A cut answer is a transport failure, not an invalid one (section 22.1).
+                "miner HTTPS broke off".to_owned()
             })?;
             if chunk.len() > MAX_CONNECTED_RESPONSE_BYTES - body.len() {
                 #[cfg(any(test, feature = "test-certificates"))]
@@ -330,19 +317,13 @@ impl MinerTransport for HttpsMinerTransport {
 
     async fn daughter_boot(
         &self,
-        address: &str,
+        address: SocketAddr,
         challenge: [u8; 32],
+        key: &SigningKey,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        let ip: IpAddr = address
-            .parse()
-            .map_err(|_| "invalid daughter address".to_owned())?;
-        let endpoint = format!(
-            "https://{}/v1/sandbox/attest",
-            SocketAddr::new(ip, DAUGHTER_PORT)
-        );
         let response = self
-            .client
-            .post(endpoint)
+            .client(Some(key))?
+            .post(format!("https://{address}/v1/sandbox/attest"))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONNECTION, "close")
             .body(format!(
@@ -365,7 +346,7 @@ impl MinerTransport for HttpsMinerTransport {
         let mut stream = response.bytes_stream();
         let mut body = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| INVALID_CONNECTED_RESPONSE.to_owned())?;
+            let chunk = chunk.map_err(|_| "daughter HTTPS broke off".to_owned())?;
             if chunk.len() > MAX_CONNECTED_RESPONSE_BYTES - body.len() {
                 return Err(INVALID_CONNECTED_RESPONSE.to_owned());
             }
@@ -375,8 +356,8 @@ impl MinerTransport for HttpsMinerTransport {
     }
 }
 
-/// The daughter's HTTPS port (GOSH Sandbox Interfaces §2).
-const DAUGHTER_PORT: u16 = 8700;
+/// The port of a machine without launch data (technical section 3.4).
+const DEFAULT_PORT: u16 = 8700;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -436,6 +417,9 @@ pub struct Deployment {
     core: Core,
     providers: BTreeMap<String, Provider>,
     releases: BTreeMap<[u8; 32], Vec<u8>>,
+    /// The last packaged miner release: an order whose release is not in `releases` gets it
+    /// (technical section 22, "Deployment order").
+    current_release: [u8; 32],
     /// Each daughter release's image and its reference policy (GOSH Sandbox Interfaces §3).
     daughters: BTreeMap<[u8; 32], (Vec<u8>, VerificationPolicy)>,
     /// X3: each packaged daughter release with a hosting profile of a console of this module, as
@@ -447,16 +431,17 @@ pub struct Deployment {
     module_release_id: [u8; 32],
     /// K4: the openings of `verifier_executables`, by BLAKE3 code hash.
     verifier_openings: BTreeMap<[u8; 32], policy_opening::PolicyOpening>,
+    /// K4: the openings of the executables read from the network, by BLAKE3 code hash.
+    network_openings: std::sync::Mutex<BTreeMap<[u8; 32], policy_opening::PolicyOpening>>,
     transport: Arc<dyn MinerTransport>,
     request_nonce: std::sync::Mutex<RequestNonce>,
-    /// Serializes a credential activation with storing its tenant digest.
-    activation: tokio::sync::Mutex<()>,
     #[cfg(any(test, feature = "test-certificates"))]
     diagnostics: RwLock<Option<diagnostics::Diagnostics>>,
     /// Test builds: the module runs on a network, where `orders::MACHINE_INTERVAL` bounds every
     /// provider and the terms of its daughters.
     #[cfg(feature = "test-certificates")]
     on_network: std::sync::atomic::AtomicBool,
+    submission: tokio::sync::Mutex<()>,
     orders: tokio::sync::Mutex<orders::OrderState>,
     orders_changed: tokio::sync::Notify,
     view_changed: tokio::sync::Notify,
@@ -468,6 +453,8 @@ pub struct Deployment {
     rechecks: std::sync::Mutex<Vec<orders::Recheck>>,
     /// D2: with the packaged `network`, the signed deploy of the module's own wallet.
     wallet_deploy: std::sync::OnceLock<network::WalletDeploy>,
+    registering: tokio::sync::Mutex<registration::Registering>,
+    registration_due: tokio::sync::Notify,
     #[cfg(test)]
     controls: Option<TestControls>,
 }
@@ -477,14 +464,12 @@ struct TestOptions {
     origins_client: reqwest::Client,
     nonces: Vec<[u8; 32]>,
     now_seconds: u64,
-    first_try: Duration,
     poll_interval: Duration,
 }
 #[cfg(test)]
 struct TestControls {
     nonces: std::sync::Mutex<std::collections::VecDeque<[u8; 32]>>,
     now_seconds: u64,
-    first_try: Duration,
     poll_interval: Duration,
 }
 
@@ -538,7 +523,6 @@ impl Deployment {
             .controls = Some(TestControls {
             nonces: std::sync::Mutex::new(options.nonces.into()),
             now_seconds: options.now_seconds,
-            first_try: options.first_try,
             poll_interval: options.poll_interval,
         });
         Ok(module)
@@ -568,6 +552,11 @@ impl Deployment {
                 return Err("duplicate console plugin".to_owned());
             }
         }
+        let current_release = inputs
+            .releases
+            .last()
+            .ok_or("missing packaged miner releases")?
+            .release_id;
         let mut releases = BTreeMap::new();
         for release in inputs.releases {
             if !valid_image(&release.image, &release.release_id) {
@@ -590,9 +579,6 @@ impl Deployment {
             if releases.insert(release.release_id, release.image).is_some() {
                 return Err("duplicate packaged release".to_owned());
             }
-        }
-        if releases.is_empty() {
-            return Err("missing packaged miner releases".to_owned());
         }
         let mut daughters = BTreeMap::new();
         let mut daughter_profiles = std::collections::BTreeSet::new();
@@ -691,6 +677,7 @@ impl Deployment {
             core,
             providers,
             releases,
+            current_release,
             daughters,
             daughter_profiles,
             policy: inputs.policy,
@@ -698,13 +685,14 @@ impl Deployment {
             snp_vcek,
             module_release_id: inputs.module_release_id,
             verifier_openings,
+            network_openings: std::sync::Mutex::default(),
             transport,
             request_nonce: std::sync::Mutex::new(RequestNonce::fresh()),
-            activation: tokio::sync::Mutex::new(()),
             #[cfg(any(test, feature = "test-certificates"))]
             diagnostics: RwLock::new(None),
             #[cfg(feature = "test-certificates")]
             on_network: false.into(),
+            submission: tokio::sync::Mutex::new(()),
             orders: tokio::sync::Mutex::new(orders::OrderState::default()),
             orders_changed: tokio::sync::Notify::new(),
             view_changed: tokio::sync::Notify::new(),
@@ -712,6 +700,8 @@ impl Deployment {
             event_view: std::sync::Mutex::new(orders::EventView::default()),
             rechecks: std::sync::Mutex::new(Vec::new()),
             wallet_deploy: std::sync::OnceLock::new(),
+            registering: tokio::sync::Mutex::default(),
+            registration_due: tokio::sync::Notify::new(),
             #[cfg(test)]
             controls: None,
         }))
@@ -788,6 +778,7 @@ impl Deployment {
             .unwrap_or_else(|error| error.into_inner()));
         if let Some(deploy) = self.wallet_deploy.get() {
             status["wallet_deploy"] = json!(deploy.message(&self.core).ok());
+            status["wallet_generation"] = json!(self.authorized_generation());
         }
         status
     }
@@ -865,7 +856,7 @@ impl Deployment {
     fn now_seconds(&self) -> u64 {
         #[cfg(test)]
         if let Some(controls) = &self.controls {
-            return controls.now_seconds;
+            return controls.now_seconds + tests::clock_step();
         }
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -890,31 +881,20 @@ impl Deployment {
         nonce
     }
 
-    /// The first try of the miner on a started machine comes 90 s after its
-    /// start (technical section 22).
-    fn first_try(&self) -> Duration {
-        #[cfg(test)]
-        if let Some(controls) = &self.controls {
-            return controls.first_try;
-        }
-        Duration::from_secs(90)
-    }
-
-    /// The readiness wait tries the miner and inspects the machine every five
-    /// minutes (technical section 22).
-    fn poll_interval(&self) -> Duration {
+    /// The increment between questions to a started guest (technical §22.7).
+    fn pause(&self) -> Duration {
         #[cfg(test)]
         if let Some(controls) = &self.controls {
             return controls.poll_interval;
         }
-        Duration::from_secs(300)
+        Duration::from_secs(1)
     }
 
     #[cfg(any(test, feature = "test-certificates"))]
     fn diagnostic(&self, stage: &'static str, nonce: [u8; 32], fields: impl FnOnce() -> Value) {
         if let Ok(sink) = self.diagnostics.read() {
             if let Some(sink) = &*sink {
-                sink.record(stage, nonce, fields());
+                sink.record(stage, nonce, fields);
             }
         }
     }
@@ -924,13 +904,20 @@ impl Deployment {
         provider: &str,
         session: &Session,
         machine: Machine,
+        port: u16,
         expected_release: Option<[u8; 32]>,
     ) -> Result<Value, Error> {
         #[cfg(any(test, feature = "test-certificates"))]
         let diagnostic = self.diagnostics.read().ok().and_then(|value| value.clone());
-        let result = self
-            .certify_inner(provider, session, machine, expected_release)
-            .await;
+        let machine_id = machine.machine_id.clone();
+        let result = tokio::select! {
+            biased;
+            certified = self.certify_inner(provider, machine, port, expected_release) => certified,
+            ended = tee_deploy_vpsbg::with_retry_after(self.guest_ended(provider, session, &machine_id)) => Err(match ended {
+                Ok(()) => Error::provider(),
+                Err(error) => error,
+            }),
+        };
         #[cfg(any(test, feature = "test-certificates"))]
         if let Some(diagnostic) = diagnostic {
             diagnostic.flush().await;
@@ -938,17 +925,47 @@ impl Deployment {
         result
     }
 
-    async fn certify_inner(
+    /// Ends once the console shows that the guest of a started machine ended: the machine is off
+    /// and unlocked, because a locked one may only restart. A refused inspection is the error.
+    /// No elapsed time ends the wait.
+    async fn guest_ended(
         &self,
         provider: &str,
         session: &Session,
+        machine_id: &str,
+    ) -> Result<(), Error> {
+        let console = self.providers.get(provider).ok_or_else(Error::not_found)?;
+        let mut pause = orders::Pause::default();
+        loop {
+            tokio::time::sleep(pause.next(self.pause())).await;
+            let current = console.plugin.inspect(&console.net, session, machine_id);
+            match current.await {
+                Ok(current) if !current.running => {}
+                // The machine is gone, and its guest with it.
+                Err(PluginError::Provider(404)) => return Ok(()),
+                Err(error) if !error.is_unanswered() && !error.is_locked() => {
+                    return Err(Error::plugin(error));
+                }
+                _ => continue,
+            }
+            let ready = console
+                .plugin
+                .check_reuse(&console.net, session, machine_id);
+            if !matches!(ready.await, Err(error) if error.is_locked() || error.is_unanswered()) {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn certify_inner(
+        &self,
+        provider: &str,
         machine: Machine,
+        port: u16,
         expected_release: Option<[u8; 32]>,
     ) -> Result<Value, Error> {
-        if machine.machine_id.is_empty()
-            || machine.machine_id.len() > 255
-            || machine.address.parse::<IpAddr>().is_err()
-        {
+        let ip: IpAddr = machine.address.parse().map_err(|_| Error::provider())?;
+        if machine.machine_id.is_empty() || machine.machine_id.len() > 255 {
             return Err(Error::provider());
         }
         // Technical section 22: the console reporting the machine not running
@@ -956,16 +973,14 @@ impl Deployment {
         if !machine.running {
             return Err(Error::provider());
         }
-        let console = self.providers.get(provider).ok_or_else(Error::not_found)?;
+        let mut pause = orders::Pause::default();
         loop {
-            // Each round tries the miner with a fresh challenge; the next
-            // round, five minutes on, bounds it (technical section 22.1).
-            let deadline = tokio::time::Instant::now() + self.poll_interval();
+            // Each try has a fresh challenge (technical section 22.1).
             let nonce = self.challenge();
-            let evidence =
-                tokio::time::timeout_at(deadline, self.transport.attest(&machine.address, nonce))
-                    .await
-                    .unwrap_or_else(|_| Err("miner did not answer".to_owned()));
+            let evidence = self
+                .transport
+                .attest(SocketAddr::new(ip, port), nonce)
+                .await;
             if let Err(error) = &evidence {
                 if error == INVALID_CONNECTED_RESPONSE {
                     return Err(Error::provider());
@@ -1007,19 +1022,31 @@ impl Deployment {
                     let Some(Collateral::Snp(supplied)) = supplied else {
                         return Err(Error::provider());
                     };
-                    let collateral = resolver
+                    let found = resolver
                         .resolve(
                             evidence,
                             supplied,
                             &self.policy,
-                            deadline,
                             #[cfg(any(test, feature = "test-certificates"))]
                             self.diagnostics.read().ok().and_then(|value| value.clone()),
                             #[cfg(any(test, feature = "test-certificates"))]
                             nonce,
                         )
                         .await?;
+                    // The lookup got no answer: the miner is asked again with a fresh challenge.
+                    let Some((mut collateral, crl)) = found else {
+                        tokio::time::sleep(pause.next(self.pause())).await;
+                        continue;
+                    };
                     now_seconds = self.now_seconds();
+                    // Section 22.4: AMD's current list replaces the packaged one only when the
+                    // packaged ARK signed it and it is valid now. A list that revokes the issuer
+                    // is current too, and the verifier refuses the machine by it.
+                    if let Some(crl) = crl.filter(|crl| {
+                        snp_vcek::crl_is_current(&collateral.ark_der, crl, now_seconds)
+                    }) {
+                        collateral.crls_der = vec![crl];
+                    }
                     verified = verify_attestation(
                         evidence,
                         &Collateral::Snp(collateral),
@@ -1046,19 +1073,12 @@ impl Deployment {
                     }
                     _ => Error::provider(),
                 })?;
-                let binding_now_seconds = self.now_seconds();
-                let binding = verify_tls_binding(
-                    evidence,
-                    &verified,
-                    &connection.peer_certificate,
-                    machine.address.parse().map_err(|_| Error::provider())?,
-                    binding_now_seconds,
-                );
+                let binding = verify_tls_binding(evidence, &verified, &connection.peer_certificate);
                 #[cfg(any(test, feature = "test-certificates"))]
                 self.diagnostic(
                     "tls_binding",
                     nonce,
-                    || json!({"result":if binding.is_ok() {"ok"} else {"rejected"},"now_seconds":binding_now_seconds}),
+                    || json!({"result":if binding.is_ok() {"ok"} else {"rejected"}}),
                 );
                 binding?;
                 if expected_release.is_some_and(|id| id != verified.release_id)
@@ -1070,18 +1090,57 @@ impl Deployment {
                 }
                 return self.certified(provider, &machine, &verified.hw_identity);
             }
-            if let Ok(current) = console
-                .plugin
-                .inspect(&console.net, session, &machine.machine_id)
-                .await
-            {
-                if !current.running {
-                    return Err(Error::provider());
-                }
-            }
-            tokio::time::sleep_until(deadline).await;
+            tokio::time::sleep(pause.next(self.pause())).await;
         }
     }
+}
+
+impl Deployment {
+    /// Inspects the machine that the miner order `order` delivered and certifies it again: the
+    /// certificate, the address of the machine and its boot image. Only a machine whose console
+    /// names its boot image is certified (technical section 22, `POST /v1/recheck`).
+    async fn recertify(
+        &self,
+        name: &str,
+        order: u64,
+        machine_id: &str,
+    ) -> Result<(Value, SocketAddr, String), Error> {
+        let (provider, session) = self.provider(name)?;
+        let machine = provider
+            .plugin
+            .inspect(&provider.net, &session, machine_id)
+            .await
+            .map_err(Error::plugin)?;
+        let image_id = machine.image_id.clone().unwrap_or_default();
+        if machine.machine_id != machine_id || image_id.is_empty() {
+            return Err(Error::provider());
+        }
+        let operator = self.core.owner_account().ok_or_else(Error::internal)?;
+        let address = delivered_address(&operator, order, &machine)?;
+        let certified = self
+            .certify(name, &session, machine, address.port(), None)
+            .await?;
+        Ok((certified, address, image_id))
+    }
+}
+
+/// Providers, VPSBG: the address of the machine that `operator`'s `order` was delivered on. Its
+/// port is the one with which its launch data have the digest that the console reports.
+fn delivered_address(
+    operator: &[u8; 32],
+    order: u64,
+    machine: &Machine,
+) -> Result<SocketAddr, Error> {
+    let port = match &machine.launch_sha256 {
+        Some(launch_sha256) => {
+            let number = machine.machine_id.parse().map_err(|_| Error::provider())?;
+            daughter_locator::port(&orders::locator(operator, order), number, launch_sha256)
+                .ok_or_else(Error::provider)?
+        }
+        None => DEFAULT_PORT,
+    };
+    let ip = machine.address.parse().map_err(|_| Error::provider())?;
+    Ok(SocketAddr::new(ip, port))
 }
 
 impl Deployment {
@@ -1112,9 +1171,9 @@ impl Deployment {
     }
 
     /// Certifies an admitted daughter (technical sections 22.1 and 22, canon change C5.5):
-    /// the live IP certificate check and the GOSH Sandbox §3 Boot proof at
-    /// `/v1/sandbox/attest` on the same connection with a fresh Boot challenge, then
-    /// DeployCert. Returns the certified answer and the checked Boot's SHA-256.
+    /// the GOSH Sandbox §3 Boot proof at `/v1/sandbox/attest` with a fresh Boot challenge,
+    /// whose TLS key is the connection's, then DeployCert. Returns the certified answer and
+    /// the checked Boot's SHA-256.
     async fn certify_daughter(
         &self,
         provider: &str,
@@ -1124,105 +1183,110 @@ impl Deployment {
     ) -> Result<(Value, [u8; 32]), Error> {
         if machine.machine_id.is_empty()
             || machine.machine_id.len() > 255
-            || machine.address.parse::<IpAddr>().ok() != Some(expected.ip)
+            || machine.address.parse::<IpAddr>().ok() != Some(expected.address.ip())
             || !machine.running
         {
             return Err(Error::provider());
         }
-        let console = self.providers.get(provider).ok_or_else(Error::not_found)?;
         let (_, policy) = self
             .daughters
             .get(&expected.release_id)
             .ok_or_else(Error::mismatch)?;
-        loop {
-            let deadline = tokio::time::Instant::now() + self.poll_interval();
-            let challenge = self.challenge();
-            let response = tokio::time::timeout_at(
-                deadline,
-                self.transport.daughter_boot(&machine.address, challenge),
-            )
-            .await
-            .unwrap_or_else(|_| Err("daughter did not answer".to_owned()));
-            match response {
-                Err(error) if error == INVALID_CONNECTED_RESPONSE => return Err(Error::provider()),
-                Err(_) => {}
-                Ok((body, leaf)) => {
-                    let spki = leaf_spki_sha256(&leaf, expected.ip, self.now_seconds())?;
-                    let now_seconds = self.now_seconds();
-                    let mut verified = None;
-                    let mut mismatch = false;
-                    let mut wrong_host = false;
-                    let opening = daughter::check_boot(
-                        &body,
-                        &challenge,
-                        |evidence, collateral, report_data| {
-                            // Check the typed opening actually carried by this response against
-                            // the pinned policy. It supplies certificates, never trust roots.
-                            let report = EvidenceEnvelope {
-                                v: 1,
-                                nonce: [0; 32],
-                                key_manifest: Vec::new(),
-                                attestation: evidence.to_vec(),
-                            };
-                            match tee_miner_verifier::verify_daughter_attestation(
-                                evidence,
-                                collateral,
-                                policy,
-                                now_seconds,
-                                report_data,
-                            ) {
-                                Ok(daughter) => {
-                                    let release_id = daughter.release_id;
-                                    verified = Some(daughter);
-                                    return Ok(release_id);
+        let certified = async {
+            let mut pause = orders::Pause::default();
+            loop {
+                let challenge = self.challenge();
+                let sign = self.core.sign_key();
+                let response = self
+                    .transport
+                    .daughter_boot(expected.address, challenge, &sign);
+                match response.await {
+                    Err(error) if error == INVALID_CONNECTED_RESPONSE => return Err(evidence()),
+                    Err(_) => tokio::time::sleep(pause.next(self.pause())).await,
+                    Ok((body, leaf)) => {
+                        let spki = leaf_spki_sha256(&leaf).map_err(|_| evidence())?;
+                        let now_seconds = self.now_seconds();
+                        let mut verified = None;
+                        let mut mismatch = false;
+                        let mut wrong_host = false;
+                        let opening = daughter::check_boot(
+                            &body,
+                            &challenge,
+                            |evidence, collateral, report_data| {
+                                // Check the typed opening actually carried by this response against
+                                // the pinned policy. It supplies certificates, never trust roots.
+                                let report = EvidenceEnvelope {
+                                    v: 1,
+                                    nonce: [0; 32],
+                                    key_manifest: Vec::new(),
+                                    attestation: evidence.to_vec(),
+                                };
+                                match tee_miner_verifier::verify_daughter_attestation(
+                                    evidence,
+                                    collateral,
+                                    policy,
+                                    now_seconds,
+                                    report_data,
+                                ) {
+                                    Ok(daughter) => {
+                                        let release_id = daughter.release_id;
+                                        verified = Some(daughter);
+                                        return Ok(release_id);
+                                    }
+                                    Err(
+                                        VerifyError::MeasurementRejected
+                                        | VerifyError::ReleaseRejected,
+                                    ) => mismatch = true,
+                                    Err(VerifyError::PolicyRejected) => {
+                                        wrong_host = snp_vcek::refused_host(
+                                            &report,
+                                            policy,
+                                            collateral,
+                                            now_seconds,
+                                        );
+                                    }
+                                    Err(_) => {}
                                 }
-                                Err(
-                                    VerifyError::MeasurementRejected | VerifyError::ReleaseRejected,
-                                ) => mismatch = true,
-                                Err(VerifyError::PolicyRejected) => {
-                                    wrong_host = snp_vcek::refused_host(
-                                        &report,
-                                        policy,
-                                        collateral,
-                                        now_seconds,
-                                    );
-                                }
-                                Err(_) => {}
+                                wrong_host |=
+                                    snp_vcek::unadmitted_host(&report, policy, &self.collateral);
+                                Err("daughter evidence rejected".to_owned())
+                            },
+                            &spki,
+                            expected,
+                        );
+                        let release = verified.as_ref().map(|v| v.release_id);
+                        let opening = opening.map_err(|_| {
+                            if mismatch || release.is_some_and(|id| id != expected.release_id) {
+                                Error::mismatch()
+                            } else if wrong_host {
+                                Error::wrong_host()
+                            } else {
+                                evidence()
                             }
-                            wrong_host |=
-                                snp_vcek::unadmitted_host(&report, policy, &self.collateral);
-                            Err("daughter evidence rejected".to_owned())
-                        },
-                        &spki,
-                        expected,
-                    );
-                    let release = verified.as_ref().map(|v| v.release_id);
-                    let opening = opening.map_err(|_| {
-                        if mismatch || release.is_some_and(|id| id != expected.release_id) {
-                            Error::mismatch()
-                        } else if wrong_host {
-                            Error::wrong_host()
-                        } else {
-                            Error::provider()
-                        }
-                    })?;
-                    let verified = verified.ok_or_else(Error::internal)?;
-                    let answer = self.certified(provider, &machine, &verified.hw_identity)?;
-                    return Ok((answer, opening.record.sha256()));
+                        })?;
+                        let verified = verified.ok_or_else(Error::internal)?;
+                        let answer = self.certified(provider, &machine, &verified.hw_identity)?;
+                        return Ok((answer, opening.record.sha256()));
+                    }
                 }
             }
-            if let Ok(current) = console
-                .plugin
-                .inspect(&console.net, session, &machine.machine_id)
-                .await
-            {
-                if !current.running {
-                    return Err(Error::provider());
-                }
+        };
+        tokio::select! {
+            biased;
+            certified = certified => certified,
+            ended = tee_deploy_vpsbg::with_retry_after(self.guest_ended(provider, session, &machine.machine_id)) => {
+                ended?;
+                Err(Error::provider().because(SWITCHED_OFF))
             }
-            tokio::time::sleep_until(deadline).await;
         }
     }
+}
+
+/// Why a daughter's attempt failed, in its signed answer (market 3.2).
+const SWITCHED_OFF: &str = "guest_switched_off";
+
+fn evidence() -> Error {
+    Error::provider().because("evidence_refused")
 }
 
 /// The `tls_spki_sha256` of the verified strict manifest v2 in `evidence`.
@@ -1246,61 +1310,26 @@ fn attested_tls_hash(
     .map_err(|_| Error::provider())
 }
 
+/// The connection's leaf has the attested TLS key (technical section 8.1).
 fn verify_tls_binding(
     evidence: &EvidenceEnvelope,
     verified: &tee_miner_verifier::VerifiedTee,
     peer_certificate: &[u8],
-    expected_ip: IpAddr,
-    now_seconds: u64,
 ) -> Result<(), Error> {
-    let hash = attested_tls_hash(evidence, verified)?;
-    if leaf_spki_sha256(peer_certificate, expected_ip, now_seconds)? != hash {
+    let attested = attested_tls_hash(evidence, verified)?;
+    if leaf_spki_sha256(peer_certificate)? != attested {
         return Err(Error::provider());
     }
     Ok(())
 }
 
-/// The SPKI digest of the connection's leaf after the section 22.1 live IP certificate
-/// check: one DER certificate, valid at `now_seconds`, for server authentication, naming
-/// `expected_ip`.
-fn leaf_spki_sha256(
-    peer_certificate: &[u8],
-    expected_ip: IpAddr,
-    now_seconds: u64,
-) -> Result<[u8; 32], Error> {
+/// The SHA-256 of the TLS key of the connection's leaf, which has at most 64 KiB (technical
+/// section 22.1).
+fn leaf_spki_sha256(peer_certificate: &[u8]) -> Result<[u8; 32], Error> {
     if peer_certificate.len() > MAX_CONNECTED_RESPONSE_BYTES {
         return Err(Error::provider());
     }
-    let (remaining, leaf) =
-        x509_parser::parse_x509_certificate(peer_certificate).map_err(|_| Error::provider())?;
-    if !remaining.is_empty() {
-        return Err(Error::provider());
-    }
-    let before = leaf.validity().not_before.timestamp();
-    let after = leaf.validity().not_after.timestamp();
-    let now: i64 = now_seconds.try_into().map_err(|_| Error::provider())?;
-    if now < before || now >= after || before >= after {
-        return Err(Error::provider());
-    }
-    if !leaf
-        .extended_key_usage()
-        .map_err(|_| Error::provider())?
-        .is_some_and(|usage| usage.value.server_auth)
-    {
-        return Err(Error::provider());
-    }
-    let expected = match expected_ip {
-        IpAddr::V4(ip) => ip.octets().to_vec(),
-        IpAddr::V6(ip) => ip.octets().to_vec(),
-    };
-    let san = leaf
-        .subject_alternative_name()
-        .map_err(|_| Error::provider())?
-        .ok_or_else(Error::provider)?;
-    if !san.value.general_names.iter().any(|name| matches!(name, x509_parser::extensions::GeneralName::IPAddress(bytes) if *bytes == expected.as_slice())) {
-        return Err(Error::provider());
-    }
-    Ok(Sha256::digest(leaf.public_key().raw).into())
+    spki_sha256(peer_certificate).ok_or_else(Error::provider)
 }
 
 fn valid_provider_id(id: &str) -> bool {
@@ -1340,6 +1369,12 @@ async fn bind_owner(
     request: Request<Body>,
 ) -> Result<Json<Value>, Error> {
     let input: OwnerBindingRequest = read_json(request).await?;
+    if let Some(wallet) = module.wallet_deploy.get() {
+        let owner = &input.owner_contract;
+        if [owner.dapp_id, owner.account_id].concat() != wallet.owner.0 {
+            return Err(Error::malformed());
+        }
+    }
     let bound = module.core.bind_owner(input)?;
     // The order worker takes its operator's orders from now on (market D1).
     module.orders_changed.notify_one();
@@ -1363,38 +1398,32 @@ async fn secret(
 ) -> Result<Json<Value>, Error> {
     module.core.require_operator()?;
     let input: SecretInput = read_json(request).await?;
-    let _activation = module.activation.lock().await;
     let provider = module.providers.get(&input.target);
-    let activated = std::sync::Mutex::new(None);
-    let activated_tenant = &activated;
     let target = provider.map(|p| CredentialTarget {
         id: &p.profile.id,
         session: &p.session,
     });
     let result = module
         .core
-        .accept_provider_credential(input, target, |credential| async move {
-            let provider = provider.expect("core validated the provider target");
-            let (session, tenant) = provider
-                .plugin
-                .activate(&provider.net, &provider.profile, credential)
-                .await?;
-            *activated_tenant.lock().unwrap_or_else(|e| e.into_inner()) = tenant;
-            Ok(session)
-        })
+        .accept_provider_credential(
+            input,
+            target,
+            |credential| async move {
+                let provider = provider.expect("core validated the provider target");
+                provider
+                    .plugin
+                    .activate(&provider.net, &provider.profile, credential)
+                    .await
+            },
+            |session, tenant| {
+                if let Some(provider) = provider {
+                    *provider.tenant.write().unwrap_or_else(|e| e.into_inner()) =
+                        tenant.map(|digest| (session.clone(), digest));
+                }
+            },
+        )
         .await
         .map_err(Error::from)?;
-    // The core installed the activated session; its digest is stored with exactly that
-    // session. A failed activation returned above and keeps the previous pair.
-    if let Some(provider) = provider {
-        let session = provider
-            .session
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let tenant = activated.into_inner().unwrap_or_else(|e| e.into_inner());
-        *provider.tenant.write().unwrap_or_else(|e| e.into_inner()) = session.zip(tenant);
-    }
     module.orders_changed.notify_one();
     Ok(Json(result))
 }
@@ -1403,7 +1432,7 @@ async fn recheck(
     request: Request<Body>,
 ) -> Result<Json<Value>, Error> {
     let input: RecheckInput = read_json(authorized(&module, "/v1/recheck", request).await?).await?;
-    let (provider, session) = module.provider(&input.provider)?;
+    module.provider(&input.provider)?;
     if input.machine_id.is_empty() || input.machine_id.len() > 255 {
         return Err(Error::malformed());
     }
@@ -1421,6 +1450,7 @@ async fn recheck(
             _ => return Err(Error::provider()),
         };
         let operator = module.core.owner_account().ok_or_else(Error::internal)?;
+        let address = delivered_address(&operator, facts.order.order, &machine)?;
         let expected = daughter::Expected {
             network: facts.order.network,
             placement: sandbox_records::Placement::Module {
@@ -1431,36 +1461,23 @@ async fn recheck(
                 provider: facts.order.provider,
             },
             release_id: facts.order.release_id,
-            ip: machine.address.parse().map_err(|_| Error::provider())?,
+            address,
             machine_id_sha256: Sha256::digest(input.machine_id.as_bytes()).into(),
         };
         let (certified, boot) = module
             .certify_daughter(&input.provider, &session, machine, &expected)
             .await?;
-        module.queue_daughter_recheck(&facts, &certified, image_id, boot)?;
+        module.queue_daughter_recheck(&facts, &certified, address, image_id, boot)?;
         return Ok(Json(certified));
     }
     // The certificate goes to the wallet of the order that delivered the machine.
-    let wallet = module
+    let (order, wallet) = module
         .delivered_to(&input.provider, &input.machine_id)
         .ok_or_else(Error::not_found)?;
-    let machine = provider
-        .plugin
-        .inspect(&provider.net, &session, &input.machine_id)
-        .await
-        .map_err(Error::plugin)?;
-    // A recheck certifies only a machine whose console names its boot image
-    // (technical section 22, `POST /v1/recheck`).
-    if machine.machine_id != input.machine_id
-        || machine.image_id.as_deref().is_none_or(str::is_empty)
-    {
-        return Err(Error::provider());
-    }
-    let image_id = machine.image_id.clone().unwrap_or_default();
-    let certified = module
-        .certify(&input.provider, &session, machine, None)
+    let (certified, address, image_id) = module
+        .recertify(&input.provider, order, &input.machine_id)
         .await?;
-    module.queue_recheck(wallet, &certified, input.machine_id, image_id)?;
+    module.queue_recheck(wallet, &certified, address, input.machine_id, image_id)?;
     Ok(Json(certified))
 }
 
@@ -1571,6 +1588,8 @@ struct Error {
     step: Option<&'static str>,
     machine_id: Option<String>,
     image_id: Option<String>,
+    /// What a daughter's failed answer says instead of `code` where more is known.
+    reason: Option<std::borrow::Cow<'static, str>>,
     /// A refusal of the machine's host (technical section 22.2), which
     /// only the order processor reads.
     wrong_host: bool,
@@ -1583,6 +1602,7 @@ impl Error {
             step: None,
             machine_id: None,
             image_id: None,
+            reason: None,
             wrong_host: false,
         }
     }
@@ -1591,6 +1611,12 @@ impl Error {
             step: Some(step),
             machine_id,
             image_id,
+            ..self
+        }
+    }
+    fn because(self, reason: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        Self {
+            reason: Some(reason.into()),
             ..self
         }
     }
@@ -1645,11 +1671,28 @@ impl Error {
         }
         match error {
             PluginError::BadCredential(_) => Self::new(StatusCode::BAD_REQUEST, "bad_secret"),
+            // Market D4: repeating the request changes nothing about the first two answers.
+            error if error.is_invalid() => Self::provider().because("provider_rejected_422"),
+            PluginError::Provider(status @ 400..=404) => {
+                Self::provider().because(format!("provider_rejected_{status}"))
+            }
             PluginError::BadRequest(_) => {
                 Self::new(StatusCode::UNPROCESSABLE_ENTITY, "rejected_by_plugin")
             }
             PluginError::Timeout => Self::timeout(),
-            PluginError::Provider(_) | PluginError::Transport(_) => Self::provider(),
+            PluginError::Provider(status) => {
+                Self::provider().because(format!("provider_refused_{status}"))
+            }
+            error if error.is_switched_off() => Self::provider().because(SWITCHED_OFF),
+            error if error.is_unanswered() || error.is_locked() || error.is_local() => {
+                Self::provider()
+            }
+            // An answer that does not fit. Its text stays here; the digits tell one fault from
+            // another, so that only the same one counts as repeated (market D4).
+            PluginError::Transport(fault) => {
+                let digits = hex::encode(&Sha256::digest(fault)[..4]);
+                Self::provider().because(format!("provider_answer_{digits}"))
+            }
         }
     }
     /// What failed, in fixed English, by code and, for a deployment, by step;
@@ -1750,6 +1793,27 @@ impl IntoResponse for Error {
 #[path = "../../../tests/market_codes.rs"]
 mod market_codes;
 
+/// T §§8.1, 22.6: the metadata of a failed deployment is exactly its step and console IDs; an
+/// error without them has no metadata.
+#[cfg(test)]
+#[tokio::test]
+async fn t8_1_the_metadata_of_a_deployment_is_its_step_and_ids() {
+    let error = Error::internal;
+    let failed = Error {
+        step: Some("certify"),
+        machine_id: Some("123".into()),
+        image_id: Some("456".into()),
+        ..error()
+    };
+    let ids = json!({"step":"certify","machine_id":"123","image_id":"456"});
+    for (error, metadata) in [(failed, Some(ids)), (error(), None)] {
+        let body = error.into_response().into_body();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["error"].get("metadata"), metadata.as_ref());
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn every_code_the_module_answers_is_in_market_3_2_with_its_own_message() {
@@ -1785,7 +1849,11 @@ fn every_code_the_module_answers_is_in_market_3_2_with_its_own_message() {
     ];
     let unknown = "unknown_code";
     let fallback = Error::new(StatusCode::BAD_REQUEST, unknown).message();
-    for (_, code) in &codes {
+    // T §8.2: "`message` is a short English description of what failed, readable by a person":
+    // words in ASCII, and no text of another code.
+    let names: std::collections::BTreeSet<_> = codes.iter().map(|(_, code)| code).collect();
+    let mut told = std::collections::BTreeSet::new();
+    for code in names {
         let code: &'static str = Box::leak(code.clone().into_boxed_str());
         for step in steps {
             let message = Error {
@@ -1795,6 +1863,11 @@ fn every_code_the_module_answers_is_in_market_3_2_with_its_own_message() {
             .message();
             assert_ne!(message, code);
             assert_ne!(message, fallback, "{code} at {step:?}");
+            assert!(message.is_ascii() && message.contains(' '), "{code}");
+            assert!(message.starts_with(|c: char| c.is_ascii_alphabetic()));
+            if step.is_none() {
+                assert!(told.insert(message), "{code} has the text of another code");
+            }
         }
     }
 }

@@ -9,9 +9,10 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{value::RawValue, Map, Number, Value};
 use std::{collections::BTreeMap, convert::Infallible, panic::AssertUnwindSafe};
 use tee_miner_provider_api::{
-    Body, Head, KeyOrigin, ModelEntry, OperationHandle, Origins, Outcome, Parser, PluginError,
-    Prepared, Profile, Progress, ProviderError, ProviderPlugin, Request, SecretRedactor, Session,
-    Spend, SpendScope, StreamFormat, RECEIPT_ENVELOPE_BYTES,
+    is_content, is_visible, Body, CacheWrites, Head, KeyOrigin, ModelEntry, OperationHandle,
+    Origins, Outcome, Parser, PluginError, Prepared, Profile, Progress, ProviderError,
+    ProviderPlugin, Request, SecretRedactor, Session, Spend, SpendScope, StreamFormat,
+    RECEIPT_ENVELOPE_BYTES,
 };
 use zeroize::Zeroizing;
 
@@ -31,7 +32,7 @@ fn key_limit<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Number>, D::Erro
     let limit = Number::deserialize(de)?;
     if !limit
         .as_f64()
-        .is_some_and(|limit| limit.is_finite() && limit > 0.0 && limit < 1_000_000.0)
+        .is_some_and(|limit| limit.is_finite() && limit > 0.0)
     {
         return Err(serde::de::Error::custom("invalid key limit"));
     }
@@ -181,6 +182,7 @@ impl ProviderPlugin for OpenRouter {
         model: &ModelEntry,
         mut body: Value,
         stream: bool,
+        cache_long_s: u32,
         _operation: OperationHandle,
     ) -> Result<Prepared, PluginError> {
         let object = body.as_object_mut().ok_or_else(|| {
@@ -199,7 +201,7 @@ impl ProviderPlugin for OpenRouter {
             provider["zdr"] = Value::Bool(true);
         }
         let key = session_key(session)?;
-        let invalid = || PluginError::Transport("invalid OpenRouter working key".into());
+        let invalid = || PluginError::BadCredential("invalid OpenRouter working key".into());
         let authorization = bearer(key).map_err(|_| invalid())?;
         let decoder = SecretRedactor::new(key.as_bytes()).ok_or_else(invalid)?;
         let mut request = request(
@@ -213,11 +215,12 @@ impl ProviderPlugin for OpenRouter {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         ));
+        let writes = CacheWrites::new(&body, cache_long_s);
         Ok(Prepared {
             request,
             stream,
             decoder: Some(Box::new(decoder)),
-            parser: Box::new(OpenRouterParser { stream }),
+            parser: Box::new(OpenRouterParser { stream, writes }),
         })
     }
 
@@ -231,7 +234,7 @@ impl ProviderPlugin for OpenRouter {
         let authorization = bearer(key)
             .map_err(|_| PluginError::Transport("invalid OpenRouter working key".into()))?;
         let (head, body) = net
-            .send(request(
+            .read(request(
                 Method::GET,
                 "/api/v1/key",
                 authorization,
@@ -258,13 +261,6 @@ impl ProviderPlugin for OpenRouter {
             data,
         }))
     }
-
-    fn probe_body(&self) -> Value {
-        serde_json::json!({
-            "messages": [{"role": "user", "content": "Reply with the single word OK."}],
-            "max_tokens": 64
-        })
-    }
 }
 
 type RawObject<'a> = BTreeMap<String, &'a RawValue>;
@@ -290,6 +286,7 @@ fn raw_members(bytes: &[u8]) -> RawObject<'_> {
 
 struct OpenRouterParser {
     stream: bool,
+    writes: CacheWrites,
 }
 
 #[async_trait]
@@ -303,9 +300,9 @@ impl Parser for OpenRouterParser {
         progress: &mut dyn Progress,
     ) -> Outcome {
         if self.stream {
-            parse_sse_body(body, progress).await
+            parse_sse_body(body, self.writes, progress).await
         } else {
-            parse_json_body(body, progress).await
+            parse_json_body(body, self.writes, progress).await
         }
     }
 }
@@ -341,7 +338,12 @@ fn field<T: serde::de::DeserializeOwned>(object: &RawObject<'_>, name: &str) -> 
         .and_then(|raw| serde_json::from_str(raw.get()).ok())
 }
 
-fn record_usage(outcome: &mut Outcome, object: &Map<String, Value>, bytes: &[u8]) {
+fn record_usage(
+    outcome: &mut Outcome,
+    writes: CacheWrites,
+    object: &Map<String, Value>,
+    bytes: &[u8],
+) {
     let text = |name| object.get(name).and_then(Value::as_str);
     outcome.upstream_id = text("id")
         .filter(|id| fits(outcome, id.len()))
@@ -354,7 +356,11 @@ fn record_usage(outcome: &mut Outcome, object: &Map<String, Value>, bytes: &[u8]
     // member is named `$serde_json::private::RawValue` as another value.
     outcome.usage = object
         .contains_key("usage")
-        .then(|| raw_members(bytes).get("usage").copied())
+        .then(|| {
+            tee_miner_provider_api::whole::metadata(bytes)
+                .get("usage")
+                .copied()
+        })
         .flatten()
         .filter(|usage| is_object(usage) && fits(outcome, usage.get().len()))
         .map(|usage| usage.to_owned());
@@ -369,15 +375,20 @@ fn record_usage(outcome: &mut Outcome, object: &Map<String, Value>, bytes: &[u8]
         .as_ref()
         .and_then(|usage| field(usage, "completion_tokens"));
     // OpenRouter plugin canon section 6: zero when the provider reports no cache reads.
-    let cached = usage
+    let details = usage
         .as_ref()
         .and_then(|usage| usage.get("prompt_tokens_details"))
+        .copied();
+    let cached = details
         .and_then(|details| serde_json::from_str::<RawObject<'_>>(details.get()).ok())
         .and_then(|details| details.get("cached_tokens").copied());
     outcome.cached_tokens = match cached {
         Some(cached) => serde_json::from_str(cached.get()).ok(),
         None => usage.is_some().then_some(0),
     };
+    if usage.is_some() {
+        (outcome.write_short_tokens, outcome.write_long_tokens) = writes.split(details);
+    }
 }
 
 /// An `error` field reported by the provider (OpenRouter plugin canon section 6).
@@ -397,6 +408,19 @@ fn sound_call(name: &str, arguments: &str) -> bool {
         && serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object())
 }
 
+/// The number of a streamed function call within `choice`. The format numbers each call. Google
+/// leaves the number out and sends each call whole, so there a call that names its function is
+/// another one; an unnamed part continues the last call.
+fn call_index(calls: &BTreeMap<(u64, u64), (String, String)>, choice: u64, call: &Value) -> u64 {
+    call["index"].as_u64().unwrap_or_else(|| {
+        let last = calls.range((choice, 0)..=(choice, u64::MAX)).next_back();
+        let named = call["function"]["name"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty());
+        last.map_or(0, |((_, index), _)| index.saturating_add(named.into()))
+    })
+}
+
 #[cfg(test)]
 struct Ignored;
 
@@ -409,10 +433,14 @@ impl Progress for Ignored {
 
 #[cfg(test)]
 async fn parse_json(body: Body) -> Outcome {
-    parse_json_body(body, &mut Ignored).await
+    parse_json_body(body, CacheWrites::default(), &mut Ignored).await
 }
 
-async fn parse_json_body(mut body: Body, progress: &mut dyn Progress) -> Outcome {
+async fn parse_json_body(
+    mut body: Body,
+    writes: CacheWrites,
+    progress: &mut dyn Progress,
+) -> Outcome {
     let mut outcome = empty_outcome();
     let mut bytes = Vec::new();
     while let Some(chunk) = body.next().await {
@@ -421,7 +449,7 @@ async fn parse_json_body(mut body: Body, progress: &mut dyn Progress) -> Outcome
         }
         bytes.extend_from_slice(&chunk);
     }
-    match checked_object(&bytes) {
+    match tee_miner_provider_api::whole::chat_object(&bytes) {
         Ok(object) => {
             outcome.terminated = true;
             progress.terminated();
@@ -434,20 +462,11 @@ async fn parse_json_body(mut body: Body, progress: &mut dyn Progress) -> Outcome
                 None => progress.content(),
             }
             if let Some(object) = object {
-                record_usage(&mut outcome, &object, &bytes);
-                let choices = object.get("choices").unwrap_or(&Value::Null);
-                outcome.malformed = choices
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|choice| choice["message"]["tool_calls"].as_array())
-                    .flatten()
-                    .any(|call| {
-                        !sound_call(
-                            call["function"]["name"].as_str().unwrap_or_default(),
-                            call["function"]["arguments"].as_str().unwrap_or_default(),
-                        )
-                    });
+                record_usage(&mut outcome, writes, &object, &bytes);
+                outcome.malformed = object
+                    .get("choices")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_default();
             }
         }
         Err(_) => outcome.error = true,
@@ -457,11 +476,11 @@ async fn parse_json_body(mut body: Body, progress: &mut dyn Progress) -> Outcome
 
 #[cfg(test)]
 async fn parse_sse(body: Body) -> Outcome {
-    parse_sse_body(body, &mut Ignored).await
+    parse_sse_body(body, CacheWrites::default(), &mut Ignored).await
 }
 
-async fn parse_sse_body(body: Body, progress: &mut dyn Progress) -> Outcome {
-    AssertUnwindSafe(parse_sse_inner(body, progress))
+async fn parse_sse_body(body: Body, writes: CacheWrites, progress: &mut dyn Progress) -> Outcome {
+    AssertUnwindSafe(parse_sse_inner(body, writes, progress))
         .catch_unwind()
         .await
         .unwrap_or_else(|_| {
@@ -471,7 +490,7 @@ async fn parse_sse_body(body: Body, progress: &mut dyn Progress) -> Outcome {
         })
 }
 
-async fn parse_sse_inner(body: Body, progress: &mut dyn Progress) -> Outcome {
+async fn parse_sse_inner(body: Body, writes: CacheWrites, progress: &mut dyn Progress) -> Outcome {
     // The prefix read below may already see the end; the chained rest polls again.
     let mut body = body.fuse();
     let mut outcome = empty_outcome();
@@ -516,19 +535,13 @@ async fn parse_sse_inner(body: Body, progress: &mut dyn Progress) -> Outcome {
                 let mut content = false;
                 for (position, choice) in choices.as_array().into_iter().flatten().enumerate() {
                     let delta = &choice["delta"];
-                    let text =
-                        |name: &str| delta[name].as_str().is_some_and(|text| !text.is_empty());
-                    content |= text("content") || text("reasoning");
+                    content |= is_content(delta);
                     let Some(deltas) = delta["tool_calls"].as_array() else {
                         continue;
                     };
-                    content |= !deltas.is_empty();
                     let choice = choice["index"].as_u64().unwrap_or(position as u64);
                     for call in deltas {
-                        let Some(index) = call["index"].as_u64() else {
-                            outcome.malformed = true;
-                            continue;
-                        };
+                        let index = call_index(&calls, choice, call);
                         let (name, arguments) = calls.entry((choice, index)).or_default();
                         name.push_str(call["function"]["name"].as_str().unwrap_or_default());
                         arguments
@@ -537,9 +550,17 @@ async fn parse_sse_inner(body: Body, progress: &mut dyn Progress) -> Outcome {
                 }
                 if content {
                     progress.content();
+                    if choices
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|choice| is_visible(&choice["delta"]))
+                    {
+                        progress.visible();
+                    }
                 }
                 if object.contains_key("usage") {
-                    record_usage(&mut outcome, &object, event.data.as_bytes());
+                    record_usage(&mut outcome, writes, &object, event.data.as_bytes());
                 }
             }
             Ok(None) => {}

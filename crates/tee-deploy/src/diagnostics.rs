@@ -80,7 +80,13 @@ impl Diagnostics {
         });
         Some(Self { queue, counters })
     }
-    pub(crate) fn record(&self, stage: &'static str, nonce: [u8; 32], mut fields: Value) {
+    /// `fields` is made only for a record that has its place in the queue.
+    pub(crate) fn record(
+        &self,
+        stage: &'static str,
+        nonce: [u8; 32],
+        fields: impl FnOnce() -> Value,
+    ) {
         // Readiness failures may fill the entire ten-minute polling window. Keep
         // their counts without spending the queue capacity needed by replay inputs.
         if matches!(stage, "transport_unavailable" | "transport_status") {
@@ -95,18 +101,19 @@ impl Diagnostics {
                 self.counters.status_events.fetch_add(1, Ordering::Relaxed);
                 self.counters
                     .last_status
-                    .store(fields["status"].as_u64().unwrap_or(0), Ordering::Relaxed);
+                    .store(fields()["status"].as_u64().unwrap_or(0), Ordering::Relaxed);
             }
             return;
         }
-        fields["v"] = json!(1);
-        fields["stage"] = json!(stage);
-        fields["nonce"] = json!(hex::encode(nonce));
-        let queued = serde_json::to_vec(&fields)
-            .ok()
-            .filter(|body| body.len() < MAX_RECORD)
-            .is_some_and(|body| self.queue.try_send(Message::Record(body)).is_ok());
-        if !queued {
+        let queued = self.queue.try_reserve().ok().and_then(|place| {
+            let mut fields = fields();
+            fields["v"] = json!(1);
+            fields["stage"] = json!(stage);
+            fields["nonce"] = json!(hex::encode(nonce));
+            let body = serde_json::to_vec(&fields).ok()?;
+            (body.len() < MAX_RECORD).then(|| place.send(Message::Record(body)))
+        });
+        if queued.is_none() {
             self.counters
                 .dropped_records
                 .fetch_add(1, Ordering::Relaxed);

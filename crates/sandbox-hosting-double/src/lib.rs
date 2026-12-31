@@ -1,7 +1,7 @@
 //! Test-only hosting of GOSH Sandbox daughters for the seller program's Sandbox run
 //! (`tee_seller::sandbox_run`): each rental gets the real daughter supervisor
 //! (`sandbox_supervisor::lease::Lease`, its envd gateway and its TLS listener) started in this
-//! process on a local port, under a certificate of a test CA for the rental's Origin IP.
+//! process on a local port.
 //!
 //! `SupervisorHosting` starts them as a direct VLEK route. `module::ModuleRoute` is the module
 //! route: the seller's `ModuleHosting`, the deployment module and its VPSBG plugin are the real
@@ -14,25 +14,23 @@
 #![forbid(unsafe_code)]
 
 use async_trait::async_trait;
-use axum::{body::Bytes, http::StatusCode, response::Response, routing::post, Router};
+use axum::{
+    body::Bytes,
+    http::{StatusCode, Uri},
+    response::Response,
+    routing::{get, post},
+    Router,
+};
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
-use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose,
-};
-use rustls::{
-    pki_types::PrivateKeyDer,
-    server::{ClientHello, ResolvesServerCert},
-    sign::CertifiedKey,
-};
+use rustls::sign::SingleCertAndKey;
 use sandbox_records::{
-    canon::Origin, crypto::sha256, Artifacts, Assignment, Boot, BootKey, NetworkRelease, Placement,
-    Profile, Record, A64,
+    canon::Origin, Artifacts, Assignment, BootKey, NetworkRelease, Placement, Profile, Record, A64,
 };
 use sandbox_supervisor::{
     chain::{Events, ProvedChain},
     gateway::Gateway,
+    image::Host,
     lease::{Byop, Chain, Lease, Workload},
     serve::{serve, Transport},
 };
@@ -46,11 +44,13 @@ use std::{
         Arc, Mutex, MutexGuard,
     },
 };
-use tee_event_proof::{Event, Inbound};
+use tee_miner::tls::TlsIdentity;
+use tee_seller::avm_events::Event;
+use tee_seller::client_key::Known;
 use tee_seller::daughter_tls::{Tls, TlsExchange};
 use tee_seller::sandbox::Outcome;
 use tee_seller::sandbox_run::{Connection, Found, Hosting, Placed, Rental};
-use tee_seller::stand::StandProofs;
+use tee_seller::stand;
 use tokio::task::JoinHandle;
 
 use tee_miner_verifier as verifier;
@@ -80,6 +80,8 @@ impl tee_miner::Attestor for SyntheticAttestor {
 pub struct LocalWorkload {
     running: AtomicBool,
     starts: AtomicUsize,
+    /// envd's files by the query that names them.
+    files: Mutex<BTreeMap<String, Bytes>>,
 }
 
 impl LocalWorkload {
@@ -93,6 +95,9 @@ impl Workload for LocalWorkload {
     fn start(&self, _requested: &Profile, _byop: Option<&Byop>) -> Result<(), String> {
         self.starts.fetch_add(1, Ordering::SeqCst);
         self.running.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn deny(&self, _parent: std::net::Ipv4Addr) -> Result<(), String> {
         Ok(())
     }
     fn stop(&self) -> Result<(), String> {
@@ -223,62 +228,37 @@ impl Drop for Served {
 
 /// The envd double on its socket.
 fn envd(workload: Arc<LocalWorkload>) -> Result<Served, String> {
-    let app = Router::new().route(
-        "/process.Process/Start",
-        post(move |body: Bytes| start(workload.clone(), body)),
-    );
+    let (written, read) = (workload.clone(), workload.clone());
+    let files = |workload: &LocalWorkload, uri: &Uri, body: Option<Bytes>| {
+        let name = uri.query().unwrap_or_default().to_owned();
+        let mut files = workload.files.lock().unwrap_or_else(|e| e.into_inner());
+        match body {
+            Some(body) => files.insert(name, body).unwrap_or_default(),
+            None => files.get(&name).cloned().unwrap_or_default(),
+        }
+    };
+    let write = async move |uri: Uri, body: Bytes| {
+        files(&written, &uri, Some(body));
+        "[]"
+    };
+    let app = Router::new()
+        .route(
+            "/process.Process/Start",
+            post(move |body: Bytes| start(workload.clone(), body)),
+        )
+        .route(
+            "/files",
+            get(async move |uri: Uri| files(&read, &uri, None)).post(write),
+        );
     Served::new(|listener| async move {
         let _ = axum::serve(listener, app).await;
     })
 }
 
 /// The supervisor's fixed certificate.
-#[derive(Debug)]
-struct Fixed(Arc<CertifiedKey>);
-
-impl ResolvesServerCert for Fixed {
-    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.clone())
-    }
-}
-
-/// The test CA and the TLS connector that trusts only it.
-struct Ca {
-    root: Certificate,
-    key: KeyPair,
-    tls: Tls,
-}
-
-impl Ca {
-    fn new() -> Result<Self, String> {
-        let key = KeyPair::generate().map_err(|_| "cannot generate the CA key")?;
-        let mut params =
-            CertificateParams::new(Vec::<String>::new()).map_err(|_| "invalid CA parameters")?;
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let root = params.self_signed(&key).map_err(|_| "cannot sign the CA")?;
-        let tls = Tls::new(&[root.der().to_vec()])?;
-        Ok(Self { root, key, tls })
-    }
-
-    /// The server certificate of `key` for the IP literal or DNS name `name`.
-    fn issue(&self, name: String, key: &KeyPair) -> Result<Arc<Fixed>, String> {
-        let mut params =
-            CertificateParams::new(vec![name]).map_err(|_| "invalid certificate parameters")?;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let leaf = params
-            .signed_by(key, &self.root, &self.key)
-            .map_err(|_| "cannot sign the certificate")?;
-        let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
-        let signing =
-            rustls::crypto::ring::sign::any_supported_type(&key).map_err(|_| "invalid TLS key")?;
-        let certified = CertifiedKey::new(vec![leaf.der().clone()], signing);
-        Ok(Arc::new(Fixed(Arc::new(certified))))
-    }
-}
-
 /// What every daughter of this hosting route is: its release, profile and artifacts, the VLEK
-/// `CSP_ID` of its placement, and the direct renter's assignment key (GOSH Sandbox §3).
+/// `CSP_ID` of its placement, the direct renter's assignment key (GOSH Sandbox §3), and the seller
+/// wallet's key, which the renter names in its Boot input (Extensions X14).
 pub struct Daughters {
     pub release: NetworkRelease,
     pub release_id: [u8; 32],
@@ -288,6 +268,7 @@ pub struct Daughters {
     /// X3: the admitted hosting profile digest of its placement.
     pub hosting_profile_sha256: [u8; 32],
     pub assignment_key: SigningKey,
+    pub parent: SigningKey,
 }
 
 /// One started supervisor.
@@ -300,14 +281,13 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    /// Serves the lease at the endpoint of its Boot, on a local port, with the TLS key `key`
-    /// that the Boot binds.
+    /// Serves the lease on a local port with the TLS key `tls` that its Boot binds, to the clients
+    /// of the assigned access key and those that `known` knows.
     async fn start(
-        ca: &Ca,
-        key: &KeyPair,
-        endpoint: Origin,
+        tls: &Arc<TlsIdentity>,
         lease: Arc<Lease>,
         workload: Arc<LocalWorkload>,
+        known: impl Fn(&[u8; 32]) -> bool + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let envd = envd(workload.clone())?;
         // The one double serves the root envd's and every user's own envd's operations.
@@ -317,7 +297,11 @@ impl Supervisor {
             lease.clone(),
         );
         let router = lease.clone().router().fallback_service(gateway.router());
-        let transport = Transport::new(ca.issue(endpoint.0.to_string(), key)?)?;
+        let assigned = lease.clone();
+        let clients =
+            Known(move |key: &[u8; 32]| assigned.access_key() == Some(*key) || known(key));
+        let certificate = SingleCertAndKey::from(tls.self_signed()?);
+        let transport = Transport::new(Arc::new(certificate), Arc::new(clients))?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|_| "cannot bind the supervisor")?;
@@ -352,12 +336,10 @@ struct Running {
 }
 
 /// The direct VLEK hosting route of the test: `provision` starts one local supervisor per
-/// rental, `find` reports it, `clean` stops it and `connect` opens TLS to it, validated for
-/// the rental's Origin IP under the test CA.
+/// rental, `find` reports it, `clean` stops it and `connect` opens TLS to it.
 pub struct SupervisorHosting {
     daughters: Daughters,
     chain: Arc<dyn Chain>,
-    ca: Ca,
     running: Mutex<BTreeMap<[u8; 32], Running>>,
 }
 
@@ -367,14 +349,8 @@ impl SupervisorHosting {
         Ok(Self {
             daughters,
             chain,
-            ca: Ca::new()?,
             running: Mutex::default(),
         })
-    }
-
-    /// The trust roots that validate every daughter's certificate.
-    pub fn roots(&self) -> Vec<Vec<u8>> {
-        vec![self.ca.root.der().to_vec()]
     }
 
     fn running(&self) -> MutexGuard<'_, BTreeMap<[u8; 32], Running>> {
@@ -389,10 +365,14 @@ impl SupervisorHosting {
             .map(|s| (s.address, s.lease.clone(), s.workload.clone()))
     }
 
-    /// A new TLS connection to the daughter at `endpoint`, validated for its IP.
-    pub async fn open(&self, endpoint: &Origin) -> Option<TlsExchange> {
+    /// A new TLS connection of the client with `key` to the daughter at `endpoint`.
+    pub async fn open(&self, endpoint: &Origin, key: &SigningKey) -> Option<TlsExchange> {
         let (address, ..) = self.at(endpoint)?;
-        self.ca.tls.open_at(address, endpoint.0).await.ok()
+        Tls::new()
+            .ok()?
+            .open_at(address, endpoint.0, key)
+            .await
+            .ok()
     }
 
     /// The supervisor of the daughter at `endpoint`.
@@ -413,34 +393,36 @@ impl SupervisorHosting {
     /// Starts the supervisor of `rental` with a fresh TLS key whose SPKI its Boot binds.
     async fn start(&self, rental: &Rental, index: usize) -> Result<Running, String> {
         let d = &self.daughters;
-        let endpoint = Origin::parse(&format!("https://203.0.113.{}:8700", index + 1))
+        let endpoint = Origin::parse(&format!("https://203.0.113.{}:23456", index + 1))
             .map_err(|_| "invalid endpoint")?;
-        let key = KeyPair::generate().map_err(|_| "cannot generate the TLS key")?;
+        let tls = TlsIdentity::new()?;
         let placement = Placement::Vlek {
             hosting_profile_sha256: d.hosting_profile_sha256,
             csp_id: d.csp_id.clone(),
             allocation_id: hex::encode(rental.identity).into_bytes(),
         };
-        let boot = Boot {
-            network: d.release.network,
+        let parent = d.parent.verifying_key().to_bytes();
+        let host = Host {
             placement: placement.clone(),
-            daughter_release: d.release_id,
-            profile: d.profile,
-            tls_spki_sha256: sha256(&key.public_key_der()),
             endpoint,
             key: BootKey::AssignmentPubkey(d.assignment_key.verifying_key().to_bytes()),
+            parent_pubkey: Some(parent),
+            profile: d.profile,
+            collateral: vec![synthetic::collateral()],
         };
+        let boot = host.boot(d.release.network, d.release_id, tls.spki_sha256());
         let workload = Arc::new(LocalWorkload::default());
         let lease = Lease::new(
             boot,
             d.profile,
             d.artifacts,
-            vec![synthetic::collateral()],
+            host.collateral,
             Arc::new(SyntheticAttestor),
             self.chain.clone(),
             workload.clone(),
         )?;
-        let supervisor = Supervisor::start(&self.ca, &key, endpoint, lease, workload).await?;
+        let known = move |key: &[u8; 32]| *key == parent;
+        let supervisor = Supervisor::start(&tls, lease, workload, known).await?;
         Ok(Running {
             placed: Placed {
                 placement,
@@ -496,15 +478,14 @@ impl Hosting for SupervisorHosting {
         Ok(true)
     }
 
-    async fn connect(&self, endpoint: &Origin) -> Option<Box<dyn Connection>> {
-        let exchange = self.open(endpoint).await?;
+    async fn connect(&self, _: &Rental, endpoint: &Origin) -> Option<Box<dyn Connection>> {
+        let exchange = self.open(endpoint, &self.daughters.parent).await?;
         Some(Box::new(exchange))
     }
 }
 
-/// The supervisor's proven events on the stand: the event frames and the execution trace the
-/// stand bridge gives (`tee_seller::stand::StandProofs`).
-pub struct StandEvents(pub StandProofs);
+/// The supervisor's events on the stand, from the event frames that the stand bridge gives.
+pub struct StandEvents(pub stand::StandEvents);
 
 #[async_trait]
 impl Events for StandEvents {
@@ -512,8 +493,9 @@ impl Events for StandEvents {
         &self,
         account: &A64,
         name: Option<&str>,
-    ) -> Result<Vec<(Event, Inbound)>, String> {
-        Ok(self.0.proved(Some(account), name, None).await?.0)
+        after: Option<String>,
+    ) -> Result<(Vec<Event>, Option<String>), String> {
+        self.0.account_events(Some(account), name, after).await
     }
     async fn newest_block_time(&self) -> Result<u64, String> {
         self.0.newest_block_time().await
@@ -521,7 +503,7 @@ impl Events for StandEvents {
 }
 
 /// The supervisor's verified chain reading on the stand at `endpoint`: `pending_order`,
-/// `parent`, `module_lineage` and `delivery` from proven events, as on a network, for the
+/// `parent`, `module_lineage` and `delivery` from events, as on a network, for the
 /// daughter release `daughter_release`. Without `ProvedChain::with_verifier` no current K4
 /// selection opens, so new sensitive operations are refused (GOSH Sandbox S3).
 pub fn stand_chain(
@@ -532,6 +514,6 @@ pub fn stand_chain(
     Ok(ProvedChain::new(
         release,
         daughter_release,
-        StandEvents(StandProofs::new(endpoint)?),
+        StandEvents(stand::StandEvents::new(endpoint)?),
     ))
 }

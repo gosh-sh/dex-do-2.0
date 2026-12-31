@@ -1,6 +1,6 @@
 [descriptor]
 execution_mode = "message_isolated"
-state_schema_id = "35745c5a3e87f1d225002bbdc0747d97d102b40df73f3625418578dcee0b6937"
+state_schema_id = "d642a30716f82b7f370c4d5ee3147158db682b402b80a664f56be73e63e84d7f"
 
 [abi]
 state_root_type_id = 1
@@ -8,7 +8,7 @@ state_root_type_id = 1
 [[abi.types]]
 id = 1
 kind = "bytes"
-name = "sandbox_order_state_v5"
+name = "sandbox_order_state_v8"
 
 [[abi.types]]
 id = 2
@@ -32,6 +32,10 @@ name = "data"
 
 [[abi.methods]]
 name = "stream.invoice"
+input_type_id = 5
+
+[[abi.methods]]
+name = "sandbox.fund"
 input_type_id = 5
 
 [[abi.methods]]
@@ -66,6 +70,19 @@ name = "rent"
 id = 2
 type_id = 5
 name = "terms_sha256"
+
+[[abi.events]]
+name = "tee.sandbox.order_funded"
+
+[[abi.events.fields]]
+id = 1
+type_id = 4
+name = "payer"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "rent"
 
 [[abi.events]]
 name = "tee.sandbox.lease_delivered"
@@ -110,8 +127,28 @@ name = "delivered"
 
 [[abi.events.fields]]
 id = 3
+type_id = 2
+name = "ends_at"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "paid"
+
+[[abi.events.fields]]
+id = 5
 type_id = 3
 name = "refund"
+
+[[abi.events.fields]]
+id = 6
+type_id = 3
+name = "rent_refund"
+
+[[abi.events.fields]]
+id = 7
+type_id = 2
+name = "starts_at"
 
 [[abi.events]]
 name = "tee.sandbox.release_requested"
@@ -136,13 +173,28 @@ name = "binding_sha256"
 
 [[abi.events.fields]]
 id = 2
-type_id = 2
-name = "generation"
+type_id = 5
+name = "boot_sha256"
 
 [[abi.events.fields]]
 id = 3
 type_id = 5
+name = "evidence_sha256"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "generation"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
 name = "session_sha256"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "signature"
 
 [[abi.events]]
 name = "tee.sandbox.order_authorized"
@@ -182,6 +234,68 @@ name = "status"
 id = 4
 type_id = 4
 name = "to"
+
+[[abi.events]]
+name = "tee.sandbox.order_init"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "data"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "part"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "parts"
+
+[[abi.events]]
+name = "tee.sandbox.delivery_carrier"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "carrier"
+
+[[abi.events]]
+name = "tee.sandbox.delivery"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "data"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "part"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "parts"
+
+[[abi.events]]
+name = "tee.sandbox.session"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "data"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "part"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "parts"
 
 [[abi.errors]]
 status_code = 1001

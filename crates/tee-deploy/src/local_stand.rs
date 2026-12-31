@@ -3,21 +3,22 @@
 //! network-node or standard-wallet implementation. The stand signs ingress
 //! with its persisted `user` identity and allocates its own ingress nonces.
 
-use crate::events::{decode_event, nonce_and_to};
-#[cfg(test)]
-pub(crate) use crate::orders::wallet_send_arguments as send_args;
+use crate::events::{decode_event, sent};
 use crate::orders::SendFailure;
 use crate::{
-    answer, event_log_capnp,
-    orders::{ChainInputs, ChainSnapshot, DeployAnswer, DeploymentChain},
+    answer,
+    orders::{unreceived, ChainInputs, ChainSnapshot, DeployAnswer, DeploymentChain, ModuleCall},
 };
 use async_trait::async_trait;
-use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use ed25519_dalek::{Signature, VerifyingKey};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, process::Command};
+use std::{collections::BTreeSet, path::PathBuf, process::Command};
+use tee_seller::{
+    avm_events::Event,
+    stand::{events_of, StandEvents},
+};
 use tokio::sync::{watch, Mutex};
 
 /// The stand's own error names, which the worker status may show as they are.
@@ -197,6 +198,7 @@ impl LocalStandChain {
                 .arg(state)
                 .arg("--wasmtime-profile")
                 .arg(profile)
+                .args(["--avm-version", "1.2"])
                 .args(args)
                 .output()
                 .map_err(|_| SendFailure::NotExecuted("cannot execute local stand".into()))?;
@@ -226,9 +228,7 @@ impl DeploymentChain for LocalStandChain {
         // Read before the events, so the view holds every block it counts.
         let state = self.command("inspect", vec![]).await?;
         let value = self.command("events", vec![]).await?;
-        let events = value["events"]
-            .as_array()
-            .ok_or("invalid stand event list")?;
+        let events = events_of(frames(&value)?)?;
         let mut snapshot = ChainSnapshot {
             registration_active: self.registration_active,
             block_height: state["height"].as_u64().ok_or("invalid stand height")?,
@@ -236,15 +236,33 @@ impl DeploymentChain for LocalStandChain {
             event_count: events.len(),
             ..ChainSnapshot::default()
         };
-        for encoded in events {
-            let bytes = hex::decode(encoded.as_str().ok_or("invalid stand event encoding")?)
-                .map_err(|_| "invalid stand event hex")?;
-            let wallet = self.wallet.map(|(wallet, _)| wallet);
-            decode_event(&bytes, &self.inputs, wallet, &mut snapshot)
-                .map_err(|_| "invalid stand event frame")?;
+        let wallet = self.wallet.map(|(wallet, _)| wallet);
+        for event in &events {
+            decode_event(event, &self.inputs, wallet, &mut snapshot)
+                .map_err(|_| "invalid stand event")?;
         }
-        // D3: the stand serves event frames only, neither the proved executed inputs of earlier
-        // module wallets nor an upper bound on their ingress, so restart recovery stays withheld.
+        // W6: only the bridge serves the storage rent state of an account.
+        if let (
+            Some(operator),
+            StandTransport::Remote {
+                client, endpoint, ..
+            },
+        ) = (snapshot.operator, &self.transport)
+        {
+            let stand = &StandEvents::through(client.clone(), endpoint.clone())?;
+            let order_contract = self.inputs.order_contract(&operator);
+            let received = &mut BTreeSet::new();
+            let data = |wallet| async move {
+                let args = vec!["--account".into(), address(&wallet)];
+                let account = self.command("inspect", args).await.ok()?;
+                hex::decode(account["raw_state"].as_str()?).ok()
+            };
+            let funds = |wallet| async move { stand.funds(&wallet).await.ok().flatten() };
+            snapshot.unreceived =
+                unreceived(&snapshot, operator, &order_contract, received, data, funds).await;
+        }
+        // D3: the sends of earlier module wallets are not read here, so restart recovery stays
+        // withheld on the stand.
         Ok(snapshot)
     }
 
@@ -290,12 +308,40 @@ impl DeploymentChain for LocalStandChain {
         }
     }
 
+    async fn wallet_key(&self, wallet: &[u8; 64], order: u64) -> Result<Option<[u8; 32]>, String> {
+        let _commands = self.commands.lock().await;
+        let raw = self.command("events", vec![]).await?;
+        let rows = events_of(frames(&raw)?)?;
+        let mut installed = None;
+        for event in rows {
+            if let Some(proof) = self.inputs.authority(wallet, &event) {
+                installed = Some(proof.operational_key);
+            }
+            if event.event_name == "deploy.order"
+                && event.field("wallet", "data") == Some(&hex::encode(wallet))
+                && event
+                    .field("order", "u64")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    == Some(order)
+            {
+                return Ok(installed.filter(|key| *key != [0; 32]));
+            }
+        }
+        Ok(None)
+    }
+
     async fn send(
         &self,
         target: [u8; 64],
         envelope: DeployAnswer,
     ) -> Result<Option<u64>, SendFailure> {
         // Every check before the stand call submits nothing.
+        let (authority, registered) = if self.wallet.is_some() {
+            let view = self.snapshot().await.map_err(SendFailure::NotExecuted)?;
+            (view.module_authority, view.registration_active)
+        } else {
+            (None, false)
+        };
         let checked = (|| -> Result<(), String> {
             let module_pubkey = match envelope.answer.get(..4) {
                 Some(b"TDA2") => answer::decode_daughter(&envelope.answer)?.0.module_pubkey,
@@ -305,46 +351,69 @@ impl DeploymentChain for LocalStandChain {
             if target != self.inputs.nitro_verifier || envelope.nitro_verifier != target {
                 return Err("deployment answer does not match trusted stand inputs".to_owned());
             }
-            VerifyingKey::from_bytes(&module_pubkey)
-                .map_err(|_| "invalid module public key")?
-                .verify_strict(
-                    &Sha256::digest(&envelope.answer),
-                    &Signature::from_bytes(&envelope.answer_sig),
-                )
-                .map_err(|_| "invalid deployment answer signature")?;
+            if self.wallet.is_some() {
+                let proof = authority.ok_or("the stand has no installed module key")?;
+                if proof.operational_key != module_pubkey || !registered {
+                    return Err("the module registration is stale".into());
+                }
+                let digest = Sha256::digest(tee_market_api::module_identity::preimage(
+                    tee_market_api::module_identity::ANSWER,
+                    &self.inputs.shared(),
+                    &proof.wallet_id,
+                    proof.generation,
+                    &Sha256::digest(&envelope.answer).into(),
+                ));
+                VerifyingKey::from_bytes(&module_pubkey)
+                    .map_err(|_| "invalid module public key")?
+                    .verify_strict(&digest, &Signature::from_bytes(&envelope.answer_sig))
+                    .map_err(|_| "invalid deployment answer signature")?;
+            } else {
+                VerifyingKey::from_bytes(&module_pubkey)
+                    .map_err(|_| "invalid module public key")?
+                    .verify_strict(
+                        &Sha256::digest(&envelope.answer),
+                        &Signature::from_bytes(&envelope.answer_sig),
+                    )
+                    .map_err(|_| "invalid stand receiver signature")?;
+            }
             Ok(())
         })();
         checked.map_err(SendFailure::NotExecuted)?;
         match self.wallet {
-            Some((wallet, identity)) => {
-                let args = |fuel| envelope.wallet_arguments(fuel);
-                let reply = self.submit(identity, &wallet, "wallet.send", args).await?;
-                Ok(sent_nonce(&reply, &wallet, &target))
-            }
+            Some(_) => self.register(&envelope.call()).await,
             // No wallet is in front of the receiver.
             None => {
-                let fields = |_| envelope.fields().into_bytes();
-                self.submit("user", &target, "tee.deploy_answer", fields)
+                let fields = envelope.fields().into_bytes();
+                self.submit("user", &target, "tee.deploy_answer_v2", fields)
                     .await
                     .map(|_| None)
             }
         }
     }
+    async fn register(&self, call: &ModuleCall) -> Result<Option<u64>, SendFailure> {
+        let Some((wallet, identity)) = self.wallet else {
+            return Err(SendFailure::NotExecuted("no module Wallet".into()));
+        };
+        let target = &self.inputs.nitro_verifier;
+        let args = call.wallet_arguments(target, call.fuel());
+        let reply = self.submit(identity, &wallet, "wallet.send", args).await?;
+        Ok(frames(&reply)
+            .and_then(events_of)
+            .ok()
+            .and_then(|events| sent_nonce(&events, &wallet, target)))
+    }
 }
 
-/// The stand time, ingress expiry and FUEL fee of one stand call.
-fn call_terms(state: &Value) -> Result<(u32, u32, u64), String> {
+fn address(id: &[u8; 64]) -> String {
+    format!("{}:{}", hex::encode(&id[..32]), hex::encode(&id[32..]))
+}
+
+/// The stand time and ingress expiry of one stand call.
+fn call_terms(state: &Value) -> Result<(u32, u32), String> {
     let time = u32::try_from(stand_time(state)?).map_err(|_| "invalid stand time")?;
     let lifetime = u32::try_from(crate::orders::INGRESS_LIFETIME_S).expect("300 s");
     let expiry = time.checked_add(lifetime).ok_or("stand time overflow")?;
-    let fuel = state["local_config"]["max_message_execution_fuel"]
-        .as_u64()
-        .ok_or("invalid stand fuel limit")?;
-    let per_shell = state["local_config"]["fuel_per_shell"]
-        .as_u64()
-        .filter(|value| *value > 0)
-        .ok_or("invalid stand fuel price")?;
-    Ok((time, expiry, fuel.div_ceil(per_shell)))
+    Ok((time, expiry))
 }
 
 fn unknown(error: &str) -> SendFailure {
@@ -360,26 +429,42 @@ impl LocalStandChain {
         identity: &str,
         to: &[u8; 64],
         method: &str,
-        args: impl FnOnce(u64) -> Vec<u8>,
+        args: Vec<u8>,
+    ) -> Result<Value, SendFailure> {
+        self.submit_later(0, identity, to, method, args).await
+    }
+
+    /// `submit` in a block `after` seconds later than the stand's time.
+    pub(crate) async fn submit_later(
+        &self,
+        after: u32,
+        identity: &str,
+        to: &[u8; 64],
+        method: &str,
+        args: Vec<u8>,
     ) -> Result<Value, SendFailure> {
         let _commands = self.commands.lock().await;
         let state = self
             .command("inspect", vec![])
             .await
             .map_err(|error| SendFailure::NotExecuted(error.into()))?;
-        let (time, expiry, fee) = call_terms(&state).map_err(SendFailure::NotExecuted)?;
+        let (time, expiry) = call_terms(&state).map_err(SendFailure::NotExecuted)?;
+        let (time, expiry) = (time + after, expiry + after);
+        let fuel = match method {
+            "wallet.send" => tee_market_api::wallet_send_fuel(&args),
+            _ => tee_market_api::external_fuel(args.len()),
+        };
         // The local stand exposes no wall clock. Its latest retained storage
-        // time prevents backwards rent settlement; reserve its advertised
-        // maximum execution FUEL without changing any price or account funds.
+        // time prevents backwards rent settlement.
         self.command(
             "call",
             vec![
                 "--address".into(),
-                format!("{}:{}", hex::encode(&to[..32]), hex::encode(&to[32..])),
+                address(to),
                 "--method".into(),
                 method.into(),
                 "--args-json".into(),
-                json!(format!("0x{}", hex::encode(args(fee)))).to_string(),
+                json!(format!("0x{}", hex::encode(args))).to_string(),
                 "--identity".into(),
                 identity.into(),
                 "--block-time".into(),
@@ -389,7 +474,7 @@ impl LocalStandChain {
                 "--expire-at".into(),
                 expiry.to_string(),
                 "--fuel-fee-shells".into(),
-                fee.to_string(),
+                fuel.to_string(),
             ],
         )
         .await
@@ -414,33 +499,29 @@ fn stand_time(state: &Value) -> Result<u64, String> {
         .unwrap_or(0))
 }
 
-/// The nonce of the module wallet's `tee.wallet.sent{nonce, to, value}` (W1) to `target` among the
-/// event frames that a stand call committed.
-fn sent_nonce(reply: &Value, wallet: &[u8; 64], target: &[u8; 64]) -> Option<u64> {
+/// The canonical event frames of a stand reply.
+fn frames(reply: &Value) -> Result<&[Value], String> {
+    let frames = reply["events"].as_array();
+    frames
+        .map(Vec::as_slice)
+        .ok_or("invalid stand event list".into())
+}
+
+/// The nonce of the module wallet's `tee.wallet.sent` (W1) to `target` among the
+/// events that a stand call committed.
+fn sent_nonce(events: &[Event], wallet: &[u8; 64], target: &[u8; 64]) -> Option<u64> {
+    let wallet = hex::encode(wallet);
     let mut found = None;
-    for frame in reply["events"].as_array()? {
-        let bytes = hex::decode(frame.as_str()?).ok()?;
-        let segments = [bytes.as_slice()];
-        let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
-        let Ok(event) = reader.get_root::<event_log_capnp::avm_event::Reader<'_>>() else {
-            continue;
-        };
-        let emitter = (|| -> Result<Vec<u8>, capnp::Error> {
-            Ok([event.get_src_dapp()?, event.get_src_account()?].concat())
-        })();
-        let sent = event
-            .get_event_name()
-            .ok()
-            .and_then(|name| name.to_str().ok().map(|name| name == "tee.wallet.sent"));
-        if emitter.ok().as_deref() != Some(&wallet[..]) || sent != Some(true) {
+    for event in events {
+        if event.event_name != "tee.wallet.sent"
+            || [&event.src_dapp_id[..], &event.src_account[..]].concat() != wallet
+        {
             continue;
         }
-        if let Ok((nonce, to, _)) = nonce_and_to(event, ["nonce", "to", "value"]) {
-            if to == target[..] {
-                // One send executes one effect (W1); a second one leaves the nonce unknown.
-                if found.replace(nonce).is_some() {
-                    return None;
-                }
+        if let Ok((nonce, to)) = sent(event) {
+            // One send executes one effect (W1); a second one leaves the nonce unknown.
+            if to == *target && found.replace(nonce).is_some() {
+                return None;
             }
         }
     }
@@ -451,7 +532,6 @@ fn sent_nonce(reply: &Value, wallet: &[u8; 64], target: &[u8; 64]) -> Option<u64
 pub(crate) mod tests {
     use super::*;
     use crate::orders::{DeployOrder, DeployResult};
-    use event_log_capnp::EventKind;
     use std::collections::BTreeMap;
     use std::time::Duration;
 
@@ -459,7 +539,7 @@ pub(crate) mod tests {
         ChainInputs {
             nitro_verifier: [2; 64],
             code_store: [3; 64],
-            package_ids: crate::orders::PackageIds::Legacy([1; 320]),
+            package_ids: crate::orders::PackageIds::fresh([1; 352]),
         }
     }
 
@@ -471,83 +551,76 @@ pub(crate) mod tests {
         Address([u8; 64]),
     }
 
+    /// The kind of an event that every reader of the chain follows.
+    pub(crate) const EXTERNAL: &str = "EXTERNAL";
+
     pub(crate) fn event(
         emitter: [u8; 64],
-        kind: EventKind,
+        kind: &str,
         name: &str,
         fields: &[(&str, Field<'_>)],
-    ) -> Vec<u8> {
-        let mut message = capnp::message::Builder::new_default();
-        let mut event = message.init_root::<event_log_capnp::avm_event::Builder<'_>>();
-        event.set_src_dapp(&emitter[..32]);
-        event.set_src_account(&emitter[32..]);
-        event.set_tx_hash(&[0; 32]);
-        event.set_kind(kind);
-        event.set_event_name(name);
-        let mut encoded = event.init_fields(fields.len() as u32);
-        for (index, (name, value)) in fields.iter().enumerate() {
-            let mut field = encoded.reborrow().get(index as u32);
-            field.set_name(name);
-            match value {
-                Field::Data(value) => field.init_value().set_data_value(value),
-                Field::Number(value) => field.init_value().set_u64_value(*value),
-                Field::Wide(value) => field.init_value().init_u128_value().set_lo(*value),
+    ) -> Event {
+        let fields = fields.iter().map(|(name, value)| {
+            let (kind, value) = match value {
+                Field::Data(value) => ("data", hex::encode(value)),
+                Field::Number(value) => ("u64", value.to_string()),
+                Field::Wide(value) => ("u128", value.to_string()),
                 Field::Address(value) => {
-                    let mut address = field.init_value().init_address();
-                    address.set_dapp_id(&value[..32]);
-                    address.set_account_id(&value[32..]);
+                    let (dapp, account) = value.split_at(32);
+                    let value = format!("{}:{}", hex::encode(dapp), hex::encode(account));
+                    ("address", value)
                 }
+            };
+            tee_seller::avm_events::EventField {
+                name: (*name).into(),
+                kind: kind.into(),
+                value: Some(value),
             }
+        });
+        Event {
+            block_id: hex::encode([0; 32]),
+            src_dapp_id: hex::encode(&emitter[..32]),
+            src_account: hex::encode(&emitter[32..]),
+            tx_hash: hex::encode([0; 32]),
+            lt: "1".into(),
+            time: 0,
+            seq: 0,
+            kind: kind.into(),
+            event_class: tee_seller::method_id(name).to_string(),
+            event_name: name.into(),
+            topics: vec![hex::encode(emitter)],
+            fields: fields.collect(),
+            parts: Vec::new(),
         }
-        let reader = message
-            .get_root_as_reader::<event_log_capnp::avm_event::Reader<'_>>()
-            .unwrap();
-        let mut canonical = capnp::message::Builder::new_default();
-        canonical.set_root_canonical(reader).unwrap();
-        canonical.get_segments_for_output()[0].to_vec()
     }
 
-    fn release(module_release_id: &[u8]) -> Vec<u8> {
+    /// The `avm_events` row of `event`, without its `chain_order`.
+    pub(crate) fn row(event: &Event) -> Value {
+        let fields = event.fields.iter();
+        let fields: Vec<_> = fields
+            .map(|f| json!({"name": f.name, "type": f.kind, "value": f.value}))
+            .collect();
+        json!({"block_id": event.block_id, "src_dapp_id": event.src_dapp_id,
+            "src_account": event.src_account, "tx_hash": event.tx_hash, "lt": event.lt,
+            "time": event.time, "seq": event.seq, "kind": event.kind,
+            "event_class": event.event_class, "event_name": event.event_name,
+            "topics": event.topics, "fields": fields})
+    }
+
+    fn release(module_release_id: &[u8]) -> Event {
         let fields = [
             ("module_release_id", Field::Data(module_release_id)),
             ("snapshot_hash", Field::Data(&[5; 32])),
         ];
-        event([3; 64], EventKind::External, "tee.release.added", &fields)
+        event([3; 64], EXTERNAL, "tee.release.added", &fields)
     }
 
-    fn times(challenge_s: u64) -> Vec<u8> {
+    fn times(challenge_s: u64) -> Event {
         let fields = [
             ("challenge_s", Field::Number(challenge_s)),
             ("registration_s", Field::Number(86_400)),
         ];
-        event([2; 64], EventKind::External, "tee.verifier.times", &fields)
-    }
-
-    fn policy(emitter: [u8; 64], scope: &[u8], effective_at: u64, critical: &[u8]) -> Vec<u8> {
-        let fields = [
-            ("critical", Field::Data(critical)),
-            ("effective_at", Field::Number(effective_at)),
-            ("scope", Field::Data(scope)),
-        ];
-        event(emitter, EventKind::External, "tee.policy", &fields)
-    }
-
-    #[test]
-    fn only_critical_nitro_changes_of_the_nitro_verifier_are_followed() {
-        let events = [
-            policy([2; 64], b"nitro:*:*", 100, &[1]),
-            policy([2; 64], b"nitro:*:vpsbg", 200, &[1]),
-            policy([2; 64], b"nitro:*:*", 300, &[0]),
-            policy([2; 64], b"snp:Turin:*", 400, &[1]),
-            policy([9; 64], b"nitro:*:*", 500, &[1]),
-            policy([2; 64], b"nitro:*:*", 600, &[2]),
-            policy([2; 64], b"nitro:*:\xff", 700, &[1]),
-        ];
-        let mut snapshot = ChainSnapshot::default();
-        for event in &events {
-            decode_event(event, &inputs(), None, &mut snapshot).unwrap();
-        }
-        assert_eq!(snapshot.critical_nitro, [100, 200]);
+        event([2; 64], EXTERNAL, "tee.verifier.times", &fields)
     }
 
     /// K4: the Nitro verifier contract's latest `tee.code.selected` gives the
@@ -560,7 +633,7 @@ pub(crate) mod tests {
                 ("selected_code_id", Field::Data(&[7; 32])),
                 ("code_hash", Field::Data(code_hash)),
             ];
-            event(emitter, EventKind::External, "tee.code.selected", &fields)
+            event(emitter, EXTERNAL, "tee.code.selected", &fields)
         };
         let mut snapshot = ChainSnapshot::default();
         for event in [
@@ -575,7 +648,7 @@ pub(crate) mod tests {
         assert!(decode_event(&malformed, &inputs(), None, &mut ChainSnapshot::default()).is_err());
     }
 
-    fn decoded(events: &[Vec<u8>]) -> (Option<[u8; 32]>, Option<u32>) {
+    fn decoded(events: &[Event]) -> (Option<[u8; 32]>, Option<u32>) {
         let mut snapshot = ChainSnapshot::default();
         for event in events {
             decode_event(event, &inputs(), None, &mut snapshot).unwrap();
@@ -585,31 +658,70 @@ pub(crate) mod tests {
 
     #[test]
     fn only_the_modules_own_wallet_makes_its_registration_active() {
-        for (emitter, kind, expected) in [
-            ([5; 64], EventKind::External, true),
-            ([6; 64], EventKind::External, false),
-            ([5; 64], EventKind::Internal, false),
-        ] {
-            let mut snapshot = ChainSnapshot::default();
-            let event = event(emitter, kind, "tee.module.active", &[]);
-            decode_event(&event, &inputs(), Some([5; 64]), &mut snapshot).unwrap();
-            assert_eq!(snapshot.registration_active, expected);
+        let inputs = inputs();
+        let id = inputs.module_id();
+        let wallet = inputs.wallet_of(&id);
+        let owner = tee_market_api::k1::multisig(&inputs.shared());
+        let mut snapshot = ChainSnapshot::default();
+        for (generation, key) in [(1, [3; 32]), (2, [0; 32]), (3, [4; 32])] {
+            let proof = event(
+                wallet,
+                EXTERNAL,
+                tee_market_api::wallet_account::OPERATIONAL_KEY_EVENT,
+                &[
+                    ("deployment_nonce", Field::Data(&[0; 32])),
+                    ("generation", Field::Number(generation)),
+                    ("migrate_boosts", Field::Number(0)),
+                    ("operational_key", Field::Data(&key)),
+                    ("owner", Field::Address(owner.0)),
+                    ("version", Field::Number(1)),
+                    ("wallet_id", Field::Data(&id)),
+                ],
+            );
+            decode_event(&proof, &inputs, Some(wallet), &mut snapshot).unwrap();
+            assert!(!snapshot.registration_active);
+            for (emitter, registered, active) in [
+                ([6; 64], generation, false),
+                (wallet, generation - 1, false),
+                (wallet, generation, key != [0; 32]),
+            ] {
+                let activation = event(
+                    emitter,
+                    EXTERNAL,
+                    "tee.module.active_v2",
+                    &[
+                        ("module_pubkey", Field::Data(&key)),
+                        ("generation", Field::Number(registered)),
+                        ("operator", Field::Data(&[8; 32])),
+                        ("release_id", Field::Data(&[9; 32])),
+                        ("nitro_epoch", Field::Number(1)),
+                        ("wallet_id", Field::Data(&id)),
+                    ],
+                );
+                decode_event(&activation, &inputs, Some(wallet), &mut snapshot).unwrap();
+                assert_eq!(snapshot.registration_active, active);
+            }
         }
     }
 
-    /// M D3: an earlier module wallet is the canonical wallet of its `tee.module.active` key.
     #[test]
-    fn an_earlier_module_wallet_is_the_canonical_wallet_of_its_registered_key() {
+    fn an_earlier_registration_is_bound_to_the_wallet_id() {
         let key = [0x61; 32];
-        let canonical = inputs().wallet_of(&key);
-        for (emitter, expected) in [(canonical, vec![(canonical, [8; 32])]), ([6; 64], vec![])] {
+        let id = inputs().module_id();
+        let canonical = inputs().wallet_of(&id);
+        for (emitter, expected) in [
+            (canonical, vec![(canonical, [8; 32], key)]),
+            ([6; 64], vec![]),
+        ] {
             let fields = [
+                ("wallet_id", Field::Data(&id)),
+                ("generation", Field::Number(2)),
                 ("module_pubkey", Field::Data(&key)),
                 ("nitro_epoch", Field::Number(1)),
                 ("operator", Field::Data(&[8; 32])),
                 ("release_id", Field::Data(&[9; 32])),
             ];
-            let event = event(emitter, EventKind::External, "tee.module.active", &fields);
+            let event = event(emitter, EXTERNAL, "tee.module.active_v2", &fields);
             let mut snapshot = ChainSnapshot::default();
             decode_event(&event, &inputs(), Some([5; 64]), &mut snapshot).unwrap();
             assert_eq!(snapshot.prior_module_wallets, expected);
@@ -629,17 +741,48 @@ pub(crate) mod tests {
                 ("nonce", Field::Number(9)),
                 ("status", Field::Number(3)),
             ];
-            let event = event(emitter, EventKind::External, "tee.call.failed", &fields);
+            let event = event(emitter, EXTERNAL, "tee.call.failed", &fields);
             let mut snapshot = ChainSnapshot::default();
             decode_event(&event, &inputs(), Some([5; 64]), &mut snapshot).unwrap();
             assert_eq!(snapshot.answer_refusals, expected);
         }
     }
 
+    /// G11, V12: only the Nitro verifier contract and K3 report the refused notifications.
+    #[test]
+    fn a_refused_call_of_the_nitro_verifier_or_k3_keeps_its_callee_method_and_cause() {
+        let inputs = inputs();
+        for (source, status, expected) in [
+            (inputs.nitro_verifier, ("status", Field::Number(3)), 1),
+            (inputs.code_store, ("status", Field::Number(3)), 1),
+            ([6; 64], ("status", Field::Number(3)), 0),
+            (inputs.code_store, ("nonce", Field::Number(3)), 0),
+        ] {
+            let fields = [
+                ("cause_msg_hash", Field::Data(&[7; 32])),
+                ("method", Field::Number(5)),
+                status,
+                ("ticket", Field::Number(6)),
+                ("to", Field::Address([8; 64])),
+            ];
+            let event = event(source, EXTERNAL, "tee.call.failed", &fields);
+            let mut snapshot = ChainSnapshot::default();
+            decode_event(&event, &inputs, Some([5; 64]), &mut snapshot).unwrap();
+            let refused = crate::orders::RefusedCall {
+                source,
+                to: [8; 64],
+                method: 5,
+                ticket: 6,
+                at: 0,
+            };
+            assert_eq!(snapshot.refused_calls, vec![refused; expected]);
+        }
+    }
+
     #[test]
     fn a_historical_method_only_refusal_of_deploy_answer_matches_no_answer() {
         let deploy_answer = u64::from_le_bytes(
-            blake3::hash(b"tee.deploy_answer").as_bytes()[..8]
+            blake3::hash(b"tee.deploy_answer_v2").as_bytes()[..8]
                 .try_into()
                 .unwrap(),
         );
@@ -648,7 +791,7 @@ pub(crate) mod tests {
             ("status", Field::Number(3)),
             ("to", Field::Address([2; 64])),
         ];
-        let frame = event([5; 64], EventKind::External, "tee.call.failed", &fields);
+        let frame = event([5; 64], EXTERNAL, "tee.call.failed", &fields);
         let mut snapshot = ChainSnapshot::default();
         decode_event(&frame, &inputs(), Some([5; 64]), &mut snapshot).unwrap();
         // G11, D3: without its original nonce it proves the refusal of no answer.
@@ -663,36 +806,26 @@ pub(crate) mod tests {
     fn the_send_nonce_is_the_wallets_one_sent_event_to_the_target() {
         let sent = |emitter, to| {
             let fields = [
+                ("body_sha256", Field::Data(&[7; 32])),
+                ("method", Field::Number(5)),
                 ("nonce", Field::Number(41)),
                 ("to", Field::Address(to)),
                 ("value", Field::Wide(0)),
             ];
-            hex::encode(event(
-                emitter,
-                EventKind::External,
-                "tee.wallet.sent",
-                &fields,
-            ))
+            event(emitter, EXTERNAL, "tee.wallet.sent", &fields)
         };
-        let reply = |frames: Vec<String>| json!({ "events": frames });
         let (wallet, target) = ([5; 64], [2; 64]);
         assert_eq!(
-            sent_nonce(&reply(vec![sent(wallet, target)]), &wallet, &target),
+            sent_nonce(&[sent(wallet, target)], &wallet, &target),
             Some(41)
         );
-        assert_eq!(
-            sent_nonce(&reply(vec![sent([6; 64], target)]), &wallet, &target),
-            None
-        );
-        assert_eq!(
-            sent_nonce(&reply(vec![sent(wallet, [3; 64])]), &wallet, &target),
-            None
-        );
-        let two = reply(vec![sent(wallet, target), sent(wallet, target)]);
+        assert_eq!(sent_nonce(&[sent([6; 64], target)], &wallet, &target), None);
+        assert_eq!(sent_nonce(&[sent(wallet, [3; 64])], &wallet, &target), None);
+        let two = [sent(wallet, target), sent(wallet, target)];
         assert_eq!(sent_nonce(&two, &wallet, &target), None);
     }
 
-    fn read(event: &[u8]) -> Result<ChainSnapshot, Box<dyn std::error::Error>> {
+    fn read(event: &Event) -> Result<ChainSnapshot, Box<dyn std::error::Error>> {
         let mut snapshot = ChainSnapshot::default();
         decode_event(event, &inputs(), None, &mut snapshot)?;
         Ok(snapshot)
@@ -708,7 +841,7 @@ pub(crate) mod tests {
             ("release_id", Field::Data(&[6; 32])),
             ("wallet", Field::Data(&[7; 64])),
         ];
-        let order = |fields: &[_]| event([8; 64], EventKind::External, "deploy.order", fields);
+        let order = |fields: &[_]| event([8; 64], EXTERNAL, "deploy.order", fields);
         let expected = DeployOrder {
             order_contract: [8; 64],
             order: 7,
@@ -737,7 +870,7 @@ pub(crate) mod tests {
         for fields in malformed {
             assert!(read(&order(&fields)).unwrap().orders.is_empty());
         }
-        let internal = event([8; 64], EventKind::Internal, "deploy.order", &fields);
+        let internal = event([8; 64], "INTERNAL", "deploy.order", &fields);
         assert!(read(&internal).unwrap().orders.is_empty());
     }
 
@@ -758,7 +891,7 @@ pub(crate) mod tests {
             ("wallet", Field::Data(&[10; 64])),
         ];
         let result = |emitter, fields: &[_]| {
-            let kind = EventKind::External;
+            let kind = EXTERNAL;
             read(&event(emitter, kind, "deploy.result", fields)).map(|read| read.results)
         };
         let expected = DeployResult {
@@ -815,33 +948,25 @@ pub(crate) mod tests {
             ("step", Field::Number(3)),
             ("wallet", Field::Data(&[10; 64])),
         ];
-        let neither = |emitter, name: &str, fields: &[_]| match read(&event(
-            emitter,
-            EventKind::External,
-            name,
-            fields,
-        )) {
-            Ok(read) => read.orders.is_empty() && read.results.is_empty(),
-            Err(_) => true,
-        };
+        let neither =
+            |emitter, name: &str, fields: &[_]| match read(&event(emitter, EXTERNAL, name, fields))
+            {
+                Ok(read) => read.orders.is_empty() && read.results.is_empty(),
+                Err(_) => true,
+            };
         // The same fields under their own action are read, so only the name differs below.
         assert_eq!(
-            read(&event([8; 64], EventKind::External, "deploy.order", &order))
+            read(&event([8; 64], EXTERNAL, "deploy.order", &order))
                 .unwrap()
                 .orders
                 .len(),
             1
         );
         assert_eq!(
-            read(&event(
-                [2; 64],
-                EventKind::External,
-                "deploy.result",
-                &result
-            ))
-            .unwrap()
-            .results
-            .len(),
+            read(&event([2; 64], EXTERNAL, "deploy.result", &result))
+                .unwrap()
+                .results
+                .len(),
             1
         );
         for emitter in [[8; 64], [2; 64]] {
@@ -889,11 +1014,11 @@ pub(crate) mod tests {
                 emitter[index] ^= 1;
             }
             for (code_store, verifier, kind, suffix) in [
-                (emitters[0], emitters[1], EventKind::External, ""),
+                (emitters[0], emitters[1], EXTERNAL, ""),
                 // Each contract's event at the other contract's address.
-                ([2; 64], [3; 64], EventKind::External, ""),
-                ([3; 64], [2; 64], EventKind::Internal, ""),
-                ([3; 64], [2; 64], EventKind::External, "s"),
+                ([2; 64], [3; 64], EXTERNAL, ""),
+                ([3; 64], [2; 64], "INTERNAL", ""),
+                ([3; 64], [2; 64], EXTERNAL, "s"),
             ] {
                 let fields = [
                     ("module_release_id", Field::Data(&release_id)),
@@ -923,12 +1048,10 @@ pub(crate) mod tests {
     #[test]
     fn a_malformed_release_or_times_event_is_skipped_and_the_others_apply() {
         let id = [0x73; 32];
-        let release_fields = |fields: &[(&str, Field<'_>)]| {
-            event([3; 64], EventKind::External, "tee.release.added", fields)
-        };
-        let times_fields = |fields: &[(&str, Field<'_>)]| {
-            event([2; 64], EventKind::External, "tee.verifier.times", fields)
-        };
+        let release_fields =
+            |fields: &[(&str, Field<'_>)]| event([3; 64], EXTERNAL, "tee.release.added", fields);
+        let times_fields =
+            |fields: &[(&str, Field<'_>)]| event([2; 64], EXTERNAL, "tee.verifier.times", fields);
         let (challenge, registration) = (
             ("challenge_s", Field::Number(20)),
             ("registration_s", Field::Number(86_400)),

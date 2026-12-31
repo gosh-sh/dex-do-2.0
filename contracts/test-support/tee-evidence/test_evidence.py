@@ -46,6 +46,46 @@ class EvidenceTests(unittest.TestCase):
                     self.assertEqual(raw[offset:offset+64], hashlib.sha512(b'tee-miner/v1/attest\0'
                                      + self.nonce + hashlib.sha256(e.canonical(self.manifest)).digest()).digest())
 
+    def test_current_tvs3_challenge_reader(self):
+        def u32(value):
+            return value.to_bytes(4, 'little')
+
+        def u64(value):
+            return value.to_bytes(8, 'little')
+
+        def framed(body):
+            return u32(len(body)) + body
+
+        owner = bytes([0x42]) * 32
+        packages = bytes(320) + bytes([1]) * 32
+        header = (owner + b'TVS3' + owner * 2 + packages + b'\0'
+                  + u32(60) + u32(3600) + u64(1))
+        release = bytes([0x55]) * 32 + u32(2) + b'{}'
+        admitted = u32(1) + u32(len(release)) + u32(0) + u32(0) + release
+        cache = u32(1) + bytes([0x56]) * 32 + u64(42) + u32(3) + b'abc'
+        caller = e.address_bytes(self.wallet)
+        pending = caller + self.nonce + u64(1) + u64(100) + u32(0xffffffff)
+        consumed = caller + self.nonce + u64(1) + u64(100) + u32(0)
+        prefix = header + admitted + cache + u32(1)
+        raw = framed(prefix + pending)
+        self.assertEqual(e.challenge_from_state(raw, self.wallet), self.nonce)
+        ticket_header = header[:32] + b'TVS4' + header[36:]
+        self.assertEqual(e.challenge_from_state(framed(ticket_header + u64(3) + admitted + cache + u32(1) + pending), self.wallet), self.nonce)
+        for invalid_sequence in (0, 1 << 56):
+            with self.assertRaisesRegex(ValueError, 'invalid notification sequence'):
+                e.challenge_from_state(framed(ticket_header + u64(invalid_sequence) + admitted + cache + u32(1) + pending), self.wallet)
+        with self.assertRaisesRegex(ValueError, 'already consumed'):
+            e.challenge_from_state(framed(prefix + consumed), self.wallet)
+        with self.assertRaisesRegex(ValueError, 'no challenge'):
+            e.challenge_from_state(raw, '11' * 32 + ':' + '22' * 32)
+        for version in (b'TVS1', b'TVS2'):
+            with self.assertRaises(ValueError):
+                e.challenge_from_state(raw[:36] + version + raw[40:], self.wallet)
+        for malformed in (raw[:-1], framed(prefix + pending[:-1]), framed(prefix + pending + b'\0'),
+                          framed(header + u32(0xffffffff))):
+            with self.assertRaises(ValueError):
+                e.challenge_from_state(malformed, self.wallet)
+
     def test_snp_signature_uses_retained_test_vcek(self):
         sample = self.sample('snp')
         document = e.tdx.unpack(bytes.fromhex(sample['verify']['evidence']['attestation']))

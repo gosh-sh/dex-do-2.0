@@ -67,6 +67,19 @@ pub(crate) type BoxedConnectorService = BoxCloneSyncService<Unnameable, Conn, Bo
 pub(crate) type BoxedConnectorLayer =
     BoxCloneSyncServiceLayer<BoxedConnectorService, Unnameable, Conn, BoxError>;
 
+#[cfg(feature = "__rustls")]
+pub(crate) type Watch = Box<dyn Fn() -> Option<&'static str> + Send + Sync>;
+
+#[cfg(feature = "__rustls")]
+type StartWatch = dyn Fn(&tokio::net::TcpStream, &str) -> std::io::Result<Watch> + Send + Sync;
+
+#[cfg(feature = "__rustls")]
+#[derive(Clone)]
+pub(crate) struct TransportGate {
+    pub writes: Arc<std::sync::RwLock<bool>>,
+    pub watch: Arc<StartWatch>,
+}
+
 pub(crate) struct ConnectorBuilder {
     inner: Inner,
     proxies: Arc<Vec<ProxyMatcher>>,
@@ -83,7 +96,7 @@ pub(crate) struct ConnectorBuilder {
     #[cfg(unix)]
     unix_socket: Option<Arc<std::path::Path>>,
     #[cfg(feature = "__rustls")]
-    transport_write_gate: Option<Arc<std::sync::RwLock<bool>>>,
+    transport_write_gate: Option<TransportGate>,
     #[cfg(target_os = "windows")]
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
 }
@@ -421,7 +434,7 @@ where {
     }
 
     #[cfg(feature = "__rustls")]
-    pub(crate) fn set_transport_write_gate(&mut self, gate: Option<Arc<std::sync::RwLock<bool>>>) {
+    pub(crate) fn set_transport_write_gate(&mut self, gate: Option<TransportGate>) {
         self.transport_write_gate = gate;
     }
 
@@ -517,7 +530,7 @@ pub(crate) struct ConnectorService {
     #[cfg(unix)]
     unix_socket: Option<Arc<std::path::Path>>,
     #[cfg(feature = "__rustls")]
-    transport_write_gate: Option<Arc<std::sync::RwLock<bool>>>,
+    transport_write_gate: Option<TransportGate>,
     #[cfg(target_os = "windows")]
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
 }
@@ -631,11 +644,7 @@ impl ConnectorService {
     // stream *before* TLS, so a Hyper driver, TLS flush, pooled connection or
     // read-driven TLS write cannot bypass the grant change.
     #[cfg(feature = "__rustls")]
-    async fn connect_guarded(
-        self,
-        dst: Uri,
-        gate: Arc<std::sync::RwLock<bool>>,
-    ) -> Result<Conn, BoxError> {
+    async fn connect_guarded(self, dst: Uri, gate: TransportGate) -> Result<Conn, BoxError> {
         if dst.scheme() != Some(&Scheme::HTTPS) || !self.proxies.is_empty() {
             return Err("guarded transport requires direct HTTPS".into());
         }
@@ -645,6 +654,11 @@ impl ConnectorService {
             Inner::DefaultTls(..) => return Err("guarded transport requires rustls".into()),
         };
         let host = dst.host().ok_or("no host in url")?;
+        // The authority brackets an IPv6 literal. The TLS identity is the IP itself.
+        let host = host
+            .strip_prefix('[')
+            .and_then(|ip| ip.strip_suffix(']'))
+            .unwrap_or(host);
         let name = rustls_pki_types::ServerName::try_from(host.to_owned())
             .map_err(|_| "Invalid Server Name")?;
         #[cfg(target_os = "windows")]
@@ -654,11 +668,15 @@ impl ConnectorService {
         #[cfg(unix)]
         if let Some(path) = &self.unix_socket {
             let io = TokioIo::new(tokio::net::UnixStream::connect(path).await?);
-            return self.guarded_tls(io, tls.clone(), name, gate).await;
+            return self
+                .guarded_tls(io, tls.clone(), name, gate.writes, None)
+                .await;
         }
         let mut http = http.clone();
-        let io = http.call(dst).await?;
-        self.guarded_tls(io, tls.clone(), name, gate).await
+        let io = http.call(dst.clone()).await?;
+        let watch = (gate.watch)(io.inner(), host)?;
+        self.guarded_tls(io, tls.clone(), name, gate.writes, Some(watch))
+            .await
     }
 
     #[cfg(feature = "__rustls")]
@@ -668,12 +686,20 @@ impl ConnectorService {
         tls: Arc<rustls::ClientConfig>,
         name: rustls_pki_types::ServerName<'static>,
         gate: Arc<std::sync::RwLock<bool>>,
+        watch: Option<Watch>,
     ) -> Result<Conn, BoxError>
     where
         T: Read + Write + Connection + Send + Sync + Unpin + 'static,
     {
         let stream = tokio_rustls::TlsConnector::from(tls)
-            .connect(name, TokioIo::new(GuardedIo { inner: io, gate }))
+            .connect(
+                name,
+                TokioIo::new(GuardedIo {
+                    inner: io,
+                    gate,
+                    watch,
+                }),
+            )
             .await?;
         Ok(Conn {
             inner: self.verbose.wrap(RustlsTlsConn {
@@ -1725,6 +1751,7 @@ mod native_tls_conn {
 // TLS's own buffers still reach poll_write below. Reads remain available.
 #[cfg(feature = "__rustls")]
 struct GuardedIo<T> {
+    watch: Option<Watch>,
     inner: T,
     gate: Arc<std::sync::RwLock<bool>>,
 }
@@ -1743,7 +1770,14 @@ impl<T: Read + Unpin> Read for GuardedIo<T> {
         cx: &mut Context<'_>,
         buf: ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Some(reason) = self.watch.as_ref().and_then(|watch| watch()) {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                reason,
+            )));
+        }
+        read
     }
 }
 

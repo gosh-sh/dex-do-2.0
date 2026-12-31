@@ -2,17 +2,15 @@
 //! kept beside the record of its deal (C9) and goes with it, or, for a request with the
 //! application's own ID, in a record of its own until the application acknowledges it.
 
-use crate::{field, sdk::Request, write_record, Buyer, Open};
+use crate::{field, private, sdk::Request, write_record, Buyer, Open};
 use bytes::Bytes;
 use hyper::body::{Body, Frame};
-use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -20,15 +18,10 @@ use std::{
         Arc,
     },
     task::{ready, Context, Poll},
-    time::Duration,
 };
+use tee_miner_provider_api::form;
+use tee_seller::network::INCOMPLETE;
 use tokio::runtime::Handle;
-
-/// T §17: the limit of a whole request, which its streamed answer follows.
-const REQUEST: Duration = Duration::from_secs(600);
-
-/// T §17: the delivery buffer of a request. No usage is read from a longer line of an answer.
-const LINE: usize = 4 << 20;
 
 /// The provider's `usage` of one request, as the seller passed it on: no signed fact. A number is
 /// none when the provider did not report it.
@@ -44,18 +37,28 @@ pub struct Usage {
     pub cache_write: Option<u64>,
     /// `completion_tokens`.
     pub output: Option<u64>,
-    /// `input`, `cached` and `output` of the request's `tee.request.closed`, which the seller's TEE
-    /// signed and which the deal pays; none before that event.
-    pub certified: Option<[u64; 3]>,
+    /// `input`, `cached`, `output`, `write_short` and `write_long` of the request's
+    /// row in the report linked by `tee.request.closed`, which the seller's TEE signed and which the deal pays; none before that
+    /// event.
+    pub certified: Option<[u64; 5]>,
 }
 
 impl Usage {
-    /// Whether the certified numbers are others than the reported ones. Cached tokens that the
-    /// provider did not report are certified as 0 (T §11.2).
+    /// Whether the certified numbers are others than the reported ones. Tokens read from or written
+    /// to the cache that the provider did not report are certified as 0 (T §11.2).
     pub fn differs(&self) -> bool {
-        let reported = [self.input, self.cached.or(Some(0)), self.output];
+        // Numbers and files have no output tokens; then 0 is certified.
+        let [read, written, answered] =
+            [self.cached, self.cache_write, self.output].map(|count| count.or(Some(0)));
         self.certified
-            .is_some_and(|certified| certified.map(Some) != reported)
+            .is_some_and(|[input, cached, output, short, long]| {
+                [
+                    Some(input),
+                    Some(cached),
+                    short.checked_add(long),
+                    Some(output),
+                ] != [self.input, read, written, answered]
+            })
     }
 }
 
@@ -79,10 +82,10 @@ pub struct Record {
     pub id: String,
     pub request: Request,
     pub usage: RecordedUsage,
-    /// `input`, `cached` and `output` of its `tee.request.closed`, as in `Usage::certified`.
-    pub certified: Option<[u64; 3]>,
+    /// The numbers of its signed row in the report linked by `tee.request.closed`, as in `Usage::certified`.
+    pub certified: Option<[u64; 5]>,
     /// What the deal paid for it with the commission, in SHELL base units; none while the seller can
-    /// still bill it or the client has not read the chain. It is 0 for a request that the seller
+    /// still bill it, a report is unverified or a part of the deal's history is missing. It is 0 for a request that the seller
     /// refused, and for one that was not billed when its deal ended.
     pub paid: Option<u128>,
 }
@@ -144,31 +147,51 @@ pub(crate) fn read_record(path: &Path) -> io::Result<Option<Stored>> {
     Ok(Some((book, id, kept)))
 }
 
+/// A dependency may enable arbitrary_precision for the whole graph. Apply the
+/// same finite JSON number range to every field before using any count.
+fn readable_usage(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
+        Value::Array(values) => values.iter().all(readable_usage),
+        Value::Object(fields) => fields.values().all(readable_usage),
+        _ => true,
+    }
+}
+
 /// The usage of the request `n` in the lines of `kept`, with the numbers of its `closed` event.
-fn usage_in(kept: &[u8], n: u64, closed: Option<&Value>) -> io::Result<Option<Usage>> {
+fn usage_in(kept: &[u8], n: u64, closed: Option<&Value>) -> Option<Usage> {
     let lines = kept.split(|byte| *byte == b'\n');
     let mut lines = lines.filter_map(|line| serde_json::from_slice(line).ok());
     let of = |(of, _): &(u64, Box<RawValue>)| *of == n;
-    let Some((_, usage)) = lines.find(of) else {
-        return Ok(None);
+    let (_, usage) = lines.find(of)?;
+    // An object that cannot be read has no numbers. It hides no other record.
+    let value = serde_json::from_str(usage.get())
+        .ok()
+        .filter(readable_usage)
+        .unwrap_or_default();
+    // Chat, and the operations beside it, have two names for each number.
+    let first = |names: [&str; 2]| names.into_iter().find_map(|name| value[name].as_u64());
+    let details = match &value["prompt_tokens_details"] {
+        Value::Null => &value["input_tokens_details"],
+        details => details,
     };
-    let value: Value = serde_json::from_str(usage.get())?;
-    let details = &value["prompt_tokens_details"];
-    Ok(Some(Usage {
+    Some(Usage {
         reported: usage.get().into(),
-        input: value["prompt_tokens"].as_u64(),
+        // A ranking has only the total.
+        input: first(["prompt_tokens", "input_tokens"]).or(value["total_tokens"].as_u64()),
         cached: details["cached_tokens"].as_u64(),
         cache_write: details["cache_write_tokens"].as_u64(),
-        output: value["completion_tokens"].as_u64(),
+        output: first(["completion_tokens", "output_tokens"]),
         certified: closed.and_then(certified),
-    }))
+    })
 }
 
 /// Adds the line `[n,usage]`. A line cut by a full disk ends with the next one. A `record` that is
 /// gone was acknowledged and stays away.
 fn keep(path: &Path, record: bool, n: u64, usage: &RawValue) -> io::Result<()> {
     let mut options = OpenOptions::new();
-    options.append(true).create(!record).mode(0o600);
+    options.append(true).create(!record);
+    private(&mut options);
     let mut file = match options.open(path) {
         Err(error) if record && error.kind() == io::ErrorKind::NotFound => return Ok(()),
         file => file?,
@@ -240,7 +263,20 @@ impl Buyer {
                 && event.data["stream"] == stream
                 && event.data["n"] == request.n
         });
-        usage_in(&kept, request.n, closed.map(|event| &event.data))
+        let data = match closed {
+            Some(e)
+                if crate::evidence::matches_report(
+                    &self.disk,
+                    &request.stream,
+                    request.n,
+                    &e.data,
+                )? =>
+            {
+                Some(&e.data)
+            }
+            _ => None,
+        };
+        Ok(usage_in(&kept, request.n, data))
     }
 
     pub(crate) fn records(&self) -> io::Result<Vec<Record>> {
@@ -261,14 +297,21 @@ impl Buyer {
             .iter()
             .map(|((stream, _), ((book, ..), _))| (*stream, *book));
         let (mut closed, mut ended) = (BTreeMap::new(), BTreeSet::new());
+        let mut incomplete = BTreeSet::new();
         for (stream, events) in view.of_deals(books) {
             for event in events {
                 match (event.name.as_str(), event.data["n"].as_u64()) {
                     ("tee.request.closed", Some(n)) => {
                         closed.insert((stream, n), &event.data);
                     }
+                    ("tee.request.closed", None) => {
+                        incomplete.insert(stream);
+                    }
                     ("tee.stream.ended", _) => {
                         ended.insert(stream);
+                        if event.data[INCOMPLETE] == true {
+                            incomplete.insert(stream);
+                        }
                     }
                     _ => {}
                 }
@@ -277,8 +320,16 @@ impl Buyer {
         let records = kept
             .into_iter()
             .map(|((stream, n), ((_, id, kept), pending))| {
-                let closed = closed.get(&(stream, n)).copied();
-                let usage = match usage_in(&kept, n, closed)? {
+                let found = closed.get(&(stream, n)).copied();
+                let closed = match found {
+                    Some(data)
+                        if crate::evidence::matches_report(&self.disk, &stream, n, data)? =>
+                    {
+                        Some(data)
+                    }
+                    _ => None,
+                };
+                let usage = match usage_in(&kept, n, closed) {
                     Some(usage) => RecordedUsage::Kept(usage),
                     None if pending => RecordedUsage::Pending,
                     None => RecordedUsage::Lost,
@@ -288,7 +339,10 @@ impl Buyer {
                         let money = |name: &str| closed[name].as_str()?.parse::<u128>().ok();
                         money("amount").and_then(|amount| amount.checked_add(money("commission")?))
                     }
-                    None => ended.contains(&stream).then_some(0),
+                    None => (found.is_none()
+                        && ended.contains(&stream)
+                        && !incomplete.contains(&stream))
+                    .then_some(0),
                 };
                 Ok(Record {
                     id,
@@ -309,43 +363,124 @@ impl Buyer {
     }
 }
 
-/// The certified numbers of a `tee.request.closed`.
-fn certified(closed: &Value) -> Option<[u64; 3]> {
+/// The certified numbers of one authenticated result in a Book report.
+fn certified(closed: &Value) -> Option<[u64; 5]> {
+    // Work that is not priced by tokens certifies none, whatever the provider reported.
+    if closed["tokens"] == false {
+        return None;
+    }
     let number = |name: &str| closed[name].as_u64();
-    Some([number("input")?, number("cached")?, number("output")?])
+    Some([
+        number("input")?,
+        number("cached")?,
+        number("output")?,
+        number("write_short")?,
+        number("write_long")?,
+    ])
 }
 
 /// The last `usage` of an answer's events.
 #[derive(Default)]
 struct Reported {
-    line: Vec<u8>,
+    event: Event,
     usage: Option<Box<RawValue>>,
+    /// Reads the answer of an operation beside chat in place of the lines.
+    operation: Option<form::Reader>,
 }
 
 impl Reported {
     fn read(&mut self, bytes: &[u8]) {
-        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
-            if self.line.len() <= LINE {
-                self.line.extend_from_slice(part);
-            }
-            if part.ends_with(b"\n") {
-                self.end_line();
+        if let Some(reader) = &mut self.operation {
+            return reader.read(bytes);
+        }
+        for &byte in bytes {
+            if byte == b'\n' {
+                self.event = Event::default();
+            } else if self.event.push(byte) {
+                let usage = std::mem::take(&mut self.event.usage);
+                let usage = serde_json::from_slice::<Box<RawValue>>(&usage).ok();
+                if let Some(usage) = usage.filter(|usage| usage.get().starts_with('{')) {
+                    self.usage = Some(usage);
+                }
             }
         }
     }
 
-    fn end_line(&mut self) {
-        #[derive(Deserialize)]
-        struct Event {
-            usage: Option<Box<RawValue>>,
+    /// The answer ended.
+    fn end(&mut self) {
+        if let Some(reader) = &mut self.operation {
+            reader.finish();
+            self.usage = reader.usage();
         }
-        let event = self.line.strip_prefix(b"data: ");
-        let event = event.and_then(|event| serde_json::from_slice::<Event>(event).ok());
-        let usage = event.and_then(|event| event.usage);
-        if let Some(usage) = usage.filter(|usage| usage.get().starts_with('{')) {
-            self.usage = Some(usage);
+    }
+}
+
+const DATA: &[u8] = b"data: ";
+const USAGE: &[u8] = b"\"usage\"";
+
+/// One line of an answer. Only the value of its top-level `usage` is kept, so the rest of the
+/// line needs no memory however long it is.
+#[derive(Default)]
+struct Event {
+    /// The number of bytes of `DATA` already read.
+    start: usize,
+    /// The line starts otherwise or its object is complete.
+    over: bool,
+    depth: usize,
+    text: bool,
+    escaped: bool,
+    /// The beginning of the last string at the top level, long enough to know `USAGE`.
+    name: Vec<u8>,
+    wanted: bool,
+    usage: Vec<u8>,
+}
+
+impl Event {
+    /// Whether `byte` completes the event.
+    fn push(&mut self, byte: u8) -> bool {
+        if self.over {
+            return false;
         }
-        self.line.clear();
+        if let Some(&expected) = DATA.get(self.start) {
+            self.start += 1;
+            self.over = byte != expected;
+            return false;
+        }
+        let top = self.depth == 1;
+        if self.text {
+            if top && self.name.len() <= USAGE.len() {
+                self.name.push(byte);
+            }
+            self.text = self.escaped || byte != b'"';
+            self.escaped = !self.escaped && byte == b'\\';
+        } else {
+            match byte {
+                b'"' => {
+                    self.text = true;
+                    if top {
+                        self.name = vec![byte];
+                    }
+                }
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    self.over = self.depth == 0;
+                }
+                b':' if top => {
+                    self.wanted = self.name == USAGE;
+                    if self.wanted {
+                        self.usage.clear();
+                    }
+                    return false;
+                }
+                b',' if top => self.wanted = false,
+                _ => {}
+            }
+        }
+        if self.wanted && !self.over {
+            self.usage.push(byte);
+        }
+        self.over
     }
 }
 
@@ -357,6 +492,8 @@ struct Rest {
     deal: Arc<Open>,
     n: u64,
     attempt: Option<Attempt>,
+    /// C6: this answer runs.
+    _runs: Arc<()>,
 }
 
 impl Rest {
@@ -369,7 +506,7 @@ impl Rest {
             }
             Some(Err(_)) => {}
             None => {
-                self.reported.end_line();
+                self.reported.end();
                 if let Some(usage) = &self.reported.usage {
                     let recorded = self.attempt.is_some();
                     self.buyer.keep_usage(&self.deal, self.n, recorded, usage);
@@ -399,16 +536,24 @@ impl Watched {
         attempt: Option<Attempt>,
         ended: Arc<AtomicBool>,
         protected: bool,
+        operation: bool,
         read: &[u8],
         rest: reqwest::Response,
     ) -> reqwest::Response {
+        let content_type = rest.headers().get(http::header::CONTENT_TYPE);
+        let content_type = content_type.and_then(|value| value.to_str().ok());
+        let operation = operation.then(|| form::Reader::new(form::TOKENS.clone(), content_type));
         let rest = http::Response::from(rest).map(|body| {
-            let mut reported = Reported::default();
+            let mut reported = Reported {
+                operation,
+                ..Reported::default()
+            };
             reported.read(read);
             let rest = Some(Rest {
                 body,
                 reported,
                 buyer,
+                _runs: deal.runs.clone(),
                 deal,
                 n,
                 attempt,
@@ -449,11 +594,17 @@ impl Body for Watched {
 impl Drop for Watched {
     fn drop(&mut self) {
         if let (Some(mut rest), Some(runtime)) = (self.rest.take(), &self.read_on) {
-            let end = async move {
-                while let Some(Ok(_)) = std::future::poll_fn(|cx| rest.poll(cx)).await {}
-            };
-            // The timer needs the runtime, and an answer can be dropped outside of it.
-            runtime.spawn(async move { tokio::time::timeout(REQUEST, end).await });
+            // An answer can be dropped outside of the runtime.
+            runtime.spawn(async move {
+                let (buyer, deal) = (rest.buyer.clone(), rest.deal.clone());
+                let end = async {
+                    while let Some(Ok(_)) = std::future::poll_fn(|cx| rest.poll(cx)).await {}
+                };
+                tokio::select! {
+                    () = end => {}
+                    () = buyer.over(&deal) => {}
+                }
+            });
         }
     }
 }
@@ -465,7 +616,6 @@ mod tests {
     fn reported(parts: &[&[u8]]) -> Option<String> {
         let mut reported = Reported::default();
         parts.iter().for_each(|part| reported.read(part));
-        reported.end_line();
         reported.usage.map(|usage| usage.get().to_owned())
     }
 
@@ -488,35 +638,111 @@ mod tests {
         assert_eq!(reported(&[]), None);
     }
 
-    /// T §17: a line beyond the delivery buffer is not kept, and the next event is read.
+    /// The usage of the other operations, in one JSON answer with a large file or in events.
     #[test]
-    fn a_line_beyond_the_delivery_buffer_is_dropped() {
-        let mut reported = Reported::default();
-        reported.read(b"data: {\"usage\":{},\"x\":\"");
-        let part = vec![b'a'; 1 << 20];
-        for _ in 0..16 {
-            reported.read(&part);
-            assert!(reported.line.len() <= LINE + part.len());
+    fn the_usage_of_an_operation_is_read_beside_a_large_file() {
+        let usage = r#"{"input_tokens":50,"output_tokens":7}"#;
+        let file = "A".repeat(5 << 20);
+        let whole = format!(r#"{{"data":[{{"b64_json":"{file}"}}],"usage":{usage}}}"#);
+        let events = format!("data: {{\"type\":\"speech.audio.done\",\"usage\":{usage}}}\n\n");
+        for (content_type, text) in [("application/json", whole), ("text/event-stream", events)] {
+            let mut reported = Reported {
+                operation: Some(form::Reader::new(form::TOKENS.clone(), Some(content_type))),
+                ..Reported::default()
+            };
+            text.as_bytes()
+                .chunks(9_999)
+                .for_each(|part| reported.read(part));
+            reported.end();
+            assert_eq!(reported.usage.unwrap().get(), usage, "{content_type}");
         }
-        reported.read(b"\"}\n");
-        assert!(reported.usage.is_none());
-        reported.read(b"data: {\"usage\":{\"prompt_tokens\":1}}\n");
-        assert_eq!(reported.usage.unwrap().get(), "{\"prompt_tokens\":1}");
+        for (usage, numbers) in [
+            (usage, [Some(50), Some(7)]),
+            (r#"{"total_tokens":815}"#, [Some(815), None]),
+            (
+                r#"{"prompt_tokens":11,"total_tokens":11}"#,
+                [Some(11), None],
+            ),
+        ] {
+            let kept = usage_in(format!("\n[3,{usage}]").as_bytes(), 3, None);
+            let kept = kept.unwrap();
+            assert_eq!([kept.input, kept.output], numbers);
+            let certified = [kept.input.unwrap(), 0, kept.output.unwrap_or(0), 0, 0];
+            let certified = Some(certified);
+            assert!(!Usage { certified, ..kept }.differs());
+        }
+    }
+
+    #[test]
+    fn usage_survives_a_large_unrelated_field() {
+        let part = vec![b'x'; 1 << 20];
+        for (start, end) in [
+            (
+                br#"data: {"usage":{},"text":""#.as_slice(),
+                br#""}"#.as_slice(),
+            ),
+            (br#"data: {"text":""#, br#"","usage":{}}"#),
+        ] {
+            let mut reader = Reported::default();
+            reader.read(start);
+            for _ in 0..5 {
+                reader.read(&part);
+            }
+            reader.read(end);
+            assert_eq!(reader.usage.as_deref().map(RawValue::get), Some("{}"));
+        }
+    }
+
+    #[test]
+    fn only_a_complete_event_reports_top_level_usage() {
+        let line = br#"data: {"text":"\"usage\"","inner":{"usage":{}},"usage":{"s":"\"}"}}"#;
+        for i in 0..=line.len() {
+            let (left, right) = line.split_at(i);
+            assert_eq!(reported(&[left, right]).as_deref(), Some(r#"{"s":"\"}"}"#));
+        }
+        assert_eq!(
+            reported(&[br#"data: {"text":"usage","inner":{"usage":{}}}"#]),
+            None
+        );
+        assert_eq!(reported(&[br#"data: {"usage":{}"#]), None);
+    }
+
+    #[test]
+    fn a_usage_that_cannot_be_read_keeps_its_text_and_has_no_numbers() {
+        let deep = format!("{{\"a\":{}{}}}", "[".repeat(200), "]".repeat(200));
+        for usage in [deep.as_str(), r#"{"prompt_tokens":1,"cost":1e999}"#] {
+            let line = format!("data: {{\"usage\":{usage}}}\n");
+            assert_eq!(reported(&[line.as_bytes()]).as_deref(), Some(usage));
+            let kept = usage_in(format!("\n[1,{usage}]").as_bytes(), 1, None).unwrap();
+            assert_eq!(kept.reported, usage);
+            assert_eq!((kept.input, kept.output), (None, None));
+        }
     }
 
     /// 0 reported, not reported and another number than the certified one.
     #[test]
     fn a_difference_is_another_number_and_no_missing_cached_one() {
-        let usage = |cached, certified| Usage {
+        let written = |cached, cache_write, certified| Usage {
             reported: String::new(),
             input: Some(9),
             cached,
-            cache_write: None,
+            cache_write,
             output: Some(4),
             certified,
         };
+        let usage = |cached, certified: Option<[u64; 3]>| {
+            let certified = certified.map(|[input, cached, output]| [input, cached, output, 0, 0]);
+            written(cached, None, certified)
+        };
         for (usage, differs) in [
             (usage(None, None), false),
+            // The provider reports all written tokens in one number, the certificate in two.
+            (written(None, Some(3), Some([9, 0, 4, 2, 1])), false),
+            (written(None, Some(3), Some([9, 0, 4, 3, 0])), false),
+            (written(None, Some(3), Some([9, 0, 4, 2, 2])), true),
+            (written(None, Some(3), Some([9, 0, 4, 0, 0])), true),
+            (written(None, Some(0), Some([9, 0, 4, 0, 0])), false),
+            (written(None, None, Some([9, 0, 4, 0, 1])), true),
             (usage(None, Some([9, 0, 4])), false),
             (usage(Some(0), Some([9, 0, 4])), false),
             (usage(Some(2), Some([9, 2, 4])), false),
@@ -532,7 +758,7 @@ mod tests {
         assert_eq!(usage.to_string(), told);
         usage.input = None;
         assert!(Usage {
-            certified: Some([0; 3]),
+            certified: Some([0; 5]),
             ..usage
         }
         .differs());

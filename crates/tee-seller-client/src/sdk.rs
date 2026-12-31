@@ -12,7 +12,7 @@
 mod replacement;
 
 use crate::{
-    operator::{attested, secret_request},
+    operator::{attested, secret_request, Answer},
     read_chain, run_observed, CollateralInput, Failure, Miner, OperatorApi, Seller, Vendor,
 };
 use async_trait::async_trait;
@@ -22,21 +22,33 @@ use rand_core::{OsRng, RngCore};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use tee_miner_provider_api::seller_config;
+use tee_market_api::{Encode as _, Rates};
+use tee_miner_provider_api::{
+    endpoint::normalized_endpoint,
+    seller_config::{self, PairConfig},
+};
 use tee_miner_verifier::{verify_attestation, Collateral, EvidenceEnvelope, VerificationContext};
-use tee_seller::{sandbox, Chain, Event, SendError};
+use tee_seller::{network::seed, sandbox, Chain, Event, SendError};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 pub use crate::mining::{Levels, Migration, Mining, MiningProposal, MiningProvider};
 use sandbox_records::Record as _;
 pub use sandbox_records::{NetworkRelease, Profile, SandboxConfigure, Terms};
+pub use tee_miner_provider_api::seller_config::{PairRates, PairRow};
 pub use tee_miner_verifier::VerificationPolicy;
 
 /// T §9.2: the domain of the owner binding digest.
 const BINDING: &[u8] = b"tee-miner/v1/owner-binding\0";
+
+/// T §9.4: the reason of an operator request once the miner's last secret sequence is used.
+pub const NO_SEQUENCE: &str = "no next secret sequence";
+
+/// The reason of `configure_sandboxes` for a service that the owner has not deployed.
+pub const NOT_DEPLOYED: &str = "the Sandbox service is not deployed";
 
 /// Takes the owner binding proof of a miner.
 pub type OnBound = Box<dyn Fn(&Value) + Send + Sync>;
@@ -59,6 +71,13 @@ pub struct Config {
     /// owner bound (`Status::binding`), which also names its expected sign key; `None` to bind
     /// a fresh miner.
     pub restore: Option<Value>,
+    /// T §6.1, §14 "After a restart": the last `Status::last_seq` that the owner read after its
+    /// secrets were accepted; 0 for a fresh miner. A miner below it was restored from an older
+    /// sealed state: `connect` then sends it `credentials` and the wallet key again.
+    pub last_seq: u64,
+    /// T §9.4: for each endpoint, the key last given to `set_provider`, `None` for a
+    /// revoked one. Sent only to a miner below `last_seq`.
+    pub credentials: BTreeMap<String, Option<Zeroizing<String>>>,
     /// T §14 step 4: receives the checked proof of a fresh miner's binding as soon as the miner
     /// gives it, so that the owner keeps it even when `connect` then fails or is dropped.
     pub on_bound: Option<OnBound>,
@@ -80,14 +99,26 @@ pub enum Error {
     Unresolved(String),
 }
 
-/// One pair to sell (P2): its prices per million tokens and its requested concurrent sale cap.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// K1: the pricing method of a model's `pairs` in the configuration, which all have the same.
+fn method_of(pairs: &Value) -> u64 {
+    let mut pairs = pairs
+        .as_object()
+        .into_iter()
+        .flat_map(|pairs| pairs.values());
+    let pair = pairs.find_map(|pair| serde_json::from_value::<PairConfig>(pair.clone()).ok());
+    pair.map_or(0, |pair| pair.rates.method())
+}
+
+/// One pair to sell (P2): its rates and its requested concurrent sale cap.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SellOptions {
     pub model: String,
-    /// The canonical provider endpoint (T §4).
+    /// The provider endpoint; the client normalizes it (T §4).
     pub endpoint: String,
-    /// Input, cached input and output prices in SHELL base units per million tokens.
-    pub prices: [u64; 3],
+    /// The cache times and the rows of prices in SHELL base units per million tokens, or
+    /// the lines of a model of another kind; `[input, cached, output].into()` is one row whose
+    /// write prices are the input price.
+    pub rates: PairRates,
     /// P2 `deals`: the total requested concurrent sale slots of the pair, not an increment.
     pub slots: u32,
     /// P2: an offered context bound; `None` takes the provider's actual limit.
@@ -137,8 +168,8 @@ pub struct ModelInfo {
 pub struct OfferInfo {
     pub model: String,
     pub endpoint: String,
-    pub prices: [u64; 3],
-    pub context_length: Option<u32>,
+    /// The rates of the stored offer; their last row ends at the offered context length.
+    pub rates: Rates,
     pub slots: u32,
     /// The authenticated Book offer's expiry in chain seconds.
     pub expires_at: Option<u64>,
@@ -159,9 +190,10 @@ pub struct Rental {
     pub starts_at: Option<u64>,
     pub ends_at: Option<u64>,
     pub rent: u128,
-    /// The committed close time and allocated customer refund, when observed.
-    pub closed: Option<(u64, u128)>,
-    /// The amount in the observed native refund intent.
+    /// The bill of the committed close, when observed: `paid` is this seller's.
+    pub closed: Option<sandbox::Closed>,
+    /// The amount that a sweep of the closed order returned to the customer, if the one read after
+    /// the read of the close still showed it: a closed order is not read any longer (M 3.1).
     pub refund_sent: Option<u128>,
 }
 
@@ -193,13 +225,14 @@ pub struct Status {
     /// T §9.2, §14: the miner's stored owner binding proof; the owner keeps it to restore this
     /// exact instance (`Config::restore`).
     pub binding: Option<Value>,
-    /// M W3, P5: the `expires_at` of the newest `tee.registration` of this miner in the seller
-    /// wallet that the client's view read; `None` when none was read.
+    /// M W3, P5: the expiry of the latest wallet registration if it names this miner.
     pub registration: Option<u64>,
     pub wallet: [u8; 64],
     /// Native SHELL observed by the authenticated account reader, including an observed zero.
     /// None means absent or unreadable with this adapter.
     pub wallet_balance: Option<u128>,
+    pub signing_status: String,
+    pub boosts_warning: Option<String>,
     /// Authenticated Book closure reports observed for this wallet. The reader can only report
     /// Books it follows. An empty list means no report was observed.
     pub request_closures: Vec<RequestClosure>,
@@ -235,8 +268,8 @@ pub struct SellerClient {
     pub(crate) admin: Arc<Admin>,
     pub(crate) seller: Arc<Seller>,
     sandbox: Option<NetworkRelease>,
-    /// The public key of the seller wallet key, the owner of its Sandbox service (§4).
-    pub(crate) wallet_pubkey: [u8; 32],
+    /// The stable ID of the seller Wallet, the owner of its Sandbox service (§4).
+    pub(crate) wallet_id: [u8; 32],
     view: Arc<Mutex<View>>,
     pub(crate) changed: tokio::sync::watch::Receiver<u64>,
     pub(crate) wallet_nonce: Arc<crate::WalletNonce>,
@@ -257,13 +290,13 @@ pub(crate) struct View {
     pub(crate) block_ms: u64,
     /// The error that ended the client's collateral duty.
     stopped: Option<String>,
-    events: Vec<Event>,
+    pub(crate) events: Vec<Event>,
     /// Wallet sends to this Service whose individual outcome is still unobserved.
-    sandbox_sends: BTreeMap<u64, Option<SandboxConfigure>>,
+    sandbox_sends: BTreeMap<u64, [u8; 32]>,
     sandbox_submission: Option<SandboxSubmission>,
     rentals: BTreeMap<[u8; 64], Rental>,
     request_closures: BTreeMap<([u8; 64], u64), RequestClosure>,
-    offers: BTreeMap<([u8; 64], [u8; 32]), Event>,
+    pub(crate) offers: BTreeMap<([u8; 64], [u8; 32]), Event>,
     seen: BTreeSet<Vec<u8>>,
     pub(crate) mining: Option<crate::mining::MiningSend>,
 }
@@ -272,13 +305,22 @@ struct SandboxSubmission {
     nonce: u64,
     config: SandboxConfigure,
     queued: Option<(String, String)>,
-    ambiguous: bool,
     outcome: Option<Result<SandboxConfigure, String>>,
 }
 
 impl View {
+    /// R2: a historical registration of this miner ends when another key takes its place.
+    pub(crate) fn registration(&self, wallet: &[u8; 64], miner: &str) -> Option<u64> {
+        self.events
+            .iter()
+            .rev()
+            .find(|e| e.source == *wallet && e.name == "tee.registration_v2")
+            .filter(|e| e.data["miner_pubkey"] == miner)
+            .and_then(|e| e.data["expires_at"].as_u64())
+    }
+
     /// The chain time and the rows this facade reads.
-    fn observe(
+    pub(crate) fn observe(
         &mut self,
         events: &[Event],
         block_ms: u64,
@@ -312,9 +354,16 @@ impl View {
                 }
             }
             match event.name.as_str() {
-                "tee.registration" if event.source == *wallet => self.events.push(event.clone()),
-                sandbox::CONFIGURED if Some(&event.source) == service => {
-                    self.events.push(event.clone())
+                // 3.1: an event that was missing before takes its own place.
+                "tee.registration_v2" | sandbox::CONFIGURED | "deploy.success"
+                    if event.source == *wallet
+                        || Some(&event.source) == service
+                        || event.name == "deploy.success"
+                            && event.data["wallet"] == hex::encode(wallet) =>
+                {
+                    let before = |held: &Event| held.block_time <= event.block_time;
+                    let at = self.events.partition_point(before);
+                    self.events.insert(at, event.clone());
                 }
                 "tee.request.closed" if event.data["seller_wallet"] == hex::encode(wallet) => {
                     if let Some(closed) = request_closure(event) {
@@ -326,7 +375,17 @@ impl View {
                     if event.data["seller_wallet"] == hex::encode(wallet) =>
                 {
                     if let Some(provider) = hex32(&event.data["provider"]) {
-                        self.offers.insert((event.source, provider), event.clone());
+                        // B1, C1, 3.1: the pair's `signed_at` only grows, and a deletion names
+                        // that of its offer, so one that was missing before replaces no newer one.
+                        let place = |event: &Event| {
+                            let deleted = event.name == "tee.offer.deleted";
+                            (event.data["signed_at"].as_u64(), deleted)
+                        };
+                        let held = self.offers.entry((event.source, provider));
+                        let held = held.or_insert_with(|| event.clone());
+                        if place(held) <= place(event) {
+                            *held = event.clone();
+                        }
                     }
                 }
                 _ => self.observe_rental(event, wallet),
@@ -378,7 +437,18 @@ impl View {
                 if let Some(delivered) = data["delivered"].as_u64().filter(|v| *v <= 1) {
                     rental.delivered = Some(delivered == 1);
                 }
-                rental.closed = data["closed_at"].as_u64().zip(amount(data, "refund"));
+                let time = |name: &str| data[name].as_u64();
+                rental.closed = (|| {
+                    Some(sandbox::Closed {
+                        delivered: rental.delivered?,
+                        closed_at: time("closed_at")?,
+                        starts_at: time("starts_at")?,
+                        ends_at: time("ends_at")?,
+                        paid: amount(data, "paid")?,
+                        rent_refund: amount(data, "rent_refund")?,
+                        refund: amount(data, "refund")?,
+                    })
+                })();
             }
             "tee.sandbox.refund_sent" => rental.refund_sent = amount(data, "amount"),
             _ => {}
@@ -390,26 +460,28 @@ impl View {
         book: [u8; 64],
         endpoint: &str,
         miner: &[u8; 32],
-        prices: [u64; 3],
+        pair: &PairRates,
         context_length: Option<u32>,
-    ) -> Option<(u32, u64)> {
+        operation: Option<&str>,
+    ) -> Option<(Rates, u64)> {
         let event = self
             .offers
             .get(&(book, Sha256::digest(endpoint.as_bytes()).into()))?;
         let data = &event.data;
-        let price_bytes: Vec<_> = prices.into_iter().flat_map(u64::to_be_bytes).collect();
-        let actual_context = u32::try_from(data["context_length"].as_u64()?).ok()?;
+        let length = match pair.is_tokens() {
+            true => context_length?,
+            false => u32::MAX,
+        };
+        let rates = pair.sale(length, operation)?.rates;
         let expires_at = data["expires_at"].as_u64()?;
         if event.name != "tee.offer.stored"
             || data["miner_pubkey"] != hex::encode(miner)
-            || data["prices"] != hex::encode(price_bytes)
-            || actual_context == 0
-            || context_length.is_some_and(|length| length != actual_context)
+            || data["rates_sha256"] != hex::encode(Sha256::digest(rates.to_bytes()))
             || expires_at <= self.block_ms / 1000
         {
             return None;
         }
-        Some((actual_context, expires_at))
+        Some((rates, expires_at))
     }
 
     fn observe_sandbox_submission(
@@ -425,11 +497,10 @@ impl View {
                 return;
             };
             match event.name.as_str() {
-                "tee.wallet.sent" if data["sandbox_configure"].as_bool() != Some(false) => {
-                    let config = data["sandbox_config"].as_str().and_then(|bytes| {
-                        SandboxConfigure::from_canonical(&hex::decode(bytes).ok()?).ok()
-                    });
-                    self.sandbox_sends.insert(nonce, config);
+                "tee.wallet.sent" => {
+                    if let Some(config) = sandbox::configure_sent(data) {
+                        self.sandbox_sends.insert(nonce, config);
+                    }
                 }
                 "tee.call.failed" => {
                     let Some(status) = data["status"].as_u64() else {
@@ -451,33 +522,17 @@ impl View {
             let Some(config) = configured(data) else {
                 return;
             };
-            let Some(nonce) = data["sandbox_nonce"].as_u64() else {
-                // A configuration is an observed state, not evidence of which send caused it.
-                if let Some(submission) = self.sandbox_submission.as_mut().filter(|s| {
-                    s.outcome.is_none()
-                        && s.config == config
-                        && self.sandbox_sends.contains_key(&s.nonce)
-                }) {
-                    submission.ambiguous = true;
-                }
-                return;
-            };
-            if self.sandbox_sends.get(&nonce) != Some(&Some(config)) {
-                return;
+            // S7: the service proves this configuration. It says nothing about
+            // messages with another body, whatever their nonces.
+            let wanted = sandbox::configure_sha256(&config);
+            if let Some(submission) = self.sandbox_submission.as_mut().filter(|s| {
+                s.outcome.is_none()
+                    && s.config == config
+                    && self.sandbox_sends.get(&s.nonce) == Some(&wanted)
+            }) {
+                submission.outcome = Some(Ok(config));
             }
-            if let Some(submission) = self
-                .sandbox_submission
-                .as_mut()
-                .filter(|s| s.nonce == nonce)
-            {
-                if submission.outcome.is_none() && submission.config == config {
-                    submission.outcome = Some(Ok(config));
-                    // W1: the wallet's earlier sends reached the service before this one.
-                    self.sandbox_sends.retain(|sent, _| *sent > nonce);
-                }
-            } else {
-                self.sandbox_sends.remove(&nonce);
-            }
+            self.sandbox_sends.retain(|_, hash| *hash != wanted);
         }
     }
 }
@@ -485,13 +540,16 @@ impl View {
 /// The operator requests of one client: the shared monotonic secret sequence (T §9.4) and the
 /// complete current `config` (P2).
 pub(crate) struct Admin {
+    /// Why the miner is replaced, once the chain proves it (`Seller::replaced`).
+    proved: std::sync::OnceLock<&'static str>,
     replaced: std::sync::atomic::AtomicBool,
     api: Arc<dyn OperatorApi>,
-    tls: Option<[u8; 32]>,
-    ip: IpAddr,
+    at: SocketAddr,
     owner: SigningKey,
     sign: [u8; 32],
     kem: [u8; 32],
+    /// The attested TLS key, once the miner is attested (T §8.1).
+    tls: Option<[u8; 32]>,
     state: tokio::sync::Mutex<AdminState>,
 }
 
@@ -502,6 +560,16 @@ struct AdminState {
     config: Map<String, Value>,
     /// A `config` request without an answer: its sequence and its complete value.
     unresolved: Option<(u64, Map<String, Value>)>,
+    /// The sequence of the newest grant of each endpoint.
+    grants: BTreeMap<String, u64>,
+}
+
+/// T §9.4: a secret request with its sequence.
+struct Secret {
+    seq: u64,
+    /// Its kind, target and sequence.
+    name: String,
+    request: Value,
 }
 
 pub(crate) fn hex32(value: &Value) -> Option<[u8; 32]> {
@@ -510,6 +578,11 @@ pub(crate) fn hex32(value: &Value) -> Option<[u8; 32]> {
 
 fn json_of(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or_default()
+}
+
+/// T §4: the canonical form of the owner's `endpoint`, the only one signed and sent.
+fn normalized(endpoint: &str) -> Result<String, Error> {
+    normalized_endpoint(endpoint).ok_or_else(|| Error::Invalid("endpoint".into()))
 }
 
 /// The error of an operator API answer other than `200` (T §9).
@@ -521,28 +594,45 @@ fn refused(status: u16, body: &[u8]) -> Error {
     let text = format!("{status} {code}");
     match status {
         400 => Error::Invalid(text),
-        500..=599 => Error::Unavailable(text),
+        status if crate::unanswered(status) => Error::Unavailable(text),
         _ => Error::Refused(text),
     }
 }
 
 fn transport(error: String) -> Error {
-    if error == crate::operator::REPLACED {
+    if crate::operator::replaced(&error) {
         Error::Identity(error)
     } else {
         Error::Unavailable(error)
     }
 }
 
+/// T §9.4: the grant of the canonical `endpoint` with the user's own `api_key`, or its
+/// revocation with `None`.
+fn credential(
+    endpoint: &str,
+    api_key: Option<&Zeroizing<String>>,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let api_key = api_key.map(|key| key.as_str());
+    serde_json::to_vec(&json!({"base_url":endpoint,"api_key":api_key}))
+        .map(Zeroizing::new)
+        .map_err(|_| Error::Invalid("credential".into()))
+}
+
 impl Admin {
+    /// The miner's answer. Once it is attested, only its own TLS key answers (T §8.1).
     async fn answer(
         &self,
-        ip: IpAddr,
+        at: SocketAddr,
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<crate::Answer, String> {
-        let result = self.api.request(ip, method, path, body).await;
+    ) -> Result<Answer, String> {
+        if let Some(reason) = self.proved.get() {
+            self.replaced.store(true, Ordering::Release);
+            return Err((*reason).into());
+        }
+        let result = self.api.request(at, method, path, body).await;
         if let Some(pin) = self.tls {
             let replaced = match &result {
                 Err(reason) => reason == crate::operator::REPLACED,
@@ -569,16 +659,36 @@ impl Admin {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, Error> {
-        let answer = self.answer(self.ip, method, path, body).await;
+        let answer = self.answer(self.at, method, path, body).await;
         let answer = answer.map_err(transport)?;
         if answer.status != 200 {
             return Err(refused(answer.status, &answer.body));
         }
-        Ok(json_of(&answer.body))
+        serde_json::from_slice(&answer.body)
+            .map_err(|_| Error::Unavailable(format!("{path} gave an unreadable answer")))
     }
 
     async fn status(&self) -> Result<Value, Error> {
         self.request(Method::GET, "/v1/status", None).await
+    }
+
+    /// `request`, made again after a pause while the miner gives no answer.
+    async fn answered(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, Error> {
+        let mut pause = crate::Pause::default();
+        loop {
+            match self.request(method.clone(), path, body).await {
+                Err(Error::Unavailable(reason)) => {
+                    eprintln!("the miner did not answer {path}, asking again: {reason}");
+                    pause.next().await;
+                }
+                answer => return answer,
+            }
+        }
     }
 
     /// T §9.4: one secret request under the next sequence. Keep it reserved until the miner
@@ -590,12 +700,25 @@ impl Admin {
         target: &str,
         plaintext: &[u8],
     ) -> Result<Value, Error> {
+        let secret = self.reserve(state, kind, target, plaintext)?;
+        let answer = self.send(&secret).await?;
+        decided(state, &secret, &answer)
+    }
+
+    /// The secret request under the next sequence, which it takes.
+    fn reserve(
+        &self,
+        state: &mut AdminState,
+        kind: &str,
+        target: &str,
+        plaintext: &[u8],
+    ) -> Result<Secret, Error> {
         // T §9: `seq` is a JSON integer, at most 2^53 - 1.
-        let previous = state.seq;
-        let seq = previous
+        let seq = state
+            .seq
             .checked_add(1)
             .filter(|seq| *seq < 1 << 53)
-            .ok_or(Error::Unavailable("no next secret sequence".into()))?;
+            .ok_or(Error::Unavailable(NO_SEQUENCE.into()))?;
         let request = secret_request(
             &self.owner,
             self.sign,
@@ -607,27 +730,45 @@ impl Admin {
         )
         .map_err(Error::Invalid)?;
         state.seq = seq;
-        let answer = self
-            .answer(self.ip, Method::POST, "/v1/secrets", Some(&request))
+        let name = format!("{kind} {target} seq {seq}");
+        Ok(Secret { seq, name, request })
+    }
+
+    async fn send(&self, secret: &Secret) -> Result<crate::Answer, Error> {
+        self.answer(self.at, Method::POST, "/v1/secrets", Some(&secret.request))
             .await
             .map_err(|error| {
-                if error == crate::operator::REPLACED {
+                if crate::operator::replaced(&error) {
                     Error::Identity(error)
                 } else {
-                    Error::Unresolved(format!("{kind} {target} seq {seq}: {error}"))
+                    Error::Unresolved(format!("{}: {error}", secret.name))
                 }
-            })?;
-        if answer.status != 200 {
-            let body = json_of(&answer.body);
-            match body["error"]["code"].as_str() {
-                // This reply establishes that the miner's last sequence is at least `seq`.
-                Some("stale_seq") => {}
-                Some(_) => state.seq = previous,
-                None => return Err(Error::Unresolved(format!("{kind} {target} seq {seq}"))),
+            })
+    }
+
+    /// T §9.4: activates, replaces or revokes the grant of `endpoint`. The miner answers once the
+    /// provider did, so no other secret waits for that answer.
+    async fn grant(&self, endpoint: &str, plaintext: &[u8]) -> Result<(), Error> {
+        loop {
+            let secret = {
+                let mut state = self.state.lock().await;
+                let secret =
+                    self.reserve(&mut state, "provider_credential", endpoint, plaintext)?;
+                state.grants.insert(endpoint.to_owned(), secret.seq);
+                secret
+            };
+            let answer = self.send(&secret).await?;
+            let mut state = self.state.lock().await;
+            match decided(&mut state, &secret, &answer) {
+                // A later secret of this client reached the miner first. The grant goes again,
+                // unless a newer one of its endpoint took its place.
+                Err(Error::Refused(text))
+                    if text == "409 stale_seq"
+                        && state.seq > secret.seq
+                        && state.grants.get(endpoint) == Some(&secret.seq) => {}
+                answer => return answer.map(drop),
             }
-            return Err(refused(answer.status, &answer.body));
         }
-        Ok(json_of(&answer.body))
     }
 
     /// T §9.4, P2: the complete `config` as the next accepted value, after `reconcile`. A
@@ -679,18 +820,62 @@ impl Admin {
         }
         Err(Error::Unresolved(format!("config seq {seq}")))
     }
+
+    /// T §9.4: `reconcile`, and the miner's status shows that it did not take the unanswered
+    /// `config`: the same one goes again, under its own sequence, which the miner takes once, or
+    /// under the next one if a later secret took its place.
+    async fn settle(&self, state: &mut AdminState) -> Result<(), Error> {
+        let Err(error) = self.reconcile(state).await else {
+            return Ok(());
+        };
+        let (Error::Unresolved(_), Some((seq, config))) = (&error, state.unresolved.clone()) else {
+            return Err(error);
+        };
+        if seq == state.seq {
+            state.seq = seq - 1;
+        }
+        match self.submit(state, config.clone()).await {
+            Ok(_) => Ok(()),
+            // The first request arrived after all; the next `reconcile` reads that.
+            Err(Error::Refused(text)) if text == "409 stale_seq" => {
+                state.unresolved = Some((seq, config));
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Notes the miner's answer to `secret`: a definitive refusal gives its sequence back, unless a
+/// later one was taken meanwhile.
+fn decided(
+    state: &mut AdminState,
+    secret: &Secret,
+    answer: &crate::Answer,
+) -> Result<Value, Error> {
+    if answer.status == 200 {
+        return Ok(json_of(&answer.body));
+    }
+    match json_of(&answer.body)["error"]["code"].as_str() {
+        // This reply establishes that the miner's last sequence is at least `seq`.
+        Some("stale_seq") => {}
+        Some(_) if state.seq == secret.seq => state.seq -= 1,
+        Some(_) => {}
+        None => return Err(Error::Unresolved(secret.name.clone())),
+    }
+    Err(refused(answer.status, &answer.body))
 }
 
 /// The client's collateral duty reaches the miner through the same sequence and `config`.
 #[async_trait]
 impl Miner for Admin {
-    async fn attest(&self, ip: IpAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure> {
+    async fn attest(&self, at: SocketAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure> {
         let body = json!({"nonce":hex::encode(nonce)});
         let answer = self
-            .answer(ip, Method::POST, "/v1/attest", Some(&body))
+            .answer(at, Method::POST, "/v1/attest", Some(&body))
             .await
             .map_err(|error| {
-                if error == crate::operator::REPLACED {
+                if crate::operator::replaced(&error) {
                     Failure::Final(error)
                 } else {
                     Failure::Transient(error)
@@ -704,7 +889,7 @@ impl Miner for Admin {
 
     /// P2: the address and the collateral input of the client merged into the current complete
     /// `config`; its `models` stay the owner's current ones.
-    async fn config(&self, _: IpAddr, config: &[u8]) -> Result<(), Failure> {
+    async fn config(&self, _: SocketAddr, config: &[u8]) -> Result<(), Failure> {
         let refresh: Map<String, Value> =
             serde_json::from_slice(config).map_err(|_| "config is not a JSON object")?;
         let mut state = self.state.lock().await;
@@ -714,26 +899,7 @@ impl Miner for Admin {
             }
             error => Failure::Final(format!("{error:?}")),
         };
-        if let Err(error) = self.reconcile(&mut state).await {
-            let Some((seq, config)) = state
-                .unresolved
-                .clone()
-                .filter(|(seq, _)| matches!(error, Error::Unresolved(_)) && *seq == state.seq)
-            else {
-                return Err(failure(error));
-            };
-            // T §9.4: the miner's status shows that it did not take this request; it takes a
-            // sequence once, so the same `config` goes again under the same one.
-            state.seq = seq - 1;
-            if let Err(error) = self.submit(&mut state, config.clone()).await {
-                if matches!(&error, Error::Refused(text) if text == "409 stale_seq") {
-                    // The first request arrived after all; the next `reconcile` reads that.
-                    state.unresolved = Some((seq, config));
-                    return Err(Failure::Transient(format!("{error:?}")));
-                }
-                return Err(failure(error));
-            }
-        }
+        self.settle(&mut state).await.map_err(failure)?;
         let mut next = state.config.clone();
         next.remove("collateral");
         next.remove("cache_key");
@@ -810,6 +976,58 @@ impl SellerClient {
         vendor: Arc<dyn Vendor>,
         api: Arc<dyn OperatorApi>,
     ) -> Result<Self, Error> {
+        Self::open(config, chain, vendor, api, &mut View::default(), false).await
+    }
+    /// Connects to withdraw the offer of the pair (model, endpoint). M B3: `None` when the bound
+    /// miner gives no answer or is not at its address: the seller wallet has then taken the offer
+    /// down in the Book. A miner that still runs can offer the pair again.
+    pub async fn connect_to_withdraw(
+        config: Config,
+        chain: Arc<dyn Chain>,
+        vendor: Arc<dyn Vendor>,
+        api: Arc<dyn OperatorApi>,
+        (model, endpoint): (&str, &str),
+    ) -> Result<Option<Self>, Error> {
+        let (wallet, seller) = (config.seller.wallet, config.seller.clone());
+        let bound = config.restore.as_ref();
+        let miner = bound.and_then(|proof| hex32(&proof["miner_pubkey"]));
+        let book = chain.book_address(model, method_of(&config.seller.models[model]));
+        if let Some(book) = book {
+            chain.follow_book(book);
+        }
+        let mut read = View::default();
+        let error = match Self::open(config, chain.clone(), vendor, api, &mut read, true).await {
+            Ok(client) => return Ok(Some(client)),
+            Err(error @ (Error::Identity(_) | Error::Unavailable(_))) => error,
+            Err(error) => return Err(error),
+        };
+        let (Some(miner), Some(book)) = (miner, book) else {
+            return Err(error);
+        };
+        eprintln!("the bound miner was not reached: {error:?}; withdrawing with the wallet");
+        let nonces = crate::WalletNonce::default();
+        nonces.observe(&read.events, &wallet);
+        let mut view = View::default();
+        view.observe(&read.events, read.block_ms, &wallet, None);
+        let pair = (book, Sha256::digest(endpoint.as_bytes()).into());
+        let models = json!({model:{}});
+        let offer = Some(pair);
+        if replacement::withdraw(&*chain, &seller, miner, view, &nonces, &models, offer).await {
+            Ok(None)
+        } else {
+            Err(Error::Refused("the offer was not withdrawn".into()))
+        }
+    }
+    /// With `once` a miner without an answer ends the call, and a replaced one leaves its offers
+    /// to the caller. `read` gets the reads of this connection, which also start the client's view.
+    async fn open(
+        config: Config,
+        chain: Arc<dyn Chain>,
+        vendor: Arc<dyn Vendor>,
+        api: Arc<dyn OperatorApi>,
+        read: &mut View,
+        once: bool,
+    ) -> Result<Self, Error> {
         let Config {
             mut seller,
             network,
@@ -817,53 +1035,77 @@ impl SellerClient {
             policy,
             sandbox,
             mut restore,
+            last_seq,
+            credentials,
             on_bound,
         } = config;
         let unavailable = Error::Unavailable;
-        // P2: `models` maps each model to its (endpoint, settings) pairs.
-        let pairs = seller.models.as_object();
-        if !pairs.is_some_and(|models| models.values().all(Value::is_object)) {
-            return Err(Error::Invalid("models".into()));
+        // P2, T §4: `models` maps each model to its (normalized endpoint, settings) pairs.
+        let invalid = || Error::Invalid("models".into());
+        let models = seller.models.as_object_mut().ok_or_else(invalid)?;
+        for pairs in models.values_mut() {
+            let named = pairs.as_object().ok_or_else(invalid)?.iter();
+            let named = named.map(|(endpoint, pair)| Ok((normalized(endpoint)?, pair.clone())));
+            *pairs = Value::Object(named.collect::<Result<_, Error>>()?);
         }
         let wallet = seller.wallet;
-        let wallet_pubkey = chain
+        let signer = chain
             .wallet_public_key(&seller.wallet_key)
             .map_err(Error::Invalid)?;
-        // K1, W3: the wallet key is the key of the designated seller wallet.
+        let (wallet_id, current) = chain
+            .wallet_binding(wallet)
+            .await
+            .map_err(Error::Unavailable)?;
         if chain
-            .wallet_address(&wallet_pubkey)
+            .wallet_address(&wallet_id)
             .is_some_and(|address| address != wallet)
         {
-            return Err(Error::Invalid(
-                "the wallet key is not the seller wallet's".into(),
-            ));
+            return Err(Error::Invalid("seller Wallet identity mismatch".into()));
+        }
+        let active = current == Some(signer);
+        if !active {
+            eprintln!(
+                "Seller Wallet signing paused: the configured operational key is not current"
+            );
         }
         let service = sandbox
             .as_ref()
-            .and_then(|release| sandbox::service_address(release, &wallet_pubkey).ok());
-        chain.observe_seller(wallet, &wallet_pubkey, sandbox.as_ref());
-        for model in pairs.unwrap().keys() {
-            if let Some(book) = chain.book_address(model) {
+            .and_then(|release| sandbox::service_address(release, &wallet_id).ok());
+        chain.observe_seller(wallet, &wallet_id, sandbox.as_ref());
+        for (model, pairs) in models.iter() {
+            if let Some(book) = chain.book_address(model, method_of(pairs)) {
                 chain.follow_book(book);
             }
         }
         // P2: the machine of the owner's order, or the address that the cloud provider's API
         // returns; `now` is the newest block time.
         let mut now = 0;
-        // The reads of this connection, which also start the client's view.
-        let mut read = View::default();
-        let ip = loop {
-            if let Some(ip) = seller.address.filter(|_| now > 0) {
-                break ip;
+        let key = match seller.address {
+            Some(_) => None,
+            None => {
+                let seed = seed(&seller.wallet_key).map_err(Error::Invalid)?;
+                Some(SigningKey::from_bytes(&seed))
             }
-            let update = chain.next_events().await.map_err(unavailable)?;
+        };
+        let mut delivered = false;
+        let wallet_nonce = Arc::new(crate::WalletNonce::default());
+        // M 3.1: the paid order's delivery is awaited as the effect of an own message.
+        let order = crate::Hurry::of(&*chain, &wallet_nonce);
+        let at = loop {
+            if let Some(at) = seller.address.filter(|_| now > 0) {
+                break at;
+            }
+            // M 5.8: a failed read is repeated and never ends the seller's start.
+            let update = read_chain(&*chain).await;
             now = now.max(update.block_time_ms / 1000);
-            if let Some(ip) = update.events.iter().find_map(|e| seller.machine(e)) {
-                seller.address = Some(ip);
+            if let Some(key) = key.as_ref().filter(|_| seller.address.is_none()) {
+                let machine = |e| seller.machine(key, &mut delivered, e);
+                seller.address = update.events.iter().find_map(machine);
             }
             read.block_ms = read.block_ms.max(update.block_time_ms);
             read.events.extend(update.events);
         };
+        drop(order);
         let owner_pubkey = owner.verifying_key().to_bytes();
         let mut expected = json!({"v":1,"network":hex::encode(network),
             "owner_contract":{"dapp_id":hex::encode(&wallet[..32]),
@@ -875,34 +1117,69 @@ impl SellerClient {
             bound(proof, &expected, miner).then_some(miner)
         });
         let mut admin = Admin {
+            proved: Default::default(),
             replaced: false.into(),
-            tls: None,
             api,
-            ip,
+            at,
             owner,
             sign: [0; 32],
             kem: [0; 32],
+            tls: None,
             state: tokio::sync::Mutex::new(AdminState {
                 seq: 0,
                 config: Map::new(),
                 unresolved: None,
+                grants: BTreeMap::new(),
             }),
         };
         let mut pause = crate::Pause::default();
-        let (status, input) = loop {
+        let (status, input, installed) = loop {
             // T §9.3, §14 step 3: fresh evidence, retried while the miner is not ready.
             let mut nonce = [0; 32];
             OsRng.fill_bytes(&mut nonce);
             let body = json!({"nonce":hex::encode(nonce)});
+            if let Some(reason) = seller.replaced(original, &read.events) {
+                let _ = admin.proved.set(reason);
+            }
             let answer = admin
-                .answer(ip, Method::POST, "/v1/attest", Some(&body))
+                .answer(at, Method::POST, "/v1/attest", Some(&body))
                 .await
-                .map_err(transport)?;
+                .map_err(transport);
+            let answer = match answer {
+                Err(Error::Unavailable(reason)) if !once => {
+                    eprintln!("the miner gave no evidence, asking again after a pause: {reason}");
+                    pause.next().await;
+                    // One read: a chain that fails does not keep the miner from being asked.
+                    match chain.next_events().await {
+                        Ok(update) => {
+                            now = now.max(update.block_time_ms / 1000);
+                            read.block_ms = read.block_ms.max(update.block_time_ms);
+                            read.events.extend(update.events);
+                        }
+                        Err(error) => eprintln!("a read of the event view failed: {error}"),
+                    }
+                    continue;
+                }
+                Err(error @ Error::Identity(_)) => {
+                    // With `once` the caller withdraws.
+                    if let Some(old) = original.filter(|_| !once) {
+                        replacement::leave(&*chain, &seller, old, read).await;
+                    }
+                    return Err(error);
+                }
+                answer => answer?,
+            };
             let status_code = http::StatusCode::from_u16(answer.status)
                 .map_err(|_| Error::Unavailable("bad status".into()))?;
-            let Some(evidence) = attested(status_code, &answer.body)
-                .map_err(|failure| unavailable(failure.into()))?
-            else {
+            let evidence = match attested(status_code, &answer.body) {
+                Err(Failure::Transient(reason)) => {
+                    eprintln!("the miner gave no evidence, asking again after a pause: {reason}");
+                    pause.next().await;
+                    continue;
+                }
+                evidence => evidence.map_err(|failure| unavailable(failure.into()))?,
+            };
+            let Some(evidence) = evidence else {
                 let update = read_chain(&*chain).await;
                 now = now.max(update.block_time_ms / 1000);
                 read.block_ms = read.block_ms.max(update.block_time_ms);
@@ -942,6 +1219,32 @@ impl SellerClient {
                     "the manifest is not this connection's".into(),
                 ));
             }
+            // A restart has no pinned connection. Compare fresh verified evidence with
+            // the owner's signed binding before asking the replacement for its status.
+            if let Some(old) = original.filter(|old| *old != verified.miner_pubkey) {
+                if read
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        e.source == wallet
+                            && e.name == "tee.registration_v2"
+                            && e.data["miner_pubkey"] == hex::encode(old)
+                    })
+                    .is_some_and(|e| hex32(&e.data["tls_spki_sha256"]) == spki)
+                {
+                    return Err(Error::Identity(
+                        "different signing key on the same connection".into(),
+                    ));
+                }
+                // With `once` the caller withdraws.
+                if !once {
+                    replacement::leave(&*chain, &seller, old, read).await;
+                }
+                return Err(Error::Identity(crate::operator::REPLACED.into()));
+            }
+            admin.sign = verified.miner_pubkey;
+            admin.kem = hex32(&manifest["kem"]).ok_or(Error::Identity("no kem".into()))?;
             if admin.tls.is_none() {
                 if let Some(api) = admin
                     .api
@@ -952,44 +1255,12 @@ impl SellerClient {
                 }
             }
             admin.tls = spki;
-            // A restart has no pinned connection. Compare fresh verified evidence with
-            // the owner's signed binding before asking the replacement for its status.
-            if let Some(old) = original.filter(|old| *old != verified.miner_pubkey) {
-                if read
-                    .events
-                    .iter()
-                    .rev()
-                    .find(|e| {
-                        e.source == wallet
-                            && e.name == "tee.registration"
-                            && e.data["miner_pubkey"] == hex::encode(old)
-                    })
-                    .is_some_and(|e| hex32(&e.data["tls_spki_sha256"]) == spki)
-                {
-                    return Err(Error::Identity(
-                        "different signing key on the same connection".into(),
-                    ));
-                }
-                let nonces = crate::WalletNonce::default();
-                nonces.observe(&read.events, &wallet);
-                let mut view = View::default();
-                view.observe(&read.events, read.block_ms, &wallet, None);
-                if view.offers.is_empty() {
-                    println!("offers withdrawn: 0, refused: 0");
-                } else {
-                    replacement::withdraw(&*chain, &seller, old, view, &nonces, &seller.models)
-                        .await;
-                }
-                return Err(Error::Identity(crate::operator::REPLACED.into()));
-            }
-            admin.sign = verified.miner_pubkey;
-            admin.kem = hex32(&manifest["kem"]).ok_or(Error::Identity("no kem".into()))?;
-            let status = admin.status().await?;
+            let status = admin.answered(Method::GET, "/v1/status", None).await?;
             expected["miner_pubkey"] = json!(hex::encode(verified.miner_pubkey));
             // W3, T §10.5: a seller wallet key the measured seller published is the designated
             // one.
-            let published = &manifest["tools"]["seller"]["wallet_ed25519"];
-            if !published.is_null() && *published != json!(hex::encode(wallet_pubkey)) {
+            let published = &manifest["tools"]["seller"]["wallet_id"];
+            if !published.is_null() && *published != json!(hex::encode(wallet_id)) {
                 return Err(Error::Identity(
                     "the miner holds another seller wallet".into(),
                 ));
@@ -1007,8 +1278,9 @@ impl SellerClient {
                         .ok_or(Error::Identity("no bootstrap nonce".into()))?;
                     let signature = ed25519_dalek::Signer::sign(&admin.owner, &digest);
                     binding["owner_sig"] = json!(hex::encode(signature.to_bytes()));
+                    // T §9.2: an identical retry gives the stored proof.
                     let proof = admin
-                        .request(Method::PUT, "/v1/operator", Some(&binding))
+                        .answered(Method::PUT, "/v1/operator", Some(&binding))
                         .await?;
                     if !bound(&proof["owner_binding"], &expected, verified.miner_pubkey) {
                         return Err(Error::Identity("the binding proof differs".into()));
@@ -1032,27 +1304,84 @@ impl SellerClient {
                         Collateral::Snp(_) => CollateralInput::Raw,
                         _ => CollateralInput::Cache,
                     };
-                    break (status, input);
+                    break (
+                        status,
+                        input,
+                        manifest["tools"]["seller"]["wallet_ed25519"] == hex::encode(signer),
+                    );
                 }
                 Some(_) => return Err(Error::Identity("another owner bound the miner".into())),
             }
         };
-        // T §9.4, §14: the next sequences follow the miner's `last_seq`.
+        // T §9.4, §14: the next sequences follow the miner's `last_seq`. One lower than the last
+        // that the owner sent is an older sealed state (T §6.1): the owner's secrets go again,
+        // above every sequence sent before. The first `config` goes in each connection.
         {
             let mut state = admin.state.lock().await;
-            state.seq = status["last_seq"].as_u64().unwrap_or(0);
+            let accepted = status["last_seq"].as_u64().unwrap_or(0);
+            let older = accepted < last_seq;
+            state.seq = accepted.max(last_seq);
             let models = std::mem::take(&mut seller.models);
             state.config.insert("models".into(), models);
-            if status["tool_data"]["seller"]["wallet"].is_null() {
-                let key = seller.wallet_key.clone();
-                admin
-                    .secret(&mut state, "tool_data", "seller/wallet", &key)
-                    .await?;
+            // The secrets that still go, the wallet key last.
+            let mut grants = Vec::new();
+            for (endpoint, api_key) in credentials.iter().filter(|_| older) {
+                grants.push((normalized(endpoint)?, api_key));
+            }
+            let (mut status, mut pause) = (status, crate::Pause::default());
+            loop {
+                let sent = if let Some((endpoint, api_key)) = grants.last() {
+                    let key = credential(endpoint, api_key.as_ref())?;
+                    let sent = admin.secret(&mut state, "provider_credential", endpoint, &key);
+                    sent.await.map(drop)
+                } else if older || status["tool_data"]["seller"]["wallet"].is_null() || !installed {
+                    match chain.wallet_binding(wallet).await {
+                        Ok(binding) if binding == (wallet_id, Some(signer)) => {}
+                        // W1: `refresh_wallet_key` brings the key once it is the current one.
+                        Ok(_) => break,
+                        Err(reason) => {
+                            eprintln!("the seller Wallet was not read, asking again: {reason}");
+                            pause.next().await;
+                            continue;
+                        }
+                    }
+                    let mut key = Zeroizing::new(wallet_id.to_vec());
+                    key.extend_from_slice(&seller.wallet_key);
+                    let sent = admin.secret(&mut state, "tool_data", "seller/wallet", &key);
+                    sent.await.map(drop)
+                } else {
+                    wallet_nonce.held.store(true, Ordering::SeqCst);
+                    break;
+                };
+                match sent {
+                    Ok(()) if grants.pop().is_some() => continue,
+                    Ok(()) => {
+                        wallet_nonce.held.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    // The status shows whether the miner took it.
+                    Err(Error::Unavailable(reason) | Error::Unresolved(reason))
+                        if reason != NO_SEQUENCE =>
+                    {
+                        eprintln!("the miner did not confirm a secret: {reason}");
+                    }
+                    Err(Error::Refused(text)) if text == "409 stale_seq" => {}
+                    Err(error) => return Err(error),
+                }
+                pause.next().await;
+                status = admin.answered(Method::GET, "/v1/status", None).await?;
+                let accepted = status["last_seq"].as_u64().unwrap_or(0);
+                if grants.is_empty()
+                    && status["tool_data"]["seller"]["wallet"].as_u64() == Some(state.seq)
+                {
+                    wallet_nonce.held.store(true, Ordering::SeqCst);
+                    break;
+                }
+                state.seq = accepted.max(last_seq);
             }
         }
         let admin = Arc::new(admin);
         let seller = Arc::new(seller);
-        let wallet_nonce = Arc::new(crate::WalletNonce::default());
         wallet_nonce.observe(&read.events, &wallet);
         let mut view = View::default();
         view.observe(&read.events, read.block_ms, &wallet, service.as_ref());
@@ -1064,9 +1393,13 @@ impl SellerClient {
             let wallet_nonce = wallet_nonce.clone();
             tokio::spawn(async move {
                 let observed = view.clone();
+                let (of, noted) = (seller.clone(), admin.clone());
                 let observe = move |events: &[Event], block_ms: u64| {
                     let mut view = observed.lock().unwrap();
                     view.observe(events, block_ms, &wallet, service.as_ref());
+                    if let Some(reason) = of.replaced(Some(noted.sign), &view.events) {
+                        let _ = noted.proved.set(reason);
+                    }
                     drop(view);
                     notify.send_modify(|n| *n += 1);
                 };
@@ -1088,7 +1421,7 @@ impl SellerClient {
             admin,
             seller,
             sandbox,
-            wallet_pubkey,
+            wallet_id,
             view,
             changed,
             wallet_nonce,
@@ -1097,29 +1430,56 @@ impl SellerClient {
         })
     }
 
-    /// T §9.4: activates or replaces the provider grant of the canonical `endpoint` with the
+    /// T §4, §9.4: activates or replaces the provider grant of the normalized `endpoint` with the
     /// user's own `api_key`, or revokes it with `None`; then the endpoint's discovered models.
     pub async fn set_provider(
         &self,
         endpoint: &str,
         api_key: Option<Zeroizing<String>>,
     ) -> Result<Vec<ModelInfo>, Error> {
-        let api_key = api_key.as_ref().map(|key| key.as_str());
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(&json!({"base_url":endpoint,"api_key":api_key}))
-                .map_err(|_| Error::Invalid("credential".into()))?,
-        );
-        {
-            let mut state = self.admin.state.lock().await;
-            self.admin
-                .secret(&mut state, "provider_credential", endpoint, &plaintext)
-                .await?;
-        }
-        let models = self.models().await?;
-        Ok(models
+        let endpoint = normalized(endpoint)?;
+        let plaintext = credential(&endpoint, api_key.as_ref())?;
+        self.admin.grant(&endpoint, &plaintext).await?;
+        // The grant is accepted: only its report is still to be read.
+        let status = self.admin.answered(Method::GET, "/v1/status", None).await?;
+        Ok(discovered(&status)
             .into_iter()
             .filter(|m| m.endpoint == endpoint)
             .collect())
+    }
+
+    /// W1, T §9.4: install only the operational key of this bound Wallet.
+    /// The existing miner and owner binding, nonces and business view survive a rotation.
+    pub async fn refresh_wallet_key(&self, key: Zeroizing<Vec<u8>>) -> Result<(), Error> {
+        let _sending = self.wallet_nonce.sending.lock().await;
+        let (id, current) = self
+            .chain
+            .wallet_binding(self.seller.wallet)
+            .await
+            .map_err(Error::Unavailable)?;
+        let signer = self.chain.wallet_public_key(&key).map_err(Error::Invalid)?;
+        if id != self.wallet_id || current != Some(signer) {
+            return Err(Error::Unavailable(
+                "seller Wallet operational key cleared or replaced".into(),
+            ));
+        }
+        let held = &self.wallet_nonce.held;
+        if held.load(Ordering::SeqCst)
+            && self.wallet_nonce.key(&self.seller).as_slice() == key.as_slice()
+        {
+            return Ok(());
+        }
+        let mut secret = Zeroizing::new(id.to_vec());
+        secret.extend_from_slice(&key);
+        let mut state = self.admin.state.lock().await;
+        // Without an answer the miner may hold either key.
+        held.store(false, Ordering::SeqCst);
+        self.admin
+            .secret(&mut state, "tool_data", "seller/wallet", &secret)
+            .await?;
+        *self.wallet_nonce.replacement.lock().unwrap() = Some(key);
+        held.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     pub(crate) fn view(&self) -> std::sync::MutexGuard<'_, View> {
@@ -1139,58 +1499,40 @@ impl SellerClient {
 
     /// T §9.1: the discovered (model, endpoint) pairs, their context limits and qualification.
     pub async fn models(&self) -> Result<Vec<ModelInfo>, Error> {
-        let status = self.admin.status().await?;
-        let mut models = Vec::new();
-        for (endpoint, profile) in status["profiles"].as_object().into_iter().flatten() {
-            for model in profile["models"].as_array().into_iter().flatten() {
-                let Some(model) = model.as_str() else {
-                    continue;
-                };
-                let probe = &profile["probe"][model]["ok"];
-                models.push(ModelInfo {
-                    model: model.to_owned(),
-                    endpoint: endpoint.clone(),
-                    context_length: profile["context_lengths"][model]
-                        .as_u64()
-                        .and_then(|n| u32::try_from(n).ok()),
-                    ready: profile["ready"] == true,
-                    qualified: probe.as_bool(),
-                    slots: profile["slots"]["max"].as_u64(),
-                });
-            }
-        }
-        Ok(models)
+        Ok(discovered(&self.admin.status().await?))
     }
 
     /// P2, P8: sets exactly this pair in the current `config`, all other pairs unchanged. The
     /// measured seller qualifies, funds and publishes at most `slots` of the actual capacity.
     pub async fn sell(&self, sale: SellOptions) -> Result<Sale, Error> {
-        let mut pair = json!({"prices":sale.prices,"deals":sale.slots});
+        let mut pair = json!({"rates":sale.rates,"deals":sale.slots});
         if let Some(length) = sale.context_length {
             pair["context_length"] = json!(length);
         }
-        let (model, endpoint) = (sale.model.clone(), sale.endpoint.clone());
+        let (model, endpoint) = (sale.model.clone(), normalized(&sale.endpoint)?);
+        let method = sale.rates.method();
         let result = self
             .change(&model, &endpoint, |models| {
                 let pairs = models.entry(model.clone()).or_insert_with(|| json!({}));
                 pairs[&endpoint] = pair;
             })
             .await?;
-        if let Some(book) = self.chain.book_address(&model) {
+        if let Some(book) = self.chain.book_address(&model, method) {
             self.chain.follow_book(book);
         }
         Ok(result)
     }
 
     /// P2, P8: removes exactly this pair from the current `config`; the seller withdraws its
-    /// offer and keeps the existing deals' obligations.
+    /// offer and closes its open deals (P3), whose certified answers stay payable.
     pub async fn withdraw(&self, model: &str, endpoint: &str) -> Result<Sale, Error> {
-        self.change(model, endpoint, |models| {
+        let endpoint = normalized(endpoint)?;
+        self.change(model, &endpoint, |models| {
             let empty = models
                 .get_mut(model)
                 .and_then(Value::as_object_mut)
                 .map(|pairs| {
-                    pairs.remove(endpoint);
+                    pairs.remove(&endpoint);
                     pairs.is_empty()
                 });
             if empty == Some(true) {
@@ -1208,7 +1550,7 @@ impl SellerClient {
     ) -> Result<Sale, Error> {
         let accepted = {
             let mut state = self.admin.state.lock().await;
-            self.admin.reconcile(&mut state).await?;
+            self.admin.settle(&mut state).await?;
             let mut next = state.config.clone();
             let mut models = next
                 .get("models")
@@ -1222,7 +1564,7 @@ impl SellerClient {
             } else {
                 // P2: no collateral input yet; the client's first `config` carries it, so its
                 // pairs pass the shared validator now and its collateral duty still runs.
-                checked(&next, self.admin.ip)?;
+                checked(&next)?;
                 if self.task.is_finished() {
                     return Err(Error::Unavailable(
                         "the client's collateral duty stopped".into(),
@@ -1232,8 +1574,11 @@ impl SellerClient {
                 None
             }
         };
-        let status = self.admin.status().await?;
-        let sale = sale_capacity(&status);
+        // The change is accepted: a failed read leaves only its report unknown.
+        let sale = match self.admin.status().await {
+            Err(Error::Unavailable(_)) => None,
+            status => sale_capacity(&status?),
+        };
         Ok(Sale {
             accepted,
             applied: sale.as_ref().map(|(seq, _)| *seq),
@@ -1275,22 +1620,30 @@ impl SellerClient {
             }
             let unavailable =
                 || Error::Unavailable(format!("matching standing offer for {model} {endpoint}"));
-            let pair = &config["models"][&model][&endpoint];
-            let prices =
-                serde_json::from_value(pair["prices"].clone()).map_err(|_| unavailable())?;
-            let length = pair["context_length"]
-                .as_u64()
-                .or_else(|| status["profiles"][&endpoint]["context_lengths"][&model].as_u64());
-            let expected_context = length.and_then(|n| u32::try_from(n).ok());
-            let book = self.chain.book_address(&model).ok_or_else(&unavailable)?;
-            let (context_length, expires_at) = view
-                .offer_terms(book, &endpoint, &self.admin.sign, prices, expected_context)
+            let pair = config["models"][&model][&endpoint].clone();
+            let pair: PairConfig = serde_json::from_value(pair).map_err(|_| unavailable())?;
+            let expected_context = pair.context_length.or_else(|| {
+                let actual = &status["profiles"][&endpoint]["context_lengths"][&model];
+                actual.as_u64().and_then(|n| u32::try_from(n).ok())
+            });
+            let method = pair.rates.method();
+            let book = self.chain.book_address(&model, method);
+            let book = book.ok_or_else(&unavailable)?;
+            let probe = &status["profiles"][&endpoint]["probe"][&model];
+            let (rates, expires_at) = view
+                .offer_terms(
+                    book,
+                    &endpoint,
+                    &self.admin.sign,
+                    &pair.rates,
+                    expected_context,
+                    probe["operation"].as_str(),
+                )
                 .ok_or_else(unavailable)?;
             offers.push(OfferInfo {
-                context_length: Some(context_length),
                 model,
                 endpoint,
-                prices,
+                rates,
                 slots: offered,
                 expires_at: Some(expires_at),
             });
@@ -1312,6 +1665,7 @@ impl SellerClient {
         eprintln!(
             "Wallet refused nonce {nonce} ({reason}), waiting for a newer block before retrying."
         );
+        let _own = crate::Hurry::of(&*self.chain, &self.wallet_nonce);
         while self.view.lock().unwrap().block_ms <= block {
             if changed.changed().await.is_err() {
                 return Err(Error::Unavailable("the event reader stopped".into()));
@@ -1336,16 +1690,14 @@ impl SellerClient {
             .sandbox
             .as_ref()
             .ok_or(Error::Unavailable("no Sandbox release".into()))?;
-        let call = sandbox::configure_call(release, &self.wallet_pubkey, &config)
+        let call = sandbox::configure_call(release, &self.wallet_id, &config)
             .map_err(|_| Error::Invalid("configuration".into()))?;
         let _send = self.sends.lock().await;
         // Security Protocol (ServiceInit): the service is deployed before its configuration. An
         // address without code keeps the message's value and answers nothing.
         let deployed = self.chain.initialized(call.to).await;
         if !deployed.map_err(Error::Unavailable)? {
-            return Err(Error::Unavailable(
-                "the Sandbox service is not deployed".into(),
-            ));
+            return Err(Error::Unavailable(NOT_DEPLOYED.into()));
         }
         let mut changed = self.changed.clone();
         let prior = self
@@ -1356,18 +1708,34 @@ impl SellerClient {
             .as_ref()
             .map(|s| s.nonce);
         if let Some(nonce) = prior {
-            self.reconcile_sandbox_queue(nonce).await;
+            self.reconcile_sandbox_queue(nonce, &call.to).await;
         }
         let (nonce, submitted) = loop {
             let sending = self.wallet_nonce.sending.lock().await;
+            let signing_key = self
+                .wallet_nonce
+                .signing_key(&self.seller, &*self.chain)
+                .await?;
+            let needed = call
+                .wallet_cost()
+                .map_err(|e| Error::Unavailable(e.to_string()))?;
+            if let Some((needed, held)) = self
+                .chain
+                .wallet_shortfall(self.seller.wallet, needed)
+                .await
+                .map_err(Error::Unavailable)?
+            {
+                return Err(Error::Unavailable(format!(
+                    "seller wallet needs {} more SHELL base units",
+                    needed - held
+                )));
+            }
             let (nonce, block) = {
                 let mut view = self.view.lock().unwrap();
                 if let Some(prior) = &view.sandbox_submission {
                     match &prior.outcome {
                         // P19, W1: a send that the wallet executed precedes the next one.
-                        None if !prior.ambiguous
-                            && view.sandbox_sends.contains_key(&prior.nonce) =>
-                        {
+                        None if view.sandbox_sends.contains_key(&prior.nonce) => {
                             view.sandbox_submission = None
                         }
                         None => return Err(sandbox_unresolved(prior.nonce)),
@@ -1391,14 +1759,13 @@ impl SellerClient {
                     nonce,
                     config,
                     queued: None,
-                    ambiguous: false,
                     outcome: None,
                 });
                 (nonce, view.block_ms)
             };
             let submitted = self
                 .chain
-                .wallet_send(&self.seller.wallet_key, nonce, call.clone())
+                .wallet_send(&signing_key, nonce, call.clone())
                 .await;
             drop(sending);
             let Err(SendError::Refused(reason)) = &submitted else {
@@ -1422,8 +1789,9 @@ impl SellerClient {
                 .queued = Some((node, hash));
         }
 
+        let _own = crate::Hurry::of(&*self.chain, &self.wallet_nonce);
         loop {
-            self.reconcile_sandbox_queue(nonce).await;
+            self.reconcile_sandbox_queue(nonce, &call.to).await;
             {
                 let mut view = self.view.lock().unwrap();
                 let submission = view.sandbox_submission.as_mut().unwrap();
@@ -1431,7 +1799,7 @@ impl SellerClient {
                     view.sandbox_submission = None;
                     return result.map_err(Error::Refused);
                 }
-                if submission.ambiguous || self.task.is_finished() {
+                if self.task.is_finished() {
                     return Err(sandbox_unresolved(nonce));
                 }
             }
@@ -1441,18 +1809,30 @@ impl SellerClient {
         }
     }
 
-    async fn reconcile_sandbox_queue(&self, nonce: u64) {
-        let queued = {
-            let view = self.view.lock().unwrap();
-            view.sandbox_submission
+    async fn reconcile_sandbox_queue(&self, nonce: u64, to: &[u8; 64]) {
+        let (block, queued) = {
+            let view = self.view();
+            let Some(send) = view
+                .sandbox_submission
                 .as_ref()
                 .filter(|s| s.outcome.is_none() && !view.sandbox_sends.contains_key(&nonce))
-                .and_then(|s| s.queued.clone())
+            else {
+                return;
+            };
+            (view.block_ms, send.queued.clone())
         };
-        let Some((node, hash)) = queued else {
-            return;
-        };
-        if let Some(text) = self.chain.message_status(&node, &hash).await {
+        if let Some(text) = self
+            .seller
+            .refusal(
+                &*self.chain,
+                nonce,
+                to,
+                block,
+                &self.wallet_nonce,
+                queued.as_ref(),
+            )
+            .await
+        {
             let mut view = self.view.lock().unwrap();
             if !view.sandbox_sends.contains_key(&nonce) {
                 let submission = view.sandbox_submission.as_mut().unwrap();
@@ -1479,6 +1859,21 @@ impl SellerClient {
     pub async fn status(&self) -> Result<Status, Error> {
         let status = self.admin.status().await?;
         let wallet_balance = self.chain.wallet_balance(self.seller.wallet).await;
+        let boosts_warning = match self.chain.working_balance().await {
+            Ok(warning) => warning,
+            Err(error) => Some(error),
+        };
+        let signing_status = match self
+            .wallet_nonce
+            .signing_key(&self.seller, &*self.chain)
+            .await
+        {
+            Ok(_) if !self.wallet_nonce.held.load(Ordering::SeqCst) => {
+                "signing paused: the miner has not confirmed the operational key".to_string()
+            }
+            Ok(_) => "operational key active".to_string(),
+            Err(error) => format!("signing paused: {error:?}"),
+        };
         let slots = &status["slots"];
         let sale = sale_capacity(&status);
         let available = slots["max"]
@@ -1500,12 +1895,7 @@ impl SellerClient {
             .find(|e| e.name == sandbox::CONFIGURED)
             .and_then(|event| configured(&event.data));
         let miner = hex::encode(self.admin.sign);
-        let registration = view
-            .events
-            .iter()
-            .rev()
-            .find(|e| e.name == "tee.registration" && e.data["miner_pubkey"] == miner)
-            .and_then(|e| e.data["expires_at"].as_u64());
+        let registration = view.registration(&self.seller.wallet, &miner);
         Ok(Status {
             sealed: status["sealed"] == true,
             owner_bound: binding.is_some(),
@@ -1513,6 +1903,8 @@ impl SellerClient {
             registration,
             wallet: self.seller.wallet,
             wallet_balance,
+            signing_status,
+            boosts_warning,
             request_closures: view.request_closures.values().cloned().collect(),
             last_seq: status["last_seq"].as_u64(),
             config_seq: status["tool_data"]["seller"]["config"].as_u64(),
@@ -1537,6 +1929,30 @@ impl SellerClient {
             stopped,
         })
     }
+}
+
+/// T §9.1: the (model, endpoint) pairs of the status.
+fn discovered(status: &Value) -> Vec<ModelInfo> {
+    let mut models = Vec::new();
+    for (endpoint, profile) in status["profiles"].as_object().into_iter().flatten() {
+        for model in profile["models"].as_array().into_iter().flatten() {
+            let Some(model) = model.as_str() else {
+                continue;
+            };
+            let probe = &profile["probe"][model]["ok"];
+            models.push(ModelInfo {
+                model: model.to_owned(),
+                endpoint: endpoint.clone(),
+                context_length: profile["context_lengths"][model]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok()),
+                ready: profile["ready"] == true,
+                qualified: probe.as_bool(),
+                slots: profile["slots"]["max"].as_u64(),
+            });
+        }
+    }
+    models
 }
 
 fn sandbox_unresolved(nonce: u64) -> Error {
@@ -1568,11 +1984,10 @@ fn request_closure(event: &Event) -> Option<RequestClosure> {
 }
 
 /// T §9.4, P2: the miner's shared `config` validator on `config` before its first collateral
-/// input, completed with this machine's buyer address and a key of the cache key's form.
-fn checked(config: &Map<String, Value>, ip: IpAddr) -> Result<(), Error> {
+/// input, completed with an address and a cache key of their forms.
+fn checked(config: &Map<String, Value>) -> Result<(), Error> {
     let mut whole = config.clone();
-    let address = std::net::SocketAddr::new(ip, 8701).to_string();
-    whole.entry("address").or_insert(json!(address));
+    whole.entry("address").or_insert(json!("0.0.0.0:8701"));
     if !whole.contains_key("collateral") {
         whole
             .entry("cache_key")
@@ -1594,7 +2009,7 @@ fn configured(data: &Value) -> Option<SandboxConfigure> {
             _ => return None,
         },
         profile: Profile::from_canonical(&profile).ok()?,
-        min_price_per_minute: data["min_price_per_minute"].as_str()?.parse().ok()?,
+        min_price_per_second: data["min_price_per_second"].as_str()?.parse().ok()?,
         slots: data["slots"].as_u64()?,
     })
 }

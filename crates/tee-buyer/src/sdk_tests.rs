@@ -4,21 +4,30 @@
 use crate::{
     digest,
     sdk::{
-        Client, Config, Error, Funding, OfferInfo, RecordedUsage, Request, Selection, SessionState,
-        Setup,
+        self, Client, Config, Error, Funding, Measured, OfferInfo, RecordedUsage, Request,
+        Selection, Session, SessionState, Setup,
     },
     Event, Kept, Keys, Offer, Sent, View, Wallet,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tee_miner_provider_api::prices::PriceList as _;
+#[path = "../../sandbox-client/tests/block_manager/mod.rs"]
+#[allow(dead_code)]
+mod block_manager;
+#[path = "../../tee-seller/tests/support/client_node.rs"]
+mod client_node;
+#[path = "../tests/support/active.rs"]
+mod fixture;
+
 use std::{
     path::Path,
-    sync::{atomic::Ordering::SeqCst, Arc, Mutex},
+    sync::{atomic::Ordering::SeqCst, Arc, LazyLock, Mutex},
 };
-use tee_market_api::{economics, BOOK_FEE};
+use tee_market_api::{book_call_funding, economics, method, Decode as _, Encode as _, Rates};
 use tee_seller::{k1, Fees};
-use tokio::sync::Notify;
+use tokio::{sync::Notify, task::JoinHandle};
 
 const MODEL: &str = "canonical";
 const PARAMS: [u8; 64] = [0x31; 64];
@@ -27,41 +36,55 @@ const TLS: [u8; 32] = [0x77; 32];
 const NOW: u64 = 1_800_000_000;
 const STREAM: [u8; 64] = [0x24; 64];
 const BENCH: &str = "https://bench.example/v1";
-const INVOICE_REPORT: u128 = 2;
+/// G6: what an `order` and a `next` carry beside the money of the deal.
+fn order_funding() -> u128 {
+    book_call_funding(method::MARKET_ORDER)
+}
+fn next_funding() -> u128 {
+    book_call_funding(method::MARKET_NEXT)
+}
+
+/// P2: the one row of `[input, cached, output]` up to `length`: both write prices are the input
+/// price and no cache time is stated.
+pub(crate) fn one_row([input, cached, output]: [u64; 3], length: u32) -> Rates {
+    let text = Sha256::digest(LIST_TEXT).into();
+    Rates::chat(text, &[(length, [input, cached, input, input, output])])
+}
+
+/// G12: the text of the price lists here.
+pub(crate) const LIST_TEXT: &[u8] = br#"{"op":["/chat/completions"],"cache_s":[0,0]}"#;
+
+/// G8, S3: what a deal with these prices pays for the Book's report of one request.
+pub(crate) fn report(rates: &Rates) -> u128 {
+    Fees::market().report(rates, 1, false)
+}
 
 #[test]
-fn g8_invoice_report_positive_payment_reduces_free_money() {
-    let mut money = crate::Money::new([1_000_000; 3], 1, 50, [1200, 3600], &Fees::MARKET);
+fn g8_a_deal_keeps_the_money_of_its_close_and_its_payout() {
+    let rates = one_row([1_000_000; 3], 1);
+    let mut money = crate::Money::new(rates.clone(), 50, &Fees::market());
     let keep = economics::invoice_keep();
-    let pre_report_cost = 1 + 1 + tee_market_api::PAYOUT_FEE;
-    money.balance = 60_008;
-    assert_eq!(money.balance, keep + pre_report_cost);
-    assert!(money.free() < money.cost(None) as i128);
-
-    let cost = money.cost(None);
-    assert_eq!(cost, pre_report_cost + tee_market_api::ROUTE);
+    let cost = 1 + 1 + tee_market_api::PAYOUT_FEE + report(&rates);
+    assert_eq!(money.cost(None), cost);
+    money.balance = keep + cost - 1;
+    assert!(money.free() < cost as i128);
+    money.balance += 1;
+    assert_eq!(money.free(), cost as i128);
     money.open.insert(1, cost);
-    assert_eq!(money.free(), -(tee_market_api::ROUTE as i128));
-    money.balance += tee_market_api::ROUTE;
     assert_eq!(money.free(), 0);
 }
 
 #[test]
-fn g8_invoice_report_zero_payment_still_needs_funding() {
-    let mut money = crate::Money::new([0; 3], 1, 50, [1200, 3600], &Fees::MARKET);
-    let keep = economics::invoice_keep();
-    money.balance = 50_005;
-    assert_eq!(money.balance, keep);
-    assert!(money.free() < money.cost(None) as i128);
-
-    let cost = money.cost(None);
-    assert_eq!(cost, tee_market_api::ROUTE);
-    money.balance = keep + tee_market_api::ROUTE;
-    assert_eq!(money.free(), cost as i128);
-    money.open.insert(1, cost);
-    assert_eq!(money.free(), 0);
+fn g8_a_free_deal_is_topped_up_only_for_its_close_and_its_report() {
+    let rates = one_row([0; 3], 1);
+    let mut money = crate::Money::new(rates.clone(), 50, &Fees::market());
+    // The deal pays for the Book's report, also of a request without a price.
+    assert_eq!(money.cost(None), report(&rates));
+    money.balance = economics::invoice_keep() + report(&rates);
     money.event("tee.stream.funded", &json!({"amount":"0"}));
-    assert_eq!(money.top_up(1), Some(2 * tee_market_api::ROUTE));
+    assert_eq!(money.top_up(), None);
+    money.balance -= 1;
+    assert_eq!(money.top_up(), Some(1));
 }
 
 /// The input set that this test shares, row for row, with the seller's admission in tee-seller's
@@ -119,13 +142,8 @@ fn mk07_the_buyer_c10_count_matches_the_g8_oracle_on_the_shared_inputs() {
     for (prices, length, commission_bp, max) in shared_g8_inputs() {
         let expected = g8_request_cost(prices, length, commission_bp, max);
         let case = format!("{prices:?} L={length} bp={commission_bp} max_tokens={max:?}");
-        let mut money = crate::Money::new(
-            prices,
-            u32::try_from(length).unwrap(),
-            commission_bp,
-            [1200, 3600],
-            &fees,
-        );
+        let rates = one_row(prices, u32::try_from(length).unwrap());
+        let mut money = crate::Money::new(rates, commission_bp, &fees);
         let cost = money.cost(max.map(|m| u32::try_from(m).unwrap()));
         assert_eq!(cost, expected, "{case}");
         money.balance = keep + expected;
@@ -156,11 +174,11 @@ fn deal_request_number_replacement_syncs_its_directory() {
 }
 
 fn packages() -> k1::PackageIds {
-    k1::PackageIds::Legacy([7; 320])
+    k1::PackageIds::fresh([7; 352])
 }
 
 fn book() -> [u8; 64] {
-    k1::book(&packages(), &[8; 32], MODEL)
+    k1::book(&packages(), &[8; 32], MODEL, 0)
 }
 
 type Sends = Vec<([u8; 64], String, Vec<u8>, u128)>;
@@ -169,9 +187,14 @@ type Sends = Vec<([u8; 64], String, Vec<u8>, u128)>;
 #[derive(Default)]
 struct Recorder {
     events: Mutex<Vec<Event>>,
+    /// The pace that the client asked for last.
+    waiting: std::sync::atomic::AtomicBool,
     sends: Mutex<Sends>,
     sent: Notify,
+    order_fuels: Mutex<Vec<u128>>,
     balance: Mutex<Option<u128>>,
+    /// The accounts whose balance was read.
+    balances_of: Mutex<Vec<[u8; 64]>>,
     hold_balance: std::sync::atomic::AtomicBool,
     balance_started: Notify,
     release_balance: Notify,
@@ -189,22 +212,43 @@ struct Recorder {
     unavailable: std::sync::atomic::AtomicBool,
     opening: Mutex<Option<([u8; 32], Vec<u8>)>>,
     book_state: Mutex<Option<Vec<u8>>>,
+    /// S5: the time in the seller's last empty bill to `observed_stream`. The account of a deal is
+    /// read only with it, and shows another time.
+    heard: Mutex<Option<u64>>,
+    /// S5: the deal has ended.
+    done: std::sync::atomic::AtomicBool,
     account_reads: std::sync::atomic::AtomicUsize,
     hold_account: std::sync::atomic::AtomicBool,
     account_started: Notify,
     release_account: Notify,
     event_reads: std::sync::atomic::AtomicUsize,
+    /// The network through which each recorded send goes out as the client's own message.
+    network: Mutex<Option<Arc<tee_seller::network::NetworkChain>>>,
     /// Each send fails before it gets a nonce.
     refuses: std::sync::atomic::AtomicBool,
+    /// The network no longer serves the first events of a Book.
+    unserved: std::sync::atomic::AtomicBool,
+    /// What the read of another account's balance answers; `Ok(None)` without it.
+    boosts: Mutex<Option<Result<(u128, u128), String>>>,
     /// The balance of the buyer wallet, if a read of it shows one.
     wallet: Mutex<Option<u128>>,
+    /// The reads so far, the first one without an answer and how many of them there are.
+    asked: std::sync::atomic::AtomicUsize,
+    silent: Mutex<(usize, usize)>,
 }
 
 impl Recorder {
+    /// Counts a read; whether it gets no answer.
+    fn unanswered(&self) -> bool {
+        let asked = self.asked.fetch_add(1, SeqCst) + 1;
+        let (at, count) = *self.silent.lock().unwrap();
+        (at..at + count).contains(&asked)
+    }
     fn push(&self, source: [u8; 64], name: &str, data: Value) {
         let mut events = self.events.lock().unwrap();
         let id = events.len().to_le_bytes().to_vec();
         events.push(Event {
+            chain_order: String::new(),
             id,
             source,
             name: name.into(),
@@ -246,10 +290,21 @@ impl Recorder {
             if !allocated(nonce) {
                 return Sent::Refused;
             }
-            sends.push((to, method.into(), fields, value));
+            sends.push((to, method.into(), fields.clone(), value));
             nonce
         };
         self.sent.notify_waiters();
+        let network = self.network.lock().unwrap().clone();
+        if let Some(network) = network {
+            let method = tee_seller::method_id(method);
+            let fuel = tee_market_api::message_fuel(method, &fields);
+            let body = tee_seller::send_body(&to, method, value, fuel, &fields);
+            let seed = hex::encode([7; 32]);
+            let sent = network.send(seed.as_bytes(), nonce, &body[4..]).await;
+            if let Err(tee_seller::SendError::Refused(_)) = sent {
+                return Sent::Refused;
+            }
+        }
         if *self.delayed_nonce.lock().unwrap() == Some(nonce) {
             self.release_send.notified().await;
         }
@@ -261,11 +316,30 @@ impl Recorder {
 impl Wallet for Recorder {
     async fn deploy(&self) {}
     async fn shortfall(&self, value: u128) -> Option<(u128, u128)> {
+        if self.unanswered() {
+            return None;
+        }
         let balance = (*self.wallet.lock().unwrap())?;
         (balance < value).then_some((value, balance))
     }
     async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Sent {
         self.submit(to, method, fields, value, &mut |_| true).await
+    }
+    async fn send_order(
+        &self,
+        book: [u8; 64],
+        fields: Vec<u8>,
+        value: u128,
+        fuel: u128,
+        reserved: Option<u64>,
+        allocated: &mut (dyn FnMut(u64) -> bool + Send),
+    ) -> Option<Sent> {
+        assert!(reserved.is_none());
+        self.order_fuels.lock().unwrap().push(fuel);
+        Some(
+            self.submit(book, "market.order", fields, value, allocated)
+                .await,
+        )
     }
     async fn send_allocated(
         &self,
@@ -280,13 +354,20 @@ impl Wallet for Recorder {
     fn allocates(&self) -> bool {
         true
     }
-    async fn balance(&self, _account: [u8; 64]) -> Option<u128> {
+    async fn active_funds(&self, _account: [u8; 64]) -> Result<Option<(u128, u128)>, String> {
+        self.boosts.lock().unwrap().clone().transpose()
+    }
+    async fn balance(&self, account: [u8; 64]) -> Option<u128> {
+        self.balances_of.lock().unwrap().push(account);
         if self
             .hold_balance
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             self.balance_started.notify_one();
             self.release_balance.notified().await;
+        }
+        if self.unanswered() {
+            return None;
         }
         *self.balance.lock().unwrap()
     }
@@ -295,7 +376,8 @@ impl Wallet for Recorder {
         self.event_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::task::yield_now().await;
-        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst)
+        if self.unanswered()
+            || self.unavailable.load(std::sync::atomic::Ordering::SeqCst)
             || self
                 .initial_empty
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -303,7 +385,15 @@ impl Wallet for Recorder {
             return (Vec::new(), 0);
         }
         let follows = self.followed.lock().unwrap();
-        let events = self.events.lock().unwrap();
+        let mut events = self.events.lock().unwrap().clone();
+        events.extend(self.heard.lock().unwrap().map(|at| Event {
+            chain_order: String::new(),
+            id: [&b"heard"[..], &at.to_le_bytes()].concat(),
+            source: observed_stream(),
+            name: "tee.stream.empty_invoice".into(),
+            data: json!({"last_activity":at}),
+            block_time: at,
+        }));
         // As the network's view: with a Book come the registrations of its offers' sellers.
         let sells = |wallet: &[u8; 64]| {
             events.iter().any(|event| {
@@ -317,7 +407,7 @@ impl Wallet for Recorder {
             .filter(|event| {
                 !self.scoped
                     || follows.contains(&event.source)
-                    || event.name == "tee.registration" && sells(&event.source)
+                    || event.name == "tee.registration_v2" && sells(&event.source)
             })
             .cloned()
             .collect();
@@ -326,6 +416,12 @@ impl Wallet for Recorder {
     async fn event_view(&self) -> Option<(Vec<Event>, u64)> {
         let view = self.events().await;
         (view.1 != 0).then_some(view)
+    }
+    fn unserved(&self, _: [u8; 64]) -> bool {
+        self.unserved.load(SeqCst)
+    }
+    fn waiting_for_effect(&self, waiting: bool) {
+        self.waiting.store(waiting, SeqCst);
     }
     fn follow(&self, account: [u8; 64]) {
         let mut follows = self.followed.lock().unwrap();
@@ -343,9 +439,16 @@ impl Wallet for Recorder {
             self.account_started.notify_one();
             self.release_account.notified().await;
         }
-        (account == book())
-            .then(|| self.book_state.lock().unwrap().clone())
-            .flatten()
+        if self.unanswered() {
+            return None;
+        }
+        if account == book() {
+            return self.book_state.lock().unwrap().clone();
+        }
+        let heard = (*self.heard.lock().unwrap())?;
+        let mut state = stream_state(stream_terms(&offer(2, 2_000_000, NOW - 10)), heard);
+        state.done = self.done.load(std::sync::atomic::Ordering::SeqCst);
+        Some([&[tee_market_api::ROLE_STREAM][..], &state.to_bytes()].concat())
     }
     async fn initialized_stream(
         &self,
@@ -353,7 +456,16 @@ impl Wallet for Recorder {
         _: [u8; 64],
         _: u64,
     ) -> Option<([u8; 32], Vec<u8>)> {
+        if self.unanswered() {
+            return None;
+        }
         self.opening.lock().unwrap().clone()
+    }
+    fn network_id(&self) -> Option<[u8; 32]> {
+        None
+    }
+    fn verifier_code(&self, _: &[u8; 32]) -> Option<Arc<[u8]>> {
+        None
     }
     async fn not_consumed(&self, nonce: u64, _: [u8; 64]) -> bool {
         self.unconsumed.lock().unwrap().contains(&nonce)
@@ -395,17 +507,23 @@ impl Wallet for Plain {
     ) -> Option<([u8; 32], Vec<u8>)> {
         self.0.initialized_stream(book, stream, counter).await
     }
+    fn network_id(&self) -> Option<[u8; 32]> {
+        None
+    }
+    fn verifier_code(&self, _: &[u8; 32]) -> Option<Arc<[u8]>> {
+        None
+    }
 }
 
 /// The parameters and the offers of sellers 1 (cheap) and 2 (expensive).
 fn chain() -> (Arc<Recorder>, Offer, Offer) {
     let chain = Arc::new(Recorder::default());
-    let tuning = json!({"deal_ahead":1,"rank_window_s":1800,"recovery_share_percent":5,
+    let tuning = json!({"rank_window_s":1800,"recovery_share_percent":5,
         "pause_threshold":{"min_requests":10,"ratio_percent":200,"margin_points":5}});
     chain.push(
         PARAMS,
         "tee.params.market",
-        json!({"market":{"closing_s":1200,"stream_idle_s":3600,"commission_bp":50}}),
+        json!({"market":{"commission_bp":50}}),
     );
     chain.push(PARAMS, "tee.params.tuning", json!({ "tuning": tuning }));
     let cheap = offer(1, 1_000, NOW - 10);
@@ -417,102 +535,42 @@ fn chain() -> (Arc<Recorder>, Offer, Offer) {
 }
 
 fn offer(seller: u8, output_price: u64, signed_at: u64) -> Offer {
-    offer_in(&book(), seller, output_price, signed_at)
-}
-
-/// The offer of `seller` signed for the Book `book` (G10).
-fn offer_in(book: &[u8; 64], seller: u8, output_price: u64, signed_at: u64) -> Offer {
-    let key = SigningKey::from_bytes(&[seller; 32]);
-    let mut offer = Offer {
+    Offer {
         seller_wallet: [seller; 64],
-        wallet_pubkey: [seller; 32],
-        miner_pubkey: key.verifying_key().to_bytes(),
-        tls_spki_sha256: TLS,
-        prices: [1_000_000, 250_000, output_price],
+        miner_pubkey: SigningKey::from_bytes(&[seller; 32])
+            .verifying_key()
+            .to_bytes(),
+        tls_spki_sha256: SELLER.1,
+        rates: one_row([1_000_000, 250_000, output_price], 4096),
         provider: BENCH.into(),
-        context_length: 4096,
+        text: LIST_TEXT.to_vec(),
+        ordered: 0,
         signed_at,
-        offer_sig: [0; 64],
         expires_at: NOW + 290,
-        add_slots: 3,
-        slot_backing: economics::deal_network_fee(1200, 3600),
-        boost: [NOW - 400, NOW - 20],
         protected: None,
-    };
-    sign_offer(book, &mut offer, &key);
-    offer
+    }
 }
 
-fn sign_offer(book: &[u8; 64], offer: &mut Offer, key: &SigningKey) {
-    let [input, cached, output] = offer.prices.map(u64::to_be_bytes);
-    let preimage = [
-        b"tee-market/v3/offer\0".as_slice(),
-        book,
-        &offer.wallet_pubkey,
-        &input,
-        &cached,
-        &output,
-        &[offer.provider.len() as u8],
-        offer.provider.as_bytes(),
-        &offer.context_length.to_be_bytes(),
-        &offer.add_slots.to_be_bytes(),
-        &offer.slot_backing.to_be_bytes(),
-        &offer.expires_at.to_be_bytes(),
-        &offer.boost[0].to_be_bytes(),
-        &offer.boost[1].to_be_bytes(),
-        &offer.signed_at.to_be_bytes(),
-    ]
-    .concat();
-    offer.offer_sig = key.sign(&Sha256::digest(&preimage)).to_bytes();
+fn report_rows(list: &tee_market_api::InvoiceList) -> String {
+    hex::encode(&list.to_bytes()[2..])
 }
 
-/// B1, B2: the seller's registration and the stored offer with its original `sell` input.
 fn store(chain: &Recorder, offer: &Offer) {
     store_in(chain, &book(), offer)
 }
 
-/// As `store`, in the Book `book`.
 fn store_in(chain: &Recorder, book: &[u8; 64], offer: &Offer) {
     let registration = json!({"miner_pubkey":hex::encode(offer.miner_pubkey),
-        "tls_spki_sha256":hex::encode(TLS),"expires_at":NOW + 1000});
-    chain.push(offer.seller_wallet, "tee.registration", registration);
-    let registration = [
-        &offer.miner_pubkey[..],
-        &offer.tls_spki_sha256,
-        &[2],
-        &[9; 32],
-        &(NOW - 100).to_le_bytes(),
-        &(NOW + 1000).to_le_bytes(),
-    ]
-    .concat();
-    let [input, cached, output] = offer.prices.map(u64::to_le_bytes);
-    let fields = [
-        &offer.wallet_pubkey[..],
-        &registration,
-        &input,
-        &cached,
-        &output,
-        &(offer.provider.len() as u32).to_le_bytes(),
-        offer.provider.as_bytes(),
-        &offer.context_length.to_le_bytes(),
-        &offer.add_slots.to_le_bytes(),
-        &offer.slot_backing.to_le_bytes(),
-        &offer.expires_at.to_le_bytes(),
-        &offer.boost[0].to_le_bytes(),
-        &offer.boost[1].to_le_bytes(),
-        &offer.signed_at.to_le_bytes(),
-        &offer.offer_sig,
-    ]
-    .concat();
-    let sell = [&(fields.len() as u32).to_le_bytes()[..], &fields].concat();
-    let prices: Vec<u8> = offer.prices.iter().flat_map(|p| p.to_be_bytes()).collect();
+        "tls_spki_sha256":hex::encode(offer.tls_spki_sha256),"expires_at":NOW + 1000});
+    chain.push(offer.seller_wallet, "tee.registration_v2", registration);
+    let rates = offer.rates.to_bytes();
     let stored = json!({"seller_wallet":hex::encode(offer.seller_wallet),
-        "wallet_pubkey":hex::encode(offer.wallet_pubkey),"miner_pubkey":hex::encode(offer.miner_pubkey),
+        "miner_pubkey":hex::encode(offer.miner_pubkey),
         "tls_spki_sha256":hex::encode(offer.tls_spki_sha256),
-        "prices":hex::encode(prices),"provider":hex::encode(digest(&offer.provider)),
-        "context_length":offer.context_length,"signed_at":offer.signed_at,
-        "offer_sig":hex::encode(offer.offer_sig),"expires_at":offer.expires_at,
-        "input":hex::encode(sell)});
+        "rates_sha256":hex::encode(Sha256::digest(&rates)),"provider":hex::encode(digest(&offer.provider)),
+        "list":hex::encode([rates,offer.text.clone()].concat()),
+        "signed_at":offer.signed_at,"expires_at":offer.expires_at,
+        "endpoint":offer.provider,"slots":3});
     chain.push(*book, "tee.offer.stored", stored);
 }
 
@@ -524,7 +582,7 @@ async fn start(wallet: Arc<dyn Wallet>, disk: &Path) -> Client {
     let fees = Fees {
         rent_per_day: 86_400,
         payout: 3,
-        invoice_report: INVOICE_REPORT,
+        invoice_report: Fees::market().invoice_report,
         work: 4,
         deploy: 11,
     };
@@ -547,25 +605,23 @@ async fn info(client: &Client, seller: u8) -> OfferInfo {
         .unwrap()
 }
 
-/// B4, G8: one fully funded request at the opening terms (closing 1200 s, idle 3600 s,
-/// commission 50 bp).
+/// B4, G8: one fully funded request, and at least a million tokens at the highest price, at the
+/// opening terms (closing 1200 s, idle 3600 s, commission 50 bp).
 fn minimum(offer: &Offer) -> u128 {
-    let worst = crate::reserve(offer.prices, offer.context_length, None);
-    worst
-        + economics::commission_for(worst, 50)
-        + economics::request_payout_funding(worst)
-        + economics::deal_network_fee(1200, 3600)
-        + INVOICE_REPORT
+    let worst = crate::reserve(&offer.rates, None).max(offer.rates.reserve(None).unwrap());
+    funding(worst) + economics::deal_network_fee_for_rates(&offer.rates) + report(&offer.rates)
 }
 
-/// B4: the seller wallet and the expected prices and context length of the `order` fields.
-fn ordered(fields: &[u8]) -> ([u8; 64], [u64; 3], u32) {
-    let seller = fields[..64].try_into().unwrap();
-    let at = 64 + 4 + 32 + 32 + 32;
-    let price =
-        |i: usize| u64::from_le_bytes(fields[at + 8 * i..at + 8 * i + 8].try_into().unwrap());
-    let length = u32::from_le_bytes(fields[at + 24..at + 28].try_into().unwrap());
-    (seller, [price(0), price(1), price(2)], length)
+/// G8: the funding of one request that costs `worst`.
+fn funding(worst: u128) -> u128 {
+    worst + economics::commission_for(worst, 50) + economics::request_payout_funding(worst)
+}
+
+/// B4: the seller wallet and the expected rates of the `order` fields.
+fn ordered(fields: &[u8]) -> ([u8; 64], Rates) {
+    let (seller, rest) = fields.split_at(64);
+    let rates = Rates::from_bytes(&rest[4 + 32 + 32 + 32..]).unwrap();
+    (seller.try_into().unwrap(), rates)
 }
 
 /// The C9 purchase modes (direct selection, manual funding) of explicit purchases.
@@ -573,6 +629,38 @@ const AA: Option<(bool, bool)> = Some((false, false));
 const DA: Option<(bool, bool)> = Some((true, false));
 const AM: Option<(bool, bool)> = Some((false, true));
 const DM: Option<(bool, bool)> = Some((true, true));
+
+/// The TLS identity of the seller programs here and its key hash.
+static SELLER: LazyLock<(tokio_rustls::TlsAcceptor, [u8; 32])> = LazyLock::new(|| {
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
+    let ring = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(ring)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![made.cert.der().clone()], key)
+        .unwrap();
+    let spki = Sha256::digest(made.key_pair.public_key_der()).into();
+    (Arc::new(tls).into(), spki)
+});
+
+/// The address of a seller that reads a part of each request and breaks its connection: the request has an
+/// unknown outcome.
+fn breaking_seller() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let mut tls = SELLER.0.accept(tcp).await.unwrap();
+            let read = tokio::io::AsyncReadExt::read(&mut tls, &mut [0; 64]).await;
+            assert_ne!(read.unwrap(), 0);
+        }
+    });
+    at
+}
 
 /// An open deal of the session `session` with `offer` and the purchase mode `purchase` (none for
 /// a C7 session), funded once, whose seller does not answer.
@@ -599,11 +687,11 @@ fn deal(
     };
     kept.write(disk);
     let key = (kept.session.clone(), kept.model.clone());
-    let open = buyer.open(terms, book(), kept);
-    // A closed port: the seller does not answer.
-    *open.at.lock().unwrap() = "127.0.0.1:1".into();
+    let open = buyer.open(terms, offer.rates.clone(), book(), kept);
+    *open.at.lock().unwrap() = breaking_seller();
     buyer.sessions.lock().unwrap().insert(key, open);
     chain.push(STREAM, "tee.stream.funded", json!({}));
+    chain.push(STREAM, "tee.stream.handover", json!({}));
 }
 
 /// The compact terms of the deal on `STREAM` of `offer` with `keys`.
@@ -615,9 +703,7 @@ fn terms(keys: &Keys, offer: &Offer) -> Vec<u8> {
     terms.extend(keys.box_public);
     terms.extend(offer.miner_pubkey);
     terms.extend(offer.tls_spki_sha256);
-    let [input, cached, output] = offer.prices;
-    let length = u64::from(offer.context_length);
-    for value in [input, cached, output, length, 1200, 3600, 50, 1] {
+    for value in [50u64, 1] {
         terms.extend(value.to_be_bytes());
     }
     terms.extend(1u128.to_be_bytes());
@@ -665,13 +751,35 @@ async fn sdk_offers_show_the_verified_offers_and_buy_nothing() {
         let shown = info(&client, offer.seller_wallet[0]).await;
         assert_eq!(shown.model, MODEL);
         assert_eq!(shown.provider, BENCH);
-        assert_eq!(shown.prices, offer.prices);
-        assert_eq!(shown.context_length, 4096);
+        assert_eq!(shown.rates, offer.rates);
+        assert_eq!(shown.rates.context_length(), 4096);
         assert_eq!(shown.expires_at, offer.expires_at);
         assert_eq!(shown.slots, 3);
         assert!(!shown.protected);
     }
     assert!(chain.sends().is_empty());
+}
+
+/// K1: a model name longer than the field of the Book is bought in the Book of its first 128 bytes.
+#[tokio::test]
+async fn k1_a_longer_model_name_is_bought_in_the_book_of_its_first_128_bytes() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, cheap, _) = chain();
+    let name = "m".repeat(128);
+    let book = k1::book(&packages(), &[8; 32], &name, 0);
+    store_in(&chain, &book, &cheap);
+    let client = Arc::new(client(&chain, disk.path()).await);
+    let whole = format!("{name}-2026");
+    let offers = client.offers(&whole).await.offers;
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].model, name);
+    let selected = Selection::Direct(Box::new(offers[0].clone()));
+    let buyer = client.clone();
+    let buying = tokio::spawn(async move { buyer.buy(&whole, selected, Funding::Auto).await });
+    let sends = chain.sent(1).await;
+    buying.abort();
+    let _ = buying.await;
+    assert_eq!((sends[0].0, sends[0].1.as_str()), (book, "market.order"));
 }
 
 /// Direct selection orders exactly the selected offer with its terms, even when another
@@ -694,9 +802,33 @@ async fn sdk_direct_selection_orders_exactly_the_selected_offer() {
     let _ = buying.await;
     let (to, method, fields, value) = &sends[0];
     assert_eq!((*to, method.as_str()), (book(), "market.order"));
-    assert_eq!(ordered(fields), ([2; 64], dear.prices, 4096));
-    let native = economics::deal_network_fee(1200, 3600);
-    assert_eq!(*value, native + 2 * (minimum(&dear) - native) + BOOK_FEE);
+    assert_eq!(ordered(fields), ([2; 64], dear.rates.clone()));
+    // The signed order names the provider of the offer by its hash, after the hash's length.
+    assert_eq!(fields[68..100], digest(&dear.provider));
+    let native = economics::deal_network_fee_for_rates(&dear.rates);
+    let principal = dear.rates.reserve(None).unwrap();
+    let report = report(&dear.rates);
+    assert_eq!(
+        *value,
+        native + funding(principal) + report + order_funding()
+    );
+}
+
+/// C11: a Book whose first events the network no longer serves is unavailable, not a Book without
+/// offers, and nothing is ordered from it.
+#[tokio::test]
+async fn sdk_an_unserved_book_is_unavailable_and_not_empty() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, ..) = chain();
+    let client = client(&chain, disk.path()).await;
+    let listed = client.offers(MODEL).await;
+    assert!(listed.available && !listed.offers.is_empty());
+    chain.unserved.store(true, SeqCst);
+    let listed = client.offers(MODEL).await;
+    assert!(!listed.available && listed.offers.is_empty());
+    let refused = client.buy(MODEL, Selection::Auto, Funding::Auto).await;
+    assert_eq!(refused.err(), Some(Error::Transport));
+    assert!(chain.sends().is_empty());
 }
 
 /// Direct selection substitutes nothing: a changed, a withdrawn or an unknown offer is refused
@@ -710,6 +842,7 @@ async fn sdk_direct_selection_refuses_an_unavailable_offer_without_substitution(
     // B2: a new version of the same offer with another price.
     let changed = offer(2, 3_000_000, NOW - 5);
     store(&chain, &changed);
+    client.offers(MODEL).await;
     let direct = Selection::Direct(Box::new(selected.clone()));
     let refused = client.buy(MODEL, direct, Funding::Auto).await;
     assert_eq!(refused.err(), Some(Error::Unavailable));
@@ -721,19 +854,16 @@ async fn sdk_direct_selection_refuses_an_unavailable_offer_without_substitution(
         json!({"seller_wallet":hex::encode(cheap.seller_wallet),
             "provider":hex::encode(digest(&cheap.provider)),"signed_at":cheap.signed_at}),
     );
+    client.offers(MODEL).await;
     let direct = Selection::Direct(Box::new(withdrawn));
     let refused = client
-        .buy(MODEL, direct, Funding::Manual(u128::MAX - BOOK_FEE))
+        .buy(MODEL, direct, Funding::Manual(u128::MAX - order_funding()))
         .await;
     assert_eq!(refused.err(), Some(Error::Unavailable));
     // An offer of another model is no offer of this one, also when the application names that
     // model in the offer it read and the other model's Book has an equal offer of that seller.
-    let other_book = k1::book(&packages(), &[8; 32], "other");
-    store_in(
-        &chain,
-        &other_book,
-        &offer_in(&other_book, 2, 2_000_000, NOW - 10),
-    );
+    let other_book = k1::book(&packages(), &[8; 32], "other", 0);
+    store_in(&chain, &other_book, &offer(2, 2_000_000, NOW - 10));
     let refused = client
         .buy(
             "other",
@@ -785,7 +915,7 @@ async fn sdk_manual_funding_orders_exactly_its_amount() {
     assert_eq!(sends.len(), 1);
     let (to, method, _, value) = &sends[0];
     assert_eq!((*to, method.as_str()), (book(), "market.order"));
-    assert_eq!(*value, amount + BOOK_FEE);
+    assert_eq!(*value, amount + order_funding());
 }
 
 /// C10: a manually funded deal gets no automatic `next`, while an automatically funded deal
@@ -795,7 +925,7 @@ async fn sdk_a_manually_funded_deal_gets_no_automatic_top_up() {
     for (session, purchase, top_up) in [("am01", AM, false), ("aa01", AA, true)] {
         let disk = tempfile::tempdir().unwrap();
         let (chain, _, dear) = chain();
-        *chain.balance.lock().unwrap() = Some(0);
+        *chain.balance.lock().unwrap() = Some(tee_market_api::ACCOUNT_MINIMUM);
         let client = client(&chain, disk.path()).await;
         deal(&client, &chain, disk.path(), session, purchase, &dear);
         let buyer = client.buyer();
@@ -821,7 +951,7 @@ async fn sdk_a_top_up_reservation_is_resent_only_without_its_nonce() {
     for allocated in [false, true] {
         let disk = tempfile::tempdir().unwrap();
         let (chain, _, dear) = chain();
-        *chain.balance.lock().unwrap() = Some(0);
+        *chain.balance.lock().unwrap() = Some(tee_market_api::ACCOUNT_MINIMUM);
         chain.hold.store(!allocated, SeqCst);
         *chain.delayed_nonce.lock().unwrap() = allocated.then_some(1);
         let client = client(&chain, disk.path()).await;
@@ -854,7 +984,12 @@ async fn sdk_a_top_up_reservation_is_resent_only_without_its_nonce() {
         *chain.delayed_nonce.lock().unwrap() = None;
         let restarted = self::client(&chain, disk.path()).await;
         let buyer = restarted.buyer();
-        let open = buyer.open(terms(&records[0].keys, &dear), book(), records[0].clone());
+        let open = buyer.open(
+            terms(&records[0].keys, &dear),
+            dear.rates.clone(),
+            book(),
+            records[0].clone(),
+        );
         let key = ("aa02".to_string(), MODEL.to_string());
         buyer.sessions.lock().unwrap().insert(key, open.clone());
         buyer.duties(&open, &view()).await;
@@ -882,7 +1017,7 @@ async fn sdk_fund_sends_exactly_its_amount_once() {
     let (to, method, fields, value) = &sends[0];
     assert_eq!((*to, method.as_str()), (book(), "market.next"));
     assert_eq!(fields.as_slice(), STREAM.as_slice());
-    assert_eq!(*value, 1234 + BOOK_FEE);
+    assert_eq!(*value, 1234 + next_funding());
     assert_eq!(client.fund(&session, 1).await, Err(Error::Pending));
     assert_eq!(client.fund(&session, 0).await, Err(Error::Invalid));
     // G11, C9: the pending `next` is on the deal's record, so a restart still waits for its
@@ -890,9 +1025,12 @@ async fn sdk_fund_sends_exactly_its_amount_once() {
     let records = Kept::read(disk.path());
     assert_eq!(records[0].topped, Some((1, Some(1))));
     let restarted = Arc::new(self::client(&chain, disk.path()).await);
-    let open = restarted
-        .buyer()
-        .open(terms(&records[0].keys, &dear), book(), records[0].clone());
+    let open = restarted.buyer().open(
+        terms(&records[0].keys, &dear),
+        dear.rates.clone(),
+        book(),
+        records[0].clone(),
+    );
     let key = ("dm02".to_owned(), MODEL.to_owned());
     restarted.buyer().sessions.lock().unwrap().insert(key, open);
     let again = restarted.session("dm02", MODEL).unwrap();
@@ -908,7 +1046,11 @@ async fn sdk_fund_sends_exactly_its_amount_once() {
     assert_eq!(client.fund(&auto, 1234).await, Err(Error::Invalid));
 
     // A closing deal takes none either.
-    chain.push(STREAM, "tee.stream.closing", json!({"ends_at": NOW + 10}));
+    chain.push(
+        STREAM,
+        "tee.stream.closing",
+        json!({"requested_at":NOW + 10}),
+    );
     assert_eq!(client.fund(&session, 1234).await, Err(Error::Closed));
     assert_eq!(chain.sends().len(), 1);
 }
@@ -991,7 +1133,7 @@ async fn sdk_a_closed_handle_is_unknown() {
     assert!(client.buyer().deal("dm05", MODEL).is_some());
     assert!(chain.sends().iter().all(|s| s.1 != "market.order"));
 
-    publish_deployment(&chain, &lazy.terms);
+    publish_deployment(&chain, &lazy.terms, &lazy.rates);
     chain.push(
         lazy.deal.stream,
         "tee.stream.handover",
@@ -1026,6 +1168,26 @@ async fn sdk_any_lazy_session_id_keeps_the_default_path() {
     }
 }
 
+#[tokio::test]
+async fn a_returned_next_reports_failure_without_paying_twice() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let client = Arc::new(client(&chain, disk.path()).await);
+    deal(&client, &chain, disk.path(), "dm87", DM, &dear);
+    let session = client.session("dm87", MODEL).unwrap();
+    let funding = {
+        let (client, session) = (client.clone(), session.clone());
+        tokio::spawn(async move { client.fund(&session, 1234).await })
+    };
+    chain.sent(1).await;
+    chain.push(STREAM, "tee.stream.refunded", json!({"amount":"1234"}));
+    within(async {
+        assert_eq!(funding.await.unwrap(), Err(Error::Failed));
+    })
+    .await;
+    assert_eq!(chain.sends().len(), 1);
+}
+
 /// An explicit fund whose `next` meets a deal that started closing gets
 /// its S7 refund, not a funding; the call ends with `Closed`.
 #[tokio::test]
@@ -1041,7 +1203,11 @@ async fn sdk_a_fund_that_meets_a_closing_deal_returns_closed() {
     };
     chain.sent(1).await;
     // The deal closes before the `next` reaches it; the Stream sends the money back (S7).
-    chain.push(STREAM, "tee.stream.closing", json!({"ends_at": NOW + 10}));
+    chain.push(
+        STREAM,
+        "tee.stream.closing",
+        json!({"requested_at":NOW + 10}),
+    );
     chain.push(STREAM, "tee.stream.refunded", json!({"amount": "1234"}));
     assert_eq!(funding.await.unwrap(), Err(Error::Closed));
 }
@@ -1188,17 +1354,12 @@ async fn sdk_a_manual_amount_that_exactly_funds_one_invoice_is_ordered() {
     let (chain, _, dear) = chain();
     let client = Arc::new(client(&chain, disk.path()).await);
     let selected = info(&client, 2).await;
-    let worst = economics::worst_reserve(
-        &tee_market_api::Prices {
-            input: dear.prices[0],
-            cached: dear.prices[1],
-            output: dear.prices[2],
-        },
-        dear.context_length,
-    )
-    .unwrap();
-    let least =
-        economics::checked_min_manual_order_money(worst, 50, 1200, 3600, INVOICE_REPORT).unwrap();
+    let worst = dear.rates.reserve(None).unwrap();
+    let least = economics::deal_network_fee_for_rates(&dear.rates)
+        + worst
+        + economics::commission_for(worst, 50)
+        + economics::request_payout_funding(worst)
+        + report(&dear.rates);
     assert_eq!(least, minimum(&dear));
     let short = client
         .buy(
@@ -1224,13 +1385,13 @@ async fn sdk_a_manual_amount_that_exactly_funds_one_invoice_is_ordered() {
     let _ = buying.await;
     let (to, method, fields, value) = &sends[0];
     assert_eq!((*to, method.as_str()), (book(), "market.order"));
-    assert_eq!(ordered(fields), ([2; 64], dear.prices, 4096));
-    assert_eq!(*value, least + BOOK_FEE);
+    assert_eq!(ordered(fields), ([2; 64], dear.rates.clone()));
+    assert_eq!(*value, least + order_funding());
 }
 
 /// C2, G11: a direct order that the Book refuses after it went out (the wallet's
-/// `tee.call.failed` of its nonce) fails the purchase; no other offer is ordered and the
-/// order's C9 record goes.
+/// `tee.call.failed` of its nonce) ends the purchase with the Book's status; no other offer is
+/// ordered and the order's C9 record goes.
 #[tokio::test]
 async fn sdk_a_direct_order_that_the_book_refuses_orders_no_other_offer() {
     for funding in [
@@ -1253,10 +1414,147 @@ async fn sdk_a_direct_order_that_the_book_refuses_orders_no_other_offer() {
         // B4: the Book refused it, `no_offer`; the Recorder's nonce of the first send is 1.
         let refused = json!({"nonce": 1, "to": hex::encode(book()), "status": 1301});
         chain.push(WALLET, "tee.call.failed", refused);
-        assert_eq!(buying.await.unwrap(), Err(Error::Failed));
+        assert_eq!(buying.await.unwrap(), Err(Error::Refused(1301)));
         assert_eq!(chain.sends().len(), 1);
         assert!(Kept::read(disk.path()).is_empty());
     }
+}
+
+/// A network whose reads take `PERIOD`, as the paced ones of `NetworkChain` do; under `hold` they end
+/// only after `release`.
+struct Paced {
+    chain: Arc<Recorder>,
+    hold: std::sync::atomic::AtomicBool,
+    release: Notify,
+}
+
+const PERIOD: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[async_trait::async_trait]
+impl Wallet for Paced {
+    async fn deploy(&self) {}
+    async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Sent {
+        self.chain.send(to, method, fields, value).await
+    }
+    async fn balance(&self, account: [u8; 64]) -> Option<u128> {
+        self.chain.balance(account).await
+    }
+    async fn events(&self) -> (Vec<Event>, u64) {
+        self.event_view().await.unwrap_or_default()
+    }
+    async fn event_view(&self) -> Option<(Vec<Event>, u64)> {
+        tokio::time::sleep(PERIOD).await;
+        if self.hold.load(SeqCst) {
+            self.release.notified().await;
+        }
+        self.chain.event_view().await
+    }
+    async fn account_data(&self, account: [u8; 64]) -> Option<Vec<u8>> {
+        self.chain.account_data(account).await
+    }
+    async fn initialized_stream(
+        &self,
+        book: [u8; 64],
+        stream: [u8; 64],
+        counter: u64,
+    ) -> Option<([u8; 32], Vec<u8>)> {
+        self.chain.initialized_stream(book, stream, counter).await
+    }
+    fn network_id(&self) -> Option<[u8; 32]> {
+        None
+    }
+    fn verifier_code(&self, _: &[u8; 32]) -> Option<Arc<[u8]>> {
+        None
+    }
+    fn follow(&self, account: [u8; 64]) {
+        self.chain.follow(account)
+    }
+}
+
+/// A client over a paced network that read the offers just now, and the offer of seller 2.
+async fn paced(disk: &Path) -> (Arc<Paced>, Arc<Client>, OfferInfo) {
+    let wallet = Arc::new(Paced {
+        chain: chain().0,
+        hold: false.into(),
+        release: Notify::new(),
+    });
+    let client = Arc::new(start(wallet.clone(), disk).await);
+    let selected = info(&client, 2).await;
+    (wallet, client, selected)
+}
+
+fn buying(client: &Arc<Client>, offer: OfferInfo) -> JoinHandle<Result<Session, Error>> {
+    let client = client.clone();
+    tokio::spawn(async move {
+        let direct = Selection::Direct(Box::new(offer));
+        let bought = client.buy(MODEL, direct, Funding::Auto);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), bought).await;
+        ended.expect("the purchase ends")
+    })
+}
+
+/// B3: the Book lost the offer.
+fn withdraw(chain: &Recorder, offer: &OfferInfo) {
+    chain.push(
+        book(),
+        "tee.offer.deleted",
+        json!({"seller_wallet":hex::encode(offer.seller_wallet),
+            "provider":hex::encode(digest(&offer.provider)),"signed_at":offer.signed_at}),
+    );
+}
+
+/// C11, B4, G11: a purchase orders from the view that the background read last, without another
+/// read. The Book refuses an offer that left it after that view, and the purchase names its status.
+#[tokio::test]
+async fn sdk_a_purchase_orders_from_the_background_view() {
+    let disk = tempfile::tempdir().unwrap();
+    let (wallet, client, selected) = paced(disk.path()).await;
+    let chain = &wallet.chain;
+    withdraw(chain, &selected);
+    let reads = chain.event_reads.load(SeqCst);
+    let buying = buying(&client, selected);
+    let (to, method, fields, _) = within(chain.sent(1)).await.remove(0);
+    let read = chain.event_reads.load(SeqCst);
+    assert_eq!(read, reads, "no read between the call and its order");
+    assert_eq!((to, method.as_str()), (book(), "market.order"));
+    assert_eq!(ordered(&fields).0, [2; 64]);
+    // B4: `no_offer`.
+    let refused = json!({"nonce": 1, "to": hex::encode(book()), "status": 1301});
+    chain.push(WALLET, "tee.call.failed", refused);
+    assert_eq!(buying.await.unwrap(), Err(Error::Refused(1301)));
+    assert_eq!(chain.sends().len(), 1);
+    assert!(Kept::read(disk.path()).is_empty());
+}
+
+/// C11: without a current background view a purchase waits for the next one: after a failed read, and
+/// while the next read takes longer than the last one. Here that view shows that the offer left the
+/// Book, so nothing is ordered.
+#[tokio::test]
+async fn sdk_a_purchase_waits_for_a_view_when_the_background_has_no_current_one() {
+    let disk = tempfile::tempdir().unwrap();
+    let (wallet, client, selected) = paced(disk.path()).await;
+    wallet.chain.unavailable.store(true, SeqCst);
+    withdraw(&wallet.chain, &selected);
+    tokio::time::sleep(PERIOD * 2).await;
+    let refused = buying(&client, selected.clone()).await.unwrap();
+    assert_eq!(refused, Err(Error::Transport));
+    wallet.chain.unavailable.store(false, SeqCst);
+    let refused = buying(&client, selected).await.unwrap();
+    assert_eq!(refused, Err(Error::Unavailable));
+    assert!(wallet.chain.sends().is_empty());
+
+    let disk = tempfile::tempdir().unwrap();
+    let (wallet, client, selected) = paced(disk.path()).await;
+    wallet.hold.store(true, SeqCst);
+    withdraw(&wallet.chain, &selected);
+    tokio::time::sleep(PERIOD * 2).await;
+    let buying = buying(&client, selected);
+    tokio::time::sleep(PERIOD).await;
+    assert!(!buying.is_finished() && wallet.chain.sends().is_empty());
+    wallet.hold.store(false, SeqCst);
+    wallet.release.notify_waiters();
+    assert_eq!(buying.await.unwrap(), Err(Error::Unavailable));
+    assert!(wallet.chain.sends().is_empty());
 }
 
 /// C1: a direct selection buys the offer that the automatic choice of the same client does not
@@ -1284,7 +1582,82 @@ async fn sdk_direct_selection_takes_an_offer_that_the_ranking_would_not() {
     let sends = chain.sends();
     assert_eq!(sends.len(), 2);
     assert_eq!(ordered(&sends[0].2).0, [1; 64], "C1 by price");
-    assert_eq!(ordered(&sends[1].2), ([2; 64], dear.prices, 4096));
+    assert_eq!(ordered(&sends[1].2), ([2; 64], dear.rates.clone()));
+}
+
+/// C1 step 6: a listed offer shows its median speed and first-token time over the Book's status 1
+/// and 6 events of the window, rounded down, each with the number of its values; an offer without
+/// a measured answer shows none.
+#[tokio::test]
+async fn sdk_an_offer_shows_its_measured_speed_and_first_token_time() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, cheap, _) = chain();
+    let mut deal = terms(&Keys::fresh(), &cheap);
+    deal[..32].copy_from_slice(&book()[..32]);
+    publish_deployment(&chain, &deal, &cheap.rates);
+    // C1, cases 1ec38229 and 0d8afac8: all three observations
+    // have the very same publication time and come in signed order.
+    use tee_market_api::{ClosedArgs, InvoiceList, InvoiceRow};
+    let answer = |n, status, output, first_token_ms, generation_ms| InvoiceRow {
+        n,
+        first_token_ms,
+        generation_ms,
+        status,
+        code: if status == 4 { 502 } else { 200 },
+        usage: if output > 0 {
+            vec![tee_market_api::LineCount {
+                line: 4,
+                count: output,
+            }]
+        } else {
+            vec![]
+        },
+    };
+    for (hash, rows) in [
+        (
+            1,
+            vec![
+                answer(9, 1, 100, 400, 1000),
+                answer(2, 6, 201, 601, 1000),
+                answer(7, 1, 1, 401, 0),
+            ],
+        ),
+        (2, vec![answer(4, 4, 0, 1, 1)]),
+    ] {
+        let args = ClosedArgs {
+            list: InvoiceList { rows },
+            rates: cheap.rates.clone(),
+            seller_wallet: tee_market_api::Address(cheap.seller_wallet),
+            provider_id: digest(&cheap.provider),
+            commission_bp: 50,
+            amount: 0,
+            report_hash: [hash; 32],
+        };
+        let report = Event {
+            chain_order: String::new(),
+            id: vec![hash; 36],
+            block_time: NOW,
+            source: book(),
+            name: "tee.request.closed".to_owned(),
+            data: json!({"stream":hex::encode(&deal[..64]),"seller_wallet":hex::encode(cheap.seller_wallet),
+                "report_hash":hex::encode(args.report_hash),"count":args.list.rows.len(),"amount":"0","commission":"0",
+                "rows":report_rows(&args.list)}),
+        };
+        for observation in
+            crate::network::results(&report, &args.rates, args.commission_bp).unwrap()
+        {
+            chain.push(book(), "tee.request.closed", observation.data);
+        }
+    }
+    let client = client(&chain, disk.path()).await;
+    let shown = info(&client, 1).await;
+    // The medians of 100 and 201, and of 400, 401 and 601.
+    let measured = |median, answers| Some(Measured { median, answers });
+    assert_eq!(shown.tokens_per_second, measured(150, 2));
+    assert_eq!(shown.first_token_ms, measured(401, 3));
+    let unmeasured = info(&client, 2).await;
+    assert_eq!(unmeasured.tokens_per_second, None);
+    assert_eq!(unmeasured.first_token_ms, None);
 }
 
 /// G6: a manual amount whose sum with the Book's tariff exceeds u128 is refused before any record
@@ -1292,7 +1665,8 @@ async fn sdk_direct_selection_takes_an_offer_that_the_ranking_would_not() {
 /// largest amount that fits is sent exactly.
 #[tokio::test]
 async fn sdk_a_manual_amount_beyond_u128_is_refused_before_any_send() {
-    let largest = u128::MAX - BOOK_FEE;
+    let largest = u128::MAX - order_funding();
+    let largest_next = u128::MAX - next_funding();
     let disk = tempfile::tempdir().unwrap();
     let (chain, _, dear) = chain();
     let client = Arc::new(client(&chain, disk.path()).await);
@@ -1313,14 +1687,14 @@ async fn sdk_a_manual_amount_beyond_u128_is_refused_before_any_send() {
 
     deal(&client, &chain, disk.path(), "dm10", DM, &dear);
     let session = client.session("dm10", MODEL).unwrap();
-    for amount in [largest + 1, u128::MAX] {
+    for amount in [largest_next + 1, u128::MAX] {
         assert_eq!(client.fund(&session, amount).await, Err(Error::Invalid));
     }
     assert!(chain.sends().is_empty());
     // No pending funding is left: the largest amount goes out at once, exactly.
     let funding = {
         let (client, session) = (client.clone(), session.clone());
-        tokio::spawn(async move { client.fund(&session, largest).await })
+        tokio::spawn(async move { client.fund(&session, largest_next).await })
     };
     let sends = chain.sent(1).await;
     funding.abort();
@@ -1369,18 +1743,13 @@ async fn sdk_the_buyers_filter_applies_before_the_automatic_choice() {
     assert_eq!(ordered(&sends[0].2).0, dear.seller_wallet);
 }
 
-/// C1, B5, W3: an order that the Book opened as an extended deal consumes a slot of its offer like
-/// a deployed one, and an offer whose seller has a later registration with another TLS hash is no
-/// longer listed.
-#[tokio::test]
-async fn sdk_listing_counts_extended_deals_and_the_latest_registration() {
-    use tee_market_api::{Address, CoveredTerms, Prices, Seller, StreamTerms};
-    let disk = tempfile::tempdir().unwrap();
-    let (chain, cheap, dear) = chain();
-    let client = client(&chain, disk.path()).await;
-    assert_eq!(info(&client, 2).await.slots, 3);
-    let s1 = StreamTerms {
+/// S1 of an extended deal with `dear`.
+fn stream_terms(dear: &Offer) -> tee_market_api::StreamTerms {
+    use tee_market_api::{Address, CoveredTerms, Seller, StreamTerms};
+    StreamTerms {
+        flags: 0,
         model_hash: Sha256::digest(MODEL).into(),
+        model_name: tee_market_api::ModelName::new(b"canonical").unwrap(),
         buyer_wallet: Address([0x77; 64]),
         buyer_pubkey: [0x78; 32],
         buyer_box_pubkey: [0x79; 32],
@@ -1388,19 +1757,12 @@ async fn sdk_listing_counts_extended_deals_and_the_latest_registration() {
             wallet: Address(dear.seller_wallet),
             miner_pubkey: dear.miner_pubkey,
             tls_spki_sha256: dear.tls_spki_sha256,
-            prices: Prices {
-                input: dear.prices[0],
-                cached: dear.prices[1],
-                output: dear.prices[2],
-            },
-            context_length: dear.context_length,
+            rates: dear.rates.clone(),
             provider: dear.provider.as_bytes().to_vec(),
         },
-        closing_s: 1200,
-        stream_idle_s: 3600,
         commission_bp: 50,
         deal_money: 1_000_000,
-        handover_backing: dear.slot_backing,
+        handover_backing: economics::deal_network_fee_for_rates(&dear.rates),
         protected: None,
         covered: Some(CoveredTerms {
             lease: Address([0x7a; 64]),
@@ -1409,7 +1771,46 @@ async fn sdk_listing_counts_extended_deals_and_the_latest_registration() {
             referral_bp: 0,
             lease_ends_at: NOW + 1000,
         }),
-    };
+    }
+}
+/// The state of a handed-over deal whose seller was heard at `last_activity`.
+fn stream_state(
+    terms: tee_market_api::StreamTerms,
+    last_activity: u64,
+) -> tee_market_api::StreamState {
+    tee_market_api::StreamState {
+        terms,
+        last_activity,
+        ends_at: 0,
+        done: false,
+        handover_sent: true,
+        funded: 1000,
+        paid: 0,
+        epoch: Default::default(),
+        low: 2,
+        window: [0; tee_market_api::WINDOW_BYTES],
+        remaining_allocations: None,
+    }
+}
+
+/// C1, W3: an extended deal leaves the offer of its order listed while the Book holds that offer,
+/// and an offer whose seller has a later registration with another TLS hash is no longer listed.
+#[tokio::test]
+async fn sdk_listing_follows_the_latest_registration() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, cheap, dear) = chain();
+    let client = client(&chain, disk.path()).await;
+    let s1 = stream_terms(&dear);
+    // 600d0ba6: finalized Stream effects without #15 leave SDK usage
+    // unverified. A hole and a number below the bitmap supply no inclusion.
+    let mut snapshot = stream_state(s1.clone(), NOW);
+    snapshot.close(4);
+    snapshot.close(2);
+    let mut funds = crate::Money::new(dear.rates.clone(), 50, &Fees::market());
+    funds.open.extend([(1, 10), (2, 20), (3, 30), (4, 40)]);
+    funds.reconcile_usage(&snapshot);
+    funds.reconcile_usage(&snapshot);
+    assert_eq!(funds.open.keys().copied().collect::<Vec<_>>(), [1, 3]);
     let init = tee_market_api::k1::stream_init(&s1);
     let mut stream = book();
     stream[32..].fill(0x7d);
@@ -1419,10 +1820,10 @@ async fn sdk_listing_counts_extended_deals_and_the_latest_registration() {
         json!({"counter":1,"init_data_hash":hex::encode(tee_market_api::blake3::hash(&init)),
             "mask":2,"stream":hex::encode(stream),"s1":hex::encode(&init)}),
     );
-    assert_eq!(info(&client, 2).await.slots, 2);
+    info(&client, 2).await;
     let registration = json!({"miner_pubkey":hex::encode(cheap.miner_pubkey),
         "tls_spki_sha256":hex::encode([0x99; 32]),"expires_at":NOW + 1000});
-    chain.push(cheap.seller_wallet, "tee.registration", registration);
+    chain.push(cheap.seller_wallet, "tee.registration_v2", registration);
     let listed: Vec<u8> = client
         .offers(MODEL)
         .await
@@ -1463,6 +1864,7 @@ async fn extended_order_rejects_an_address_that_does_not_match_native_init() {
         json!({"counter":1,"init_data_hash":hex::encode(tee_market_api::blake3::hash(&init)),
             "mask":2,"stream":hex::encode(stream),"s1":hex::encode(&init)}),
     );
+    publish_rates(&chain, &stream, &s1.seller.rates);
     chain.push(
         stream,
         "tee.stream.handover",
@@ -1472,12 +1874,15 @@ async fn extended_order_rejects_an_address_that_does_not_match_native_init() {
 }
 
 #[tokio::test]
-async fn fresh_reader_uses_native_slots_after_an_extended_init_was_reclaimed() {
+async fn a_fresh_reader_shows_the_slots_of_the_last_sell_less_the_deals_since() {
     use std::collections::BTreeMap;
-    use tee_market_api::{Address, Encode, Registration, StoredOffer};
+    use tee_market_api::Address;
 
     let disk = tempfile::tempdir().unwrap();
     let (chain, cheap, dear) = chain();
+    let deployed = json!({"terms":hex::encode(&terms(&Keys::fresh(), &dear)[32..])});
+    chain.push(book(), "tee.stream.deployed", deployed);
+    // An opening whose S1 the Book has no longer names no offer.
     let mut s1 = original_terms(&Keys::fresh(), &dear);
     s1.covered = Some(tee_market_api::CoveredTerms {
         lease: Address([0x7a; 64]),
@@ -1506,13 +1911,32 @@ async fn fresh_reader_uses_native_slots_after_an_extended_init_was_reclaimed() {
         "tee.stream.reclaimed",
         json!({"stream":hex::encode(stream)}),
     );
+    let running = client(&chain, disk.path()).await;
+    let slots = async || -> BTreeMap<_, _> {
+        let offers = running.offers(MODEL).await.offers.into_iter();
+        offers
+            .map(|offer| (offer.seller_wallet, offer.slots))
+            .collect()
+    };
+    let expected =
+        |dear_slots| BTreeMap::from([(cheap.seller_wallet, 3), (dear.seller_wallet, dear_slots)]);
+    assert_eq!(slots().await, expected(2));
+    // A renewal tells the slots that are left then.
+    store(&chain, &dear);
+    assert_eq!(slots().await, expected(3));
+}
+
+/// The Book account whose state has these offers with their remaining slots.
+fn book_offers(offers: &[(&Offer, u32)]) -> Vec<u8> {
+    use tee_market_api::{Address, Encode, Registration, StoredOffer};
+
     let mut state = crate::read_book_state(&book_data(Vec::new())).unwrap();
     state.init.model_hash = Sha256::digest(MODEL).into();
-    for (offer, remaining_slots) in [(&cheap, 3), (&dear, 2)] {
+    for (offer, remaining_slots) in offers {
         state.offers.push(StoredOffer {
             seller_wallet: Address(offer.seller_wallet),
             provider_id: digest(&offer.provider),
-            wallet_pubkey: offer.wallet_pubkey,
+            wallet_pubkey: [0x22; 32],
             registration: Registration {
                 miner_pubkey: offer.miner_pubkey,
                 tls_spki_sha256: offer.tls_spki_sha256,
@@ -1521,29 +1945,95 @@ async fn fresh_reader_uses_native_slots_after_an_extended_init_was_reclaimed() {
                 expires_at: NOW + 1000,
                 release_id: [9; 32],
             },
-            offer: tee_market_api::Offer {
-                prices: tee_market_api::Prices {
-                    input: offer.prices[0],
-                    cached: offer.prices[1],
-                    output: offer.prices[2],
-                },
-                provider: offer.provider.as_bytes().to_vec(),
-                context_length: offer.context_length,
-            },
+            rates_sha256: Sha256::digest(offer.rates.to_bytes()).into(),
+            provider: offer.provider.as_bytes().to_vec(),
             signed_at: offer.signed_at,
-            offer_sig: offer.offer_sig,
+            offer_sig: [0x44; 64],
             expires_at: offer.expires_at,
-            funds: offer.slot_backing * u128::from(remaining_slots),
+            funds: economics::deal_network_fee_for_rates(&offer.rates)
+                * u128::from(*remaining_slots),
             eligible: true,
             stored_at: NOW,
-            slot_backing: offer.slot_backing,
-            remaining_slots,
+            slot_backing: economics::deal_network_fee_for_rates(&offer.rates),
+            remaining_slots: *remaining_slots,
             replay_horizon: 0,
             protected: None,
         });
     }
-    *chain.book_state.lock().unwrap() =
-        Some([vec![tee_market_api::ROLE_BOOK], state.to_bytes()].concat());
+    [vec![tee_market_api::ROLE_BOOK], state.to_bytes()].concat()
+}
+
+/// C1, B2, B5: a new buyer has opened only the last version of a renewed offer. That one tells the
+/// slots that are left, so the buyer buys from the offer and shows them.
+#[tokio::test]
+async fn a_renewed_offer_whose_earlier_versions_are_not_opened_is_orderable() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, _) = chain();
+    chain.events.lock().unwrap().retain(|e| e.source != book());
+    for signed_at in [NOW - 300, NOW - 100] {
+        store(&chain, &offer(1, 1_000, signed_at));
+        let mut events = chain.events.lock().unwrap();
+        let data = events.last_mut().unwrap().data.as_object_mut().unwrap();
+        data.remove("endpoint").unwrap();
+    }
+    let running = client(&chain, disk.path()).await;
+    let view = running.buyer().read().await;
+    assert!(running.buyer().candidates(&view, MODEL).is_empty());
+    let renewal = offer(1, 1_000, NOW - 1);
+    store(&chain, &renewal);
+    let view = running.buyer().read().await;
+    assert_eq!(running.buyer().candidates(&view, MODEL).len(), 1);
+    assert_eq!(info(&running, 1).await.slots, 3);
+    // B5: the last slot went with the offer.
+    chain.push(
+        book(),
+        "tee.offer.deleted",
+        json!({"seller_wallet":hex::encode(renewal.seller_wallet),
+            "provider":hex::encode(digest(&renewal.provider)),"signed_at":renewal.signed_at}),
+    );
+    let gone = running.offers(MODEL).await;
+    assert!(gone.available && gone.offers.is_empty());
+}
+
+#[tokio::test]
+async fn fresh_reader_uses_native_slots_after_an_extended_init_was_reclaimed() {
+    use std::collections::BTreeMap;
+    use tee_market_api::Address;
+
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, cheap, dear) = chain();
+    // B5: an ordinary deal of the same offer opened too; its counter is in the compact terms.
+    let ordinary = json!({"terms":hex::encode(&terms(&Keys::fresh(), &dear)[32..])});
+    chain.push(book(), "tee.stream.deployed", ordinary);
+    let mut s1 = original_terms(&Keys::fresh(), &dear);
+    s1.covered = Some(tee_market_api::CoveredTerms {
+        lease: Address([0x7a; 64]),
+        beneficiary: Address([0x7b; 64]),
+        authorization_id: [0x7c; 32],
+        referral_bp: 0,
+        lease_ends_at: NOW + 1000,
+    });
+    let stream = tee_market_api::k1::stream(&Address(book()), &[0x31; 32], 1, &s1).0;
+    let init = tee_market_api::k1::stream_init(&s1);
+    chain.push(
+        book(),
+        "tee.stream.extended",
+        json!({
+            "counter":1,"init_data_hash":hex::encode(tee_market_api::blake3::hash(&init)),
+            "mask":2,"stream":hex::encode(stream)
+        }),
+    );
+    chain.push(
+        book(),
+        "tee.stream.failed",
+        json!({"stream":hex::encode(stream)}),
+    );
+    chain.push(
+        book(),
+        "tee.stream.reclaimed",
+        json!({"stream":hex::encode(stream)}),
+    );
+    *chain.book_state.lock().unwrap() = Some(book_offers(&[(&cheap, 3), (&dear, 1)]));
     let running = client(&chain, disk.path()).await;
     let slots: BTreeMap<_, _> = running
         .offers(MODEL)
@@ -1554,12 +2044,12 @@ async fn fresh_reader_uses_native_slots_after_an_extended_init_was_reclaimed() {
         .collect();
     assert_eq!(
         slots,
-        BTreeMap::from([(cheap.seller_wallet, 3), (dear.seller_wallet, 2)])
+        BTreeMap::from([(cheap.seller_wallet, 3), (dear.seller_wallet, 1)])
     );
 }
 
 #[tokio::test]
-async fn covered_deployment_retries_missing_s1_and_counts_its_slot() {
+async fn covered_deployment_retries_missing_s1() {
     let disk = tempfile::tempdir().unwrap();
     let (chain, _, dear) = chain();
     let running = client(&chain, disk.path()).await;
@@ -1591,6 +2081,7 @@ async fn covered_deployment_retries_missing_s1_and_counts_its_slot() {
         json!({"counter":1,"init_data_hash":hex::encode(tee_market_api::blake3::hash(&init)),
             "mask":2,"stream":hex::encode(stream)}),
     );
+    publish_rates(&chain, &stream, &dear.rates);
     let waiter = {
         let buyer = running.buyer().clone();
         let kept = kept.clone();
@@ -1606,7 +2097,6 @@ async fn covered_deployment_retries_missing_s1_and_counts_its_slot() {
         }
     })
     .await;
-    let unresolved = running.offers(MODEL).await;
     *chain.book_state.lock().unwrap() = Some(book_data(tee_market_api::book::stream_init_records(
         stream[32..].try_into().unwrap(),
         1,
@@ -1614,13 +2104,223 @@ async fn covered_deployment_retries_missing_s1_and_counts_its_slot() {
     )));
     assert_eq!(
         within(waiter).await.unwrap(),
-        crate::compact_terms(stream, 1, &s1)
+        crate::compact_terms(stream, 1, &s1).map(|terms| (terms, dear.rates.clone()))
     );
-    assert!(!unresolved
-        .offers
-        .iter()
-        .any(|entry| entry.seller_wallet == dear.seller_wallet));
-    assert_eq!(info(&running, 2).await.slots, 2);
+    info(&running, 2).await;
+}
+
+/// B14, C9: a covered order's deploy failed and a stranger reclaimed its money before the client
+/// read the deal's terms, so no account holds them any more. The keys and the order record are
+/// deleted and the session's next order goes out, both in a running client and at a restart that
+/// reads all the events at once. Before the reclaim, or for another order's key, they stay.
+#[tokio::test]
+async fn c9_a_covered_order_reclaimed_by_a_stranger_releases_its_keys_and_session() {
+    use tee_market_api::{CoveredOrder, Decode, OrderArgs};
+    for restarted in [false, true] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, _) = chain();
+        *chain.book_state.lock().unwrap() = Some(book_data(Vec::new()));
+        let mut running = Arc::new(client(&chain, disk.path()).await);
+        let body = json!({"model":MODEL,"messages":[],"session_id":"reclaimed"});
+        let call = |client: &Arc<Client>| {
+            let (client, body) = (client.clone(), body.clone());
+            tokio::spawn(async move { client.chat(body, None).await })
+        };
+        let mut first = call(&running);
+        wait_orders(&chain, 1).await;
+        let kept = Kept::read(disk.path()).remove(0);
+        if restarted {
+            running.buyer().stop();
+            first.abort();
+            let _ = (&mut first).await;
+        }
+        let mut order = OrderArgs::from_bytes(&orders(&chain)[0].2).unwrap();
+        order.covered = Some(CoveredOrder {
+            authorization_id: [0x7c; 32],
+            expected_w1_nonce: 1,
+        });
+        let row = |counter: u64, order: &OrderArgs| {
+            let mut stream = book();
+            stream[32..].fill(counter as u8);
+            let data = json!({"counter":counter,"init_data_hash":hex::encode([0x7d; 32]),"mask":2,
+                "stream":hex::encode(stream),"buyer_pubkey":hex::encode(order.buyer_pubkey)});
+            (data, json!({"stream":hex::encode(stream)}))
+        };
+        let (opening, stream) = row(1, &order);
+        order.buyer_pubkey = [0x78; 32];
+        let (other, other_stream) = row(2, &order);
+        for (opening, stream) in [(&other, &other_stream), (&opening, &stream)] {
+            chain.push(book(), "tee.stream.extended", opening.clone());
+            chain.push(book(), "tee.stream.failed", stream.clone());
+        }
+        chain.push(book(), "tee.stream.reclaimed", other_stream);
+        if restarted {
+            // Failed but not reclaimed: its terms may still be read, so the keys stay.
+            running = Arc::new(client(&chain, disk.path()).await);
+        }
+        for _ in 0..3 {
+            running.buyer().read().await;
+            tokio::task::yield_now().await;
+        }
+        assert!(kept.file(disk.path()).exists());
+        assert_eq!(orders(&chain).len(), 1);
+
+        chain.push(book(), "tee.stream.reclaimed", stream);
+        if restarted {
+            running.buyer().stop();
+            running = Arc::new(client(&chain, disk.path()).await);
+            assert!(!kept.file(disk.path()).exists());
+            // Windows keeps the lock file of the directory (`open_directory`).
+            let left = std::fs::read_dir(disk.path()).unwrap().count();
+            assert_eq!(left, usize::from(cfg!(windows)));
+        }
+        // The running call moves to its next offer; the restarted session orders again, from an
+        // offer that no unopened deal can have used up.
+        if restarted {
+            store(&chain, &offer(3, 1_000, NOW - 10));
+            running.buyer().read().await;
+            first = call(&running);
+        }
+        wait_orders(&chain, 2).await;
+        assert!(!kept.file(disk.path()).exists());
+        running.buyer().stop();
+        first.abort();
+    }
+}
+
+/// A paid protected deal waits for the read of its terms: no answer closes nothing.
+#[tokio::test]
+async fn an_unread_opening_does_not_refuse_a_paid_protected_deal() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let running = client(&chain, disk.path()).await;
+    let mut s1 = original_terms(&Keys::fresh(), &dear);
+    let protected = tee_market_api::Protected {
+        tee_profile_sha256: [0x71; 32],
+        offer_evidence_sha256: [0x72; 32],
+    };
+    s1.protected = Some(protected);
+    let init = tee_market_api::k1::stream_init(&s1);
+    let stream =
+        tee_market_api::k1::stream(&tee_market_api::Address(book()), &[0x31; 32], 1, &s1).0;
+    chain.push(
+        book(),
+        "tee.stream.extended",
+        json!({"counter":1,"init_data_hash":hex::encode(tee_market_api::blake3::hash(&init)),
+            "mask":1,"stream":hex::encode(stream)}),
+    );
+    let buyer = running.buyer().clone();
+    let extended = |view: &crate::View| {
+        view.newest(book(), "tee.stream.extended", |_| true)
+            .map(drop)
+    };
+    within(buyer.wait(extended)).await;
+    let view = buyer.view.lock().unwrap().clone();
+    let reads = || {
+        chain
+            .account_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before = reads();
+    let terms = tokio::spawn(async move { buyer.protected_terms(book(), &stream, &view).await });
+    within(async {
+        while reads() < before + 5 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(!terms.is_finished());
+    *chain.book_state.lock().unwrap() = Some(book_data(tee_market_api::book::stream_init_records(
+        stream[32..].try_into().unwrap(),
+        1,
+        &init,
+    )));
+    assert_eq!(within(terms).await.unwrap(), Some(Some(protected)));
+}
+
+/// The sends of one purchase from the client's start to the end of its deal, with a manual
+/// funding, while the `count` reads from number `at` get no answer; and the number of its reads.
+async fn purchase_with_silence(at: usize, count: usize) -> (Vec<(String, u128)>, usize) {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    *chain.silent.lock().unwrap() = (at, count);
+    let client = Arc::new(client(&chain, disk.path()).await);
+    // An application repeats what no network answer refused.
+    let selected = loop {
+        let offers = client.offers(MODEL).await;
+        let mut found = offers.offers.into_iter();
+        if let Some(offer) = found.find(|offer| offer.seller_wallet == [2; 64]) {
+            break offer;
+        }
+        tokio::task::yield_now().await;
+    };
+    let buying = {
+        let (client, funding) = (client.clone(), Funding::Manual(minimum(&dear) + 7));
+        tokio::spawn(async move {
+            loop {
+                let selected = Selection::Direct(Box::new(selected.clone()));
+                match client.buy(MODEL, selected, funding).await {
+                    Err(Error::Transport) => tokio::task::yield_now().await,
+                    bought => return bought.unwrap(),
+                }
+            }
+        })
+    };
+    wait_orders(&chain, 1).await;
+    let kept = Kept::read(disk.path()).remove(0);
+    let s1 = original_terms(&kept.keys, &dear);
+    let book_address = tee_market_api::Address(book());
+    let stream = tee_market_api::k1::stream(&book_address, &[0x31; 32], 1, &s1).0;
+    *chain.opening.lock().unwrap() = Some(([0x31; 32], tee_market_api::k1::stream_init(&s1)));
+    publish_deployment(
+        &chain,
+        &crate::compact_terms(stream, 1, &s1).unwrap(),
+        &dear.rates,
+    );
+    let handover = signed_handover(stream, &kept.keys, 2);
+    chain.push(stream, "tee.stream.funded", json!({}));
+    chain.push(stream, "tee.stream.handover", handover);
+    let session = within(buying).await.unwrap();
+    let funding = {
+        let (client, session) = (client.clone(), session.clone());
+        tokio::spawn(async move {
+            loop {
+                match client.fund(&session, 1234).await {
+                    Err(Error::Transport) => tokio::task::yield_now().await,
+                    funded => return funded,
+                }
+            }
+        })
+    };
+    within(chain.sent(2)).await;
+    chain.push(stream, "tee.stream.funded", json!({}));
+    assert_eq!(within(funding).await.unwrap(), Ok(()));
+    client.close(&session).unwrap();
+    within(chain.sent(3)).await;
+    chain.push(
+        stream,
+        "tee.stream.closing",
+        json!({"requested_at":NOW + 1200}),
+    );
+    let ended = json!({"stream":hex::encode(stream)});
+    chain.push(book(), "tee.stream.ended", ended);
+    until(&client, session.id(), SessionState::Ended).await;
+    let sends = chain.sends().into_iter().map(|send| (send.1, send.3));
+    (sends.collect(), chain.asked.load(SeqCst))
+}
+
+/// No answer to any one read, or to all of them for long, gives up a purchase or pays it twice.
+#[tokio::test]
+async fn a_purchase_goes_on_whichever_read_has_no_answer() {
+    let (sends, reads) = purchase_with_silence(0, 0).await;
+    let methods: Vec<_> = sends.iter().map(|send| send.0.as_str()).collect();
+    assert_eq!(methods, ["market.order", "market.next", "stream.close"]);
+    for at in 1..=reads {
+        for count in [1, 300] {
+            let silent = purchase_with_silence(at, count).await.0;
+            assert_eq!(silent, sends, "read {at} and {count}");
+        }
+    }
 }
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -1667,7 +2367,11 @@ async fn cancelled_implicit_order_blocks_the_next_order_until_its_native_outcome
         wait_orders(&chain, 1).await;
         let second = client.chat(body, None);
         tokio::pin!(second);
-        assert!(poll_once(second.as_mut()).await.is_pending());
+        // C2: a call that already waits keeps the deal of the order; one that comes after the last
+        // waiting call has left gets another deal.
+        if !deployed {
+            assert!(poll_once(second.as_mut()).await.is_pending());
+        }
         first.abort();
         assert!(first.await.is_err());
         assert!(poll_once(second.as_mut()).await.is_pending());
@@ -1676,7 +2380,11 @@ async fn cancelled_implicit_order_blocks_the_next_order_until_its_native_outcome
         if deployed {
             let kept = Kept::read(disk.path()).pop().unwrap();
             let terms = original_terms(&kept.keys, &cheap);
-            publish_deployment(&chain, &crate::compact_terms(STREAM, 1, &terms).unwrap());
+            publish_deployment(
+                &chain,
+                &crate::compact_terms(STREAM, 1, &terms).unwrap(),
+                &terms.seller.rates,
+            );
         } else {
             chain.push(
                 WALLET,
@@ -1888,7 +2596,7 @@ async fn a_top_up_that_never_ran_is_released_and_a_funded_one_is_not_asked_about
         let (chain, _, dear) = chain();
         let running = client(&chain, disk.path()).await;
         let open = observed_deal(&running, disk.path(), "top-up", &dear, DM);
-        publish_deployment(&chain, &open.terms);
+        publish_deployment(&chain, &open.terms, &open.rates);
         let buyer = running.buyer();
         let fundings = |view: &View| buyer.money(&open, view).fundings;
         let at = fundings(&*buyer.read().await);
@@ -1917,6 +2625,7 @@ async fn startup_removes_only_abandoned_buyer_record_temporaries() {
     let abandoned = [
         format!("{short}.{nonce}.new"),
         format!("{short}.purchase.{nonce}.new"),
+        format!("methods.json.{nonce}.new"),
         format!("{long}.close.{nonce}.new"),
         format!("{long}.reclaim.{nonce}.new"),
         format!("{long}-7.record.{nonce}.new"),
@@ -2106,12 +2815,55 @@ async fn review_buyer_discovery_follows_sellers_of_the_requested_book() {
     .await;
 }
 
-fn publish_deployment(chain: &Recorder, compact: &[u8]) {
+/// C0, C11: the first call of a model whose Book the client did not follow waits for a read with that
+/// Book, and orders from it.
+#[tokio::test]
+async fn the_first_chat_of_a_new_model_waits_for_the_read_of_its_book() {
+    let disk = tempfile::tempdir().unwrap();
+    let (all, _, _) = chain();
+    let other = k1::book(&packages(), &[8; 32], "other", 0);
+    store_in(&all, &other, &offer(2, 2_000_000, NOW - 10));
+    let chain = Arc::new(Recorder {
+        events: Mutex::new(all.events.lock().unwrap().clone()),
+        scoped: true,
+        ..Default::default()
+    });
+    let client = client(&chain, disk.path()).await;
+    assert_eq!(client.offers(MODEL).await.offers.len(), 2);
+    let body = json!({"model":"other", "messages":[]});
+    let mut call = std::pin::pin!(client.chat(body, None));
+    within(async {
+        tokio::select! {
+            answer = &mut call => panic!("{:?}", answer.err()),
+            () = wait_orders(&chain, 1) => {}
+        }
+    })
+    .await;
+    assert_eq!(orders(&chain)[0].0, other);
+}
+
+/// B5: the compact deploy event and, directly after it, the rates of the deal.
+fn publish_deployment(chain: &Recorder, compact: &[u8], rates: &Rates) {
     chain.push(
         book(),
         "tee.stream.deployed",
         json!({"terms":hex::encode(&compact[32..])}),
     );
+    // The deal is in the DApp of its Book.
+    let stream = [&book()[..32], &compact[32..64]].concat();
+    publish_rates(chain, &stream, rates);
+}
+
+fn publish_rates(chain: &Recorder, stream: &[u8], rates: &Rates) {
+    // B5: a list comes in numbered parts.
+    let rates = rates.to_bytes();
+    let parts = rates.chunks(60);
+    let count = parts.len();
+    for (at, part) in parts.enumerate() {
+        let data = json!({"rates":hex::encode(part),"stream":hex::encode(stream),
+            "part":at + 1,"parts":count});
+        chain.push(book(), "tee.stream.rates", data);
+    }
 }
 
 fn observed_stream() -> [u8; 64] {
@@ -2141,8 +2893,10 @@ fn observed_deal(
     kept.write(disk);
     let mut compact = terms(&kept.keys, offer);
     compact[..64].copy_from_slice(&stream);
-    let deal = client.buyer().open(compact, book(), kept);
-    *deal.at.lock().unwrap() = "127.0.0.1:1".into();
+    let deal = client
+        .buyer()
+        .open(compact, offer.rates.clone(), book(), kept);
+    *deal.at.lock().unwrap() = breaking_seller();
     client
         .buyer()
         .sessions
@@ -2162,8 +2916,9 @@ async fn review_buyer_restart_close_keeps_the_second_close() {
         let handle = client.session("closing", MODEL).unwrap();
         client.close(&handle).unwrap();
         within(chain.sent(1)).await;
-        publish_deployment(&chain, &open.terms);
+        publish_deployment(&chain, &open.terms, &open.rates);
     }
+    *chain.heard.lock().unwrap() = Some(NOW - 1201);
     // Before the native outcome is known, restart retains the original closure work.
     {
         let restarted = client(&chain, disk.path()).await;
@@ -2176,10 +2931,15 @@ async fn review_buyer_restart_close_keeps_the_second_close() {
     chain.push(
         observed_stream(),
         "tee.stream.closing",
-        json!({"ends_at":NOW - 1}),
+        json!({"requested_at":NOW - 1}),
     );
     let restarted = client(&chain, disk.path()).await;
     let sends = within(chain.sent(2)).await;
+    *chain.balance.lock().unwrap() = Some(0);
+    for _ in 0..5 {
+        restarted.buyer().read().await;
+    }
+    assert_eq!(chain.sends(), sends);
     assert_eq!(
         sends.iter().map(|send| send.1.as_str()).collect::<Vec<_>>(),
         ["stream.close"; 2]
@@ -2200,7 +2960,7 @@ async fn review_buyer_restart_retains_open_request_exposure() {
         assert_eq!(n, 1);
         expected = open.open.lock().unwrap().clone();
         assert_eq!(expected.len(), 1);
-        publish_deployment(&chain, &open.terms);
+        publish_deployment(&chain, &open.terms, &open.rates);
     }
     let restarted = client(&chain, disk.path()).await;
     let deal = within(async {
@@ -2215,15 +2975,177 @@ async fn review_buyer_restart_retains_open_request_exposure() {
     assert_eq!(*deal.open.lock().unwrap(), expected);
 }
 
+/// C6, S5: after its request to close, the client waits for the seller's last bill while the seller
+/// is heard, whatever time passes since the request; without an event of the seller's messages it
+/// decides nothing. After more than 1,200 s of silence it closes the deal itself, and once more
+/// when the seller was heard again before that close ran.
+#[tokio::test]
+async fn c6_only_the_silence_of_the_seller_lets_the_client_end_a_closing_deal() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let client = client(&chain, disk.path()).await;
+    let open = observed_deal(&client, disk.path(), "closing", &dear, DM);
+    client
+        .close(&client.session("closing", MODEL).unwrap())
+        .unwrap();
+    within(chain.sent(1)).await;
+    publish_deployment(&chain, &open.terms, &open.rates);
+    let stream = observed_stream();
+    chain.push(
+        stream,
+        "tee.stream.closing",
+        json!({"requested_at":NOW - 100_000}),
+    );
+    let read = async || {
+        for _ in 0..5 {
+            client.buyer().read().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        chain.sends().len()
+    };
+    for heard in [None, Some(NOW), Some(NOW - 1200)] {
+        *chain.heard.lock().unwrap() = heard;
+        assert_eq!(read().await, 1, "{heard:?}");
+    }
+    *chain.heard.lock().unwrap() = Some(NOW - 1201);
+    within(chain.sent(2)).await;
+    assert_eq!(read().await, 2);
+    *chain.heard.lock().unwrap() = Some(NOW);
+    let early = json!({"to":hex::encode(stream),"nonce":2,
+        "status":tee_market_api::status::NOT_EXPIRED});
+    chain.push(WALLET, "tee.call.failed", early);
+    assert_eq!(read().await, 2);
+    *chain.heard.lock().unwrap() = Some(NOW - 1201);
+    let sends = within(chain.sent(3)).await;
+    assert!(sends.iter().all(|send| send.1 == "stream.close"));
+}
+
+/// S5: without a message of the seller his silence begins at the Init of the deal, whose time the
+/// first `tee.stream.funded` has. Later money of the buyer is no message of the seller.
+#[test]
+fn s5_the_silence_of_a_deal_begins_at_its_init_and_not_at_later_money() {
+    let mut chain = Recorder::default();
+    for amount in ["1", "2"] {
+        let funded = json!({"amount":amount});
+        chain.push(observed_stream(), "tee.stream.funded", funded);
+    }
+    let events = chain.events.get_mut().unwrap();
+    events[1].block_time = NOW + 5;
+    assert_eq!(crate::seller_heard(events.iter()), Some(NOW));
+}
+
+/// C4, S5: a seller that takes the request and says nothing holds it while the deal closes, and
+/// until the deal ended; that is no failure of the seller.
+#[tokio::test]
+async fn c4_the_end_of_the_deal_ends_a_request_without_an_answer() {
+    for end in ["tee.stream.ended", "tee.stream.failed"] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, dear) = chain();
+        let client = client(&chain, disk.path()).await;
+        let open = observed_deal(&client, disk.path(), "silent", &dear, DM);
+        let seller = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        *open.at.lock().unwrap() = seller.local_addr().unwrap().to_string();
+        let buyer = client.buyer();
+        let body = json!({"model":MODEL});
+        let mut request = Box::pin(buyer.request(&open, &body));
+        let _silent = tokio::select! {
+            _ = &mut request => panic!("a silent seller ended the request"),
+            socket = seller.accept() => socket.unwrap(),
+        };
+        let stream = open.deal.stream;
+        chain.push(stream, "tee.stream.closing", json!({"requested_at":NOW}));
+        tokio::select! {
+            _ = &mut request => panic!("a closing deal ended the request"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+        }
+        let data = json!({"stream":hex::encode(stream)});
+        chain.push(open.book, end, data);
+        let (_, answer, _) = within(request).await;
+        assert!(matches!(answer, crate::Answer::Nothing));
+        assert!(buyer.failed_requests.lock().unwrap().is_empty());
+    }
+}
+
+/// C6: the seller's silence does not end a deal while an answer of it runs, also one that its
+/// application dropped.
+#[tokio::test]
+async fn c6_a_deal_is_not_idle_while_its_answer_runs() {
+    use tokio::io::AsyncWriteExt as _;
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, mut dear) = chain();
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    dear.tls_spki_sha256 = Sha256::digest(certified.key_pair.public_key_der()).into();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
+    let ring = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(ring)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key)
+        .unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let client = client(&chain, disk.path()).await;
+    let open = observed_deal(&client, disk.path(), "long", &dear, DM);
+    let stream = open.deal.stream;
+    *chain.heard.lock().unwrap() = Some(NOW);
+    let seller = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *open.at.lock().unwrap() = seller.local_addr().unwrap().to_string();
+    chain.push(stream, "tee.stream.handover", json!({}));
+    let buyer = client.buyer();
+    let later = View {
+        events: chain.events.lock().unwrap().clone(),
+        now: NOW + 100_000,
+    };
+    let closes = || {
+        let sends = chain.sends();
+        sends.iter().filter(|send| send.1 == "stream.close").count()
+    };
+    let body = json!({"model":MODEL});
+    let mut request = Box::pin(buyer.request(&open, &body));
+    let accepted = async { tls.accept(seller.accept().await.unwrap().0).await.unwrap() };
+    let mut socket = tokio::select! {
+        _ = &mut request => panic!("a silent seller ended the request"),
+        socket = accepted => socket,
+    };
+    buyer.duties(&open, &later).await;
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+    let token = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(token.as_bytes()).await.unwrap();
+    let (_, answer, _) = within(request).await;
+    assert!(matches!(answer, crate::Answer::Tokens(..)));
+    buyer.duties(&open, &later).await;
+    drop(answer);
+    settle().await;
+    buyer.duties(&open, &later).await;
+    settle().await;
+    assert_eq!(closes(), 0);
+    drop(socket);
+    within(async {
+        while open.runs() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    buyer.duties(&open, &later).await;
+    within(chain.sent(1)).await;
+    assert_eq!(closes(), 1);
+}
+
 #[tokio::test]
 async fn review_buyer_recovers_keyless_closure_after_an_empty_first_read() {
     let disk = tempfile::tempdir().unwrap();
     let (chain, _, dear) = chain();
     let stream = observed_stream();
+    *chain.heard.lock().unwrap() = Some(NOW - 1201);
     let mut compact = terms(&Keys::fresh(), &dear);
     compact[..64].copy_from_slice(&stream);
-    publish_deployment(&chain, &compact);
-    chain.push(stream, "tee.stream.closing", json!({"ends_at":NOW - 1}));
+    publish_deployment(&chain, &compact, &dear.rates);
+    chain.push(
+        stream,
+        "tee.stream.closing",
+        json!({"requested_at":NOW - 1}),
+    );
     chain
         .initial_empty
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2260,8 +3182,8 @@ async fn review_buyer_compact_deploy_cannot_be_kept_without_the_s1_opening() {
     });
     within(chain.sent(1)).await;
     let kept = Kept::read(disk.path()).remove(0);
-    let compact = terms(&kept.keys, &offer(2, 2_000_000, NOW - 10));
-    publish_deployment(&chain, &compact);
+    let dear = offer(2, 2_000_000, NOW - 10);
+    publish_deployment(&chain, &terms(&kept.keys, &dear), &dear.rates);
     // Allow the Buyer to observe the finalized compact event. It cannot authorize use or
     // persist a resumable Stream while the S1 opening is unavailable.
     within(async {
@@ -2290,13 +3212,38 @@ async fn review_buyer_compact_deploy_cannot_be_kept_without_the_s1_opening() {
 
 #[test]
 fn review_buyer_free_money_and_exposure_arithmetic_do_not_wrap() {
-    let mut money = crate::Money::new([1_000_000; 3], 1, 50, [1200, 3600], &Fees::MARKET);
+    let mut money = crate::Money::new(one_row([1_000_000; 3], 1), 50, &Fees::market());
     money.ready = true;
     money.balance = u128::MAX;
-    assert_eq!(money.top_up(1), None);
+    assert_eq!(money.top_up(), None);
     money.balance = 0;
     money.open.extend([(1, u128::MAX), (2, 1)]);
-    assert_eq!(money.top_up(1), None);
+    assert_eq!(money.top_up(), None);
+}
+
+/// G3, C10: a provider may answer up to `max_completion_tokens` instead of `max_tokens`, so the
+/// client counts a body that sets it at the reserve without `max_tokens`, as the seller does.
+#[tokio::test]
+async fn c10_a_body_with_max_completion_tokens_counts_the_reserve_without_max_tokens() {
+    let mut costs = Vec::new();
+    for mut body in [
+        json!({}),
+        json!({"max_tokens":1,"max_completion_tokens":100}),
+        json!({"max_completion_tokens":100}),
+        json!({"max_tokens":1}),
+        json!({"max_tokens":1,"max_completion_tokens":null}),
+    ] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, dear) = chain();
+        let client = client(&chain, disk.path()).await;
+        let open = observed_deal(&client, disk.path(), "limits", &dear, DM);
+        body["model"] = json!(MODEL);
+        let (n, _, _) = client.buyer().request(&open, &body).await;
+        costs.push(open.open.lock().unwrap()[&n]);
+    }
+    let (full, small) = (costs[0], costs[3]);
+    assert!(small < full);
+    assert_eq!(costs, [full, full, full, small, small]);
 }
 
 #[tokio::test]
@@ -2313,9 +3260,11 @@ async fn review_buyer_exhausted_number_cannot_dispatch_or_wrap() {
 }
 
 fn original_terms(keys: &Keys, offer: &Offer) -> tee_market_api::StreamTerms {
-    use tee_market_api::{Address, Prices, Seller, StreamTerms};
+    use tee_market_api::{Address, Seller, StreamTerms};
     StreamTerms {
+        flags: 0,
         model_hash: digest(MODEL),
+        model_name: tee_market_api::ModelName::new(b"canonical").unwrap(),
         buyer_wallet: Address(WALLET),
         buyer_pubkey: keys.sign.verifying_key().to_bytes(),
         buyer_box_pubkey: keys.box_public,
@@ -2323,25 +3272,22 @@ fn original_terms(keys: &Keys, offer: &Offer) -> tee_market_api::StreamTerms {
             wallet: Address(offer.seller_wallet),
             miner_pubkey: offer.miner_pubkey,
             tls_spki_sha256: offer.tls_spki_sha256,
-            prices: Prices {
-                input: offer.prices[0],
-                cached: offer.prices[1],
-                output: offer.prices[2],
-            },
-            context_length: offer.context_length,
+            rates: offer.rates.clone(),
             provider: offer.provider.as_bytes().to_vec(),
         },
-        closing_s: 1200,
-        stream_idle_s: 3600,
         commission_bp: 50,
         deal_money: 1,
-        handover_backing: offer.slot_backing,
+        handover_backing: economics::deal_network_fee_for_rates(&offer.rates),
         protected: None,
         covered: None,
     }
 }
 
 fn signed_handover(stream: [u8; 64], keys: &Keys, seller: u8) -> Value {
+    signed_handover_to("127.0.0.1:8701", stream, keys, seller)
+}
+
+fn signed_handover_to(at: &str, stream: [u8; 64], keys: &Keys, seller: u8) -> Value {
     use crate::{ChaCha20Poly1305, HkdfSha256, Kem, Serializable, X25519HkdfSha256};
     let to = <X25519HkdfSha256 as Kem>::sk_to_pk(&keys.box_secret);
     let info = crate::handover_info(&stream);
@@ -2353,7 +3299,7 @@ fn signed_handover(stream: [u8; 64], keys: &Keys, seller: u8) -> Value {
     )
     .unwrap();
     let enc = enc.to_bytes();
-    let ciphertext = tx.seal(b"127.0.0.1:8701", b"").unwrap();
+    let ciphertext = tx.seal(at.as_bytes(), b"").unwrap();
     let sig = SigningKey::from_bytes(&[seller; 32]).sign(&Sha256::digest(
         [info.as_slice(), &enc, &ciphertext].concat(),
     ));
@@ -2447,16 +3393,23 @@ async fn c9_the_state_of_a_session_tells_when_another_purchase_is_safe() {
             let s1 = original_terms(&kept.keys, &dear);
             let (book, package) = (tee_market_api::Address(book()), [0x31; 32]);
             let stream = tee_market_api::k1::stream(&book, &package, 1, &s1).0;
-            publish_deployment(&chain, &crate::compact_terms(stream, 1, &s1).unwrap());
-            let closing = |ends_at| SessionState::Closing {
+            publish_deployment(
+                &chain,
+                &crate::compact_terms(stream, 1, &s1).unwrap(),
+                &s1.seller.rates,
+            );
+            let closing = SessionState::Closing {
                 stream,
-                prices: dear.prices,
-                ends_at,
+                rates: dear.rates.clone(),
             };
-            until(&client, id, closing(None)).await;
+            until(&client, id, closing.clone()).await;
             assert_eq!(within(chain.sent(2)).await[1].1, "stream.close");
-            chain.push(stream, "tee.stream.closing", json!({"ends_at":NOW + 1200}));
-            until(&client, id, closing(Some(NOW + 1200))).await;
+            chain.push(
+                stream,
+                "tee.stream.closing",
+                json!({"requested_at":NOW + 1200}),
+            );
+            until(&client, id, closing).await;
             let ended = json!({"stream":hex::encode(stream)});
             chain.push(self::book(), "tee.stream.ended", ended);
         }
@@ -2551,7 +3504,7 @@ async fn c10_the_state_of_an_open_session_has_its_free_money() {
         deal(&client, &chain, disk.path(), "open", purchase, &dear);
         let open = |free| SessionState::Open {
             stream: STREAM,
-            prices: dear.prices,
+            rates: dear.rates.clone(),
             free,
         };
         let handle = client.session("open", MODEL).unwrap();
@@ -2566,7 +3519,7 @@ async fn c10_the_state_of_an_open_session_has_its_free_money() {
         assert!(cost > 0);
         let state = client.session_state("open", MODEL).unwrap();
         assert_eq!(state, open(Some(free - cost)));
-        *chain.balance.lock().unwrap() = Some(0);
+        *chain.balance.lock().unwrap() = Some(economics::invoice_keep());
         if purchase == DM {
             until(&client, "open", open(Some(0))).await;
             assert!(chain.sends().is_empty());
@@ -2595,7 +3548,7 @@ async fn c9_a_record_brings_the_book_of_an_ended_deal() {
     };
     assert_eq!(call.err(), Some(Error::NoAnswer(Some(request))));
     let stream = hex::encode(STREAM);
-    let closed = json!({"stream":stream,"n":1,"status":1,"code":200,"input":9,"cached":2,"output":4,
+    let closed = json!({"stream":stream,"n":1,"status":1,"code":200,"input":9,"cached":2,"output":4,"write_short":3,"write_long":1,
         "amount":"7","commission":"1"});
     chain.push(book(), "tee.request.closed", closed);
     chain.push(book(), "tee.stream.ended", json!({ "stream": stream }));
@@ -2612,11 +3565,49 @@ async fn c9_a_record_brings_the_book_of_an_ended_deal() {
         events: Mutex::new(events),
         ..Recorder::default()
     });
+    // 600d0ba6: absent linked history can hide a paid result. Ending the
+    // deal proves no further settlement is possible, not a zero charge.
+    {
+        let mut incomplete = chain.events.lock().unwrap().clone();
+        let report = incomplete
+            .iter_mut()
+            .find(|e| e.name == "tee.request.closed")
+            .unwrap();
+        report.data = json!({"stream":stream,"count":1,"report_hash":hex::encode([8;32]),"amount":"7","commission":"1"});
+        let partial = Arc::new(Recorder {
+            scoped: true,
+            events: Mutex::new(incomplete),
+            ..Recorder::default()
+        });
+        let reader = client(&partial, disk.path()).await;
+        let record = reader.records().unwrap().remove(0);
+        assert_eq!((record.certified, record.paid), (None, None));
+        reader.shutdown();
+    }
+    // 3.1: without its result a request of an ended deal cost nothing, but not when the view says that
+    // it lacks a part of the deal's history.
+    for (missing, paid) in [(false, Some(0)), (true, None)] {
+        let mut events = chain.events.lock().unwrap().clone();
+        events.retain(|event| event.name != "tee.request.closed");
+        let ended = events.iter_mut().find(|e| e.name == "tee.stream.ended");
+        ended.unwrap().data["incomplete"] = json!(missing);
+        let partial = Arc::new(Recorder {
+            scoped: true,
+            events: Mutex::new(events),
+            ..Recorder::default()
+        });
+        let reader = client(&partial, disk.path()).await;
+        assert_eq!(reader.records().unwrap().remove(0).paid, paid);
+        reader.shutdown();
+    }
     let client = client(&chain, disk.path()).await;
     let record = client.records().unwrap().remove(0);
     assert_eq!((record.id.as_str(), record.request), ("own", request));
     assert_eq!(record.usage, RecordedUsage::Lost);
-    assert_eq!((record.certified, record.paid), (Some([9, 2, 4]), Some(8)));
+    assert_eq!(
+        (record.certified, record.paid),
+        (Some([9, 2, 4, 3, 1]), Some(8))
+    );
 }
 
 /// C11: one walk over the view gives each deal the events of its Stream and those that its Book names it
@@ -2628,6 +3619,7 @@ fn c11_one_walk_gives_each_deal_its_own_events() {
     for source in [STREAM, [0x25; 64], book(), [0x26; 64], WALLET] {
         for named in [Some(STREAM), Some([0x25; 64]), Some([7; 64]), None] {
             view.events.push(Event {
+                chain_order: String::new(),
                 id: vec![view.events.len() as u8],
                 source,
                 name: "tee.request.closed".into(),
@@ -2700,12 +3692,12 @@ async fn w5_a_wallet_without_enough_money_is_another_error_than_a_failed_send() 
         assert_eq!(call().await.err(), Some(Error::NoAnswer(None)));
     }
     *chain.wallet.lock().unwrap() = Some(3);
-    let short = |value| Error::NoFunds {
-        needed: value + BOOK_FEE,
-        balance: 3,
-    };
-    assert_eq!(buy().await, Err(short(money)));
-    assert_eq!(client.fund(&session, 5).await, Err(short(5)));
+    let short = |needed| Error::NoFunds { needed, balance: 3 };
+    assert_eq!(buy().await, Err(short(money + order_funding())));
+    assert_eq!(
+        client.fund(&session, 5).await,
+        Err(short(5 + next_funding()))
+    );
     let error = call().await.err();
     assert!(
         matches!(error, Some(Error::NoFunds { balance: 3, .. })),
@@ -2719,7 +3711,7 @@ async fn w5_a_wallet_without_enough_money_is_another_error_than_a_failed_send() 
         let (client, session) = (client.clone(), session.clone());
         tokio::spawn(async move { client.fund(&session, 5).await })
     };
-    assert_eq!(within(chain.sent(1)).await[0].3, 5 + BOOK_FEE);
+    assert_eq!(within(chain.sent(1)).await[0].3, 5 + next_funding());
     funding.abort();
 }
 
@@ -2751,6 +3743,7 @@ async fn implicit_chat_waits_for_startup_session_recovery() {
     publish_deployment(
         &chain,
         &crate::compact_terms(live, 2, &original_terms(&kept.keys, &dear)).unwrap(),
+        &dear.rates,
     );
     chain.push(
         live,
@@ -2781,6 +3774,71 @@ async fn implicit_chat_waits_for_startup_session_recovery() {
     assert!(orders(&chain).is_empty());
 }
 
+/// P19, B4: the buyer's orders over the client's own sends. The node's refusal moves the purchase
+/// to the next offer. After a lost answer no other order goes out, although an offer is left, and
+/// the deal of the order is taken when the Book opens it.
+#[tokio::test]
+async fn p19_a_lost_answer_of_an_own_send_orders_nothing_again() {
+    use client_node::{node, refused, Answer};
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, _) = chain();
+    let offers = [1, 2, 3].map(|seller| offer(seller, 1_000, NOW - 10));
+    store(&chain, &offers[1]);
+    store(&chain, &offers[2]);
+    let (url, served) = node(vec![refused("MESSAGE_REJECTED"), Answer::Lost]);
+    let mut settings = client_node::settings(vec![url]);
+    let (address, account) = fixture::active(&settings, [7; 32]);
+    let server = Arc::new(Mutex::new((std::time::Duration::ZERO, 200, account)));
+    let (origin, root) =
+        block_manager::block_manager(Vec::new(), json!([]), Arc::new(true.into()), server).await;
+    settings.block_managers = vec![origin];
+    settings.roots = vec![root];
+    let native = tee_seller::network::NetworkChain::client(settings, &[], &[])
+        .unwrap()
+        .with_wallet(address);
+    *chain.network.lock().unwrap() = Some(Arc::new(native));
+    let running = Arc::new(client(&chain, disk.path()).await);
+    let buying = {
+        let running = running.clone();
+        tokio::spawn(async move { running.buy(MODEL, Selection::Auto, Funding::Auto).await })
+    };
+    let served = tokio::task::spawn_blocking(|| served.join().unwrap());
+    let posts = within(served).await.unwrap();
+    assert_ne!(posts[0].1, posts[1].1);
+    for _ in 0..3 {
+        running.buyer().read().await;
+        tokio::task::yield_now().await;
+    }
+    let sent = orders(&chain);
+    assert_eq!(sent.len(), 2);
+    let sellers = [ordered(&sent[0].2).0[0], ordered(&sent[1].2).0[0]];
+    assert_ne!(sellers[0], sellers[1]);
+
+    let kept = Kept::read(disk.path()).remove(0);
+    let s1 = original_terms(&kept.keys, &offers[usize::from(sellers[1]) - 1]);
+    let package = [0x31; 32];
+    let stream = tee_market_api::k1::stream(&tee_market_api::Address(book()), &package, 1, &s1).0;
+    *chain.opening.lock().unwrap() = Some((package, tee_market_api::k1::stream_init(&s1)));
+    publish_deployment(
+        &chain,
+        &crate::compact_terms(stream, 1, &s1).unwrap(),
+        &s1.seller.rates,
+    );
+    let taken = || {
+        Kept::read(disk.path())
+            .iter()
+            .any(|kept| kept.stream == Some(stream))
+    };
+    within(async {
+        while !taken() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(orders(&chain).len(), 2);
+    buying.abort();
+}
+
 #[tokio::test]
 async fn restart_closes_order_that_crashed_before_handover() {
     let disk = tempfile::tempdir().unwrap();
@@ -2803,7 +3861,11 @@ async fn restart_closes_order_that_crashed_before_handover() {
     let package = [0x31; 32];
     let stream = tee_market_api::k1::stream(&tee_market_api::Address(book()), &package, 1, &s1).0;
     *chain.opening.lock().unwrap() = Some((package, tee_market_api::k1::stream_init(&s1)));
-    publish_deployment(&chain, &crate::compact_terms(stream, 1, &s1).unwrap());
+    publish_deployment(
+        &chain,
+        &crate::compact_terms(stream, 1, &s1).unwrap(),
+        &s1.seller.rates,
+    );
     within(async {
         tokio::select! {
             _ = &mut call => panic!("the order returned before handover"),
@@ -2853,7 +3915,11 @@ async fn restart_closes_cancelled_order_with_late_handover_and_skips_its_offer()
         let stream =
             tee_market_api::k1::stream(&tee_market_api::Address(book()), &package, 1, &s1).0;
         *chain.opening.lock().unwrap() = Some((package, tee_market_api::k1::stream_init(&s1)));
-        publish_deployment(&chain, &crate::compact_terms(stream, 1, &s1).unwrap());
+        publish_deployment(
+            &chain,
+            &crate::compact_terms(stream, 1, &s1).unwrap(),
+            &s1.seller.rates,
+        );
         within(async {
             tokio::select! {
                 _ = &mut call => panic!("the order resolved before handover"),
@@ -2919,7 +3985,11 @@ async fn closed_replacement() {
     let package = [0x31; 32];
     let stream = tee_market_api::k1::stream(&tee_market_api::Address(book()), &package, 2, &s1).0;
     *chain.opening.lock().unwrap() = Some((package, tee_market_api::k1::stream_init(&s1)));
-    publish_deployment(&chain, &crate::compact_terms(stream, 2, &s1).unwrap());
+    publish_deployment(
+        &chain,
+        &crate::compact_terms(stream, 2, &s1).unwrap(),
+        &s1.seller.rates,
+    );
     within(async {
         while !Kept::read(disk.path())
             .iter()
@@ -3086,7 +4156,11 @@ async fn manual_purchase_terminates_without_a_handover() {
         let stream =
             tee_market_api::k1::stream(&tee_market_api::Address(book()), &package, 1, &s1).0;
         *chain.opening.lock().unwrap() = Some((package, tee_market_api::k1::stream_init(&s1)));
-        publish_deployment(&chain, &crate::compact_terms(stream, 1, &s1).unwrap());
+        publish_deployment(
+            &chain,
+            &crate::compact_terms(stream, 1, &s1).unwrap(),
+            &s1.seller.rates,
+        );
         within(async {
             while Kept::read(disk.path())[0].stream != Some(stream) {
                 tokio::task::yield_now().await;
@@ -3100,7 +4174,11 @@ async fn manual_purchase_terminates_without_a_handover() {
                 json!({"stream":hex::encode(stream),"handover":0}),
             );
         } else {
-            chain.push(stream, "tee.stream.closing", json!({"ends_at":NOW + 10}));
+            chain.push(
+                stream,
+                "tee.stream.closing",
+                json!({"requested_at":NOW + 10}),
+            );
         }
         assert_eq!(within(buying).await.unwrap(), Err(Error::Failed));
         assert_eq!(orders(&chain).len(), 1);
@@ -3112,6 +4190,7 @@ async fn late_close_after_shutdown() {
     let disk = tempfile::tempdir().unwrap();
     let (chain, _, dear) = chain();
     *chain.delayed_nonce.lock().unwrap() = Some(1);
+    *chain.heard.lock().unwrap() = Some(NOW - 1201);
     let running = client(&chain, disk.path()).await;
     let open = observed_deal(&running, disk.path(), "closing", &dear, DM);
     running
@@ -3119,11 +4198,11 @@ async fn late_close_after_shutdown() {
         .unwrap();
     within(chain.sent(1)).await;
     running.shutdown();
-    publish_deployment(&chain, &open.terms);
+    publish_deployment(&chain, &open.terms, &open.rates);
     chain.push(
         observed_stream(),
         "tee.stream.closing",
-        json!({"ends_at":NOW - 1}),
+        json!({"requested_at":NOW - 1}),
     );
 
     let restarted = client(&chain, disk.path()).await;
@@ -3148,7 +4227,7 @@ async fn funding_recovery_distinguishes_before_and_after_nonce_allocation() {
         let (chain, _, dear) = chain();
         let running = client(&chain, disk.path()).await;
         let open = observed_deal(&running, disk.path(), "pending-funding", &dear, DM);
-        publish_deployment(&chain, &open.terms);
+        publish_deployment(&chain, &open.terms, &open.rates);
         chain.push(
             open.deal.stream,
             "tee.stream.handover",
@@ -3198,7 +4277,7 @@ async fn cancelled_funding_without_a_nonce_does_not_block_the_next_one() {
     let (chain, _, dear) = chain();
     let running = client(&chain, disk.path()).await;
     let open = observed_deal(&running, disk.path(), "cancelled-funding", &dear, DM);
-    publish_deployment(&chain, &open.terms);
+    publish_deployment(&chain, &open.terms, &open.rates);
     let handle = running.session("cancelled-funding", MODEL).unwrap();
     chain.hold.store(true, SeqCst);
     {
@@ -3244,7 +4323,7 @@ async fn wallet_without_nonces_keeps_a_cancelled_funding_unresolved() {
     let plain: Arc<dyn Wallet> = Arc::new(Plain(chain.clone()));
     let running = start(plain.clone(), disk.path()).await;
     let open = observed_deal(&running, disk.path(), "plain-funding", &dear, DM);
-    publish_deployment(&chain, &open.terms);
+    publish_deployment(&chain, &open.terms, &open.rates);
     chain.push(
         open.deal.stream,
         "tee.stream.handover",
@@ -3324,7 +4403,7 @@ async fn wallet_without_nonces_does_not_resend_a_close_after_restart() {
     within(chain.sent(1)).await;
     settle().await;
     running.shutdown();
-    publish_deployment(&chain, &open.terms);
+    publish_deployment(&chain, &open.terms, &open.rates);
     let _restarted = start(plain, disk.path()).await;
     settle().await;
     assert_eq!(chain.sends().len(), 1);
@@ -3349,7 +4428,7 @@ async fn close_reservation_without_a_nonce_is_sent_after_restart() {
     .await;
     running.shutdown();
     chain.hold.store(false, SeqCst);
-    publish_deployment(&chain, &open.terms);
+    publish_deployment(&chain, &open.terms, &open.rates);
     let _restarted = client(&chain, disk.path()).await;
     let sends = within(chain.sent(1)).await;
     assert_eq!(
@@ -3397,7 +4476,7 @@ async fn late_funding_after_shutdown_cannot_overwrite_the_successor() {
     let running = client(&chain, disk.path()).await;
     let open = observed_deal(&running, disk.path(), "funding", &dear, AA);
     let stream = open.deal.stream;
-    publish_deployment(&chain, &open.terms);
+    publish_deployment(&chain, &open.terms, &open.rates);
     chain.push(
         stream,
         "tee.stream.handover",
@@ -3406,7 +4485,7 @@ async fn late_funding_after_shutdown_cannot_overwrite_the_successor() {
     chain.push(stream, "tee.stream.funded", json!({}));
     let buyer = running.buyer().clone();
     let view = buyer.read().await;
-    *chain.balance.lock().unwrap() = Some(0);
+    *chain.balance.lock().unwrap() = Some(tee_market_api::ACCOUNT_MINIMUM);
     let mut old = std::pin::pin!(buyer.duties(&open, &view));
     std::future::poll_fn(|cx| {
         assert!(std::future::Future::poll(old.as_mut(), cx).is_pending());
@@ -3450,7 +4529,11 @@ async fn implicit_order_does_not_top_up_before_handover() {
     let package = [0x31; 32];
     let stream = tee_market_api::k1::stream(&tee_market_api::Address(book()), &package, 1, &s1).0;
     *chain.opening.lock().unwrap() = Some((package, tee_market_api::k1::stream_init(&s1)));
-    publish_deployment(&chain, &crate::compact_terms(stream, 1, &s1).unwrap());
+    publish_deployment(
+        &chain,
+        &crate::compact_terms(stream, 1, &s1).unwrap(),
+        &s1.seller.rates,
+    );
     chain.push(stream, "tee.stream.funded", json!({}));
     let open = within(async {
         loop {
@@ -3463,7 +4546,7 @@ async fn implicit_order_does_not_top_up_before_handover() {
         }
     })
     .await;
-    *chain.balance.lock().unwrap() = Some(0);
+    *chain.balance.lock().unwrap() = Some(tee_market_api::ACCOUNT_MINIMUM);
     buyer.duties(&open, buyer.read().await.as_ref()).await;
     assert_eq!(chain.sends().len(), 1, "funded before a valid handover");
     assert_eq!(open.topped.lock().unwrap().as_ref(), None);
@@ -3480,7 +4563,7 @@ async fn implicit_order_does_not_top_up_before_handover() {
 }
 
 /// Market C2, T §10.11: the deal is ready only once its handover, verified under the miner key,
-/// opens to an ASCII `<host>:8701` endpoint. A correctly signed handover whose ciphertext the
+/// opens to an ASCII `<host>:<port>` endpoint. A correctly signed handover whose ciphertext the
 /// buyer cannot open, or whose opened address is not such an endpoint, readies nothing and
 /// gives no endpoint for a prompt; the next usable handover readies the deal.
 #[tokio::test]
@@ -3503,7 +4586,11 @@ async fn an_unusable_handover_opening_withholds_the_deal() {
     let package = [0x31; 32];
     let stream = tee_market_api::k1::stream(&tee_market_api::Address(book()), &package, 1, &s1).0;
     *chain.opening.lock().unwrap() = Some((package, tee_market_api::k1::stream_init(&s1)));
-    publish_deployment(&chain, &crate::compact_terms(stream, 1, &s1).unwrap());
+    publish_deployment(
+        &chain,
+        &crate::compact_terms(stream, 1, &s1).unwrap(),
+        &s1.seller.rates,
+    );
     let open = within(async {
         loop {
             let open = buyer.deals.lock().unwrap().first().cloned();
@@ -3539,8 +4626,8 @@ async fn an_unusable_handover_opening_withholds_the_deal() {
     for (unusable, refusal) in [
         // An in-range ciphertext of the right length that does not open under the buyer's key.
         (handover(b"127.0.0.1:8701", |c| c[0] ^= 1), "ciphertext"),
-        // Opens, but to an address that is not `<host>:8701`.
-        (handover(b"127.0.0.1:8700", |_| ()), "endpoint"),
+        // Opens, but to an address that is not `<host>:<port>` with a port from 1024.
+        (handover(b"127.0.0.1:1023", |_| ()), "endpoint"),
         (handover(b"seller.example/x:8701", |_| ()), "endpoint"),
     ] {
         assert_eq!(open.deal.endpoint(&unusable), Err(refusal));
@@ -3570,6 +4657,32 @@ async fn an_unusable_handover_opening_withholds_the_deal() {
     assert_eq!(*ready.at.lock().unwrap(), "127.0.0.1:8701");
 }
 
+/// C11, X1: a pending balance read of one stream leaves the other readable.
+#[tokio::test]
+async fn open_deals_read_their_balances_together() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, offer) = chain();
+    let client = client(&chain, disk.path()).await;
+    deal(&client, &chain, disk.path(), "first", None, &offer);
+    let other = observed_deal(&client, disk.path(), "other", &offer, DM);
+    let buyer = client.buyer();
+    let first = buyer.deal("first", MODEL).unwrap();
+    let view = buyer.read().await;
+    chain.balances_of.lock().unwrap().clear();
+    chain
+        .hold_balance
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let round = buyer.follow_deals(&view, vec![], vec![first, other.clone()]);
+    tokio::pin!(round);
+    assert!(poll_once(round.as_mut()).await.is_pending());
+    assert_eq!(
+        *chain.balances_of.lock().unwrap(),
+        [STREAM, other.deal.stream]
+    );
+    chain.release_balance.notify_one();
+    round.await;
+}
+
 #[tokio::test]
 async fn automatic_funding_rechecks_closing_after_reading_the_balance() {
     let disk = tempfile::tempdir().unwrap();
@@ -3579,7 +4692,7 @@ async fn automatic_funding_rechecks_closing_after_reading_the_balance() {
     let buyer = running.buyer();
     let open = buyer.deal("funding", MODEL).unwrap();
     let view = buyer.read().await;
-    *chain.balance.lock().unwrap() = Some(0);
+    *chain.balance.lock().unwrap() = Some(tee_market_api::ACCOUNT_MINIMUM);
     chain
         .hold_balance
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3589,10 +4702,11 @@ async fn automatic_funding_rechecks_closing_after_reading_the_balance() {
     within(chain.balance_started.notified()).await;
     let mut events = view.events.clone();
     events.push(Event {
+        chain_order: String::new(),
         id: vec![0xff],
         source: STREAM,
         name: "tee.stream.closing".into(),
-        data: json!({"ends_at":NOW + 10}),
+        data: json!({"requested_at":NOW + 10}),
         block_time: NOW,
     });
     *buyer.view.lock().unwrap() = Arc::new(View { events, now: NOW });
@@ -3607,6 +4721,7 @@ async fn automatic_funding_rechecks_closing_after_reading_the_balance() {
 async fn close_refusal() {
     let disk = tempfile::tempdir().unwrap();
     let (chain, _, dear) = chain();
+    *chain.heard.lock().unwrap() = Some(NOW - 1201);
     let running = client(&chain, disk.path()).await;
     let open = observed_deal(&running, disk.path(), "closing", &dear, DM);
     running
@@ -3639,11 +4754,11 @@ async fn close_refusal() {
     assert_eq!(chain.sends().len(), 1);
     running.shutdown();
 
-    publish_deployment(&chain, &open.terms);
+    publish_deployment(&chain, &open.terms, &open.rates);
     chain.push(
         observed_stream(),
         "tee.stream.closing",
-        json!({"ends_at":NOW - 1}),
+        json!({"requested_at":NOW - 1}),
     );
     let _restarted = client(&chain, disk.path()).await;
     assert_eq!(chain.sends().len(), 2);
@@ -3651,9 +4766,14 @@ async fn close_refusal() {
 }
 
 fn book_data(retained: Vec<tee_market_api::book::RetainedBookRecord>) -> Vec<u8> {
-    use tee_market_api::{BookInit, BookState, Decode, Encode, Reader};
+    use tee_market_api::{codec::Fixed, BookInit, BookState, Decode, Encode, Shared};
     let state = BookState {
-        init: BookInit::decode(&mut Reader::new(&[0; 4096])).unwrap(),
+        init: BookInit {
+            model_name: tee_market_api::ModelName::new(MODEL.as_bytes()).unwrap(),
+            model_hash: Sha256::digest(MODEL).into(),
+            shared: Shared::from_bytes(&[0; Shared::LEN]).unwrap(),
+            flags: 0,
+        },
         offers: Vec::new(),
         order_counter: 1,
         fund_next: 0,
@@ -3679,7 +4799,7 @@ fn failed_deployment(chain: &Recorder, offer: &Offer) -> Vec<u8> {
     });
     *chain.book_state.lock().unwrap() = Some(book_data(retained));
     let terms = crate::compact_terms(stream, 1, &s1).unwrap();
-    publish_deployment(chain, &terms);
+    publish_deployment(chain, &terms, &offer.rates);
     terms
 }
 
@@ -3801,66 +4921,36 @@ async fn unavailable_discovery() {
     );
 }
 
-fn backed_offer(at: u64, expiry: u64) -> Offer {
-    let mut offer = offer(1, 1_000, at);
-    offer.expires_at = expiry;
-    offer.slot_backing = economics::deal_network_fee(1200, 3600);
-    sign_offer(&book(), &mut offer, &SigningKey::from_bytes(&[1; 32]));
-    offer
-}
-
-#[tokio::test]
-async fn frozen_backing() {
-    let disk = tempfile::tempdir().unwrap();
-    let (chain, _, _) = chain();
-    chain.events.lock().unwrap().retain(|e| e.source != book());
-    store(&chain, &backed_offer(NOW - 1, NOW + 299));
-    let running = client(&chain, disk.path()).await;
-    let picked = info(&running, 1).await;
-    chain.push(
-        PARAMS,
-        "tee.params.market",
-        json!({"market":{"closing_s":1201,"stream_idle_s":3600,"commission_bp":50}}),
-    );
-    assert!(running.offers(MODEL).await.offers.is_empty());
-    assert_eq!(
-        running
-            .buy(MODEL, Selection::Direct(Box::new(picked)), Funding::Auto)
-            .await
-            .err(),
-        Some(Error::Unavailable)
-    );
-}
-
 #[tokio::test]
 async fn expired_replacement() {
     let disk = tempfile::tempdir().unwrap();
     let (chain, _, _) = chain();
+    let lasting = |at, expires_at| Offer {
+        expires_at,
+        ..offer(1, 1_000, at)
+    };
     chain.events.lock().unwrap().retain(|e| e.source != book());
-    store(&chain, &backed_offer(NOW - 303, NOW - 3));
+    store(&chain, &lasting(NOW - 303, NOW - 3));
     chain.events.lock().unwrap().last_mut().unwrap().block_time = NOW - 302;
-    store(&chain, &backed_offer(NOW - 1, NOW + 299));
+    store(&chain, &lasting(NOW - 1, NOW + 299));
     let running = client(&chain, disk.path()).await;
-    assert_eq!(info(&running, 1).await.slots, 3);
-    store(&chain, &backed_offer(NOW, NOW + 300));
-    assert_eq!(info(&running, 1).await.slots, 6);
+    assert_eq!(info(&running, 1).await.expires_at, NOW + 299);
+    store(&chain, &lasting(NOW, NOW + 300));
+    assert_eq!(info(&running, 1).await.expires_at, NOW + 300);
 }
 
-/// C8: a second program on the state of a running one is refused before it reads a deal. A start removes
-/// the wallet key that a killed program left in its key directory.
+/// C8: a second program on the state of a running one is refused before it reads a deal.
 #[tokio::test]
 async fn a_second_start_on_one_state_is_refused() {
     let state = tempfile::tempdir().unwrap();
     let config = Config {
         network_dir: state.path().join("no network"),
         wallet_key: "key".into(),
+        wallet_address: hex::encode([1; 64]),
         state: state.path().into(),
-        key_dir: state.path().into(),
     };
     let running = std::fs::File::create(state.path().join("running.lock")).unwrap();
     running.lock().unwrap();
-    let left = state.path().join(format!("key-{}", "0f".repeat(16)));
-    std::fs::write(&left, "a key").unwrap();
     let refused = Client::open(&config, &[], true).await.err().unwrap();
     let text = "another running program uses the state";
     assert!(refused.starts_with(text), "{refused}");
@@ -3868,7 +4958,304 @@ async fn a_second_start_on_one_state_is_refused() {
     // The state is free again: the start goes on to the missing network.
     let failed = Client::open(&config, &[], true).await.err().unwrap();
     assert!(!failed.starts_with(text), "{failed}");
-    assert!(!left.exists());
+}
+
+mod covered;
+
+#[path = "sdk_rule_tests.rs"]
+mod rule_tests;
+
+/// K3: the network retires the miner release `release` at `retire_at`.
+fn retire(chain: &Recorder, release: &str, retire_at: u64) {
+    let k3 = k1::code_store(&packages(), &[8; 32]);
+    let retiring = json!({"release_id":release,"retire_at":retire_at});
+    chain.push(k3, "tee.release.retiring", retiring);
+}
+
+/// U4, K3: from the `retire_at` of its miner release on a program sends no `order`, whichever way it
+/// buys, and names the reason; before that time and for another release it buys. The newest
+/// `retire_at` of a release counts. The transport serves only the accounts that the client follows.
+#[tokio::test]
+async fn u4_a_program_of_a_retired_release_orders_nothing() {
+    let other = "0".repeat(64);
+    for (retirements, outdated) in [
+        (vec![], false),
+        (vec![(sdk::RELEASE, NOW - 1)], true),
+        (vec![(sdk::RELEASE, NOW)], true),
+        (vec![(sdk::RELEASE, NOW + 1000)], false),
+        (vec![(other.as_str(), NOW - 1)], false),
+        (vec![(sdk::RELEASE, NOW + 1000), (sdk::RELEASE, NOW)], true),
+        (
+            vec![(sdk::RELEASE, NOW - 1), (other.as_str(), NOW + 1000)],
+            true,
+        ),
+        (
+            vec![(sdk::RELEASE, NOW + 1), (sdk::RELEASE, NOW + 1000)],
+            false,
+        ),
+    ] {
+        for way in ["direct", "automatic", "manual", "call"] {
+            let case = format!("{way} {retirements:?}");
+            let disk = tempfile::tempdir().unwrap();
+            let (mut chain, _, dear) = chain();
+            Arc::get_mut(&mut chain).unwrap().scoped = true;
+            for (release, retire_at) in &retirements {
+                retire(&chain, release, *retire_at);
+            }
+            let client = Arc::new(client(&chain, disk.path()).await);
+            let selected = info(&client, 2).await;
+            let buying = {
+                let client = client.clone();
+                let (direct, money) = (Selection::Direct(Box::new(selected)), minimum(&dear));
+                tokio::spawn(async move {
+                    let (selection, funding) = match way {
+                        "direct" => (direct, Funding::Auto),
+                        "automatic" => (Selection::Auto, Funding::Auto),
+                        "manual" => (direct, Funding::Manual(money)),
+                        _ => {
+                            let call = client.chat(json!({"model":MODEL,"messages":[]}), None);
+                            return call.await.err();
+                        }
+                    };
+                    client.buy(MODEL, selection, funding).await.err()
+                })
+            };
+            if outdated {
+                let error = within(buying).await.unwrap();
+                assert_eq!(error, Some(Error::Outdated), "{case}");
+                assert!(chain.sends().is_empty(), "{case}");
+                assert!(Kept::read(disk.path()).is_empty(), "{case}");
+            } else {
+                assert_eq!(within(chain.sent(1)).await[0].1, "market.order", "{case}");
+                buying.abort();
+            }
+        }
+    }
+}
+
+/// U4: every order of a call meets the retirement, also one that follows an order of before it. A buyer
+/// client without a release, the one of a daughter, goes on for its lease (U3).
+#[tokio::test]
+async fn u4_each_order_of_a_call_meets_the_retirement() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    retire(&chain, sdk::RELEASE, NOW);
+    let client = client(&chain, disk.path()).await;
+    let (key, failed) = (("late".to_owned(), MODEL.to_owned()), Mutex::default());
+    let ordered = client.buyer().order_funded(&key, &dear, None, &failed);
+    assert!(within(ordered).await.is_none());
+    assert_eq!(failed.into_inner().unwrap(), Some(Error::Outdated));
+    assert!(chain.sends().is_empty());
+    *client.buyer().release.lock().unwrap() = None;
+    let buyer = client.buyer().clone();
+    let ordering = tokio::spawn(async move { buyer.order(&key, &dear).await });
+    assert_eq!(within(chain.sent(1)).await[0].1, "market.order");
+    ordering.abort();
+}
+
+/// U4: a program whose market has nothing left for it learns that it must update, not that there is
+/// no offer.
+#[tokio::test]
+async fn u4_an_empty_book_does_not_hide_the_retirement() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, ..) = chain();
+    retire(&chain, sdk::RELEASE, NOW);
+    let client = client(&chain, disk.path()).await;
+    let bought = within(client.buy("other", Selection::Auto, Funding::Auto)).await;
+    assert_eq!(bought, Err(Error::Outdated));
+}
+
+/// U4: the program's own clock runs on from the last block that it read, so an event reader that is
+/// behind does not carry it past an announced `retire_at`.
+#[tokio::test]
+async fn u4_a_reader_that_is_behind_pays_nothing_after_the_announced_time() {
+    for (elapsed, outdated) in [(999, false), (1000, true)] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, dear) = chain();
+        *chain.balance.lock().unwrap() = Some(tee_market_api::ACCOUNT_MINIMUM);
+        retire(&chain, sdk::RELEASE, NOW + 1000);
+        let client = Arc::new(client(&chain, disk.path()).await);
+        chain.unavailable.store(true, SeqCst);
+        let buyer = client.buyer();
+        *buyer.protected_clock.lock().unwrap() = (NOW + elapsed, std::time::Instant::now());
+        assert_eq!(buyer.view.lock().unwrap().now, NOW);
+        let calling = {
+            let client = client.clone();
+            let body = json!({"model":MODEL,"messages":[]});
+            tokio::spawn(async move { client.chat(body, None).await.err() })
+        };
+        if outdated {
+            assert_eq!(within(calling).await.unwrap(), Some(Error::Outdated));
+        } else {
+            assert_eq!(within(chain.sent(1)).await[0].1, "market.order");
+            calling.abort();
+        }
+        let before = chain.sends().len();
+        deal(&client, &chain, disk.path(), "aa01", AA, &dear);
+        let view = View {
+            events: chain.events.lock().unwrap().clone(),
+            now: NOW,
+        };
+        let open = buyer.deal("aa01", MODEL).unwrap();
+        buyer.duties(&open, &view).await;
+        let sends = chain.sends()[before..].to_vec();
+        let nexts = sends.iter().filter(|send| send.1 == "market.next").count();
+        assert_eq!(nexts, usize::from(!outdated));
+    }
+}
+
+/// U4, U3: a deal that is open at the retirement gets no `next`, neither the automatic one nor the
+/// buyer's own, and the buyer still closes it (C6).
+#[tokio::test]
+async fn u4_an_open_deal_gets_no_more_money_and_still_closes() {
+    for (session, purchase) in [("aa01", AA), ("dm01", DM)] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, dear) = chain();
+        *chain.balance.lock().unwrap() = Some(tee_market_api::ACCOUNT_MINIMUM);
+        retire(&chain, sdk::RELEASE, NOW);
+        let client = client(&chain, disk.path()).await;
+        deal(&client, &chain, disk.path(), session, purchase, &dear);
+        let view = View {
+            events: chain.events.lock().unwrap().clone(),
+            now: NOW,
+        };
+        let open = client.buyer().deal(session, MODEL).unwrap();
+        client.buyer().duties(&open, &view).await;
+        let handle = client.session(session, MODEL).unwrap();
+        if purchase == DM {
+            assert_eq!(client.fund(&handle, 1234).await, Err(Error::Outdated));
+        }
+        assert!(chain.sends().is_empty(), "{session}");
+        assert_eq!(client.close(&handle), Ok(()));
+        let sends = within(chain.sent(1)).await;
+        assert_eq!((sends[0].0, sends[0].1.as_str()), (STREAM, "stream.close"));
+    }
+}
+
+/// U4, C2: the seller of an open deal does not answer. No other offer can be ordered, so the deal is
+/// not closed for a successor.
+#[tokio::test]
+async fn u4_a_deal_without_a_possible_successor_stays_open() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, cheap, _) = chain();
+    retire(&chain, sdk::RELEASE, NOW);
+    let client = client(&chain, disk.path()).await;
+    deal(&client, &chain, disk.path(), "lazy", None, &cheap);
+    let body = json!({"model":MODEL,"messages":[],"session_id":"lazy"});
+    let answer = within(client.chat(body, None)).await.err();
+    assert!(
+        matches!(answer, Some(Error::NoAnswer(Some(_)))),
+        "{answer:?}"
+    );
+    assert!(client.buyer().deal("lazy", MODEL).is_some());
+    assert!(chain.sends().is_empty());
+}
+
+/// U4, B14, C6: a retired program still closes a deal that it does not know and claims the money of a
+/// failed deploy.
+#[tokio::test]
+async fn u4_the_money_of_a_failed_deploy_still_comes_back() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    failed_deployment(&chain, &dear);
+    retire(&chain, sdk::RELEASE, NOW);
+    let client = client(&chain, disk.path()).await;
+    assert_eq!(within(chain.sent(1)).await[0].1, "stream.close");
+    let failed = json!({"stream":hex::encode(observed_stream())});
+    chain.push(book(), "tee.stream.failed", failed);
+    let sends = within(chain.sent(2)).await;
+    assert_eq!(
+        (sends[1].0, sends[1].1.as_str()),
+        (book(), "market.reclaim")
+    );
+    client.shutdown();
+}
+
+/// U4: a ready program tells its user once to update, also while its open deals serve every call.
+#[tokio::test]
+async fn u4_the_news_tell_the_user_to_update() {
+    for (retire_at, told) in [(NOW, 1), (NOW + 100_000, 0)] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, ..) = chain();
+        retire(&chain, sdk::RELEASE, retire_at);
+        let client = client(&chain, disk.path()).await;
+        let said = Mutex::new(Vec::new());
+        let news = client.news(
+            || None,
+            std::time::Duration::from_millis(1),
+            |words| said.lock().unwrap().push(words),
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), news).await;
+        assert_eq!(*said.lock().unwrap(), vec![sdk::UPDATE.to_owned(); told]);
+    }
+}
+
+#[test]
+fn one_large_request_does_not_raise_the_deposit() {
+    let rates = one_row([1_000_000; 3], 2_000_000);
+    let mut money = crate::Money::new(rates.clone(), 50, &Fees::market());
+    let target = 1_000_000 + 5_000 + tee_market_api::PAYOUT_FEE + report(&rates);
+    money.ready = true;
+    money.balance = economics::invoice_keep() + target;
+    assert!(money.cost(None) > target);
+    assert_eq!(money.top_up(), None);
+    money.balance -= 1;
+    assert_eq!(money.top_up(), Some(1));
+}
+
+#[tokio::test]
+async fn own_unit_order_funds_the_requested_count() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, mut selected) = chain();
+    selected.rates.lines.truncate(1);
+    selected.rates.lines[0].kind = 16;
+    selected.rates.lines[0].price = 7_000_000;
+    assert_eq!(selected.rates.reserve(None), Some(0));
+    selected.ordered = 3 * 7;
+    let mut money = crate::Money::new(selected.rates.clone(), 50, &Fees::market());
+    money.ordered = selected.ordered;
+    money.ready = true;
+    money.balance = economics::invoice_keep() + 1;
+    let cost = money.cost(None);
+    assert_eq!(money.top_up(), Some(cost - 1));
+    let client = client(&chain, disk.path()).await;
+    let view = client.buyer().view.lock().unwrap();
+    assert_eq!(
+        client.buyer().deal_money(&selected, &view),
+        economics::deal_network_fee_for_rates(&selected.rates)
+            + funding(21)
+            + report(&selected.rates)
+    );
+}
+
+#[tokio::test]
+async fn the_order_separates_principal_and_commission_from_native_funding() {
+    for (length, price, business) in [
+        (128_000, 8_000, 8_040),
+        (256_000, 8_000, 8_040),
+        (128_000, 2, 3),
+        (256_000, 8_000_000, 8_040_000),
+    ] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, mut selected) = chain();
+        selected.rates = one_row([price / 2, 0, price], length);
+        selected.signed_at = NOW - 1;
+        store(&chain, &selected);
+        let client = client(&chain, disk.path()).await;
+        let offer = Selection::Direct(Box::new(info(&client, 2).await));
+        let task = tokio::spawn(async move { client.buy(MODEL, offer, Funding::Auto).await });
+        let sends = chain.sent(1).await;
+        task.abort();
+        let _ = task.await;
+        let (to, method, fields, value) = &sends[0];
+        assert_eq!((*to, method.as_str()), (book(), "market.order"));
+        let fixed = economics::deal_network_fee_for_rates(&selected.rates)
+            + order_funding()
+            + report(&selected.rates);
+        assert_eq!(ordered(fields), ([2; 64], selected.rates));
+        let per_request = economics::request_payout_funding(1);
+        assert_eq!(*value - fixed - per_request, business);
+    }
 }
 
 /// C1-C4: a call that found no offer has no seller to wait for.
@@ -3884,4 +5271,668 @@ async fn no_offer_for_the_requested_model() {
     );
     assert_eq!(running.chat(body, None).await.err(), Some(Error::NoOffer));
     assert!(orders(&chain).is_empty());
+}
+
+#[tokio::test]
+async fn deployed_wallet_stays_short_until_the_later_return_is_visible() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let client = Arc::new(client(&chain, disk.path()).await);
+    let selected = info(&client, 2).await;
+    let money = minimum(&dear);
+    let needed = money + order_funding();
+    // A refusal is visible before the separate return changes the finalized balance.
+    chain.refuses.store(true, SeqCst);
+    let mut shortfalls = Vec::new();
+    for balance in [0, needed - 1, needed - 1] {
+        *chain.wallet.lock().unwrap() = Some(balance);
+        let direct = Selection::Direct(Box::new(selected.clone()));
+        let result = client.buy(MODEL, direct, Funding::Manual(money)).await;
+        shortfalls.push(result.err());
+    }
+    assert_eq!(
+        shortfalls,
+        [0, needed - 1, needed - 1].map(|balance| Some(Error::NoFunds { needed, balance })),
+        "only observed funds can pay for a new purchase"
+    );
+    assert!(chain.sends().is_empty(), "short wallets cannot send");
+    *chain.wallet.lock().unwrap() = Some(needed);
+    let direct = Selection::Direct(Box::new(selected));
+    assert_eq!(
+        client.buy(MODEL, direct, Funding::Manual(money)).await,
+        Err(Error::Failed),
+        "exact funding reaches the send refusal"
+    );
+}
+
+/// 9cd1b304 dde6e77f 149d15a3 bfba5d5c 600d0ba6 d3fbc762
+#[test]
+fn report_rows_preserve_order_usage_money_and_identity() {
+    use tee_market_api::{Address, ClosedArgs, InvoiceList, InvoiceRow};
+    let row = InvoiceRow {
+        n: 9,
+        first_token_ms: 99,
+        generation_ms: 500,
+        status: 1,
+        code: 200,
+        usage: vec![
+            tee_market_api::LineCount { line: 0, count: 5 },
+            tee_market_api::LineCount { line: 1, count: 2 },
+            tee_market_api::LineCount { line: 2, count: 1 },
+            tee_market_api::LineCount { line: 3, count: 2 },
+            tee_market_api::LineCount { line: 4, count: 3 },
+        ],
+    };
+    let args = ClosedArgs {
+        report_hash: [1; 32],
+        amount: 14,
+        commission_bp: 50,
+        list: InvoiceList {
+            rows: vec![
+                row.clone(),
+                InvoiceRow {
+                    n: 2,
+                    status: 6,
+                    ..row
+                },
+            ],
+        },
+        seller_wallet: Address([2; 64]),
+        rates: one_row([1_000_000; 3], 128),
+        provider_id: [3; 32],
+    };
+    let mut event = Event {
+        chain_order: String::new(),
+        id: vec![0; 36],
+        source: book(),
+        block_time: 123,
+        name: "tee.request.closed".into(),
+        data: json!({"stream":hex::encode([4;64]),
+        "seller_wallet":hex::encode([2;64]),"report_hash":hex::encode([1;32]),
+        "amount":"14","commission":"1","count":2,"rows":report_rows(&args.list)}),
+    };
+    let rows = crate::network::results(&event, &args.rates, 50).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].id, rows[1].id);
+    assert_eq!(rows[0].block_time, 123);
+    assert_eq!(rows[0].data["n"], 9);
+    assert_eq!(rows[1].data["n"], 2);
+    assert_eq!(rows[0].data["amount"], "13");
+    assert_eq!(rows[1].data["amount"], "1");
+    assert_eq!(rows[1].data["commission"], "0");
+    assert_eq!(rows[1].data["write_long"], 2);
+    assert_eq!(rows[1].data["status"], 6);
+    let mut money = crate::Money::new(args.rates.clone(), 50, &Fees::market());
+    money.open.extend([(2, 1), (3, 2), (9, 3)]);
+    for result in rows {
+        money.event(&result.name, &result.data);
+    }
+    assert_eq!(money.open.into_iter().collect::<Vec<_>>(), [(3, 2)]);
+    for key in ["count", "amount", "commission", "rows"] {
+        let saved = event.data[key].take();
+        assert!(crate::network::results(&event, &args.rates, 50).is_none());
+        event.data[key] = saved;
+    }
+}
+
+/// C9, C10, G8. The same disk, Stream, number and minute span the
+/// missing answer and the finalized report, then a second history read.
+#[tokio::test]
+async fn paid_restart() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let running = client(&chain, disk.path()).await;
+    let stream = observed_stream();
+    let live = observed_deal(&running, disk.path(), "dm", &dear, DM);
+    publish_deployment(&chain, &live.terms, &live.rates);
+    chain.push(stream, "tee.stream.funded", json!({}));
+    chain.push(
+        stream,
+        "tee.stream.handover",
+        signed_handover_to(&breaking_seller(), stream, &live.deal.keys, 2),
+    );
+    let session = running.session("dm", MODEL).unwrap();
+    let free = 1u128 << 64;
+    let open = |free| SessionState::Open {
+        stream,
+        rates: dear.rates.clone(),
+        free: Some(free),
+    };
+    *chain.balance.lock().unwrap() = Some(economics::invoice_keep() + free);
+    until(&running, "dm", open(free)).await;
+    let body = json!({"model":MODEL,"messages":[]});
+    let call = running.chat_with_id("own", body, Some(&session)).await;
+    let request = Request { stream, n: 1 };
+    assert_eq!(call.err(), Some(Error::NoAnswer(Some(request))));
+    let stream = hex::encode(stream);
+    let closed = json!({"stream":stream,"n":1,"status":1,"code":200,"input":10,"cached":0,"output":5,"write_short":0,"write_long":0,
+        "amount":"20","commission":"1"});
+
+    let before = running.records().unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].paid, None);
+    let reserved = running
+        .buyer()
+        .deal("dm", MODEL)
+        .unwrap()
+        .open
+        .lock()
+        .unwrap()[&1];
+    assert!(reserved > 21);
+    assert_eq!(
+        running.session_state("dm", MODEL).unwrap(),
+        open(free - reserved)
+    );
+    drop(live);
+    running.shutdown();
+
+    let second = client(&chain, disk.path()).await;
+    until(&second, "dm", open(free - reserved)).await;
+    assert_eq!(second.records().unwrap()[0].paid, None);
+    let after = free - 20 - 1;
+    *chain.balance.lock().unwrap() = Some(economics::invoice_keep() + after);
+    chain.push(book(), "tee.request.closed", closed);
+    within(async {
+        while second.records().unwrap()[0].paid.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    second.shutdown();
+
+    let third = client(&chain, disk.path()).await;
+    for _ in 0..3 {
+        third.buyer().read().await;
+        let ledger = third.records().unwrap();
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[0].request, request);
+        assert_eq!(ledger[0].paid, Some(21), "paid.charge");
+        assert_eq!(ledger[0].certified, Some([10, 0, 5, 0, 0]));
+        assert_eq!(ledger[0].id, "own");
+    }
+    let deal = third.buyer().deal("dm", MODEL).unwrap();
+    assert!(deal.open.lock().unwrap().is_empty(), "paid.reserve");
+    until(&third, "dm", open(after)).await;
+    let (n, _, _) = third.buyer().request(&deal, &json!({"model":MODEL})).await;
+    assert_eq!(n, 2, "paid.next");
+    assert_eq!(
+        third.session_state("dm", MODEL).unwrap(),
+        open(after - reserved)
+    );
+    third.shutdown();
+}
+
+#[tokio::test]
+async fn close_retry_needs_new_funding_after_refusal() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    *chain.heard.lock().unwrap() = Some(NOW);
+    let running = client(&chain, disk.path()).await;
+    let _open = observed_deal(&running, disk.path(), "closing", &dear, DM);
+    chain.push(observed_stream(), "tee.stream.handover", json!({}));
+    running
+        .close(&running.session("closing", MODEL).unwrap())
+        .unwrap();
+    within(chain.sent(1)).await;
+    let stream = observed_stream();
+    *chain.balance.lock().unwrap() = Some(1);
+    chain.push(
+        WALLET,
+        "tee.call.failed",
+        json!({"to":hex::encode(stream),"nonce":1,"status":56}),
+    );
+    for _ in 0..5 {
+        running.buyer().read().await;
+    }
+    assert_eq!(chain.sends().len(), 2);
+    assert_eq!(chain.sends()[1].1, "receive");
+    chain.push(stream, "tee.stream.topped_up", json!({}));
+
+    for _ in 0..5 {
+        running.buyer().read().await;
+    }
+    assert_eq!(chain.sends().len(), 3);
+    assert_eq!(chain.sends()[2].1, "stream.close");
+}
+
+#[tokio::test]
+async fn a_short_stream_is_restored_once_across_restart_and_rent() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    *chain.heard.lock().unwrap() = Some(NOW);
+    let running = client(&chain, disk.path()).await;
+    let open = observed_deal(&running, disk.path(), "minimum", &dear, DM);
+    let stream = open.deal.stream;
+    *chain.balance.lock().unwrap() = Some(7_875_845);
+    let view = View {
+        events: chain.events.lock().unwrap().clone(),
+        now: NOW,
+    };
+    running.buyer().duties(&open, &view).await;
+    assert!(chain.sends().is_empty());
+    chain.push(stream, "tee.stream.handover", json!({}));
+    let view = View {
+        events: chain.events.lock().unwrap().clone(),
+        now: NOW,
+    };
+    for _ in 0..3 {
+        running.buyer().duties(&open, &view).await;
+    }
+    assert_eq!(
+        chain.sends(),
+        [(stream, "receive".to_string(), b"{}".to_vec(), 1_992_124_155)]
+    );
+    drop(open);
+    running.shutdown();
+    let restarted = client(&chain, disk.path()).await;
+    let buyer = restarted.buyer();
+    buyer.restore_minimum(stream, 7_875_845, 0, &view).await;
+    assert_eq!(chain.sends().len(), 1);
+
+    chain.push(stream, "tee.stream.topped_up", json!({}));
+    let view = View {
+        events: chain.events.lock().unwrap().clone(),
+        now: NOW + 1,
+    };
+    buyer.restore_minimum(stream, 1_000_000_000, 0, &view).await;
+    assert_eq!(chain.sends().len(), 1);
+    for _ in 0..3 {
+        buyer.restore_minimum(stream, 999_999_264, 0, &view).await;
+    }
+    assert_eq!(chain.sends().len(), 2);
+    assert_eq!(chain.sends()[1].3, 1_000_000_736);
+    chain.push(stream, "tee.stream.topped_up", json!({}));
+    let view = View {
+        events: chain.events.lock().unwrap().clone(),
+        now: NOW + 3600,
+    };
+    buyer
+        .restore_minimum(stream, 2_000_000_000 - 736 * 3600, 0, &view)
+        .await;
+    assert_eq!(chain.sends().len(), 2);
+    restarted.shutdown();
+}
+
+/// G11, G8: money sent to an address without an account stays there, and the wallet reports it with
+/// status 10. It was paid, so it does not go out again, also after a restart. A Stream that is
+/// frozen returned the money, so that payment is made again.
+#[tokio::test]
+async fn a_restoration_at_an_address_without_an_account_is_not_paid_twice() {
+    for (status, sends) in [(10, 1), (12, 2)] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, _) = chain();
+        let running = client(&chain, disk.path()).await;
+        let stream = observed_stream();
+        let view = || View {
+            events: chain.events.lock().unwrap().clone(),
+            now: NOW,
+        };
+        let buyer = running.buyer();
+        buyer.restore_minimum(stream, 7, 0, &view()).await;
+        assert_eq!(chain.sends().len(), 1);
+        let refused = json!({"to":hex::encode(stream),"nonce":1,"status":status});
+        chain.push(WALLET, "tee.call.failed", refused);
+        for _ in 0..3 {
+            buyer.restore_minimum(stream, 7, 0, &view()).await;
+        }
+        assert_eq!(chain.sends().len(), sends, "{status}");
+        running.shutdown();
+        let restarted = client(&chain, disk.path()).await;
+        let buyer = restarted.buyer();
+        buyer.restore_minimum(stream, 7, 0, &view()).await;
+        assert_eq!(chain.sends().len(), sends, "{status}: restart");
+        restarted.shutdown();
+    }
+}
+
+/// G11, P19: the Book refuses the `next` of an automatic deal. Too little money is never sent again
+/// as it was, a `next` without a receiver was paid, and after another refusal the `next` goes again.
+#[tokio::test]
+async fn g11_a_next_that_was_too_small_or_paid_is_not_repeated() {
+    let short = tee_market_api::status::NOT_COVERED;
+    for (status, again) in [(short, false), (10, false), (12, true)] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, dear) = chain();
+        *chain.balance.lock().unwrap() = Some(tee_market_api::ACCOUNT_MINIMUM);
+        let client = client(&chain, disk.path()).await;
+        deal(&client, &chain, disk.path(), "aa01", AA, &dear);
+        let nexts = || {
+            let mut sends = chain.sends();
+            sends.retain(|sent| sent.1 == "market.next");
+            sends
+        };
+        let first = within(chain.sent(1)).await.remove(0);
+        assert_eq!(first.1, "market.next");
+        let to = hex::encode(book());
+        let sent = json!({"to":to,"nonce":1,"value":first.3.to_string(),
+            "method":method::MARKET_NEXT});
+        chain.push(WALLET, "tee.wallet.sent", sent);
+        let refused = json!({"to":to,"nonce":1,"status":status});
+        chain.push(WALLET, "tee.call.failed", refused);
+        let buyer = client.buyer();
+        let open = buyer.deal("aa01", MODEL).unwrap();
+        for _ in 0..5 {
+            buyer.duties(&open, buyer.read().await.as_ref()).await;
+        }
+        assert_eq!(nexts().len() > 1, again, "{status}");
+    }
+}
+
+/// B5, P19: a `reclaim` that the Book refused as too small is not sent again with the same money.
+#[tokio::test]
+async fn b5_a_reclaim_that_was_too_small_is_not_repeated() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let terms = failed_deployment(&chain, &dear);
+    let failed = json!({"stream":hex::encode(observed_stream())});
+    chain.push(book(), "tee.stream.failed", failed);
+    let running = client(&chain, disk.path()).await;
+    let first = within(chain.sent(1)).await.remove(0);
+    assert_eq!(first.1, "market.reclaim");
+    assert_eq!(first.3, book_call_funding(method::MARKET_RECLAIM));
+    let to = hex::encode(book());
+    let sent = json!({"to":to,"nonce":1,"value":first.3.to_string(),
+        "method":method::MARKET_RECLAIM});
+    chain.push(WALLET, "tee.wallet.sent", sent);
+    let refused = json!({"to":to,"nonce":1,"status":tee_market_api::status::NOT_COVERED});
+    chain.push(WALLET, "tee.call.failed", refused);
+    let buyer = running.buyer();
+    for _ in 0..5 {
+        let view = buyer.read().await;
+        buyer.reclaim(view.as_ref(), book(), &terms).await;
+    }
+    assert_eq!(chain.sends().len(), 1);
+}
+
+/// G8. The payment goes to the live Stream and includes outstanding native debt.
+#[tokio::test]
+async fn g8_observed_debt_crosses_the_floor_by_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (chain, _, _) = chain();
+    let running = client(&chain, dir.path()).await;
+    let buyer = running.buyer();
+    let floor = tee_market_api::ACCOUNT_MINIMUM;
+    let stream = observed_stream();
+    let view = View {
+        events: Vec::new(),
+        now: NOW,
+    };
+    buyer.restore_minimum(stream, floor + 7, 7, &view).await;
+    assert!(chain.sends().is_empty(), "at the minimum after debt");
+    buyer.restore_minimum(stream, floor + 6, 7, &view).await;
+    assert_eq!(
+        chain.sends(),
+        [(stream, "receive".to_string(), b"{}".to_vec(), floor + 1)]
+    );
+    running.shutdown();
+}
+
+/// A final close can consume the whole balance before the buyer reads its event.
+/// A payment sent into the inactive Stream cannot become a close return.
+#[tokio::test]
+async fn g8_no_payment_into_a_closing_stream_after_a_suspended_read() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let running = client(&chain, disk.path()).await;
+    let open = observed_deal(&running, disk.path(), "race", &dear, DM);
+    let stream = open.deal.stream;
+    chain.push(stream, "tee.stream.handover", json!({}));
+    let buyer = running.buyer().clone();
+    let view = View {
+        events: chain.events.lock().unwrap().clone(),
+        now: NOW,
+    };
+    *chain.balance.lock().unwrap() = Some(0);
+    chain
+        .hold_balance
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let pending = buyer.duties(&open, &view);
+    tokio::pin!(pending);
+    assert!(poll_once(pending.as_mut()).await.is_pending());
+    within(chain.balance_started.notified()).await;
+    let mut events = view.events.clone();
+    events.push(Event {
+        chain_order: String::new(),
+        id: vec![0xff],
+        source: stream,
+        name: "tee.stream.closing".into(),
+        data: json!({"requested_at":NOW + 10}),
+        block_time: NOW,
+    });
+    *buyer.view.lock().unwrap() = Arc::new(View { events, now: NOW });
+    chain.release_balance.notify_one();
+    assert!(poll_once(pending.as_mut()).await.is_ready());
+    assert!(chain.sends().is_empty(), "the close overtook the read");
+    running.shutdown();
+}
+
+/// S5, G8: the last bill gives the whole balance of a deal away. A client whose view does not show
+/// the end yet reads an empty account, and pays nothing into it, because an ended deal keeps it.
+#[tokio::test]
+async fn g8_no_payment_into_an_ended_stream_whose_end_is_not_seen_yet() {
+    for (closing, done) in [(false, true), (true, true), (false, false), (true, false)] {
+        let disk = tempfile::tempdir().unwrap();
+        let (chain, _, dear) = chain();
+        let running = client(&chain, disk.path()).await;
+        let open = observed_deal(&running, disk.path(), "ended", &dear, DM);
+        let stream = open.deal.stream;
+        chain.push(stream, "tee.stream.handover", json!({}));
+        if closing {
+            let asked = json!({"requested_at":NOW});
+            chain.push(stream, "tee.stream.closing", asked);
+        }
+        *chain.heard.lock().unwrap() = Some(NOW);
+        chain.done.store(done, std::sync::atomic::Ordering::SeqCst);
+        *chain.balance.lock().unwrap() = Some(0);
+        for _ in 0..3 {
+            running.buyer().read().await;
+        }
+        let paid: Vec<_> = chain.sends().iter().map(|sent| sent.1.clone()).collect();
+        let expected: &[&str] = if done { &[] } else { &["receive"] };
+        assert_eq!(paid, expected, "closing {closing} done {done}");
+        running.shutdown();
+    }
+}
+
+/// G8: the Boosts account of the buyer wallet is brought back to its start balance once for each
+/// shortage, also across a restart. A read without an answer does not wait for the next time.
+#[tokio::test]
+async fn g8_the_buyers_boosts_account_keeps_its_minimum() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, _) = chain();
+    let running = client(&chain, disk.path()).await;
+    let shared = tee_market_api::k1::shared_from_init(&[8; 32], packages().as_ref()).unwrap();
+    let wallet = tee_market_api::Address(running.buyer().address);
+    let boosts = tee_market_api::k1::boosts(&shared, &wallet).0;
+    let view = |now| View {
+        events: Vec::new(),
+        now,
+    };
+    let answers = |funds| *chain.boosts.lock().unwrap() = Some(funds);
+    let sends = || {
+        let sends = chain.sends().into_iter();
+        assert!(sends
+            .clone()
+            .all(|(to, method, ..)| to == boosts && method == "receive"));
+        sends.map(|(.., value)| value).collect::<Vec<_>>()
+    };
+    let at = NOW + 600;
+    running.buyer().restore_boosts(&view(at)).await;
+    let at = at + 300;
+    answers(Err("no answer".into()));
+    running.buyer().restore_boosts(&view(at)).await;
+    assert!(sends().is_empty());
+    answers(Ok((1_000_000_004, 5)));
+    running.buyer().restore_boosts(&view(at)).await;
+    assert_eq!(sends(), [1_000_000_001]);
+    // Not read again before its time, and not paid twice while the outcome is not known.
+    for at in [at + 1, at + 600] {
+        running.buyer().restore_boosts(&view(at)).await;
+        assert_eq!(sends().len(), 1);
+    }
+    running.shutdown();
+    let running = client(&chain, disk.path()).await;
+    running.buyer().restore_boosts(&view(at + 1200)).await;
+    assert_eq!(sends().len(), 1);
+    // The transfer never ran.
+    chain.unconsumed.lock().unwrap().insert(1);
+    running.buyer().restore_boosts(&view(at + 1800)).await;
+    assert_eq!(sends().len(), 2);
+    // It arrived, and the account falls short again later.
+    answers(Ok((2_000_000_000, 0)));
+    running.buyer().restore_boosts(&view(at + 2400)).await;
+    answers(Ok((0, 0)));
+    running.buyer().restore_boosts(&view(at + 3000)).await;
+    assert_eq!(sends(), [1_000_000_001, 1_000_000_001, 2_000_000_000]);
+    running.shutdown();
+}
+
+/// C10, G8: a manual deal spends its buyer's funding only. Its own restoration adds nothing to
+/// it, and the SHELL that anyone may add to the Stream takes nothing from it.
+#[tokio::test]
+async fn manual_restoration_is_not_spending_money() {
+    const SHELL: u128 = tee_market_api::ACCOUNT_MINIMUM;
+    let keep = economics::invoice_keep();
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    *chain.heard.lock().unwrap() = Some(NOW);
+    let running = client(&chain, disk.path()).await;
+    let open = observed_deal(&running, disk.path(), "manual", &dear, DM);
+    let stream = open.deal.stream;
+    let funded = |amount: u128| {
+        let amount = json!({"amount":amount.to_string()});
+        chain.push(stream, "tee.stream.funded", amount);
+    };
+    let topped_up = || chain.push(stream, "tee.stream.topped_up", json!({}));
+    let free = async |balance: u128| {
+        *chain.balance.lock().unwrap() = Some(balance);
+        running.buyer().read().await;
+        *open.balance.lock().unwrap() = Some(balance);
+        match running.session_state("manual", MODEL).unwrap() {
+            SessionState::Open { free, .. } => free.unwrap(),
+            _ => panic!("the deal is open"),
+        }
+    };
+    funded(keep + 3 * SHELL);
+    chain.push(stream, "tee.stream.handover", json!({}));
+    topped_up();
+    let stranger = free(keep + 3 * SHELL).await;
+    assert_eq!(stranger, 3_000_000_000, "a stranger's SHELL");
+    assert!(chain.sends().is_empty());
+
+    free(SHELL - 1).await;
+    assert_eq!(within(chain.sent(1)).await[0].1, "receive");
+    topped_up();
+    assert_eq!(free(2 * SHELL).await, 0, "the restoration");
+    topped_up();
+    assert_eq!(free(2 * SHELL).await, 0);
+
+    funded(5 * SHELL);
+    assert_eq!(free(keep + 6 * SHELL).await, 5_000_000_000);
+    topped_up();
+    let stranger = free(keep + 6 * SHELL).await;
+    assert_eq!(stranger, 5_000_000_000, "a stranger's SHELL");
+    let paid = json!({"stream":hex::encode(stream),"n":"1","amount":"1900000000","commission":"100000000"});
+    chain.push(book(), "tee.request.closed", paid);
+    assert_eq!(
+        free(keep + 4 * SHELL).await,
+        3_000_000_000,
+        "the spent money"
+    );
+    assert_eq!(chain.sends().len(), 1);
+}
+
+#[tokio::test]
+async fn close_before_handover_never_restores() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let running = client(&chain, disk.path()).await;
+    let _open = observed_deal(&running, disk.path(), "closing", &dear, DM);
+
+    running
+        .close(&running.session("closing", MODEL).unwrap())
+        .unwrap();
+    within(chain.sent(1)).await;
+    let stream = observed_stream();
+    *chain.balance.lock().unwrap() = Some(1);
+    chain.push(
+        WALLET,
+        "tee.call.failed",
+        json!({"to":hex::encode(stream),"nonce":1,"status":56}),
+    );
+    for _ in 0..5 {
+        running.buyer().read().await;
+    }
+    assert_eq!(chain.sends().len(), 1);
+}
+
+/// 3.1: the wallet reads per block while a call waits for the view, and until the effect of a
+/// message that the client sent in the background is read; otherwise it idles.
+#[tokio::test]
+async fn own_messages_set_the_pace_of_the_reads() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, dear) = chain();
+    let client = client(&chain, disk.path()).await;
+    let waits = async |waiting: bool| {
+        within(async {
+            while chain.waiting.load(SeqCst) != waiting {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+    };
+    let buyer = client.buyer();
+    waits(false).await;
+    let hurried = std::sync::atomic::AtomicBool::new(false);
+    let seen = buyer.wait(|_| {
+        // The second look follows a read that this call waited for.
+        let second = hurried.swap(true, SeqCst);
+        second.then_some(())
+    });
+    let mut seen = Box::pin(seen);
+    tokio::select! {
+        biased;
+        () = &mut seen => panic!("the first look is no wait"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(chain.waiting.load(SeqCst));
+    within(seen).await;
+    waits(false).await;
+
+    let open = observed_deal(&client, disk.path(), "pace", &dear, DM);
+    publish_deployment(&chain, &open.terms, &open.rates);
+    let handle = client.session("pace", MODEL).unwrap();
+    client.close(&handle).unwrap();
+    within(chain.sent(1)).await;
+    waits(true).await;
+    // The wait for the seller's last bill is no wait for an own message.
+    let stream = observed_stream();
+    chain.push(stream, "tee.stream.closing", json!({"requested_at":NOW}));
+    waits(false).await;
+    chain.push(
+        open.book,
+        "tee.stream.ended",
+        json!({"stream":hex::encode(stream)}),
+    );
+    waits(false).await;
+}
+
+#[tokio::test]
+async fn an_order_out_of_fuel_is_not_sent_again() {
+    let disk = tempfile::tempdir().unwrap();
+    let (chain, _, _) = chain();
+    let client = Arc::new(client(&chain, disk.path()).await);
+    let selected = info(&client, 2).await;
+    let buying = tokio::spawn(async move {
+        client
+            .buy(MODEL, Selection::Direct(Box::new(selected)), Funding::Auto)
+            .await
+    });
+    let first = chain.sent(1).await[0].clone();
+    let data = json!({"nonce":1,"to":hex::encode(book()),"status":31});
+    chain.push(WALLET, "tee.call.failed", data);
+    assert_eq!(buying.await.unwrap(), Err(Error::Refused(31)));
+    assert_eq!(chain.sends().len(), 1);
+    let fuel = tee_market_api::message_fuel(tee_market_api::method::MARKET_ORDER, &first.2);
+    assert_eq!(*chain.order_fuels.lock().unwrap(), [fuel]);
 }

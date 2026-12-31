@@ -1,7 +1,7 @@
 //! Security Protocol S6: no seed, capsule, token, Access or customer data persists outside the
 //! trusted boundary. The supervisor writes nothing to its logs but the one fatal start error of
-//! `main`, and the workload's own output never reaches them (the launcher runs runsc with null
-//! standard streams).
+//! `main` and the constant line of a test build, and the workload's own output never reaches them
+//! (the launcher runs runsc with null standard streams).
 
 /// Every source of the supervisor binary and library.
 const SOURCES: [(&str, &str); 12] = [
@@ -42,17 +42,22 @@ fn secrets_never_reach_the_supervisor_logs() {
             }
         }
     }
-    // `eprintln!` also contains `println!`.
     let main = include_str!("../src/main.rs");
-    let fatal = "eprintln!(\"sandbox-supervisor: {error}\");";
-    assert_eq!(main.matches(fatal).count(), 1);
-    let line = main[..main.find(fatal).unwrap()].lines().count();
-    let expected: Vec<String> = ["println!", "eprintln!"]
-        .iter()
-        .map(|w| format!("main.rs:{line} {w}"))
-        .collect();
+    let line = |text: &str| {
+        assert_eq!(main.matches(text).count(), 1);
+        main[..main.find(text).unwrap()].lines().count()
+    };
+    let fatal = line("eprintln!(\"sandbox-supervisor: {error}\");");
+    let test_build = line(
+        "#[cfg(feature = \"test-certificates\")]\n    println!(\"sandbox-supervisor: TEST BUILD - NOT A RELEASE\");",
+    ) + 1;
+    // `eprintln!` also contains `println!`.
+    let mut expected = vec![
+        format!("main.rs:{fatal} println!"),
+        format!("main.rs:{fatal} eprintln!"),
+        format!("main.rs:{test_build} println!"),
+    ];
     found.sort();
-    let mut expected = expected;
     expected.sort();
     assert_eq!(found, expected);
     // The workload's output goes nowhere.

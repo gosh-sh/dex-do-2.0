@@ -1,5 +1,5 @@
 //! Independent contract for `POST /v1/sandbox/sign` (GOSH Sandbox §4 SBC3,
-//! GOSH Sandbox Interfaces §4.1, canon change C4.1), frozen before the route exists.
+//! GOSH Sandbox Interfaces §4.1, Security Protocol S4), frozen before the route exists.
 //! All keys and records here are local test values, never hardware trust.
 
 use super::*;
@@ -15,8 +15,12 @@ use sandbox_records::{
 };
 use tower::ServiceExt;
 
+mod bindings;
+
 const NETWORK: [u8; 32] = [0x41; 32];
 const LEASE: [u8; 64] = [0x52; 64];
+/// The seller tool's own TLS key, which its registration names.
+const SELLER_TLS: [u8; 32] = [13; 32];
 
 fn ed(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -27,10 +31,10 @@ fn release(network: [u8; 32]) -> NetworkRelease {
     vector[288..].fill(10);
     NetworkRelease {
         network,
-        market_package_vector: vector,
+        market_package_vector: vector.into(),
         service_package: [3; 32],
         order_package: [4; 32],
-        sponsor: [0; 64],
+
         order_selected_code_id: [5; 32],
         order_code_hash: [6; 32],
         order_descriptor_hash: [7; 32],
@@ -38,9 +42,7 @@ fn release(network: [u8; 32]) -> NetworkRelease {
 }
 
 fn seller_wallet() -> [u8; 64] {
-    release(NETWORK)
-        .seller_wallet(&ed(9).verifying_key().to_bytes())
-        .unwrap()
+    release(NETWORK).seller_wallet(&[0x72; 32]).unwrap()
 }
 
 struct Sign {
@@ -100,16 +102,18 @@ async fn setup(bind: bool, wallet: bool, network_release: Option<NetworkRelease>
         assert_eq!(code, 200);
     }
     let seller = miner.clone().tool_router("seller");
-    if wallet {
-        let body = json!({"value":hex::encode(ed(9).verifying_key().to_bytes())});
-        let (code, _) = call(
-            &seller,
-            "PUT",
-            "/v1/tool/keys/wallet_ed25519",
-            serde_json::to_vec(&body).unwrap(),
-        )
-        .await;
-        assert_eq!(code, 200);
+    let wallet_key = ("wallet_ed25519", ed(9).verifying_key().to_bytes());
+    for (name, key) in [
+        ("tls_spki_sha256", SELLER_TLS),
+        wallet_key,
+        ("wallet_id", [0x72; 32]),
+    ] {
+        if name != "tls_spki_sha256" && !wallet {
+            continue;
+        }
+        let body = serde_json::to_vec(&json!({"value":hex::encode(key)})).unwrap();
+        let path = format!("/v1/tool/keys/{name}");
+        assert_eq!(call(&seller, "PUT", &path, body).await.0, 200);
     }
     Sign {
         seller,
@@ -136,55 +140,96 @@ fn request(kind: &str, destination: &[u8; 64], data: &[u8]) -> Vec<u8> {
     out
 }
 
-struct AssignInput {
-    allocation: [u8; 32],
-    boot_sha256: [u8; 32],
-    terms_sha256: [u8; 32],
-    challenge: [u8; 32],
-    parent_addresses: Vec<String>,
-    co_signer: SigningKey,
-}
-
-fn assign_input() -> AssignInput {
-    AssignInput {
-        allocation: [0x61; 32],
-        boot_sha256: [0x62; 32],
-        terms_sha256: [0x63; 32],
-        challenge: [0x64; 32],
-        parent_addresses: vec!["198.51.100.7".into(), "2001:db8::7".into()],
-        co_signer: ed(7),
-    }
-}
-
-fn assignment(input: &AssignInput) -> Assignment {
-    Assignment {
-        network: NETWORK,
-        allocation: input.allocation,
-        boot_sha256: input.boot_sha256,
-        lease: LEASE,
-        terms_sha256: input.terms_sha256,
-        challenge: input.challenge,
-        seller_wallet: seller_wallet(),
-        parent_addresses: input.parent_addresses.clone(),
-    }
-}
-
-fn assign_data(input: &AssignInput, signature: [u8; 64]) -> Vec<u8> {
+/// Security Protocol S4: the ASSIGNMENT data {decision,order_init,lease_nonce,boot,challenge,
+/// assignment_pubkey,assignment_signature,parent_addresses,salt} of the order and Boot of `data`,
+/// with the co-signature of its evidence, and the parent's addresses `list`.
+fn assign_data_with(data: &LeaseDelivered, list: &[&str]) -> Vec<u8> {
+    let evidence = &data.evidence;
+    let text = |record: Vec<u8>| String::from_utf8(record).unwrap();
     format!(
-        "{{\"allocation\":\"{}\",\"assignment_pubkey\":\"{}\",\"assignment_signature\":\"{}\",\"boot_sha256\":\"{}\",\"challenge\":\"{}\",\"parent_addresses\":{},\"terms_sha256\":\"{}\"}}",
-        hex::encode(input.allocation),
-        hex::encode(input.co_signer.verifying_key().to_bytes()),
-        hex::encode(signature),
-        hex::encode(input.boot_sha256),
-        hex::encode(input.challenge),
-        serde_json::to_string(&input.parent_addresses).unwrap(),
-        hex::encode(input.terms_sha256),
+        "{{\"assignment_pubkey\":\"{}\",\"assignment_signature\":\"{}\",\"boot\":{},\"challenge\":\"{}\",\"decision\":{},\"lease_nonce\":\"{}\",\"order_init\":{},\"parent_addresses\":{},\"salt\":\"{}\"}}",
+        hex::encode(match evidence.boot.record.placement { Placement::Module{..}=>ed(9), _=>ed(24) }.verifying_key().to_bytes()),
+        hex::encode(evidence.assignment_signature),
+        text(evidence.boot.record.to_canonical()),
+        hex::encode(evidence.assignment.challenge),
+        text(data.decision.to_canonical()),
+        hex::encode(data.lease_nonce),
+        text(data.order_init.to_canonical()),
+        serde_json::to_string(list).unwrap(),
+        hex::encode(SALT),
     )
     .into_bytes()
 }
 
-fn co_signature(input: &AssignInput) -> [u8; 64] {
-    input.co_signer.sign(&assignment(input).sha256()).to_bytes()
+/// The parent's two addresses of a BYOP order (Interfaces §2).
+const ADDRESSES: [&str; 2] = ["192.0.0.9", "2001:1::1"];
+/// The salt of their hash.
+const SALT: [u8; 32] = [0x5a; 32];
+
+fn addresses_sha256(list: &[&str]) -> [u8; 32] {
+    let list: Vec<String> = list.iter().map(|a| a.to_string()).collect();
+    sandbox_records::parent_addresses_sha256(&list, &SALT)
+}
+
+/// The addresses that the Terms of `data` require (Interfaces §2).
+fn listed(data: &LeaseDelivered) -> &'static [&'static str] {
+    if data.order_init.order.terms.byop {
+        &ADDRESSES
+    } else {
+        &[]
+    }
+}
+
+fn assign_data(data: &LeaseDelivered) -> Vec<u8> {
+    assign_data_with(data, listed(data))
+}
+
+async fn sign_assignment(s: &Sign, data: &LeaseDelivered, lease: &[u8; 64]) -> (u16, Value) {
+    sign_listed(s, data, lease, listed(data)).await
+}
+
+async fn sign_listed(
+    s: &Sign,
+    data: &LeaseDelivered,
+    lease: &[u8; 64],
+    list: &[&str],
+) -> (u16, Value) {
+    let body = request("ASSIGNMENT", lease, &assign_data_with(data, list));
+    call(&s.seller, "POST", "/v1/sandbox/sign", body).await
+}
+
+/// Commits the Boot, order and challenge of `data` anew: the Assignment signed by the allocation
+/// key and by the test miner `s`, the Session that names both and the evidence digest.
+fn bind(s: &Sign, data: &mut LeaseDelivered) {
+    let evidence = &mut data.evidence;
+    let boot = &evidence.boot.record;
+    evidence.assignment.allocation = boot.placement.sha256();
+    evidence.assignment.boot_sha256 = boot.sha256();
+    let digest = evidence.assignment.sha256();
+    evidence.assignment_signature = match evidence.boot.record.placement {
+        Placement::Module { .. } => ed(9),
+        _ => ed(24),
+    }
+    .sign(&digest)
+    .to_bytes();
+    let own = hex::decode(s.miner.keys.sign_digest(&digest)).unwrap();
+    evidence.parent_signature = own.try_into().unwrap();
+    data.delivery.manifest.boot_sha256 = evidence.assignment.boot_sha256;
+    data.delivery.manifest.assignment_sha256 = digest;
+    evidence.session.record = data.delivery.manifest.clone();
+    data.delivery.evidence_sha256 = evidence.sha256();
+}
+
+/// A BYOP order of the test miner `s` with the parent's two signed addresses (Interfaces §2).
+fn byop(s: &Sign) -> (LeaseDelivered, [u8; 64]) {
+    let terms = Terms {
+        byop: true,
+        ..terms(seller_wallet(), None)
+    };
+    let (mut data, lease) = lease_delivered_with(s, crate::now() / 1000 - 60, terms);
+    data.evidence.assignment.parent_addresses_sha256 = addresses_sha256(&ADDRESSES);
+    bind(s, &mut data);
+    (data, lease)
 }
 
 fn miner_key(sign: &Sign) -> VerifyingKey {
@@ -194,24 +239,23 @@ fn miner_key(sign: &Sign) -> VerifyingKey {
 #[tokio::test]
 async fn assignment_signs_the_reconstructed_canonical_assignment() {
     let s = ready().await;
-    let input = assign_input();
-    let body = request(
-        "ASSIGNMENT",
-        &LEASE,
-        &assign_data(&input, co_signature(&input)),
-    );
-    let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
+    let (data, lease) = byop(&s);
+    let (status, answer) = sign_assignment(&s, &data, &lease).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer.as_object().unwrap().len(), 1);
     let signature =
         Signature::from_slice(&hex::decode(answer["signature"].as_str().unwrap()).unwrap())
             .unwrap();
-    let digest = assignment(&input).sha256();
-    miner_key(&s).verify_strict(&digest, &signature).unwrap();
+    let assignment = data.evidence.assignment;
+    assert!(miner_key(&s)
+        .verify_strict(&assignment.sha256(), &signature)
+        .is_ok());
     // The digest is H(Assignment) with the installed network and seller wallet and
     // the destination as lease, never a caller-chosen digest.
-    let mut other = assignment(&input);
-    other.seller_wallet = [0; 64];
+    let other = Assignment {
+        seller_wallet: [0; 64],
+        ..assignment
+    };
     assert!(miner_key(&s)
         .verify_strict(&other.sha256(), &signature)
         .is_err());
@@ -220,36 +264,255 @@ async fn assignment_signs_the_reconstructed_canonical_assignment() {
 #[tokio::test]
 async fn assignment_with_a_wrong_co_signature_is_refused() {
     let s = ready().await;
-    let input = assign_input();
-    let mut bad = co_signature(&input);
-    bad[0] ^= 1;
-    for data in [
-        assign_data(&input, bad),
+    let (good, lease) = byop(&s);
+    let edits: [fn(&mut DeliveryEvidence); 2] = [
+        |e| e.assignment_signature[0] ^= 1,
         // Signed for another lease.
-        assign_data(&input, {
-            let mut a = assignment(&input);
-            a.lease = [0x53; 64];
-            input.co_signer.sign(&a.sha256()).to_bytes()
-        }),
-        // Interfaces §2: the co-signed parent_addresses altered in the request.
-        assign_data(
-            &AssignInput {
-                parent_addresses: vec!["198.51.100.8".into()],
-                ..assign_input()
-            },
-            co_signature(&input),
-        ),
-    ] {
-        let (status, answer) = call(
-            &s.seller,
-            "POST",
-            "/v1/sandbox/sign",
-            request("ASSIGNMENT", &LEASE, &data),
-        )
-        .await;
+        |e| {
+            let lease = [0x53; 64];
+            let other = Assignment {
+                lease,
+                ..e.assignment.clone()
+            };
+            e.assignment_signature = ed(24).sign(&other.sha256()).to_bytes();
+        },
+    ];
+    for edit in edits {
+        let mut data = good.clone();
+        edit(&mut data.evidence);
+        let (status, answer) = sign_assignment(&s, &data, &lease).await;
         assert_eq!(status, 401);
         error_body(&answer, "bad_signature");
     }
+    // Interfaces §2: the co-signed hash is that of other addresses than the request's.
+    let (status, answer) = sign_listed(&s, &good, &lease, &["192.0.0.10"]).await;
+    assert_eq!(status, 401);
+    error_body(&answer, "bad_signature");
+    // Then that of another salt.
+    let data = String::from_utf8(assign_data(&good)).unwrap();
+    let data = data.replace(&hex::encode(SALT), &hex::encode([0x5b; 32]));
+    let body = request("ASSIGNMENT", &lease, data.as_bytes());
+    let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
+    assert_eq!(status, 401);
+    error_body(&answer, "bad_signature");
+}
+
+/// Security Protocol S4: the core signs an ASSIGNMENT only when the order, its Decision, the
+/// registration and the Boot bind it: each other value is malformed, and an authority that does
+/// not hold now is not ready.
+#[tokio::test]
+async fn an_assignment_whose_order_decision_or_boot_does_not_bind_it_is_refused() {
+    let s = ready().await;
+    let (good, lease) = byop(&s);
+    type Edit = fn(&mut LeaseDelivered);
+    let edits: [(Edit, u16); 13] = [
+        (|d| d.decision.order_init_hash[0] ^= 1, 400),
+        (|d| d.decision.terms_sha256[0] ^= 1, 400),
+        (|d| d.lease_nonce[0] ^= 1, 400),
+        (|d| d.order_init.order.terms.seconds += 1, 400),
+        // Another miner key, then another TLS key of the seller, in the registration.
+        (|d| d.decision.registration[0] ^= 1, 400),
+        (|d| d.decision.registration[32] ^= 1, 400),
+        // A Boot of another network, of another profile and of another allocation key.
+        (|d| d.evidence.boot.record.network = [0x42; 32], 400),
+        (|d| d.evidence.boot.record.profile.vcpu += 1, 400),
+        (
+            |d| {
+                let other = ed(25).verifying_key().to_bytes();
+                d.evidence.boot.record.key = BootKey::AssignmentPubkey(other);
+            },
+            400,
+        ),
+        (
+            |d| d.decision.checkpoint_time = crate::now() / 1000 + 600,
+            503,
+        ),
+        (|d| d.decision.checkpoint_time = 0, 503),
+        (|d| d.decision.authority_until = crate::now() / 1000, 503),
+        (|d| d.decision.authority_until = u64::MAX, 503),
+    ];
+    for (n, (edit, expected)) in edits.into_iter().enumerate() {
+        let mut data = good.clone();
+        edit(&mut data);
+        bind(&s, &mut data);
+        let (status, _) = sign_assignment(&s, &data, &lease).await;
+        assert_eq!(status, expected, "edit {n}");
+    }
+    // Interfaces §2 "public IP literal": BYOP without the parent's addresses and with a private
+    // one among them, and the parent's addresses in an order that is not BYOP.
+    let own = terms(seller_wallet(), None);
+    let own = lease_delivered_with(&s, crate::now() / 1000 - 60, own);
+    for ((mut data, lease), list) in [
+        ((good.clone(), lease), &[][..]),
+        ((good.clone(), lease), &["10.0.0.1", "192.0.0.9"]),
+        (own, &["192.0.0.9"]),
+    ] {
+        data.evidence.assignment.parent_addresses_sha256 = addresses_sha256(list);
+        bind(&s, &mut data);
+        let (status, _) = sign_listed(&s, &data, &lease, list).await;
+        assert_eq!(status, 400, "{list:?}");
+    }
+    // "The W3/G12 TLS field is NOT the core's top-level HTTPS TLS digest".
+    let mut own_tls = good.clone();
+    let digest = s.miner.tls_identity().spki_sha256();
+    own_tls.decision.registration[32..64].copy_from_slice(&digest);
+    assert_eq!(sign_assignment(&s, &own_tls, &lease).await.0, 400);
+    assert_eq!(sign_assignment(&s, &good, &lease).await.0, 200);
+}
+
+/// Security Protocol S4: a module Boot names no assignment key; its co-signer is the key of the
+/// ordering wallet of its placement.
+#[tokio::test]
+async fn a_module_assignment_is_co_signed_by_its_ordering_wallet_key() {
+    let s = ready().await;
+    let (good, lease) = byop(&s);
+    let wallet = |seed| {
+        let key = [seed; 32];
+        release(NETWORK).seller_wallet(&key).unwrap()
+    };
+    for (ordering_wallet, expected) in [(wallet(25), 400), (seller_wallet(), 200)] {
+        let mut data = good.clone();
+        let boot = &mut data.evidence.boot.record;
+        boot.key = BootKey::MachineIdSha256([0x31; 32]);
+        boot.placement = Placement::Module {
+            module_operator: [0x32; 32],
+            order: 7,
+            ordering_wallet,
+            provider: 1,
+            hosting_profile_sha256: [0x9d; 32],
+        };
+        bind(&s, &mut data);
+        assert_eq!(sign_assignment(&s, &data, &lease).await.0, expected);
+    }
+}
+
+/// GOSH Sandbox §3: the co-signer is the original key of the paid order. The core takes it also after
+/// the seller tool has declared the next key of its Wallet, and never a key that the tool has not
+/// declared.
+#[tokio::test]
+async fn a_module_assignment_keeps_the_key_of_its_order_after_a_key_change() {
+    for (first, expected) in [(9, 200), (11, 400)] {
+        let s = ready().await;
+        for seed in [first, 10] {
+            let key = hex::encode(ed(seed).verifying_key().to_bytes());
+            let body = serde_json::to_vec(&json!({"value":key})).unwrap();
+            let path = "/v1/tool/keys/wallet_ed25519";
+            // Another tool's key of the same name is not the seller's.
+            assert_eq!(call(&s.other, "PUT", path, body.clone()).await.0, 200);
+            if seed != 11 {
+                assert_eq!(call(&s.seller, "PUT", path, body).await.0, 200);
+            }
+        }
+        let (mut data, lease) = byop(&s);
+        let boot = &mut data.evidence.boot.record;
+        boot.key = BootKey::MachineIdSha256([0x31; 32]);
+        boot.placement = Placement::Module {
+            module_operator: [0x32; 32],
+            order: 7,
+            ordering_wallet: seller_wallet(),
+            provider: 1,
+            hosting_profile_sha256: [0x9d; 32],
+        };
+        bind(&s, &mut data);
+        let mut body = assign_data(&data);
+        if first != 9 {
+            let digest = data.evidence.assignment.sha256();
+            let text = String::from_utf8(body).unwrap();
+            let public = |seed| hex::encode(ed(seed).verifying_key().to_bytes());
+            let signed = |seed| hex::encode(ed(seed).sign(&digest).to_bytes());
+            let text = text.replace(&public(9), &public(first));
+            body = text.replace(&signed(9), &signed(first)).into_bytes();
+        }
+        let body = request("ASSIGNMENT", &lease, &body);
+        let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
+        assert_eq!(status, expected, "{answer}");
+    }
+}
+
+/// Security Protocol S4 "A repeat with identical input may return the same signature; conflicting
+/// assignment for that order refuses": also under a later Decision the identical Assignment gets
+/// the same signature, and one of another challenge or Boot gets none.
+#[tokio::test]
+async fn the_core_signs_one_assignment_of_an_order() {
+    let s = ready().await;
+    let (good, lease) = byop(&s);
+    let (status, first) = sign_assignment(&s, &good, &lease).await;
+    assert_eq!(status, 200, "{first}");
+    let edits: [fn(&mut DeliveryEvidence); 2] = [
+        |e| e.assignment.challenge = [0x65; 32],
+        |e| e.boot.record.tls_spki_sha256 = [0x66; 32],
+    ];
+    for edit in edits {
+        let mut other = good.clone();
+        edit(&mut other.evidence);
+        bind(&s, &mut other);
+        let (status, answer) = sign_assignment(&s, &other, &lease).await;
+        assert_eq!(status, 400);
+        error_body(&answer, "malformed");
+    }
+    let mut later = good.clone();
+    later.decision.block_id = [0x2e; 32];
+    later.decision.checkpoint_time += 1;
+    for data in [&good, &later] {
+        assert_eq!(
+            sign_assignment(&s, data, &lease).await,
+            (200, first.clone())
+        );
+    }
+}
+
+/// Security Protocol S4 "Reject missing local record": no certificate for an order whose
+/// Assignment this core did not sign, nor for a consistent delivery of another Assignment of it.
+#[tokio::test]
+async fn a_delivery_needs_the_assignment_that_the_core_signed() {
+    let s = ready().await;
+    let own = terms(seller_wallet(), None);
+    let (good, lease) = lease_delivered_with(&s, crate::now() / 1000 - 60, own);
+    let (status, answer) = sign_delivered(&s, &good, &lease).await;
+    assert_eq!(status, 503);
+    error_body(&answer, "not_ready");
+    assert_eq!(sign_assignment(&s, &good, &lease).await.0, 200);
+    type Edit = fn(&Sign, &mut LeaseDelivered);
+    let edits: [Edit; 5] = [
+        |s, d| {
+            d.evidence.assignment.challenge = [0x65; 32];
+            bind(s, d);
+        },
+        |s, d| {
+            d.evidence.boot.record.tls_spki_sha256 = [0x66; 32];
+            bind(s, d);
+        },
+        // The retained Assignment under other signatures than its own two.
+        |_, d| {
+            d.evidence.assignment_signature = [0x28; 64];
+            d.delivery.evidence_sha256 = d.evidence.sha256();
+        },
+        |_, d| {
+            d.evidence.parent_signature = [0x28; 64];
+            d.delivery.evidence_sha256 = d.evidence.sha256();
+        },
+        // A Session opening that is not the Delivery's.
+        |_, d| {
+            d.evidence.session.record.accounting_pubkey = ed(12).verifying_key().to_bytes();
+            d.delivery.evidence_sha256 = d.evidence.sha256();
+        },
+    ];
+    for (n, edit) in edits.iter().enumerate() {
+        let mut data = good.clone();
+        edit(&s, &mut data);
+        let (status, answer) = sign_delivered(&s, &data, &lease).await;
+        // S4: `bad_signature` is the code of an invalid co-signature alone.
+        let (code, name) = match n {
+            2 => (401, "bad_signature"),
+            _ => (400, "malformed"),
+        };
+        assert_eq!(status, code, "edit {n}");
+        error_body(&answer, name);
+    }
+    // A repeated request after a lost answer gets the same certificate.
+    let (status, first) = sign_delivered(&s, &good, &lease).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(sign_delivered(&s, &good, &lease).await, (200, first));
 }
 
 fn session(seller_wallet: [u8; 64], network: [u8; 32], lease: [u8; 64]) -> Session {
@@ -276,7 +539,7 @@ fn session(seller_wallet: [u8; 64], network: [u8; 32], lease: [u8; 64]) -> Sessi
         },
         accounting_pubkey: ed(11).verifying_key().to_bytes(),
         tls_spki_sha256: [13; 32],
-        endpoint: Origin::parse("https://203.0.113.7:8700").unwrap(),
+        endpoint: [0x68; 66],
         inference: None,
     }
 }
@@ -289,6 +552,22 @@ fn delivery(manifest: Session) -> Delivery {
     }
 }
 
+/// The former data-only ASSIGNMENT form, which Security Protocol S4 replaces.
+fn former_assign_data(data: &LeaseDelivered) -> Vec<u8> {
+    let a = &data.evidence.assignment;
+    format!(
+        "{{\"allocation\":\"{}\",\"assignment_pubkey\":\"{}\",\"assignment_signature\":\"{}\",\"boot_sha256\":\"{}\",\"challenge\":\"{}\",\"parent_addresses\":{},\"terms_sha256\":\"{}\"}}",
+        hex::encode(a.allocation),
+        hex::encode(ed(24).verifying_key().to_bytes()),
+        hex::encode(data.evidence.assignment_signature),
+        hex::encode(a.boot_sha256),
+        hex::encode(a.challenge),
+        serde_json::to_string(listed(data)).unwrap(),
+        hex::encode(a.terms_sha256),
+    )
+    .into_bytes()
+}
+
 /// The former data-only LEASE_DELIVERED form, which Security Protocol S4 replaces.
 fn delivered_data(delivery: &Delivery) -> Vec<u8> {
     let mut out = b"{\"delivery\":".to_vec();
@@ -298,75 +577,99 @@ fn delivered_data(delivery: &Delivery) -> Vec<u8> {
 }
 
 /// Security Protocol S4: a consistent LEASE_DELIVERED of the test miner `s` for an order whose
-/// decision checkpoint is `checkpoint_time`, and its destination.
-fn lease_delivered(s: &Sign, checkpoint_time: u64) -> (LeaseDelivered, [u8; 64]) {
-    lease_delivered_for(s, checkpoint_time, seller_wallet())
+/// decision checkpoint is `checkpoint_time` and whose Assignment `s` signed, and its destination.
+async fn lease_delivered(s: &Sign, checkpoint_time: u64) -> (LeaseDelivered, [u8; 64]) {
+    let own = terms(seller_wallet(), None);
+    let (data, lease) = lease_delivered_with(s, checkpoint_time, own);
+    let (status, answer) = sign_assignment(s, &data, &lease).await;
+    assert_eq!(status, 200, "{answer}");
+    (data, lease)
 }
 
-/// The typed LEASE_DELIVERED data of an order whose Terms select `selected`, every hash and the
-/// order address consistent with those Terms.
-fn lease_delivered_for(
-    s: &Sign,
-    checkpoint_time: u64,
-    selected: [u8; 64],
-) -> (LeaseDelivered, [u8; 64]) {
-    lease_delivered_with(s, checkpoint_time, selected, None)
+/// Terms that select the seller wallet `selected`.
+fn terms(selected: [u8; 64], inference: Option<TermsInference>) -> Terms {
+    Terms {
+        customer_pubkey: ed(21).verifying_key().to_bytes(),
+        profile: Profile {
+            vcpu: 2,
+            ram_mib: 4096,
+            disk_mib: 8192,
+        },
+        seconds: 60,
+        price_per_second: 5,
+        access_key: ed(22).verifying_key().to_bytes(),
+        byop: false,
+        seller_wallet: selected,
+        inference,
+        referral_policy: ReferralPolicy { covered: false },
+    }
 }
 
-/// As `lease_delivered_for`, with the Terms' native inference: the Session then names the
-/// inference wallet key and H(Terms.inference_policy), and the evidence its wallet Init.
+/// The typed LEASE_DELIVERED data of an order with `terms`, every hash and the order address
+/// consistent with them; with native inference the Session names the inference wallet key and
+/// H(Terms.inference_policy), and the evidence its wallet Init.
 fn lease_delivered_with(
     s: &Sign,
     checkpoint_time: u64,
-    selected: [u8; 64],
-    inference: Option<TermsInference>,
+    terms: Terms,
 ) -> (LeaseDelivered, [u8; 64]) {
     let now = crate::now() / 1000;
-    let order_init = OrderInit {
+    let order = OrderInit {
         network: NETWORK,
         market_package_vector: release(NETWORK).market_package_vector,
-        terms: Terms {
-            customer_pubkey: ed(21).verifying_key().to_bytes(),
-            profile: Profile {
-                vcpu: 2,
-                ram_mib: 4096,
-                disk_mib: 8192,
-            },
-            minutes: 60,
-            price_per_minute: 5,
-            access_key: ed(22).verifying_key().to_bytes(),
-            byop: false,
-            seller_wallet: selected,
-            inference,
-            referral_policy: ReferralPolicy { covered: false },
+        terms,
+    };
+    let owner = tee_market_api::Address([0x41; 64]);
+    let deployment_nonce = [0x52; 32];
+    let order_init = sandbox_records::OrderInitV2 {
+        order,
+        funding_wallet: sandbox_records::LeaseFundingWallet {
+            deployment_nonce,
+            owner: owner.0,
+            migrate_boosts: false,
+            wallet_id: tee_market_api::wallet_account::multisig_identity(
+                owner,
+                &deployment_nonce,
+                false,
+            ),
         },
     };
     let lease_nonce = [0x23; 32];
     let order_init_hash = sandbox_records::crypto::blake3(&order_init.to_canonical());
     let lease = sbc3::order_address(
         &release(NETWORK).order_package,
-        &order_init.terms.customer_pubkey,
+        &order_init.order.terms.customer_pubkey,
         &lease_nonce,
         &order_init_hash,
     );
     let mut registration = [0u8; sbc3::REGISTRATION_LEN];
     registration[..32].copy_from_slice(&s.miner.keys.sign_public);
-    registration[32..64].fill(13);
+    registration[32..64].copy_from_slice(&SELLER_TLS);
     registration[64] = 2;
     registration[65..97].fill(8);
     registration[97..105].copy_from_slice(&(now - 7200).to_le_bytes());
     registration[105..].copy_from_slice(&(now + 7200).to_le_bytes());
     let mut manifest = session(seller_wallet(), NETWORK, lease);
-    manifest.terms_sha256 = order_init.terms.sha256();
-    manifest.inference =
-        order_init
-            .terms
-            .inference_policy_sha256()
-            .map(|policy| SessionInference {
-                buyer_wallet_pubkey: ed(14).verifying_key().to_bytes(),
-                recovery_capsule_sha256: [0x15; 32],
-                inference_policy_sha256: policy,
-            });
+    manifest.terms_sha256 = order_init.order.terms.sha256();
+    manifest.inference = order_init
+        .order
+        .terms
+        .inference_policy_sha256()
+        .map(|policy| SessionInference {
+            buyer_wallet: sandbox_records::BuyerWalletIdentity::Stable {
+                operational_key: ed(14).verifying_key().to_bytes(),
+                generation: 1,
+                wallet_id: tee_seller::daughter_chain::session_wallet_id(
+                    &order_init
+                        .funding_wallet
+                        .address(&order_init.order)
+                        .unwrap(),
+                    &lease,
+                ),
+            },
+            recovery_capsule_sha256: [0x15; 32],
+            inference_policy_sha256: policy,
+        });
     manifest.parent_identity_sha256 = sbc3::Registration(registration).identity_sha256();
     let evidence = DeliveryEvidence {
         boot: AttestationOpening {
@@ -381,6 +684,7 @@ fn lease_delivered_with(
                 profile: manifest.profile,
                 tls_spki_sha256: [13; 32],
                 endpoint: Origin::parse("https://203.0.113.7:8700").unwrap(),
+                nonce: [0x69; 32],
                 key: BootKey::AssignmentPubkey(ed(24).verifying_key().to_bytes()),
             },
             challenge: [0x25; 32],
@@ -394,16 +698,16 @@ fn lease_delivered_with(
         },
         assignment: Assignment {
             network: NETWORK,
-            allocation: [0x26; 32],
-            boot_sha256: [0x62; 32],
+            allocation: [0; 32],
+            boot_sha256: [0; 32],
             lease,
             terms_sha256: manifest.terms_sha256,
             challenge: [0x27; 32],
             seller_wallet: seller_wallet(),
-            parent_addresses: Vec::new(),
+            parent_addresses_sha256: addresses_sha256(&[]),
         },
-        parent_signature: [0x28; 64],
-        assignment_signature: [0x29; 64],
+        parent_signature: [0; 64],
+        assignment_signature: [0; 64],
         session: AttestationOpening {
             record: manifest.clone(),
             challenge: [0x71; 32],
@@ -426,23 +730,24 @@ fn lease_delivered_with(
     let delivery = Delivery {
         manifest,
         attestation_challenge: [0x71; 32],
-        evidence_sha256: evidence.sha256(),
+        evidence_sha256: [0; 32],
     };
     let decision = Decision {
         block_id: [0x2a; 32],
         order_init_hash,
-        terms_sha256: order_init.terms.sha256(),
+        terms_sha256: order_init.order.terms.sha256(),
         checkpoint_time,
         authority_until: now + 3600,
         registration,
     };
-    let data = LeaseDelivered {
+    let mut data = LeaseDelivered {
         decision,
         order_init,
         lease_nonce,
         delivery,
         evidence,
     };
+    bind(s, &mut data);
     (data, lease)
 }
 
@@ -457,9 +762,19 @@ async fn sign_delivered(s: &Sign, data: &LeaseDelivered, lease: &[u8; 64]) -> (u
 async fn lease_delivered_is_the_exact_sbc3_kind_1_certificate() {
     let s = ready().await;
     let checkpoint = crate::now() / 1000 - 3600;
-    let (data, lease) = lease_delivered(&s, checkpoint);
+    let (data, lease) = lease_delivered(&s, checkpoint).await;
     let (status, answer) = sign_delivered(&s, &data, &lease).await;
     assert_eq!(status, 200, "{answer}");
+    check_delivery_certificate(&s, &answer, &data.delivery, &lease, checkpoint);
+}
+
+fn check_delivery_certificate(
+    s: &Sign,
+    answer: &Value,
+    delivery: &Delivery,
+    lease: &[u8; 64],
+    checkpoint: u64,
+) -> Vec<u8> {
     assert_eq!(answer.as_object().unwrap().len(), 1);
     let bytes = hex::decode(answer["certificate"].as_str().unwrap()).unwrap();
     assert_eq!(bytes.len(), 187);
@@ -470,12 +785,66 @@ async fn lease_delivered_is_the_exact_sbc3_kind_1_certificate() {
     assert_eq!(&bytes[37..45], &[0; 8], "subject zero");
     assert_eq!(
         preimage.scope,
-        sbc3::scope(&NETWORK, &lease, &seller_wallet())
+        sbc3::scope(&NETWORK, lease, &seller_wallet())
     );
-    assert_eq!(preimage.digest, data.delivery.sha256());
-    assert_eq!(preimage.aux, ed(9).verifying_key().to_bytes());
+    assert_eq!(preimage.digest, delivery.sha256());
+    assert_eq!(preimage.aux, [0x72; 32]);
     assert_eq!(preimage.issued_at, checkpoint);
     assert!(certificate.verify(&s.miner.keys.sign_public));
+    bytes
+}
+
+/// GOSH Sandbox §4: the core makes no chain calls. Both signatures of a delivery are made on a
+/// runtime whose sockets do not work, where an attempt to connect fails.
+#[test]
+fn the_core_signs_a_delivery_without_a_connection() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let connect = async {
+            tokio::net::TcpStream::connect(("127.0.0.1", 1))
+                .await
+                .is_ok()
+        };
+        assert!(tokio::spawn(connect).await.unwrap_err().is_panic());
+        let s = ready().await;
+        let (data, lease) = lease_delivered(&s, crate::now() / 1000).await;
+        let (status, answer) = sign_delivered(&s, &data, &lease).await;
+        assert_eq!(status, 200, "{answer}");
+    });
+}
+
+/// T §6.2: once a handoff may have moved the miner's key, the core signs no Assignment, no Delivery
+/// and no start or authorization of a rekey with it.
+#[tokio::test]
+async fn nothing_is_signed_once_a_handoff_may_have_moved_the_key() {
+    let s = ready().await;
+    let (data, lease) = lease_delivered(&s, crate::now() / 1000).await;
+    assert_eq!(sign_assignment(&s, &data, &lease).await.0, 200);
+    assert_eq!(sign_delivered(&s, &data, &lease).await.0, 200);
+    let (parts, rekeyed) = rekey_data(&s, [0x31; 32]).await;
+    let start = RekeyStart {
+        network: NETWORK,
+        lease: rekeyed,
+        previous_binding_sha256: parts.delivery.sha256(),
+        challenge: [0x84; 32],
+    };
+    let start = request("REKEY_START", &rekeyed, &start_data(&parts, &start));
+    let sign_start = || call(&s.seller, "POST", "/v1/sandbox/sign", start.clone());
+    assert_eq!(sign_start().await.0, 200);
+    assert_eq!(sign_rekey(&s, &parts, &rekeyed).await.0, 200);
+    s.miner.keys_left().insert([0x5b; 32]);
+    for (status, answer) in [
+        sign_assignment(&s, &data, &lease).await,
+        sign_delivered(&s, &data, &lease).await,
+        sign_start().await,
+        sign_rekey(&s, &parts, &rekeyed).await,
+    ] {
+        assert_eq!(status, 503);
+        error_body(&answer, "not_ready");
+    }
 }
 
 /// S4: a Decision whose block, order, Terms, registration or Session view does not bind the typed data is
@@ -485,9 +854,16 @@ async fn lease_delivered_is_the_exact_sbc3_kind_1_certificate() {
 async fn a_lease_delivered_decision_that_does_not_hold_is_refused() {
     let s = ready().await;
     let now = crate::now() / 1000;
-    let (good, lease) = lease_delivered(&s, now - 60);
+    let (good, lease) = lease_delivered(&s, now - 60).await;
     type Edit = fn(&mut LeaseDelivered);
-    let edits: [(Edit, u16); 9] = [
+    let edits: [(Edit, u16); 10] = [
+        (
+            |d| {
+                d.decision.authority_until =
+                    sbc3::Registration(d.decision.registration).expires_at() + 1
+            },
+            503,
+        ),
         (|d| d.decision.order_init_hash[0] ^= 1, 400),
         // Extensions X12: a Session view of another block than the decision's.
         (
@@ -522,7 +898,7 @@ async fn a_lease_delivered_decision_that_does_not_hold_is_refused() {
 #[tokio::test]
 async fn the_former_data_only_lease_delivered_is_refused() {
     let s = ready().await;
-    let (data, lease) = lease_delivered(&s, crate::now() / 1000 - 60);
+    let (data, lease) = lease_delivered(&s, crate::now() / 1000 - 60).await;
     let body = request("LEASE_DELIVERED", &lease, &delivered_data(&data.delivery));
     let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
     assert_eq!(status, 400);
@@ -532,6 +908,23 @@ async fn the_former_data_only_lease_delivered_is_refused() {
 #[tokio::test]
 async fn lease_delivered_of_an_inference_order_binds_its_policy() {
     let s = ready().await;
+    let checkpoint = crate::now() / 1000 - 60;
+    let own = inference_terms();
+    let (good, lease) = lease_delivered_with(&s, checkpoint, own);
+    assert_eq!(sign_assignment(&s, &good, &lease).await.0, 200);
+    let (status, answer) = sign_delivered(&s, &good, &lease).await;
+    assert_eq!(status, 200, "{answer}");
+    // Another policy digest in the Session is refused.
+    let mut other = good.clone();
+    let i = other.delivery.manifest.inference.as_mut().unwrap();
+    i.inference_policy_sha256 = [0x16; 32];
+    bind(&s, &mut other);
+    let (status, answer) = sign_delivered(&s, &other, &lease).await;
+    assert_eq!(status, 400);
+    error_body(&answer, "malformed");
+}
+
+fn inference_terms() -> Terms {
     let inference = TermsInference {
         recovery_key: [9; 32],
         inference_policy: sandbox_records::InferencePolicy {
@@ -546,23 +939,44 @@ async fn lease_delivered_of_an_inference_order_binds_its_policy() {
             receipt_required: false,
         },
     };
-    let checkpoint = crate::now() / 1000 - 60;
-    let (good, lease) = lease_delivered_with(&s, checkpoint, seller_wallet(), Some(inference));
-    let (status, answer) = sign_delivered(&s, &good, &lease).await;
-    assert_eq!(status, 200, "{answer}");
-    // Another policy digest in the Session is refused.
-    let mut other = good.clone();
-    let i = other.delivery.manifest.inference.as_mut().unwrap();
-    i.inference_policy_sha256 = [0x16; 32];
-    let (status, answer) = sign_delivered(&s, &other, &lease).await;
-    assert_eq!(status, 400);
-    error_body(&answer, "malformed");
+    terms(seller_wallet(), Some(inference))
+}
+
+/// Security Protocol S4: the delivered Session is of the assigned Boot, its release, endpoint and
+/// TLS key, with exactly the profile of the Terms and observed resources that cover it; more of
+/// them than requested is delivered.
+#[tokio::test]
+async fn a_delivery_of_another_boot_or_profile_is_refused() {
+    let s = ready().await;
+    let (good, lease) = lease_delivered(&s, crate::now() / 1000 - 60).await;
+    let edits: [fn(&mut Session); 7] = [
+        |m| m.observed_resources.ram_mib += 1,
+        |m| m.daughter_release = [0x67; 32],
+        |m| m.tls_spki_sha256 = [0x67; 32],
+        |m| m.profile.vcpu = 1,
+        |m| m.observed_resources.ram_mib -= 1,
+        |m| m.parent_identity_sha256[0] ^= 1,
+        |m| m.assignment_sha256[0] ^= 1,
+    ];
+    for (n, edit) in edits.into_iter().enumerate() {
+        let mut data = good.clone();
+        edit(&mut data.delivery.manifest);
+        bind(&s, &mut data);
+        if n == 6 {
+            data.delivery.manifest.assignment_sha256[0] ^= 1;
+            data.evidence.session.record = data.delivery.manifest.clone();
+            data.delivery.evidence_sha256 = data.evidence.sha256();
+        }
+        let (status, _) = sign_delivered(&s, &data, &lease).await;
+        // Only the first edit, more resources than requested, is delivered.
+        assert_eq!(status, if n == 0 { 200 } else { 400 }, "edit {n}");
+    }
 }
 
 #[tokio::test]
 async fn lease_delivered_for_another_order_network_or_seller_is_refused() {
     let s = ready().await;
-    let (good, lease) = lease_delivered(&s, crate::now() / 1000 - 60);
+    let (good, lease) = lease_delivered(&s, crate::now() / 1000 - 60).await;
     // Session.inference must be exactly the Terms' inference (Security Protocol S4).
     let edits: [fn(&mut Session); 4] = [
         |m| m.lease = [0x53; 64],
@@ -570,7 +984,11 @@ async fn lease_delivered_for_another_order_network_or_seller_is_refused() {
         |m| m.seller_wallet = [0x54; 64],
         |m| {
             m.inference = Some(SessionInference {
-                buyer_wallet_pubkey: ed(14).verifying_key().to_bytes(),
+                buyer_wallet: sandbox_records::BuyerWalletIdentity::Stable {
+                    operational_key: ed(14).verifying_key().to_bytes(),
+                    generation: 1,
+                    wallet_id: [0x51; 32],
+                },
                 recovery_capsule_sha256: [0x15; 32],
                 inference_policy_sha256: [0x16; 32],
             })
@@ -579,19 +997,25 @@ async fn lease_delivered_for_another_order_network_or_seller_is_refused() {
     for edit in edits {
         let mut data = good.clone();
         edit(&mut data.delivery.manifest);
+        bind(&s, &mut data);
         let (status, answer) = sign_delivered(&s, &data, &lease).await;
         assert_eq!(status, 400);
         error_body(&answer, "malformed");
     }
     // An order whose Terms select another seller is never signed for this one.
-    let (other, lease) = lease_delivered_for(&s, crate::now() / 1000 - 60, [0x56; 64]);
-    let (status, answer) = sign_delivered(&s, &other, &lease).await;
-    assert_eq!(status, 400);
-    error_body(&answer, "malformed");
+    let foreign = terms([0x56; 64], None);
+    let (other, lease) = lease_delivered_with(&s, crate::now() / 1000 - 60, foreign);
+    for (status, answer) in [
+        sign_assignment(&s, &other, &lease).await,
+        sign_delivered(&s, &other, &lease).await,
+    ] {
+        assert_eq!(status, 400);
+        error_body(&answer, "malformed");
+    }
 }
 
 #[tokio::test]
-async fn account_final_is_unavailable_in_the_base() {
+async fn account_final_is_malformed() {
     let s = ready().await;
     let statement = br#"{"beneficiary":"05050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505","buyer_wallet":"06060606060606060606060606060606060606060606060606060606060606060606060606060606060606060606060606060606060606060606060606060606","cap":"4","checkpoint":{"block_id":"0707070707070707070707070707070707070707070707070707070707070707","event_index":"0","transaction_id":"0808080808080808080808080808080808080808080808080808080808080808"},"delivery_sha256":"0404040404040404040404040404040404040404040404040404040404040404","domain":"gosh-sandbox/referral/final","eligible_paid":"2","evidence_sha256":"0909090909090909090909090909090909090909090909090909090909090909","lease":"52525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252525252","network":"4141414141414141414141414141414141414141414141414141414141414141","policy_version":"1","rate_bps":"5000","terms_sha256":"0303030303030303030303030303030303030303030303030303030303030303"}"#;
     let mut data = b"{\"statement\":".to_vec();
@@ -604,19 +1028,22 @@ async fn account_final_is_unavailable_in_the_base() {
         request("ACCOUNT_FINAL", &LEASE, &data),
     )
     .await;
-    assert_eq!(status, 503);
-    error_body(&answer, "not_ready");
+    // Rule case a694377c rejects even a canonical statement.
+    assert_eq!(status, 400);
+    error_body(&answer, "malformed");
+    assert!(answer.get("certificate").is_none());
 }
 
 #[tokio::test]
 async fn malformed_or_noncanonical_requests_are_refused_without_signing() {
     let s = ready().await;
-    let input = assign_input();
-    let data = assign_data(&input, co_signature(&input));
-    let good = request("ASSIGNMENT", &LEASE, &data);
+    let (order, lease) = byop(&s);
+    let data = assign_data(&order);
+    let good = request("ASSIGNMENT", &lease, &data);
     let text = String::from_utf8(good.clone()).unwrap();
     let mut bad: Vec<Vec<u8>> = vec![
-        request("OFFER_READY", &LEASE, &data),
+        request("OFFER_READY", &lease, &data),
+        request("ACCOUNT_FINAL", &lease, &data),
         request("DIGEST", &LEASE, b"{\"digest\":\"00\"}"),
         text.replace("\"subject\":\"0\"", "\"subject\":\"1\"")
             .into_bytes(),
@@ -627,39 +1054,42 @@ async fn malformed_or_noncanonical_requests_are_refused_without_signing() {
         text.replace("{\"data\"", "{ \"data\"").into_bytes(),
         text.replacen('}', ",\"x\":1}", 1).into_bytes(),
         text.replace(",\"subject\":\"0\"", "").into_bytes(),
-        text.replace(&hex::encode(LEASE), &hex::encode([0x52u8; 32]))
+        text.replace(&hex::encode(lease), &hex::encode([0x52u8; 32]))
             .into_bytes(),
         text.to_uppercase().into_bytes(),
         // Interfaces §2: parent_addresses unsorted, or not canonical literals.
-        text.replace(
-            "\"198.51.100.7\",\"2001:db8::7\"",
-            "\"2001:db8::7\",\"198.51.100.7\"",
-        )
-        .into_bytes(),
-        text.replace("2001:db8::7", "2001:db8:0::7").into_bytes(),
-        text.replace("198.51.100.7", "198.51.100.07").into_bytes(),
+        text.replace("\"192.0.0.9\",\"2001:1::1\"", "\"2001:1::1\",\"192.0.0.9\"")
+            .into_bytes(),
+        text.replace("2001:1::1", "2001:1:0::1").into_bytes(),
+        text.replace("192.0.0.9", "192.0.0.09").into_bytes(),
+        // Interfaces §2: no salt.
+        text.replace(&format!(",\"salt\":\"{}\"", hex::encode(SALT)), "")
+            .into_bytes(),
         // Members out of canonical order.
         format!(
             "{{\"kind\":\"ASSIGNMENT\",\"data\":{},\"destination\":\"{}\",\"subject\":\"0\"}}",
             String::from_utf8(data.clone()).unwrap(),
-            hex::encode(LEASE)
+            hex::encode(lease)
         )
         .into_bytes(),
         // A Delivery under ASSIGNMENT.
         request(
             "ASSIGNMENT",
-            &LEASE,
+            &lease,
             &delivered_data(&delivery(session(seller_wallet(), NETWORK, LEASE))),
         ),
+        // The former data-only ASSIGNMENT form, which Security Protocol S4 replaces.
+        request("ASSIGNMENT", &lease, &former_assign_data(&order)),
         b"[]".to_vec(),
     ];
     // An invalid co-signer key is malformed, not a bad signature.
     let mut zero_key = String::from_utf8(data.clone()).unwrap();
-    zero_key = zero_key.replace(
-        &hex::encode(input.co_signer.verifying_key().to_bytes()),
+    zero_key = zero_key.replacen(
+        &hex::encode(ed(24).verifying_key().to_bytes()),
         &hex::encode([0u8; 32]),
+        1,
     );
-    bad.push(request("ASSIGNMENT", &LEASE, zero_key.as_bytes()));
+    bad.push(request("ASSIGNMENT", &lease, zero_key.as_bytes()));
     // An unknown member of the request itself, before and after the known ones.
     bad.push(
         text.replacen("{\"data\"", "{\"a\":1,\"data\"", 1)
@@ -687,14 +1117,20 @@ async fn malformed_or_noncanonical_requests_are_refused_without_signing() {
 }
 
 /// GOSH Sandbox Security Protocol S4: a body up to the import-finish bound (section 17)
-/// is read; a longer one is refused without being read to its end.
+/// is read by the typed signer and the X6 path; a longer one is refused without being read to
+/// its end.
 #[tokio::test]
 async fn request_body_is_bounded_while_reading() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     const CHUNK: usize = 64 * 1024;
     let s = ready().await;
     let bound = crate::handoff::FINISH_BODY;
-    for (total, read_all) in [(bound, true), (2 * bound, false)] {
+    // S5: the literal bound of this release, 2 MiB.
+    assert_eq!(bound, 2_097_152);
+    for (path, total, read_all) in ["/v1/sandbox/sign", "/v1/sandbox/qualify"]
+        .into_iter()
+        .flat_map(|path| [(path, bound, true), (path, 2 * bound, false)])
+    {
         let pulled = Arc::new(AtomicUsize::new(0));
         let counter = pulled.clone();
         let chunks = (0..total / CHUNK).map(move |_| {
@@ -703,8 +1139,9 @@ async fn request_body_is_bounded_while_reading() {
         });
         let request = axum::http::Request::builder()
             .method("POST")
-            .uri("/v1/sandbox/sign")
+            .uri(path)
             .header("content-type", "application/json")
+            .extension(crate::ToolConnection(tokio::sync::watch::channel(()).1))
             .body(Body::from_stream(futures_util::stream::iter(chunks)))
             .unwrap();
         let response = s.seller.clone().oneshot(request).await.unwrap();
@@ -721,17 +1158,24 @@ async fn request_body_is_bounded_while_reading() {
 #[tokio::test]
 async fn the_route_exists_only_on_the_seller_tool_socket() {
     let s = ready().await;
-    let input = assign_input();
-    let body = request(
-        "ASSIGNMENT",
-        &LEASE,
-        &assign_data(&input, co_signature(&input)),
-    );
+    let (data, lease) = byop(&s);
+    let body = request("ASSIGNMENT", &lease, &assign_data(&data));
+    let (status, answer) = sign_assignment(&s, &data, &lease).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer.as_object().unwrap().len(), 1);
+    let signature =
+        Signature::from_slice(&hex::decode(answer["signature"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let assignment = &data.evidence.assignment;
+    assert!(miner_key(&s)
+        .verify_strict(&assignment.sha256(), &signature)
+        .is_ok());
     let (status, answer) = call(&s.other, "POST", "/v1/sandbox/sign", body.clone()).await;
     assert_eq!(status, 404);
     error_body(&answer, "not_found");
     let operator = s.miner.clone().operator_router();
-    let (status, _) = call(&operator, "POST", "/v1/sandbox/sign", body.clone()).await;
+    let (status, error) = call(&operator, "POST", "/v1/sandbox/sign", body.clone()).await;
+    error_body(&error, "not_found");
     assert_eq!(status, 404);
     let (status, _) = call(&s.seller, "GET", "/v1/sandbox/sign", Vec::new()).await;
     assert_eq!(status, 404);
@@ -742,12 +1186,17 @@ async fn the_route_exists_only_on_the_seller_tool_socket() {
 
 #[tokio::test]
 async fn missing_binding_wallet_or_network_release_is_not_ready() {
-    let input = assign_input();
-    let body = request(
-        "ASSIGNMENT",
-        &LEASE,
-        &assign_data(&input, co_signature(&input)),
-    );
+    let prepared = ready().await;
+    let (data, lease) = byop(&prepared);
+    let body = request("ASSIGNMENT", &lease, &assign_data(&data));
+    let (ok, signed) = sign_assignment(&prepared, &data, &lease).await;
+    assert_eq!(ok, 200);
+    assert_eq!(signed.as_object().unwrap().len(), 1);
+    let mut stale = data.clone();
+    stale.decision.checkpoint_time = 0;
+    let (status, result) = sign_assignment(&prepared, &stale, &lease).await;
+    assert_eq!(status, 503);
+    error_body(&result, "not_ready");
     for s in [
         setup(false, true, Some(release(NETWORK))).await,
         setup(true, false, Some(release(NETWORK))).await,
@@ -793,12 +1242,22 @@ impl RekeyParts {
 }
 
 async fn rekey_data(s: &Sign, spki: [u8; 32]) -> (RekeyParts, [u8; 64]) {
-    let (data, lease) = lease_delivered(s, crate::now() / 1000 - 60);
+    let (data, lease) = lease_delivered(s, crate::now() / 1000 - 60).await;
     let (status, answer) = sign_delivered(s, &data, &lease).await;
     assert_eq!(status, 200, "{answer}");
+    let certificate = hex::decode(answer["certificate"].as_str().unwrap()).unwrap();
+    (rekey_parts(data, lease, spki, &certificate), lease)
+}
+
+fn rekey_parts(
+    data: LeaseDelivered,
+    lease: [u8; 64],
+    spki: [u8; 32],
+    certificate: &[u8],
+) -> RekeyParts {
     let mut carrier = data.decision.registration.to_vec();
     carrier.extend_from_slice(&[0; 8]);
-    carrier.extend_from_slice(&hex::decode(answer["certificate"].as_str().unwrap()).unwrap());
+    carrier.extend_from_slice(certificate);
     let endpoint = Origin::parse("https://203.0.113.9:8700").unwrap();
     let boot = AttestationOpening {
         record: Boot {
@@ -814,7 +1273,7 @@ async fn rekey_data(s: &Sign, spki: [u8; 32]) -> (RekeyParts, [u8; 64]) {
         record: Session {
             boot_sha256: boot.record.sha256(),
             tls_spki_sha256: spki,
-            endpoint,
+            endpoint: [0x6a; 66],
             ..data.delivery.manifest.clone()
         },
         challenge: [0x82; 32],
@@ -841,14 +1300,13 @@ async fn rekey_data(s: &Sign, spki: [u8; 32]) -> (RekeyParts, [u8; 64]) {
         session_view: view,
         recheck: None,
     };
-    let parts = RekeyParts {
+    RekeyParts {
         authorization,
         boot,
         carrier,
         delivery: data.delivery,
         session,
-    };
-    (parts, lease)
+    }
 }
 
 async fn sign_rekey(s: &Sign, data: &RekeyParts, lease: &[u8; 64]) -> (u16, Value) {
@@ -985,4 +1443,303 @@ async fn rekey_start_signs_the_typed_start_only() {
             .0,
         400
     );
+}
+
+/// S4: the authority of the decision ends no later than the registration, and the Session names the
+/// identity of that registration; each alone refuses the certificate.
+#[tokio::test]
+async fn lease_delivered_is_bounded_by_its_registration_and_names_its_identity() {
+    let s = ready().await;
+    let (mut data, lease) = lease_delivered(&s, crate::now() / 1000 - 60).await;
+    let expires_at = sbc3::Registration(data.decision.registration).expires_at();
+    data.decision.authority_until = expires_at + 1;
+    let (status, answer) = sign_delivered(&s, &data, &lease).await;
+    assert_eq!(status, 503);
+    error_body(&answer, "not_ready");
+    data.decision.authority_until = expires_at;
+    assert_eq!(sign_delivered(&s, &data, &lease).await.0, 200);
+    data.delivery.manifest.parent_identity_sha256[0] ^= 1;
+    let (status, answer) = sign_delivered(&s, &data, &lease).await;
+    assert_eq!(status, 400);
+    error_body(&answer, "malformed");
+}
+
+/// S4 REKEY_START and REKEY_AUTHORIZE: the original registration must be valid at the current
+/// chain time; from its expiry on, or before its issue, nothing is signed.
+#[tokio::test]
+async fn a_rekey_under_an_original_registration_out_of_its_time_is_not_signed() {
+    let s = ready().await;
+    let (good, lease) = rekey_data(&s, [0x31; 32]).await;
+    let start = RekeyStart {
+        network: NETWORK,
+        lease,
+        previous_binding_sha256: good.delivery.sha256(),
+        challenge: [0x84; 32],
+    };
+    let now = crate::now() / 1000;
+    // The issue and expiry times of the registration at bytes 97 and 105.
+    for (issued_at, expires_at, expected) in [
+        (now - 7200, now, 503),
+        (now + 600, now + 7200, 503),
+        (now - 7200, now + 600, 200),
+    ] {
+        let mut parts = good.clone();
+        parts.carrier[97..105].copy_from_slice(&issued_at.to_le_bytes());
+        parts.carrier[105..113].copy_from_slice(&expires_at.to_le_bytes());
+        let body = request("REKEY_START", &lease, &start_data(&parts, &start));
+        let started = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
+        for (status, answer) in [started, sign_rekey(&s, &parts, &lease).await] {
+            assert_eq!(status, expected, "{answer}");
+            assert_eq!(answer.get("signature").is_some(), expected == 200);
+        }
+    }
+}
+
+/// S4 REKEY_AUTHORIZE: the carrier certifies exactly this Delivery in this scope, and the
+/// authorization names the challenge of the fresh Session opening. A certificate that the miner
+/// itself signed over another digest or for another scope gives no authorization.
+#[tokio::test]
+async fn rekey_authorize_refuses_another_certified_digest_scope_or_session_challenge() {
+    let s = ready().await;
+    let (good, lease) = rekey_data(&s, [0x31; 32]).await;
+    let recertified = |digest: [u8; 32], scope: [u8; 32]| {
+        let at = sbc3::REGISTRATION_LEN + 8;
+        let mut parts = good.clone();
+        let mut preimage = sbc3::Certificate::parse(&parts.carrier[at..])
+            .unwrap()
+            .preimage;
+        (preimage.digest, preimage.scope) = (digest, scope);
+        let preimage = preimage.to_bytes();
+        let signature = s.miner.keys.sign_digest(&Sha256::digest(preimage));
+        parts.carrier.truncate(at);
+        parts.carrier.extend_from_slice(&preimage);
+        parts.carrier.extend(hex::decode(signature).unwrap());
+        parts
+    };
+    let digest = good.delivery.sha256();
+    let scope = sbc3::scope(&NETWORK, &lease, &seller_wallet());
+    let foreign = sbc3::scope(&NETWORK, &[0x53; 64], &seller_wallet());
+    let mut challenge = good.clone();
+    challenge.authorization.session_challenge = [2; 32];
+    for (name, parts, expected) in [
+        ("same", recertified(digest, scope), 200),
+        ("digest", recertified([1; 32], scope), 400),
+        ("scope", recertified(digest, foreign), 400),
+        ("challenge", challenge, 400),
+    ] {
+        let (status, answer) = sign_rekey(&s, &parts, &lease).await;
+        assert_eq!(status, expected, "{name} {answer}");
+        assert_eq!(answer.get("signature").is_some(), expected == 200, "{name}");
+    }
+}
+
+/// S1: a request creates no qualified fact by saying so. A flag beside the typed members, in the
+/// data or in the request, refuses the signature, and another tool of the miner gets none at all.
+#[tokio::test]
+async fn a_flag_that_claims_a_qualified_fact_is_refused() {
+    let s = ready().await;
+    let (data, lease) = lease_delivered(&s, crate::now() / 1000 - 60).await;
+    let plain = request("LEASE_DELIVERED", &lease, &data.to_canonical());
+    let text = String::from_utf8(plain.clone()).unwrap();
+    for flag in ["qualified", "verified"] {
+        for (before, after) in [
+            (",\"destination\":", "}"),
+            (",\"subject\":\"0\"", ",\"subject\":\"0\""),
+        ] {
+            let claimed = if after == "}" {
+                let at = text.rfind(before).unwrap() - 1;
+                format!("{},\"{flag}\":true{}", &text[..at], &text[at..])
+            } else {
+                text.replace(before, &format!(",\"{flag}\":true{after}"))
+            };
+            let body = claimed.into_bytes();
+            let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
+            assert_eq!(status, 400, "{flag} {answer}");
+            error_body(&answer, "malformed");
+        }
+    }
+    let other = call(&s.other, "POST", "/v1/sandbox/sign", plain.clone()).await;
+    assert_eq!(other.0, 404);
+    let seller = call(&s.seller, "POST", "/v1/sandbox/sign", plain).await;
+    assert_eq!(seller.0, 200);
+}
+
+/// Security Protocol S4: the REKEY_START data has exactly the members certificate, delivery and
+/// start; with one missing, one more or one doubled the core signs nothing.
+#[tokio::test]
+async fn s4_rekey_start_takes_exactly_its_three_members() {
+    let s = ready().await;
+    let (parts, lease) = rekey_data(&s, [0x31; 32]).await;
+    let start = RekeyStart {
+        network: NETWORK,
+        lease,
+        previous_binding_sha256: parts.delivery.sha256(),
+        challenge: [0x84; 32],
+    };
+    let hex = format!("\"{}\"", hex::encode(&parts.carrier)).into_bytes();
+    let member = |name: &str, value: &[u8]| [format!("\"{name}\":").as_bytes(), value].concat();
+    let certificate = member("certificate", &hex);
+    let delivery = member("delivery", &parts.delivery.to_canonical());
+    let begin = member("start", &start.to_canonical());
+    let further = member("z", b"1");
+    let [c, d, b, z] = [&certificate, &delivery, &begin, &further];
+    for (name, members, expected) in [
+        ("exact", vec![c, d, b], 200),
+        ("no certificate", vec![d, b], 400),
+        ("no delivery", vec![c, b], 400),
+        ("no start", vec![c, d], 400),
+        ("further", vec![c, d, b, z], 400),
+        ("doubled certificate", vec![c, c, d, b], 400),
+        ("doubled delivery", vec![c, d, d, b], 400),
+        ("doubled start", vec![c, d, b, b], 400),
+    ] {
+        let members: Vec<&[u8]> = members.into_iter().map(Vec::as_slice).collect();
+        let data = [b"{", members.join(&b","[..]).as_slice(), b"}"].concat();
+        let body = request("REKEY_START", &lease, &data);
+        let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
+        assert_eq!(status, expected, "{name}: {answer}");
+        assert_eq!(answer.get("signature").is_some(), expected == 200, "{name}");
+    }
+}
+
+/// Security Protocol S4: "For LEASE_DELIVERED data =
+/// {decision,order_init,lease_nonce,delivery,evidence}": the core signs exactly these five members
+/// and refuses the same data with one of them missing or another one added.
+#[tokio::test]
+async fn lease_delivered_data_has_exactly_its_five_members() {
+    let s = ready().await;
+    let (data, lease) = lease_delivered(&s, crate::now() / 1000 - 60).await;
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    let members = [
+        format!(r#""decision":{}"#, text(data.decision.to_canonical())),
+        format!(r#""delivery":{}"#, text(data.delivery.to_canonical())),
+        format!(r#""evidence":{}"#, text(data.evidence.to_canonical())),
+        format!(r#""lease_nonce":"{}""#, hex::encode(data.lease_nonce)),
+        format!(r#""order_init":{}"#, text(data.order_init.to_canonical())),
+    ];
+    let mut cases = vec![(200, members.to_vec())];
+    for at in 0..members.len() {
+        let mut missing = members.to_vec();
+        missing.remove(at);
+        cases.push((400, missing));
+    }
+    let mut added = members.to_vec();
+    added.push(r#""zone":"x""#.into());
+    cases.push((400, added));
+    for (expected, members) in cases {
+        let data = format!("{{{}}}", members.join(","));
+        let body = request("LEASE_DELIVERED", &lease, data.as_bytes());
+        let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
+        assert_eq!(status, expected, "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn seller_evidence_contains_the_exact_registered_keys_in_wire_order() {
+    let s = ready().await;
+    let (_, status) = call(&s.seller, "GET", "/v1/status", Vec::new()).await;
+    let k = &status["key_manifest"];
+    let key = |field: &str| {
+        let text = k[field].as_str().unwrap();
+        let data = hex::decode(text).unwrap();
+        assert_eq!(data.len(), 32);
+        assert_eq!(text, hex::encode(data));
+        text.to_owned()
+    };
+    let expected = format!(
+        r#"{{"kem":"{}","operator":"{}","sign":"{}","tls_spki_sha256":"{}","tools":{{"other":{{}},"seller":{{"tls_spki_sha256":"{}","wallet_ed25519":"{}","wallet_id":"{}"}}}},"v":2}}"#,
+        key("kem"),
+        hex::encode(ed(1).verifying_key().to_bytes()),
+        key("sign"),
+        key("tls_spki_sha256"),
+        hex::encode(SELLER_TLS),
+        hex::encode(ed(9).verifying_key().to_bytes()),
+        hex::encode([0x72; 32])
+    );
+    let (code, evidence) = call(
+        &s.seller,
+        "POST",
+        "/v1/attest",
+        serde_json::to_vec(&json!({"nonce":"71".repeat(32)})).unwrap(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(evidence["key_manifest"], BASE64.encode(expected.as_bytes()));
+    assert_eq!(
+        status["key_manifest_hash"],
+        hex::encode(Sha256::digest(expected.as_bytes()))
+    );
+}
+
+#[tokio::test]
+async fn only_the_retained_order_can_receive_a_delivery_certificate() {
+    let s = ready().await;
+    let (good, lease) = lease_delivered(&s, crate::now() / 1000 - 60).await;
+    let (code, assignment) = sign_assignment(&s, &good, &lease).await;
+    assert_eq!(code, 200);
+    let seller = s.miner.clone().tool_router("seller");
+    let cold = ready().await;
+    let (unprepared, other_lease) = lease_delivered_with(
+        &cold,
+        crate::now() / 1000 - 60,
+        terms(seller_wallet(), None),
+    );
+    let (code, answer) = sign_delivered(&cold, &unprepared, &other_lease).await;
+    assert_eq!(code, 503);
+    error_body(&answer, "not_ready");
+    let body = request("LEASE_DELIVERED", &lease, &good.to_canonical());
+    let (code, answer) = call(&seller, "POST", "/v1/sandbox/sign", body).await;
+    assert_eq!(code, 200, "{answer}");
+    let cert = hex::decode(answer["certificate"].as_str().unwrap()).unwrap();
+    assert_eq!(cert.len(), 187);
+    let (code, repeated) = sign_assignment(&s, &good, &lease).await;
+    assert_eq!((code, repeated), (200, assignment));
+}
+
+#[tokio::test]
+async fn assignment_refuses_different_parent_material_and_identity() {
+    let s = ready().await;
+    let (order, lease) = byop(&s);
+    let good = assign_data(&order);
+    let other_tls = hex::decode(
+        call(&s.seller, "GET", "/v1/status", Vec::new()).await.1["key_manifest"]["tls_spki_sha256"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut wrong_tls = order.clone();
+    wrong_tls.decision.registration[32..64].copy_from_slice(&other_tls);
+    for body in [assign_data(&wrong_tls)] {
+        assert_ne!(body, good);
+        let (status, answer) = call(
+            &s.seller,
+            "POST",
+            "/v1/sandbox/sign",
+            request("ASSIGNMENT", &lease, &body),
+        )
+        .await;
+        assert_eq!(status, 400);
+        error_body(&answer, "malformed");
+    }
+    assert_eq!(sign_assignment(&s, &order, &lease).await.0, 200);
+}
+
+#[tokio::test]
+async fn delivery_under_account_final_and_an_extra_kind_field_are_malformed() {
+    let s = ready().await;
+    let (data, lease) = lease_delivered(&s, crate::now() / 1000 - 60).await;
+    let canonical = data.to_canonical();
+    let kind = String::from_utf8(canonical.clone())
+        .unwrap()
+        .replacen('{', r#"{"kind":2,"#, 1);
+    for body in [
+        request("ACCOUNT_FINAL", &lease, &canonical),
+        request("LEASE_DELIVERED", &lease, kind.as_bytes()),
+    ] {
+        let (status, answer) = call(&s.seller, "POST", "/v1/sandbox/sign", body).await;
+        assert_eq!(status, 400);
+        error_body(&answer, "malformed");
+        assert!(answer.get("certificate").is_none());
+    }
+    assert_eq!(sign_delivered(&s, &data, &lease).await.0, 200);
 }

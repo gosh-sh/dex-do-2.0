@@ -88,6 +88,14 @@ fn k4_refuses_an_upgrade_without_the_current_self_authority() {
         );
         Book::process_message(decode_message_input(&bytes).unwrap())
     };
+    // The code of the call was approved once, and another one after it.
+    let stale = market_ring::tests::book_code_input(
+        &book_state,
+        &upgrade,
+        params(),
+        params(),
+        &[[0x51; 32], [0x52; 32]],
+    );
     for out in [
         call(&book_state, upgrade.clone()),
         from_ring(Address::new([0x53; 32], params().account_id()), params()),
@@ -96,6 +104,7 @@ fn k4_refuses_an_upgrade_without_the_current_self_authority() {
         market_ring::tests::with_book_code(&book_state, &other_hash, [0x51; 32]),
         market_ring::tests::with_book_code(&book_state, &wallet_sender, [0x51; 32]),
         call(&book_state, external_sender),
+        Book::process_message(decode_message_input(&stale).unwrap()),
     ] {
         assert_eq!(out.status_code, status::UNAUTHORIZED);
         assert!(out.code_upgrade_intent.is_none() && out.state_update.is_none());
@@ -165,11 +174,11 @@ fn b14_original_terms_reclaim_rejects_changed_openings() {
         assert_eq!(out.status_code, 0);
         assert_eq!(
             sent_to(&out, deal.terms.seller.wallet),
-            [deal.terms.handover_backing - PAYOUT_FEE]
+            [deal.terms.handover_backing]
         );
         assert_eq!(
             sent_to(&out, deal.terms.buyer_wallet),
-            [deal.terms.deal_money - CALLBACK_FEE - PAYOUT_FEE]
+            [book(&failed).failed.0[0].amount - deal.terms.handover_backing]
         );
         assert!(out.callback_intents.is_empty() && reclaimed(&out));
         let done = testing::applied(&failed, &out);
@@ -178,26 +187,24 @@ fn b14_original_terms_reclaim_rejects_changed_openings() {
             tee_market_api::book::stream_init(&retained_of(&book(&done)), deal.counter).is_none()
         );
         assert_eq!(refused(&done, c), status::CLOSED);
-        for field in 0..18 {
+        for field in 0..16 {
             let mut forged = deal.clone();
             match field {
                 0 => forged.terms.buyer_wallet = wallet(77),
                 1 => forged.terms.seller.wallet = wallet(77),
                 2 => forged.terms.handover_backing += 1,
-                3 => forged.terms.seller.prices.input += 1,
+                3 => chat_line(&mut forged.terms.seller.rates, 0, 0).price += 1,
                 4 => forged.terms.seller.provider = endpoint(b"different"),
                 5 => forged.terms.deal_money += 1,
                 6 => forged.terms.model_hash[0] ^= 1,
                 7 => forged.terms.buyer_pubkey[0] ^= 1,
                 8 => forged.terms.buyer_box_pubkey[0] ^= 1,
-                9 => forged.terms.closing_s += 1,
-                10 => forged.terms.stream_idle_s += 1,
-                11 => forged.terms.commission_bp += 1,
-                12 => forged.terms.seller.prices.output += 1,
-                13 => forged.terms.seller.miner_pubkey[0] ^= 1,
-                14 => forged.terms.seller.tls_spki_sha256[0] ^= 1,
-                15 => forged.terms.seller.context_length += 1,
-                16 => {
+                9 => forged.terms.commission_bp += 1,
+                10 => chat_line(&mut forged.terms.seller.rates, 4, 0).price += 1,
+                11 => forged.terms.seller.miner_pubkey[0] ^= 1,
+                12 => forged.terms.seller.tls_spki_sha256[0] ^= 1,
+                13 => forged.terms.seller.rates.lines[0].up_to += 1,
+                14 => {
                     forged.terms.protected = Some(tee_market_api::Protected {
                         tee_profile_sha256: [1; 32],
                         offer_evidence_sha256: [2; 32],
@@ -216,4 +223,87 @@ fn b14_original_terms_reclaim_rejects_changed_openings() {
             assert_eq!(refused(&failed, reclaim_by(&forged, 0)), status::CLOSED);
         }
     }
+}
+
+/// Sandbox X11: one extension keeps its bytes from the order of the buyer through S1 of the Stream
+/// and its event into the reclaim (B14) of a deploy that failed.
+#[test]
+fn x11_one_extension_keeps_its_bytes_from_the_order_to_the_reclaim() {
+    let evidence = b"offer evidence".to_vec();
+    let protected = tee_market_api::Protected {
+        tee_profile_sha256: [0xA1; 32],
+        offer_evidence_sha256: sha256(&evidence),
+    };
+    let mut sell = sell_args(SELLER, NOW.into());
+    sell.protected = Some(tee_market_api::ProtectedSell {
+        protected,
+        evidence,
+    });
+    let preimage = tee_market_api::protected_offer_preimage(&sell, &me()).unwrap();
+    sell.offer_sig = miner(SELLER).sign(&sha256(&preimage)).to_bytes();
+    let sell = to(
+        wallet(SELLER),
+        method::MARKET_SELL,
+        sell.to_body(),
+        2 * OFFER_DEAL_FEE,
+        NOW,
+    );
+    let (state, _) = ok(&ready(), sell);
+
+    // Version 1, mask 1 and the two digests stand behind the ordinary order.
+    let extension = [
+        &[1, 1][..],
+        &protected.tee_profile_sha256,
+        &protected.offer_evidence_sha256,
+    ]
+    .concat();
+    let order = common::abi_bytes(&[&order_body(PRICES, CTX)[4..], &extension].concat());
+    let mut args = OrderArgs::from_body(&order_body(PRICES, CTX)).unwrap();
+    args.protected = Some(protected);
+    assert_eq!(args.to_body(), order);
+    let (state, out) = ok(
+        &state,
+        to(wallet(BUYER), method::MARKET_ORDER, order, money(), NOW + 1),
+    );
+    let deal = dealt(&out);
+    let deploy = out
+        .outbound_intents
+        .iter()
+        .find(|o| o.method_id == stream_code().deploy_method)
+        .unwrap();
+    let s1 = &deploy.body[k1::DEPLOY_HEADER_BYTES..];
+    assert!(s1.ends_with(&extension));
+    let event = out
+        .event_intents
+        .iter()
+        .find(|e| e.event_name == event::STREAM_EXTENDED)
+        .unwrap();
+    // The salt of the deploy, the counter, is no part of the init data.
+    let hash = tee_market_api::blake3::hash(&s1[8..]).to_vec();
+    assert!(testing::fields(event).contains(&("init_data_hash".into(), hash)));
+
+    let returned = deal.terms.handover_backing + deal.terms.deal_money - CALLBACK_FEE;
+    let failed = testing::state(&call(
+        &state,
+        capacity_callback(deal.stream, 63, returned, StateOutputMode::FullReplace),
+    ));
+    let reclaim = |terms: &[u8]| {
+        to(
+            wallet(STRANGER),
+            method::MARKET_RECLAIM,
+            common::abi_bytes(terms),
+            0,
+            NOW + 4,
+        )
+    };
+    // B14 carries the counter and the terms of S1, whose extension has the same bytes.
+    let reclaimed_terms = reclaim_body(&deal)[4..].to_vec();
+    let ordinary = reclaimed_terms.strip_suffix(&extension[..]).unwrap();
+    for changed in ordinary.len()..reclaimed_terms.len() {
+        let mut other = reclaimed_terms.clone();
+        other[changed] ^= 1;
+        assert_ne!(call(&failed, reclaim(&other)).status_code, 0, "{changed}");
+    }
+    assert_eq!(refused(&failed, reclaim(ordinary)), status::CLOSED);
+    assert!(reclaimed(&call(&failed, reclaim(&reclaimed_terms))));
 }

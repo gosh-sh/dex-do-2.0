@@ -37,12 +37,12 @@ pub use privatemode::{appraise_privatemode, PrivatemodePolicy};
 pub use redpill::{
     appraise_redpill_aci, verify_redpill_aci_receipt, RedpillPolicy, RedpillReceipt,
 };
-pub use release::{release_profile, RELEASE_PROFILES, TINFOIL_PLUGIN_RELEASE_ID};
+pub use release::{release_plugin, release_profile, TINFOIL_PLUGIN_RELEASE_ID};
 pub use tdx::{parse_dcap_collateral, TdxPlatformFeatures, TdxPolicy};
 pub use tinfoil::{TinfoilHardware, TinfoilRelease};
 pub use tinfoil_router::{
-    appraise_tinfoil, encode_tinfoil_capture, tinfoil_session_descriptor, TinfoilPolicy,
-    TINFOIL_ATTESTATION_PATH, TINFOIL_PROXY_PATH,
+    appraise_tinfoil, encode_tinfoil_capture, reduce_tinfoil_answers, tinfoil_session_descriptor,
+    TinfoilPolicy, TINFOIL_ATTESTATION_PATH, TINFOIL_PROXY_PATH,
 };
 
 // The release bridge names this crate by its own identifier.

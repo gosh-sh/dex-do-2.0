@@ -27,8 +27,8 @@ impl ProviderPlugin for Fixture {
         StreamFormat::OpenAiChatCompletions
     }
 
-    fn probe_body(&self) -> Value {
-        json!({"prompt": "probe", "max_tokens": 64})
+    fn probe_body(&self, messages: Value, limit: u32) -> Value {
+        json!({"prompt": messages[0]["content"], "max_tokens": limit})
     }
 
     fn check_profile(&self, profile: &Profile) -> Result<(), String> {
@@ -66,6 +66,7 @@ impl ProviderPlugin for Fixture {
         model: &ModelEntry,
         body: Value,
         stream: bool,
+        _cache_long_s: u32,
         _operation: tee_miner_provider_api::OperationHandle,
     ) -> Result<Prepared, PluginError> {
         let prompt = body["prompt"]

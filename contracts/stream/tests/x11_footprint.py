@@ -85,15 +85,24 @@ def test_native_x11_stream_footprint(stand, paths, trace):
     endpoint = "https://example.com/" + "a" * (255 - len("https://example.com/"))
     provider = codec.provider_bytes(endpoint)
     assert len(provider) == 255
+    # More than the old five-line chat fixture: three tiers plus two distinct
+    # categories. The native account must grow by the actual V5 rate bytes.
+    lines = codec.rate_lines(dict(rows=[dict(up_to=end, input=1000, cached=500,
+                                         write_short=1000, write_long=1000, output=2000)
+                                     for end in (1024, 4096, 2**32-1)]))
+    lines += [dict(kind=kind, size=0, variant=0, up_to=2**32-1, price=1000) for kind in (5,6)]
+    price_list = codec.rates(dict(lines=lines))
+    assert len(lines) == 17 and len(price_list) == 289
+    funded_bound = 1300 + len(price_list)
     base = b"".join((
-        codec.model_hash("x11-footprint"),
+        codec.model_hash("x11-footprint"), b"x11-footprint".ljust(128, b"\0"),
         codec.address(buyer), key["user"], key["package_owner"],
         codec.address(seller), key["package_owner"], b"\x31" * 32,
-        codec.prices(dict(input=1000, cached=500, output=2000)), codec.u(4096, 4),
+        price_list,
         bytes([len(provider)]), provider, codec.u(1200, 4), codec.u(3600, 4),
         codec.u(50, 4), codec.u(100_000_000, 16), codec.u(100_000_000, 16),
     ))
-    assert len(base) == 616, len(base)
+    assert len(base) == 716 + len(price_list), len(base)
     protected = b"\x61" * 32 + b"\x62" * 32
     covered = (codec.address(root) + codec.address(buyer) + b"\x63" * 32
                + codec.u(50, 4) + codec.u(stand.time + 7200, 8))
@@ -108,7 +117,7 @@ def test_native_x11_stream_footprint(stand, paths, trace):
                                        check_retired=mask == 7)
         summary = dict(mask=mask, endpoint_bytes=len(provider), init_bytes=len(init), status=status)
         if mask == 7:
-            assert len(init) == 886
+            assert len(init) == 986 + len(price_list)
             print(json.dumps(summary), flush=True)
             assert status == 1002, summary
             assert target not in stand.accounts()
@@ -152,10 +161,11 @@ def test_native_x11_stream_footprint(stand, paths, trace):
         print(json.dumps(summary), flush=True)
         maximum = max(maximum, size, after_rent, closed_size, closed_after_rent)
 
-    # A deferred native refund can keep a four-byte storage_last_paid.
-    funded_footprint = maximum + 4
-    assert funded_footprint <= codec.RENT_BYTES, (
-        f"maximum funded X11 footprint {funded_footprint} bytes exceeds fixed bound {codec.RENT_BYTES}"
+    # charge_storage has explicitly advanced and persisted storage_last_paid
+    # and settled accrued rent for every open and closed case. Their native
+    # canonical_byte_length already includes that four-byte timestamp.
+    assert maximum <= funded_bound, (
+        f"maximum funded X11 footprint {maximum} bytes exceeds dynamic bound {funded_bound}"
     )
 
 
@@ -179,8 +189,11 @@ if __name__ == "__main__":
     packages["boosts"] = stand.code_ids(boosts)[32:64]
     packages["wallet"] = codec.blake3(b"AVM_CODE_PACKAGE" + codec.blake3((wallet / "contract.wasm").read_bytes()))
     root_id = codec.address(root)[32:].hex()
-    buyer = stand.deploy(wallet, codec.ids(packages), keys["developer"], 10 ** 9, root_id)
-    seller = stand.deploy(wallet, codec.ids(packages), keys["package_owner"], 10 ** 9, root_id)
+    # Wallet initialization deploys its own Boosts with five SHELL plus native
+    # fees. Fund the current lifecycle rather than the old one-SHELL fixture.
+    buyer = stand.deploy(wallet, codec.ids(packages), keys["developer"], 8 * 10 ** 9, root_id)
+    seller = stand.deploy(wallet, codec.ids(packages), keys["package_owner"], 8 * 10 ** 9, root_id,
+                          identity="package-owner")
     stand.deploy(stream, b"", b"x11-publication", 10 ** 9)
     code = stand.code_ids(stream)
     print("release_stream_wasm_blake3", code[64:96].hex(), flush=True)

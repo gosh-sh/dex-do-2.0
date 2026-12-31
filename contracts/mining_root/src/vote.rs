@@ -10,12 +10,13 @@ use tee_market_api::{
     SHELL_CURRENCY_ID, VOTE_PERIOD_S,
 };
 
-use crate::{block_time, canonical_boosts, current_epoch, math, State, REPLY_ROUTE};
+use crate::{block_time, canonical_boosts, current_epoch, math, State};
 
 /// An admission whose epoch the root has not yet seen begin.
 pub const PENDING: u32 = u32::MAX;
 
-const PROPOSAL_DEPLOY_FUNDING: u128 = PROPOSAL_CREATION_FEE / 2;
+const PROPOSAL_DEPLOY_FUNDING: u128 =
+    PROPOSAL_CREATION_FEE / 2 + tee_market_api::INIT_FEE + tee_market_api::MINING_ROUTE;
 
 /// An accepted Boosts code: its work counts from mining epoch `from_epoch`
 /// and its idle seconds from chain time `from_time`, so work the root
@@ -51,10 +52,6 @@ pub struct Proposals {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Votes {
     pub listed: Vec<Listed>,
-    /// The first epoch whose work must name an eligible provider: work held
-    /// from earlier epochs without a provider keeps its reward. Set at deploy,
-    /// or by the first message after the upgrade from a state without votes.
-    pub gated_from: Option<u64>,
     pub(crate) proposals: Vec<u8>,
     /// B §5: the Boosts `selected_code_id`s whose work, rewards and idle
     /// seconds the root accepts, set by the GOSH multisig (at most
@@ -108,7 +105,6 @@ impl Decode for Proposals {
 impl Encode for Votes {
     fn encode(&self, o: &mut Vec<u8>) {
         self.listed.encode(o);
-        self.gated_from.encode(o);
         (self.proposals.len() as u32).encode(o);
         o.extend_from_slice(&self.proposals);
         if !self.boosts_codes.is_empty() {
@@ -124,7 +120,6 @@ impl Encode for Votes {
 impl Decode for Votes {
     fn decode(r: &mut Reader<'_>) -> core::result::Result<Self, DecodeError> {
         let listed = r.get()?;
-        let gated_from = r.get()?;
         let n: u32 = r.get()?;
         let proposals = r.bytes(n as usize)?.to_vec();
         let mut boosts_codes = Vec::new();
@@ -143,7 +138,6 @@ impl Decode for Votes {
         }
         Ok(Self {
             listed,
-            gated_from,
             proposals,
             boosts_codes,
         })
@@ -184,11 +178,9 @@ impl Votes {
     }
 
     /// B §5: whether work a Boosts recorded with `code` for `epoch` counts.
-    /// Work of epochs before the gating may come from a Boosts that sends no
-    /// code.
     pub fn accepts(&self, code: &[u8; 32], epoch: u64) -> bool {
         if *code == [0; 32] {
-            return epoch < self.gated_from.unwrap_or(0);
+            return false;
         }
         self.boosts_code(code)
             .is_some_and(|c| epoch >= c.from_epoch)
@@ -276,12 +268,29 @@ pub fn propose(
         return Err(status::MALFORMED);
     }
     let surplus = amount_of(extra, SHELL_CURRENCY_ID)
-        .checked_sub(PROPOSAL_CREATION_FEE)
+        .checked_sub(tee_market_api::PROPOSAL_CREATION_ATTACHMENT)
         .ok_or(status::NOT_COVERED)?;
 
+    // A real surplus refund funds its own native delivery separately; never
+    // deduct this route from the fixed commercial fee or NACKL custody.
+    let surplus = if surplus != 0 {
+        surplus
+            .checked_sub(tee_market_api::WALLET_SIMPLE_RECEIVE_ROUTE)
+            .filter(|&value| value != 0)
+            .ok_or(status::NOT_COVERED)?
+    } else {
+        0
+    };
     let mut proposals = state.votes.proposals()?;
     let hash = endpoint_hash(&call.endpoint);
     let listed = state.votes.currently_listed(&hash);
+    #[cfg(feature = "provider-eligibility-prototype")]
+    let listed = if crate::provider_mode(input, state) {
+        crate::provider_journal::read_admission(input, &hash)?
+            .is_some_and(|history| history.latest_admitted())
+    } else {
+        listed
+    };
     match call.action {
         ACTION_ADMIT if !listed => {}
         ACTION_REMOVE if listed => {}
@@ -294,6 +303,7 @@ pub fn propose(
     proposals.next_id = id;
     proposals.open = proposals.open.checked_add(1).ok_or(status::FULL)?;
     let init = MiningVoteInit {
+        root_account: state.shared.root_account,
         initial_ballot: Some(tee_market_api::InitialBallot {
             request_id: call.request_id,
             wallet_key: call.wallet_key,
@@ -301,7 +311,6 @@ pub fn propose(
             amount: proof,
         }),
         ids: state.shared.ids,
-        root_account: state.shared.root_account,
         endpoint: call.endpoint,
         action: call.action,
         closes_at,
@@ -316,8 +325,8 @@ pub fn propose(
     );
 
     state.votes.set_proposals(&proposals);
-    // The root pays its outbound costs from its half of the creation fee.
-    // The child's half funds its native Init, execution and storage.
+    // Native creation and delivery funding is paid separately; each account
+    // retains its original half of the commercial creation fee.
     out.send_with_fuel(
         proposal,
         code.deploy_method,
@@ -351,7 +360,7 @@ pub fn propose(
             method::RECEIVE,
             common::shell(surplus),
             RECEIVE_BODY.to_vec(),
-            tee_market_api::MINING_FUEL,
+            tee_market_api::WALLET_SIMPLE_RECEIVE_FUEL,
         );
     }
     Ok(())
@@ -394,8 +403,29 @@ pub fn population(state: &State, input: &MessageInput<'_>) -> Result<Vec<u8>> {
 }
 
 pub fn apply_decision(state: &mut State, out: &mut Out, input: &MessageInput<'_>) -> Result<()> {
+    apply_decision_inner(state, out, input, false).map(|_| ())
+}
+
+/// The early path's result is authoritative only at the Root transaction
+/// that applies it. The child's ring snapshot is an advisory precheck.
+#[cfg(feature = "provider-eligibility-prototype")]
+pub fn apply_early_decision(
+    state: &mut State,
+    out: &mut Out,
+    input: &MessageInput<'_>,
+) -> Result<Vec<u8>> {
+    let (id, locked) = apply_decision_inner(state, out, input, true)?;
+    Ok(tee_market_api::VotePopulation { id, locked }.to_body())
+}
+
+fn apply_decision_inner(
+    state: &mut State,
+    out: &mut Out,
+    input: &MessageInput<'_>,
+    early: bool,
+) -> Result<(u64, u128)> {
     let child = internal_caller(input, status::UNAUTHORIZED)?;
-    let decision: MiningVoteDecision = args(input.message.body())?;
+    let mut decision: MiningVoteDecision = args(input.message.body())?;
     let root = addr(input.destination);
     let mut proposals = state.votes.proposals()?;
     let terms = &decision.terms;
@@ -404,9 +434,29 @@ pub fn apply_decision(state: &mut State, out: &mut Out, input: &MessageInput<'_>
         || terms.ids != state.shared.ids
         || terms.root_account != state.shared.root_account
         || child != k1::mining_vote(&root, &state.vote_code.package_id, decision.id, terms)
-        || terms.closes_at > block_time(input)
+        || (!early && terms.closes_at > block_time(input))
     {
         return Err(status::UNAUTHORIZED);
+    }
+    let locked = state.total_locked;
+    if early {
+        // A delayed early request cannot change the normal deadline rule.
+        if block_time(input) >= terms.closes_at {
+            return Err(status::NOT_READY);
+        }
+        if !decision.accepted || !input.message.has_callback_request() {
+            return Err(status::MALFORMED);
+        }
+        if !tee_market_api::proposal_early_acceptance(decision.supply, decision.yes, decision.no)
+            .ok_or(status::FULL)?
+            || !tee_market_api::proposal_early_acceptance(locked, decision.yes, decision.no)
+                .ok_or(status::FULL)?
+        {
+            return Err(status::NOT_READY);
+        }
+        // The published result and native acknowledgement are based on the
+        // current actual custody, not the snapshot carried by the child.
+        decision.supply = locked.max(decision.yes.checked_add(decision.no).ok_or(status::FULL)?);
     }
     let endpoint = endpoint_hash(&terms.endpoint);
     // The authenticated immutable child sends its result once. Native replay
@@ -425,6 +475,14 @@ pub fn apply_decision(state: &mut State, out: &mut Out, input: &MessageInput<'_>
             ("yes", EventValue::U128(decision.yes)),
         ],
     );
+
+    // Fresh event-authority Root retains only open proposal/custody and
+    // pending native delivery records. The provider publishes the actual
+    // transition; there is no second permanent list or Root witness.
+    #[cfg(feature = "provider-eligibility-prototype")]
+    if crate::provider_mode(input, state) {
+        return Ok((decision.id, locked));
+    }
 
     if decision.accepted
         && match terms.action {
@@ -461,7 +519,7 @@ pub fn apply_decision(state: &mut State, out: &mut Out, input: &MessageInput<'_>
         };
         eligibility_event(out, input, state.votes.changes(), &changed);
     }
-    Ok(())
+    Ok((decision.id, locked))
 }
 
 /// B §5 idle Boosts: the parts of `[earned_from, earned_to)` inside the
@@ -475,7 +533,8 @@ pub fn idle(s: &mut State, out: &mut Out, input: &MessageInput<'_>) -> Result<()
         return Err(status::UNAUTHORIZED);
     }
     // Each answer is paid by one attached route: the root never pays.
-    let mut routes = amount_of(input.message.extra(), SHELL_CURRENCY_ID) / REPLY_ROUTE;
+    let mut routes = amount_of(input.message.extra(), SHELL_CURRENCY_ID)
+        / tee_market_api::ROOT_IDLE_REPLY_FUNDING;
     if routes == 0 {
         return Err(status::NOT_COVERED);
     }
@@ -509,7 +568,7 @@ pub fn idle(s: &mut State, out: &mut Out, input: &MessageInput<'_>) -> Result<()
                     earned_to: to,
                 }
                 .to_body(),
-                tee_market_api::MINING_FUEL,
+                tee_market_api::BOOSTS_CREDIT_FUEL,
             );
         }
     }
@@ -550,13 +609,20 @@ fn eligibility_event(out: &mut Out, input: &MessageInput<'_>, seq: u64, w: &Elig
 pub fn eligibility_list(s: &State, out: &mut Out, input: &MessageInput<'_>) -> Result<()> {
     let sender = internal_caller(input, status::UNAUTHORIZED)?;
     let x: EligibilityList = args(input.message.body())?;
-    if sender != k1::book(&s.shared, &x.model_hash, x.flags) {
+    if common::crypto::sha256(x.model_name.as_bytes()) != x.model_hash
+        || sender != k1::book(&s.shared, &x.model_name, x.flags)
+    {
         return Err(status::UNAUTHORIZED);
     }
     let all = &s.votes.listed;
     let page = ELIGIBILITY_PAGE as usize;
-    let pages = all.len().div_ceil(page).max(1);
-    if amount_of(input.message.extra(), SHELL_CURRENCY_ID) < REPLY_ROUTE * pages as u128 {
+    let pages = tee_market_api::eligibility_page_count(all.len()).ok_or(status::NOT_COVERED)?;
+    let prepaid = tee_market_api::eligibility_prepaid_pages(amount_of(
+        input.message.extra(),
+        SHELL_CURRENCY_ID,
+    ))
+    .ok_or(status::NOT_COVERED)?;
+    if prepaid < pages {
         return Err(status::NOT_COVERED);
     }
     let seq = s.votes.changes();
@@ -573,7 +639,7 @@ pub fn eligibility_list(s: &State, out: &mut Out, input: &MessageInput<'_>) -> R
                 windows: all[start..end].iter().map(window).collect(),
             }
             .to_body(),
-            tee_market_api::MINING_FUEL,
+            tee_market_api::BOOK_ELIGIBILITY_PAGE_FUEL,
         );
     }
     Ok(())

@@ -10,6 +10,7 @@ publish = false
 [features]
 testing = ["crypto"]
 crypto = ["dep:sha2", "dep:ed25519-dalek"]
+wallet-authority = ["avm-contract-sdk/event-rings"]
 
 [dependencies]
 avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }

@@ -41,7 +41,11 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let (scope, effective_at, critical, previous, current) = if test {
         (
-            "snp:Genoa:*",
+            match platforms[0] {
+                "SNP" => "snp:Genoa:*",
+                "TDX" => "tdx:*:*",
+                _ => "nitro:*:*",
+            },
             1_850_000_000u64,
             true,
             checked(&root, "tests/fixtures/synthetic_policy", platforms[0], None),

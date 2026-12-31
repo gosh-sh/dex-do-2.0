@@ -5,8 +5,8 @@
 //! unchanged.
 
 use crate::{
-    call, evidence, network::NetworkWallet, number, reserve, Allow, Buyer, Event, Kept, Next,
-    Offer, Open, Reply, Sent, Sort, View, Wallet,
+    call, evidence, network::NetworkWallet, reserve, Allow, Buyer, Event, Fraction, Kept, Next,
+    Offer, OfferId, Open, Operation, Reply, Sent, Sort, View, Wallet,
 };
 use rand_core::RngCore;
 use serde::Deserialize;
@@ -18,19 +18,27 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
-use tee_market_api::economics;
+use tee_market_api::{book_call_funding, economics, method, Rates};
+use tee_miner_provider_api::{endpoint::market_model, form};
 use tee_seller::{
     k1,
-    network::{read_key, NetworkChain, Start},
-    sdk_key_file::remove_left,
+    network::{parse_wallet, NetworkChain, Start},
     Fees,
 };
 use tokio::task::JoinHandle;
 
 pub use crate::usage::{Record, RecordedUsage, Usage};
 
-/// The most bytes of the application's ID of a call.
-pub const MAX_ID: usize = 256;
+/// U4: the miner release with which this program is published. The release step writes the file.
+pub const RELEASE: &str = include_str!("../../miner-release").trim_ascii();
+const _: () = assert!(
+    RELEASE.len() == 64,
+    "crates/miner-release holds no release id"
+);
+
+/// The words of a ready program for `Error::Outdated`.
+pub const UPDATE: &str = "the network has retired the release of this program, so it buys nothing \
+    more: update the program. Its open deals go on, and what they do not use comes back";
 
 /// The inputs of `Buyer::start` besides the native transport.
 pub struct Setup {
@@ -61,40 +69,50 @@ pub fn short(stream: &str) -> &str {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The network directory: `network.json` with the contract files that the client reads. The AVM
-    /// SDK's command and profile are in it too, or in the SDK's bundle that the variable `AVM_SDK`
-    /// names.
+    /// The network inputs of the miner image: `network.json` and the files that it names.
     pub network_dir: PathBuf,
     /// The file of the buyer wallet's key. The wallet is deployed and holds SHELL.
     pub wallet_key: PathBuf,
+    pub wallet_address: String,
     /// C9: the directory of the deals.
     pub state: PathBuf,
-    /// A directory on a memory-only filesystem, such as one under `/dev/shm`: the AVM SDK reads the
-    /// wallet key from a file there during each call, and the client refuses a disk.
-    pub key_dir: PathBuf,
+}
+
+fn bind_state(disk: &Path, address: [u8; 64]) -> Result<(), String> {
+    let binding = disk.join("wallet.address");
+    let expected = hex::encode(address);
+    match File::create_new(&binding) {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            file.write_all(expected.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    if std::fs::read_to_string(binding).map_err(|e| e.to_string())? != expected {
+        return Err("buyer state belongs to another Wallet".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn the_buyer_resumes_only_in_the_bound_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    bind_state(temp.path(), [1; 64]).unwrap();
+    assert!(bind_state(temp.path(), [2; 64]).is_err());
+    bind_state(temp.path(), [1; 64]).unwrap();
 }
 
 impl Config {
-    /// Reads the file and creates its `state` and `key_dir`.
+    /// Reads the file and creates its `state`.
     pub fn read(path: &Path) -> Result<Self, String> {
         let failed = |error: std::io::Error| format!("{}: {error}", path.display());
         let file = std::fs::read(path).map_err(failed)?;
         let config: Self = serde_json::from_slice(&file).map_err(|error| error.to_string())?;
-        for directory in [&config.state, &config.key_dir] {
-            std::fs::create_dir_all(directory).map_err(failed)?;
-        }
+        std::fs::create_dir_all(&config.state).map_err(failed)?;
         Ok(config)
-    }
-
-    /// The inputs of `network_dir`, with the AVM SDK of that directory or of `AVM_SDK`.
-    pub fn network(&self) -> Result<Start, String> {
-        let network = &self.network_dir;
-        if network.join("avm-local-stand").exists() {
-            return Start::open(network, &self.key_dir);
-        }
-        let sdk = std::env::var_os("AVM_SDK");
-        let sdk = sdk.ok_or("set AVM_SDK to the unpacked AVM SDK bundle")?;
-        Start::with_sdk(network, Path::new(&sdk), &self.key_dir)
     }
 }
 
@@ -142,6 +160,16 @@ pub enum Funding {
     Manual(u128),
 }
 
+/// C1 step 6: an offer's median over its answers of the last `RANK_WINDOW`, which the seller's TEE
+/// signed and the Book published as `tee.request.closed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Measured {
+    /// The median, rounded down.
+    pub median: u64,
+    /// The number of the answers that it rests on.
+    pub answers: u64,
+}
+
 /// A verified orderable offer of a model's canonical Book, as one read showed it.
 #[derive(Clone)]
 pub struct OfferInfo {
@@ -149,15 +177,18 @@ pub struct OfferInfo {
     pub seller_wallet: [u8; 64],
     /// The canonical provider endpoint.
     pub provider: String,
-    /// Input, cached input and output prices per million tokens.
-    pub prices: [u64; 3],
-    pub context_length: u32,
+    /// Its prices per million tokens; the last row ends at the offered context length.
+    pub rates: Rates,
     pub expires_at: u64,
     pub signed_at: u64,
     /// The deals that the offer can still open (B5).
     pub slots: u64,
     /// A verified protected listing; not a live qualification.
     pub protected: bool,
+    /// The tokens per second; none without a measured answer.
+    pub tokens_per_second: Option<Measured>,
+    /// The milliseconds to the first token; none without a measured answer.
+    pub first_token_ms: Option<Measured>,
     offer: Offer,
     /// The canonical Book of the read; a direct selection buys only from it.
     book: [u8; 64],
@@ -165,7 +196,8 @@ pub struct OfferInfo {
 
 /// The offers of one read, with the block time of that read.
 pub struct Offers {
-    /// Whether this call obtained an authenticated Book view.
+    /// Whether this call obtained an authenticated Book view. The first listing of a model may be
+    /// the view that the client has already read; `at` is its block time.
     pub available: bool,
     /// The block time, or zero when discovery was unavailable.
     pub at: u64,
@@ -192,7 +224,7 @@ impl Session {
 }
 
 /// Where a session stands, by what the client holds and has read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionState {
     /// The session has an order or a deal, and the client has not read the chain since its start.
     Unread,
@@ -202,20 +234,16 @@ pub enum SessionState {
     /// The session's deal takes calls.
     Open {
         stream: [u8; 64],
-        /// Input, cached input and output prices per million tokens.
-        prices: [u64; 3],
+        /// The prices per million tokens that the deal keeps.
+        rates: Rates,
         /// The deal's money in SHELL base units that neither its requests without an outcome nor its
         /// close need, by the last balance that the background read; none before that read.
         free: Option<u128>,
     },
-    /// The deal takes no new call; what it does not spend returns to the Wallet at its end.
-    Closing {
-        stream: [u8; 64],
-        prices: [u64; 3],
-        /// The chain time, in seconds, after which the deal can end; none before the chain has the
-        /// close.
-        ends_at: Option<u64>,
-    },
+    /// The deal takes no new call; what it does not spend returns to the Wallet at its end. The
+    /// seller ends it with its last bill, as soon as its running answers have ended. If the seller
+    /// is silent for more than 20 minutes, the client ends it.
+    Closing { stream: [u8; 64], rates: Rates },
     /// The session has no order and no deal: its deals ended, or none ever opened.
     Ended,
 }
@@ -270,6 +298,12 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// What the bytes are, as the provider named it.
+    pub fn content_type(&self) -> Option<&str> {
+        let value = self.rest.headers().get("content-type")?;
+        value.to_str().ok()
+    }
+
     /// The next bytes of the stream; none at its end.
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, Error> {
         if let Some(head) = self.head.take() {
@@ -287,20 +321,28 @@ pub enum Error {
     Invalid,
     /// No live purchased session of this handle.
     UnknownSession,
-    /// No eligible offer for an automatic selection.
+    /// No eligible offer for an automatic selection. `NetworkChain::verifier_error` then names the
+    /// verifier code without which the protected offers (X6) were refused.
     NoOffer,
     /// The directly selected offer is not orderable with its terms; nothing else is bought.
     Unavailable,
     /// The manual deal money is below the B4 minimum of the offer.
     Insufficient { minimum: u128 },
+    /// The Book refused the order with this status (`TEE_Market.md` §3.2), for example 1301 for an
+    /// offer that left the Book meanwhile; the order's money returned to the Wallet.
+    Refused(u32),
     /// The Wallet's authenticated balance does not hold what the order or `next` takes with its
     /// fees, so it did not go out: nothing is spent and nothing is open. Both are in SHELL base
     /// units. A new try can succeed once the Wallet holds more than `needed`, which grows with the
     /// Wallet's storage rent.
     NoFunds { needed: u128, balance: u128 },
-    /// The order or `next` was refused or never went out, which `NetworkChain::send_error` then
-    /// explains, or its deal failed C2 or X6. One that the Wallet cannot pay is `NoFunds`.
+    /// The order or `next` was refused or never went out (`NetworkChain::send_error` may say why),
+    /// or its deal failed C2 or X6. An order that the Book refused is `Refused`, and one that the
+    /// Wallet cannot pay is `NoFunds`.
     Failed,
+    /// U4: the miner release of this program is retired, so no order and no `next` goes out any more:
+    /// update the program. Requests on open deals, closing and the return of money go on.
+    Outdated,
     /// An earlier `next` of this deal has no outcome yet.
     Pending,
     /// The deal is closing.
@@ -324,7 +366,10 @@ impl Client {
             fees,
             disk,
         } = setup;
+        // U4: from the first read on, the view has the retirements of K3.
+        transport.follow(k1::code_store(&packages, &gosh));
         let buyer = Buyer::start(transport, address, parameters, packages, gosh, fees, disk).await;
+        *buyer.release.lock().unwrap() = Some(RELEASE.into());
         let follow = tokio::spawn(buyer.clone().follow());
         Client {
             buyer,
@@ -333,37 +378,50 @@ impl Client {
         }
     }
 
-    /// The buyer client of the Wallet of `seed` on the network `chain`. It neither deploys nor
-    /// funds the Wallet (K1).
+    /// K1, W1: local state follows the account across changes of signer.
     pub async fn connect(
         chain: Arc<NetworkChain>,
-        seed: &[u8; 32],
+        key_file: PathBuf,
+        address: [u8; 64],
         packages: k1::PackageIds,
         gosh: [u8; 32],
         fees: Fees,
         disk: PathBuf,
-    ) -> Self {
-        Self::connected(chain, seed, packages, gosh, fees, disk, true).await
+    ) -> Result<Self, String> {
+        Self::connected(
+            NetworkWallet::new(chain, key_file, address)?,
+            address,
+            packages,
+            gosh,
+            fees,
+            disk,
+        )
+        .await
+    }
+
+    pub async fn connect_with_seed(
+        chain: Arc<NetworkChain>,
+        seed: &[u8; 32],
+        address: [u8; 64],
+        packages: k1::PackageIds,
+        gosh: [u8; 32],
+        fees: Fees,
+        disk: PathBuf,
+    ) -> Result<Self, String> {
+        let transport = NetworkWallet::from_seed(chain, seed, address)?;
+        Self::connected(transport, address, packages, gosh, fees, disk).await
     }
 
     async fn connected(
-        chain: Arc<NetworkChain>,
-        seed: &[u8; 32],
+        transport: NetworkWallet,
+        address: [u8; 64],
         packages: k1::PackageIds,
         gosh: [u8; 32],
         fees: Fees,
         disk: PathBuf,
-        spends: bool,
-    ) -> Self {
-        let key = ed25519_dalek::SigningKey::from_bytes(seed)
-            .verifying_key()
-            .to_bytes();
-        let address = k1::wallet(&packages, &gosh, &key);
-        let transport = NetworkWallet::new(chain, seed, address);
-        if !spends {
-            // Without the key nothing is sent, not even the top-up of an open deal.
-            transport.close();
-        }
+    ) -> Result<Self, String> {
+        std::fs::create_dir_all(&disk).map_err(|e| e.to_string())?;
+        bind_state(&disk, address)?;
         let setup = Setup {
             address,
             parameters: k1::parameters(&packages, &gosh),
@@ -372,12 +430,25 @@ impl Client {
             fees,
             disk,
         };
-        Self::start(Arc::new(transport), setup).await
+        Ok(Self::start(Arc::new(transport), setup).await)
     }
 
     /// `connect` with the inputs of `config`, once on its `state` at a time; the first read takes the
     /// Books of `models` too. A client that never `spends` only reads: it sends no message.
     pub async fn open(config: &Config, models: &[String], spends: bool) -> Result<Opened, String> {
+        Self::open_with_deals(config, models, spends, &[]).await
+    }
+
+    /// `open` that also reads the whole history of these `deals`, by their Streams, of the Books of
+    /// `models`. M 3.1: a deal that ended before the last `RANK_WINDOW` and is not on the disk any
+    /// more has its results only in a view whose first read knows it.
+    pub async fn open_with_deals(
+        config: &Config,
+        models: &[String],
+        spends: bool,
+        deals: &[[u8; 64]],
+    ) -> Result<Opened, String> {
+        let network = &config.network_dir;
         // C8: two programs on one state would give the same request number twice.
         let state = config.state.display();
         let running = File::create(config.state.join("running.lock"));
@@ -385,34 +456,63 @@ impl Client {
         if running.try_lock().is_err() {
             return Err(format!("another running program uses the state {state}"));
         }
-        remove_left(&config.key_dir);
-        let start = config.network()?;
+        let start = Start::client(network)?;
         let (packages, gosh) = (start.settings.packages, start.settings.gosh);
         let block = Duration::from_millis(start.settings.block_production_ms);
+        let methods = crate::read_methods(&config.state);
         let books: Vec<_> = models
             .iter()
-            .map(|model| k1::book(&packages, &gosh, model))
+            .map(|model| {
+                let model = market_model(model);
+                k1::book(
+                    &packages,
+                    &gosh,
+                    model,
+                    methods.get(model).copied().unwrap_or(0),
+                )
+            })
             .collect();
-        let chain = NetworkChain::new(start.settings, &books, &[], start.proof)?;
+        let chain = NetworkChain::client(start.settings, &books, deals)?;
         let chain = Arc::new(chain);
-        let seed = read_key(&config.wallet_key)?;
+        let address = parse_wallet(&config.wallet_address)?;
         let disk = config.state.clone();
-        let mut client = Self::connected(
-            chain.clone(),
-            &seed,
-            packages,
-            gosh,
-            start.fees,
-            disk,
-            spends,
-        )
-        .await;
+        let transport = NetworkWallet::new(chain.clone(), config.wallet_key.clone(), address)?;
+        if !spends {
+            transport.close();
+        }
+        let mut client =
+            Self::connected(transport, address, packages, gosh, start.fees, disk).await?;
         client._running = Some(running);
         Ok(Opened {
             client,
             chain,
             block,
         })
+    }
+
+    /// C1: buys `model` by the pricing `method` from now on, also after a restart: 0 tokens, 1
+    /// pictures, 2 film time, 3 sound time, 4 characters, 5 film area, 6 run time, 7 requests. Each
+    /// has its own Book. A model not named here is bought by tokens. One client buys a model in one
+    /// way at a time: `Pending` while a deal or an order of the former one is open.
+    pub fn price_by(&self, model: &str, method: u64) -> Result<(), Error> {
+        if method >= tee_miner_provider_api::prices::METHODS {
+            return Err(Error::Invalid);
+        }
+        match self.buyer.price_by(model, method) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::Pending),
+            Err(_) => Err(Error::Transport),
+        }
+    }
+
+    /// K1: the Book of `model` and of its pricing method.
+    pub fn book(&self, model: &str) -> [u8; 64] {
+        self.buyer.book(model)
+    }
+
+    /// W1: the current reason signing is paused, including revocation or a missing key file.
+    pub fn signing_paused(&self) -> Option<String> {
+        self.buyer.wallet.signer_status()
     }
 
     /// The Wallet's address and its authenticated SHELL balance; none when unknown.
@@ -448,8 +548,9 @@ impl Client {
 
     /// For the user of a ready program: tells each payment into a deal, what came back from an ended
     /// one and each request whose certified tokens are others than the usage that the provider
-    /// reported, as the client reads them from this call on, and each new `trouble` that holds the
-    /// client up, such as `NetworkChain::send_error`. It looks once per `block` and never ends.
+    /// reported, as the client reads them from this call on, each new `trouble` that holds the
+    /// client up, such as `NetworkChain::send_error`, and `UPDATE` once (U4). It looks once per
+    /// `block` and never ends.
     pub fn news<'a>(
         &'a self,
         trouble: impl Fn() -> Option<String> + 'a,
@@ -458,6 +559,7 @@ impl Client {
     ) -> impl std::future::Future<Output = ()> + 'a {
         let (mut last, mut told) = (self.view(), None);
         let mut since = last.now;
+        let mut outdated = false;
         let own = |request: &Request| {
             let deals = self.buyer.deals.lock().unwrap();
             deals.iter().any(|deal| deal.deal.stream == request.stream)
@@ -471,17 +573,24 @@ impl Client {
                 if since == 0 {
                     since = view.now;
                 }
-                let new = view.events.iter().skip(last.events.len());
+                let old: std::collections::BTreeSet<_> =
+                    last.events.iter().map(|event| &event.id).collect();
+                let new = view.events.iter().filter(|event| !old.contains(&event.id));
                 for event in new.filter(|event| event.block_time >= since) {
                     let text = |name: &str| event.data[name].as_str().unwrap_or_default();
                     let money = |name: &str| text(name).parse().map_or("unknown".into(), shell);
                     match event.name.as_str() {
+                        "tee.stream.refunded" => say(format!(
+                            "deal {}: the top-up of {} was returned without funding the Stream",
+                            short(&hex::encode(event.source)),
+                            money("amount")
+                        )),
                         "tee.stream.funded" => say(format!(
                             "deal {}: {} went in; this also cost {} for the Book and the network's \
                              fees",
                             short(&hex::encode(event.source)),
-                            money("amount"),
-                            shell(tee_market_api::BOOK_FEE)
+                            funding(&view, event).map_or_else(|| money("amount"), shell),
+                            shell(funding_cost(&view, event))
                         )),
                         "tee.deal.ended" => say(format!(
                             "deal {}: ended, {} came back",
@@ -502,13 +611,14 @@ impl Client {
                         // Its answer is not at its end yet, or had no usage.
                         return own(request);
                     };
-                    if let Some([input, cached, output]) =
+                    if let Some([input, cached, output, write_short, write_long]) =
                         usage.certified.filter(|_| usage.differs())
                     {
                         say(format!(
                             "deal {}, request {}: the seller's TEE signed other tokens than the \
-                             provider reported; signed: input {input} (cached {cached}), output \
-                             {output}; reported {usage}",
+                             provider reported; signed: input {input} (cached {cached}, cache \
+                             writes {write_short} short and {write_long} long), output {output}; \
+                             reported {usage}",
                             short(&hex::encode(request.stream)),
                             request.n
                         ));
@@ -516,6 +626,10 @@ impl Client {
                     false
                 });
                 last = view;
+                if !outdated && self.buyer.outdated(&last) {
+                    outdated = true;
+                    say(UPDATE.into());
+                }
                 let new = trouble();
                 if new != told {
                     if let Some(reason) = &new {
@@ -532,6 +646,32 @@ impl Client {
         self.buyer.set_sort(sort);
     }
 
+    /// C1 step 3: the application's minimum speed in tokens per second: an offer whose median is
+    /// below it gets no new session while another offer is left; none for no minimum.
+    pub fn minimum_speed(&self, minimum: Option<u64>) {
+        *self.buyer.minimum_speed.lock().unwrap() = minimum;
+    }
+
+    /// C1 step 4: the application's typical request: its input tokens, how many of them the provider
+    /// reads from its cache, writes to it for the short time and writes to it for the long time, and
+    /// its output tokens. The automatic selection compares the offers by what exactly this request
+    /// costs, and an offer whose context length cannot hold it is out as with `allow`; none for the
+    /// market's `TYPICAL_REQUEST`, which leaves no offer out. `Invalid` for a request without an input
+    /// token of none of the three kinds or without an output token.
+    pub fn typical_request(&self, typical: Option<[u32; 5]>) -> Result<(), Error> {
+        let typical = match typical {
+            Some([input, cached, short, long, output]) => {
+                let parts = [cached, short, long];
+                let rest = parts.into_iter().try_fold(input, u32::checked_sub);
+                let rest = rest.filter(|rest| *rest > 0 && output > 0);
+                Some([rest.ok_or(Error::Invalid)?, cached, short, long, output])
+            }
+            None => None,
+        };
+        *self.buyer.typical.lock().unwrap() = typical;
+        Ok(())
+    }
+
     /// C1: the buyer's own filter of the offers it permits (endpoint, model, price, context), which
     /// every listing and choice applies before ranking, with no fallback to an excluded offer;
     /// none permits every offer.
@@ -542,14 +682,12 @@ impl Client {
     /// C1, X6, GOSH Sandbox §5 `receipt_required`: a TEE-only choice: only protected offers on a
     /// live qualification, with no fallback to plain TLS.
     pub fn require_protected(&self, required: bool) {
-        self.buyer
-            .protected
-            .required
-            .store(required, Ordering::SeqCst);
+        self.buyer.require_protected(required);
     }
 
     /// The verified orderable offers of `model`'s canonical Book. Nothing is bought.
     pub async fn offers(&self, model: &str) -> Offers {
+        let model = market_model(model);
         let buyer = &self.buyer;
         let book = buyer.book(model);
         let view = if buyer.follow_book(book) {
@@ -557,7 +695,7 @@ impl Client {
         } else {
             buyer.discovery_view().await
         };
-        let Some(view) = view else {
+        let Some(view) = view.filter(|_| !buyer.wallet.unserved(book)) else {
             return Offers {
                 available: false,
                 at: 0,
@@ -565,19 +703,53 @@ impl Client {
             };
         };
         let protected = buyer.protected.required.load(Ordering::SeqCst);
-        let offers = buyer.eligible(&view, model, &Value::Null, protected);
+        let offers = buyer.eligible(&view, model, &Value::Null, None, protected);
+        // B2, B5: a retained Book count already accounts for every opening up to its counter.
+        // Otherwise replay the native endpoint's total and the later deals of the same offer.
+        let mut native = BTreeMap::new();
+        let mut slots: BTreeMap<OfferId, u64> = BTreeMap::new();
+        for event in view.events.iter().filter(|event| event.source == book) {
+            if event.name == "tee.offer.stored" {
+                if let Some(id) = crate::offer_id(&event.data) {
+                    native.remove(&id);
+                    if let Some(left) = event.data[crate::NATIVE_SLOTS].as_u64() {
+                        native.insert(id, left);
+                    }
+                }
+                let left = event.data["slots"].as_u64();
+                slots.extend(crate::offer_id(&event.data).zip(left));
+            } else if let Some(left) =
+                crate::opened_offer(book, event).and_then(|(_, id)| slots.get_mut(&id))
+            {
+                *left = left.saturating_sub(1);
+            }
+        }
+        let (_, answers) = buyer.history(&view, book, &crate::offers_by_stream(&view, book));
+        let (speeds, first_tokens) = (crate::speeds(&answers), crate::first_tokens(&answers));
+        let measured = |medians: &BTreeMap<OfferId, (Fraction, u64)>, offer: &Offer| {
+            let ((numerator, denominator), answers) = medians.get(&offer.id())?;
+            Some(Measured {
+                median: u64::try_from(&(numerator / denominator)).ok()?,
+                answers: *answers,
+            })
+        };
         let offers = offers
             .into_iter()
-            .map(|(offer, slots)| OfferInfo {
+            .map(|offer| OfferInfo {
                 model: model.to_owned(),
                 seller_wallet: offer.seller_wallet,
                 provider: offer.provider.clone(),
-                prices: offer.prices,
-                context_length: offer.context_length,
+                rates: offer.rates.clone(),
                 expires_at: offer.expires_at,
                 signed_at: offer.signed_at,
-                slots,
+                slots: native
+                    .get(&offer.id())
+                    .or_else(|| slots.get(&offer.id()))
+                    .copied()
+                    .unwrap_or(0),
                 protected: offer.protected.is_some(),
+                tokens_per_second: measured(&speeds, &offer),
+                first_token_ms: measured(&first_tokens, &offer),
                 offer,
                 book,
             })
@@ -591,7 +763,8 @@ impl Client {
 
     /// An explicit purchase of a deal of `model`, ready once C2 (and X6 for a protected offer)
     /// passed. A direct selection orders exactly its offer and terms; a manual funding orders
-    /// once with exactly its amount.
+    /// once with exactly its amount. The offers are those of the last background read; without a
+    /// current one it waits for the next read.
     pub async fn buy(
         &self,
         model: &str,
@@ -599,10 +772,14 @@ impl Client {
         funding: Funding,
     ) -> Result<Session, Error> {
         let buyer = &self.buyer;
+        let model = market_model(model);
         let manual = match funding {
-            // G6: the deal money with the Book's tariff is one u128 attachment.
+            // G6: the deal money with the Book's funding is one u128 attachment.
             Funding::Manual(amount)
-                if amount == 0 || amount.checked_add(tee_market_api::BOOK_FEE).is_none() =>
+                if amount == 0
+                    || amount
+                        .checked_add(book_call_funding(method::MARKET_ORDER))
+                        .is_none() =>
             {
                 return Err(Error::Invalid)
             }
@@ -610,13 +787,18 @@ impl Client {
             Funding::Auto => None,
         };
         let book = buyer.book(model);
-        buyer.follow_book(book);
-        let view = buyer.discovery_view().await.ok_or(Error::Transport)?;
+        // An offer that left the Book after this view is refused by the Book (B4), which returns
+        // the order's money (G11).
+        let view = buyer.purchase_view(book).await;
+        let view = view.filter(|_| !buyer.wallet.unserved(book));
+        let view = view.ok_or(Error::Transport)?;
+        if buyer.outdated(&view) {
+            return Err(Error::Outdated);
+        }
         let protected = buyer.protected.required.load(Ordering::SeqCst);
         let offers: Vec<Offer> = buyer
-            .eligible(&view, model, &Value::Null, protected)
+            .eligible(&view, model, &Value::Null, None, protected)
             .into_iter()
-            .map(|(offer, _)| offer)
             .collect();
         let listing = |offer: &Offer| {
             offer
@@ -640,8 +822,7 @@ impl Client {
                     .iter()
                     .find(|offer| {
                         offer.id() == chosen.offer.id()
-                            && offer.prices == chosen.offer.prices
-                            && offer.context_length == chosen.offer.context_length
+                            && offer.rates == chosen.offer.rates
                             && listing(offer) == listing(&chosen.offer)
                     })
                     .ok_or(Error::Unavailable)?,
@@ -699,17 +880,20 @@ impl Client {
         })
     }
 
-    /// B4, G3, G8: the Book's opening minimum plus the first invoice report route.
+    /// B4, G3, G8: the Book's opening minimum.
     fn minimum(&self, offer: &Offer, view: &crate::View) -> Option<u128> {
         let market = view.value(self.buyer.parameters, "market");
-        let value = |name: &str| u32::try_from(market[name].as_u64()?).ok();
-        let worst = reserve(offer.prices, offer.context_length, None);
-        economics::checked_min_manual_order_money(
+        let bp = u32::try_from(market["commission_bp"].as_u64()?).ok()?;
+        if bp > 10_000 {
+            return None;
+        }
+        let worst = reserve(&offer.rates, None).max(offer.rates.reserve(None)?);
+        let covered = self.buyer.covers();
+        economics::checked_min_opening_money_for_rates_with_coverage(
+            &offer.rates,
             worst,
-            value("commission_bp")?,
-            value("closing_s")?,
-            value("stream_idle_s")?,
-            self.buyer.fees.invoice_report,
+            bp,
+            covered,
         )
     }
 
@@ -724,7 +908,7 @@ impl Client {
         self.chat_as(None, body, session).await
     }
 
-    /// `chat` with the application's own `id` of the call, 1 to `MAX_ID` bytes, which never leaves
+    /// `chat` with the application's own `id` of the call, nonempty, which never leaves
     /// this computer. Before each request of the call goes out, the client writes a `Record` with the
     /// `id` to its disk: also for a request to another seller, and when the call ends without a
     /// `Request` or is cancelled. The usage of the request goes into its record, which stays after
@@ -736,7 +920,7 @@ impl Client {
         body: Value,
         session: Option<&Session>,
     ) -> Result<(Request, Answer), Error> {
-        if id.is_empty() || id.len() > MAX_ID {
+        if id.is_empty() {
             return Err(Error::Invalid);
         }
         self.chat_as(Some(id), body, session).await
@@ -755,17 +939,45 @@ impl Client {
         self.buyer.acknowledge(request)
     }
 
+    /// C0: one call of an operation beside chat, such as a picture, an embedding or a transcription.
+    /// The model is the one in its body; session, selection and funding are those of `chat`. An
+    /// answer with status 200 is always a `Stream`, byte for byte as the provider sent it:
+    /// `Stream::content_type` tells what it is.
+    pub async fn operation(
+        &self,
+        operation: Operation,
+        session: Option<&Session>,
+    ) -> Result<(Request, Answer), Error> {
+        let model = form::model(&operation.content_type, &operation.body).ok_or(Error::Invalid)?;
+        if !operation.path.starts_with('/') {
+            return Err(Error::Invalid);
+        }
+        let body = serde_json::json!({ "model": model });
+        self.call_as(None, body, Some(Arc::new(operation)), session)
+            .await
+    }
+
     async fn chat_as(
         &self,
         id: Option<&str>,
         body: Value,
         session: Option<&Session>,
     ) -> Result<(Request, Answer), Error> {
+        self.call_as(id, body, None, session).await
+    }
+
+    async fn call_as(
+        &self,
+        id: Option<&str>,
+        body: Value,
+        operation: Option<Arc<Operation>>,
+        session: Option<&Session>,
+    ) -> Result<(Request, Answer), Error> {
         let named = body["session_id"].as_str();
         let (header, purchased) = match session {
             None => (None, false),
             Some(session) => {
-                if body["model"] != session.model.as_str()
+                if body["model"].as_str().map(market_model) != Some(&session.model)
                     || named.is_some_and(|id| id != session.id)
                 {
                     return Err(Error::Invalid);
@@ -776,8 +988,10 @@ impl Client {
                 (Some(session.id.as_str()), session.purchased)
             }
         };
-        let failed = Mutex::default();
-        let reply = self.buyer.chat_as(body, header, purchased, id, &failed);
+        let failed = Arc::default();
+        let reply = self
+            .buyer
+            .call_as(body, operation, header, purchased, id, &failed);
         answered(reply.await, &failed)
     }
 
@@ -788,7 +1002,7 @@ impl Client {
         body: Value,
         x_session_id: Option<&str>,
     ) -> Result<(Request, Answer), Error> {
-        let failed = Mutex::default();
+        let failed = Arc::default();
         let reply = self.buyer.chat_as(body, x_session_id, false, None, &failed);
         answered(reply.await, &failed)
     }
@@ -808,7 +1022,7 @@ impl Client {
     }
 
     /// C10 for a manually funded deal: one `market.next` with exactly `amount` and the Book's
-    /// tariff, once the earlier one has its outcome; it returns at the deal's next funding, at its
+    /// funding, once the earlier one has its outcome; it returns at the deal's next funding, at its
     /// closing, which refunds the `next` (S7), or at the send's definitive failure (G11).
     /// An unavailable current view returns `Error::Transport` before any send.
     pub async fn fund(&self, session: &Session, amount: u128) -> Result<(), Error> {
@@ -820,8 +1034,8 @@ impl Client {
             .unwrap()
             .purchase
             .is_some_and(|(_, manual)| manual);
-        // G6: the amount with the Book's tariff is one u128 attachment.
-        let value = amount.checked_add(tee_market_api::BOOK_FEE);
+        // G6: the amount with the Book's funding is one u128 attachment.
+        let value = amount.checked_add(book_call_funding(method::MARKET_NEXT));
         let Some(value) = value.filter(|_| amount > 0 && manual) else {
             return Err(Error::Invalid);
         };
@@ -834,6 +1048,23 @@ impl Client {
         if deal.closed.load(Ordering::SeqCst) || closing(&view) {
             return Err(Error::Closed);
         }
+        if buyer.outdated(&view) {
+            return Err(Error::Outdated);
+        }
+        let returned = |view: &crate::View| {
+            view.events
+                .iter()
+                .filter(|e| {
+                    e.source == deal.deal.stream
+                        && e.name == "tee.stream.refunded"
+                        && e.data["amount"]
+                            .as_str()
+                            .and_then(|n| n.parse::<u128>().ok())
+                            == Some(amount)
+                })
+                .count()
+        };
+        let refunds = returned(&view);
         let fundings = buyer.money(&deal, &view).fundings;
         if !buyer.begin_funding(&deal, fundings) {
             return Err(if deal.closed.load(Ordering::SeqCst) {
@@ -847,6 +1078,7 @@ impl Client {
         let Sent::Unknown(nonce) = sent else {
             return Err(buyer.no_funds(value).await.unwrap_or(Error::Failed));
         };
+        let mut reported = false;
         loop {
             if buyer.money(&deal, &view).fundings > fundings {
                 return Ok(());
@@ -855,13 +1087,38 @@ impl Client {
             if closing(&view) {
                 return Err(Error::Closed);
             }
+            // S7: the Stream itself proved that the payment was returned.
+            // A missing event cannot authorize another payment.
+            if returned(&view) > refunds {
+                // Refunded is a terminal observation. Keep the reservation until the
+                // native outcome, so a delayed first payment cannot be spent twice.
+                return Err(Error::Failed);
+            }
             if let Some(nonce) = nonce {
                 if buyer.failed(&view, deal.book, nonce).await {
+                    let fuel = tee_market_api::FUEL;
+                    if buyer.out_of_fuel(&view, deal.book, "market.next", fuel, nonce) {
+                        return Err(Error::Refused(crate::OUT_OF_FUEL));
+                    }
                     buyer.set_topped(&deal, |topped| {
                         topped.take_if(|(_, sent)| *sent == Some(nonce));
                     });
                     return Err(Error::Failed);
                 }
+            }
+            if !reported
+                && nonce.is_some_and(|n| {
+                    view.events.iter().any(|e| {
+                        e.source == buyer.address
+                            && e.name == "tee.wallet.sent"
+                            && e.data["nonce"].as_u64() == Some(n)
+                            && e.data["method"].as_u64() == Some(method::MARKET_NEXT)
+                            && crate::field(&e.data, "to") == deal.book
+                    })
+                })
+            {
+                eprintln!("deal {}: the wallet sent the top-up of {} to the Book. The Stream has yet to confirm funding.", short(&hex::encode(deal.deal.stream)), shell(amount));
+                reported = true;
             }
             view = buyer.read_after(&view).await;
         }
@@ -912,8 +1169,16 @@ impl Client {
     /// reader stops and no deal is closed (C9).
     pub fn shutdown(self) {}
 
+    /// C10: waits until the client has topped up what its deals need after the calls so far, which it
+    /// otherwise does only while it runs. A program that ends after one call awaits it before
+    /// `shutdown`; without it the deal is never topped up, and its calls get `402 not_covered`. It
+    /// waits as long as the network gives no answer; dropping it loses nothing.
+    pub async fn settle(&self) {
+        self.buyer.settled().await;
+    }
+
     fn session_kind(&self, id: &str, model: &str) -> Option<bool> {
-        let key = (id.to_owned(), model.to_owned());
+        let key = (id.to_owned(), market_model(model).to_owned());
         let sessions = self.buyer.sessions.lock().unwrap();
         match sessions.get(&key) {
             Some(deal) => Some(deal.kept.lock().unwrap().purchase.is_some()),
@@ -941,6 +1206,7 @@ impl Client {
     /// The state of the session `id` of `model`, as `sessions` gives it. A call in an automatically
     /// funded session that has `Ended` orders its next deal, unless the session was closed.
     pub fn session_state(&self, id: &str, model: &str) -> std::io::Result<SessionState> {
+        let model = market_model(model);
         let mut found = self.states(|kept| kept.session == id && kept.model == model)?;
         Ok(found.pop().map_or(SessionState::Ended, |(_, state)| state))
     }
@@ -993,11 +1259,10 @@ impl Client {
                 model: kept.model,
                 purchased: kept.purchase.is_some(),
             };
-            let known = sessions
-                .entry((session.id.clone(), session.model.clone()))
-                .or_insert_with(|| (session.clone(), state));
-            if state.rank() > known.1.rank() {
-                *known = (session, state);
+            let key = (session.id.clone(), session.model.clone());
+            let known = sessions.get(&key);
+            if known.is_none_or(|(_, known): &(_, SessionState)| state.rank() > known.rank()) {
+                sessions.insert(key, (session, state));
             }
         }
         Ok(sessions.into_values().collect())
@@ -1007,15 +1272,10 @@ impl Client {
     /// its session and whether the client `closed` it.
     fn state(&self, deal: &Open, live: bool, closed: bool, events: &[&Event]) -> SessionState {
         let stream = deal.deal.stream;
-        let prices = [320, 328, 336].map(|at| number(&deal.terms, at));
-        let mut closing = events.iter().rev();
-        let closing = closing.find(|e| e.source == stream && e.name == "tee.stream.closing");
-        if closed || closing.is_some() {
-            return SessionState::Closing {
-                stream,
-                prices,
-                ends_at: closing.and_then(|event| event.data["ends_at"].as_u64()),
-            };
+        let rates = deal.rates.clone();
+        let mut events_of = events.iter();
+        if closed || events_of.any(|e| e.source == stream && e.name == "tee.stream.closing") {
+            return SessionState::Closing { stream, rates };
         }
         if !live {
             return SessionState::Ordering;
@@ -1028,7 +1288,7 @@ impl Client {
         });
         SessionState::Open {
             stream,
-            prices,
+            rates,
             free,
         }
     }
@@ -1038,7 +1298,7 @@ impl Client {
         let purchased = self.session_kind(id, model)?;
         Some(Session {
             id: id.to_owned(),
-            model: model.to_owned(),
+            model: market_model(model).to_owned(),
             purchased,
         })
     }
@@ -1050,8 +1310,8 @@ impl Client {
     }
 }
 
-/// A reply with the reference of its request; `failed` is the shortfall that ended the last order of
-/// its call.
+/// A reply with the reference of its request; `failed` is why the last order of its call opened no
+/// deal.
 fn answered(
     (sent, reply): (Option<([u8; 64], u64)>, Reply),
     failed: &Mutex<Option<Error>>,
@@ -1061,15 +1321,16 @@ fn answered(
     match (request, reply) {
         (Some(request), Reply::Json(status, body)) => Ok((request, Answer::Json(status, body))),
         (Some(request), Reply::Stream(head, rest)) => {
-            let head = Some(head);
+            let head = Some(head).filter(|head| !head.is_empty());
             Ok((request, Answer::Stream(Stream { head, rest })))
         }
         (request, _) => Err(match failed.lock().unwrap().take() {
-            Some(error @ (Error::NoFunds { .. } | Error::NoOffer | Error::Transport))
-                if request.is_none() =>
-            {
-                error
-            }
+            Some(
+                error @ (Error::NoFunds { .. }
+                | Error::Outdated
+                | Error::NoOffer
+                | Error::Transport),
+            ) if request.is_none() => error,
             _ => Error::NoAnswer(request),
         }),
     }
@@ -1092,4 +1353,41 @@ pub(crate) fn receipt(buyer: &Buyer, request: &Request) -> std::io::Result<Recei
         Some(_) => Receipt::Pending,
         None => Receipt::NotApplicable,
     })
+}
+
+/// G6: what the buyer paid the Book beside the money of the `tee.stream.funded` `event` of a deal:
+/// its first funding is that of the `order`, every later one that of a `next`.
+pub fn funding_cost(view: &View, event: &Event) -> u128 {
+    book_call_funding(match first_funding(view, event) {
+        true => method::MARKET_ORDER,
+        false => method::MARKET_NEXT,
+    })
+}
+
+fn first_funding(view: &View, event: &Event) -> bool {
+    let first = |e: &&Event| e.source == event.source && e.name == event.name;
+    let first = view.events.iter().find(first);
+    first.is_some_and(|first| first.id == event.id)
+}
+
+/// S1, B5: the money that the buyer put into a deal with the `tee.stream.funded` `event`. The first
+/// event is without what the deployment holds until the end of the deal, so the terms of the deal
+/// say it. None while the view does not have them.
+pub fn funding(view: &View, event: &Event) -> Option<u128> {
+    if !first_funding(view, event) {
+        return event.data["amount"].as_str()?.parse().ok();
+    }
+    view.events.iter().find_map(|opening| {
+        let terms = crate::opened_terms(opening.source, opening)?;
+        (terms[..64] == event.source).then_some(())?;
+        Some(u128::from_be_bytes(terms[336..352].try_into().ok()?))
+    })
+}
+
+/// Native market stand adapter: the reports of its `events` as the results of their requests.
+#[cfg(feature = "test-access")]
+#[doc(hidden)]
+pub fn stand_requests(mut events: Vec<Event>) -> Vec<Event> {
+    crate::network::open_reports(&mut Default::default(), &mut events);
+    events
 }

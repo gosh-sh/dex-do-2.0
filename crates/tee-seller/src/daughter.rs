@@ -6,7 +6,7 @@
 
 use crate::daughter_chain::{self as chain, Lineage};
 use crate::policy_opening::policy_opening;
-use crate::sandbox::{Event, Inbound, NetworkRelease};
+use crate::sandbox::{Event, NetworkRelease};
 use sandbox_records::canon::{self, obj, Origin, Reader};
 use sandbox_records::crypto::sha256;
 use sandbox_records::sbc3::{report_data, STAGE_BOOT};
@@ -14,6 +14,8 @@ use sandbox_records::{
     AppraisalView, AttestationOpening, Boot, BootKey, Checkpoint, DaughterManifest, Launch,
     Placement, PolicyOpening, Profile, Record,
 };
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use tee_miner_verifier::{
     daughter_policy, policy_hash, verify_daughter_attestation, Collateral, HardwareIdentity,
     Platform, VerificationPolicy,
@@ -27,6 +29,8 @@ pub struct Daughter {
     pub csp_id: Option<Vec<u8>>,
     /// T §22 DeployCert `hw_identity`: SHA-256 of the SNP `CHIP_ID` or of the TDX PPID.
     pub hw_identity: [u8; 32],
+    /// GOSH Sandbox S3: the exclusive end of the report's collateral.
+    pub collateral_expires_at: u64,
 }
 
 /// The `effective_at` of the latest critical change the approved build includes (K4
@@ -39,13 +43,24 @@ pub struct Trust {
     pub verifier_wasm: Vec<u8>,
 }
 
+impl Trust {
+    /// Extensions X12: whether `policy`, when it names this executable's code, names the V4 policy of
+    /// that code before or since its `effective_at`. The policies of another selection are not here.
+    pub fn names(&self, policy: &PolicyOpening) -> bool {
+        let Some(opening) = policy_opening(&self.verifier_wasm, &policy.code_hash) else {
+            return true;
+        };
+        [opening.previous, opening.current].into_iter().any(|rule| {
+            serde_json::from_value(rule).is_ok_and(|rule: VerificationPolicy| {
+                policy_hash(&rule).ok() == Some(policy.policy_sha256)
+            })
+        })
+    }
+}
+
 /// Verifies the original evidence and collateral of a daughter and returns its authenticated
 /// facts only when its REPORT_DATA is exactly `report_data`.
-#[async_trait::async_trait]
 pub trait Appraiser: Send + Sync {
-    /// Reads the proved facts of the authorization again, before each pass of the run.
-    async fn refresh(&self) {}
-
     fn appraise(
         &self,
         evidence: &[u8],
@@ -57,6 +72,21 @@ pub trait Appraiser: Send + Sync {
     /// selected verifier policy and the admission facts this appraiser was authorized by; `None`
     /// when the verifier's selection is not established.
     fn view(&self, decision_block: &[u8; 32]) -> Option<AppraisalView>;
+
+    /// Security Protocol S3, S4: the earliest known exclusive end of an authority that lasts to
+    /// `until`: the K3 retirement of the daughter release, of its designated miner release and of
+    /// the parent's own miner release `parent`; `None` while those facts are not established.
+    fn authority_until(&self, parent: &[u8; 32], until: u64) -> Option<u64>;
+}
+
+/// The proved facts that authorize an `Appraiser`.
+#[async_trait::async_trait]
+pub trait Authorization: Send + Sync {
+    /// Reads the facts again, before each pass of the run, and gives the appraiser that they
+    /// authorize: one that accepts nothing after a failed read. The pass and the exchanges with
+    /// the daughters that it starts keep it, so a later failed read decides nothing for them
+    /// (Security Protocol S2).
+    async fn appraiser(&self) -> Arc<dyn Appraiser>;
 }
 
 /// The shared core's appraisal of one daughter release.
@@ -70,6 +100,10 @@ pub struct DaughterAppraiser {
     selected: Option<PolicyOpening>,
     /// Extensions X12: the checkpoints of the K3 and V2 facts of the authorization.
     admissions: Vec<Checkpoint>,
+    /// S3: the known K3 retirement of the daughter release or of its designated miner release,
+    /// the earlier one, and of each miner release.
+    retire_at: Option<u64>,
+    retiring: BTreeMap<[u8; 32], u64>,
 }
 
 impl DaughterAppraiser {
@@ -89,8 +123,8 @@ impl DaughterAppraiser {
         trust: &Trust,
         release: &NetworkRelease,
         manifest: &[u8],
-        code_store: &[(Event, Inbound)],
-        verifier: &[(Event, Inbound)],
+        code_store: &[Event],
+        verifier: &[Event],
         now_seconds: u64,
     ) -> Option<Self> {
         let k3 = chain::code_store(release)?;
@@ -111,6 +145,9 @@ impl DaughterAppraiser {
         {
             return None;
         }
+        let retiring = chain::retiring(&k3, code_store);
+        let designated = vlek.and_then(|miner| retiring.get(&miner).copied());
+        let retire_at = [a.retire_at, designated].into_iter().flatten().min();
         let mut admissions = a.facts;
         let csp_ids = match vlek {
             Some(miner) => chain::csp_entry(&k3, &miner, code_store, now_seconds, &mut admissions)?,
@@ -119,8 +156,9 @@ impl DaughterAppraiser {
         let platform_verifier = chain::verifier(release, m.platform())?;
         // K4, GOSH Sandbox S3: the current selection of the platform verifier and its opening;
         // no current selection or no opening of it for this platform refuses.
-        let (selection, selected_code_id, code_hash) =
-            chain::selection(&platform_verifier, verifier)?;
+        let code_hash = *blake3::hash(&trust.verifier_wasm).as_bytes();
+        let (selection, selected_code_id) =
+            chain::selection(&platform_verifier, verifier, &code_hash)?;
         let opening = policy_opening(&trust.verifier_wasm, &code_hash)?;
         if opening.scope.split(':').next() != Some(m.platform())
             || opening.critical
@@ -149,6 +187,8 @@ impl DaughterAppraiser {
         let mut appraiser = Self::new(&in_force, &m, csp_ids, now_seconds)?;
         appraiser.selected = Some(policy);
         appraiser.admissions = admissions;
+        appraiser.retire_at = retire_at;
+        appraiser.retiring = retiring;
         Some(appraiser)
     }
 
@@ -180,8 +220,18 @@ impl DaughterAppraiser {
             now_seconds,
             selected: None,
             admissions: Vec::new(),
+            retire_at: None,
+            retiring: BTreeMap::new(),
         })
     }
+}
+
+/// Security Protocol S7 "reject wrong/duplicate/extra fields": exactly the core's collateral
+/// object. The TDX type of the vendored library skips a member that it does not know.
+pub fn read_collateral(raw: &[u8]) -> Option<Collateral> {
+    let collateral: Collateral = serde_json::from_slice(raw).ok()?;
+    let given: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    (serde_json::to_value(&collateral).ok()? == given).then_some(collateral)
 }
 
 impl Appraiser for DaughterAppraiser {
@@ -195,7 +245,7 @@ impl Appraiser for DaughterAppraiser {
         let [collateral] = collateral else {
             return None;
         };
-        let collateral: Collateral = serde_json::from_slice(collateral).ok()?;
+        let collateral = read_collateral(collateral)?;
         let verified = verify_daughter_attestation(
             evidence,
             &collateral,
@@ -222,6 +272,7 @@ impl Appraiser for DaughterAppraiser {
             release: verified.release_id,
             csp_id: verified.csp_id.map(String::into_bytes),
             hw_identity,
+            collateral_expires_at: verified.collateral_expires_at,
         })
     }
 
@@ -231,6 +282,11 @@ impl Appraiser for DaughterAppraiser {
             policies: vec![self.selected?],
             admissions: self.admissions.clone(),
         })
+    }
+
+    fn authority_until(&self, parent: &[u8; 32], until: u64) -> Option<u64> {
+        let known = [self.retire_at, self.retiring.get(parent).copied()];
+        Some(known.into_iter().flatten().fold(until, u64::min))
     }
 }
 

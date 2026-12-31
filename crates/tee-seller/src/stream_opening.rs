@@ -1,14 +1,63 @@
 //! X11.1: open a Book's extended deploy event against native account data.
 
-use crate::state::decode_hex;
+use crate::sandbox::Rent;
+use crate::state::{decode_hex, EXTERNAL_EXPIRE_S};
 use serde_json::Value;
 use std::future::Future;
 use tee_market_api::{
-    book, k1, BookState, Decode, StreamState, StreamTerms, ROLE_BOOK, ROLE_STREAM,
+    book, economics, k1,
+    provider_minutes::{MinuteBuckets, MINUTE_BUCKET_BYTES},
+    BookState, Decode, StreamState, StreamTerms, ROLE_BOOK, ROLE_STREAM,
 };
 
 /// The adapters attach authenticated S1 bytes after opening the native commitment.
 pub const S1_FIELD: &str = "s1";
+
+/// K1: the package and the BLAKE3 of the S1 bytes of the Stream that the Book account `owner`
+/// deployed with the salt `counter`, from the Stream's `avm.account.init`, which the VM emits.
+pub fn stream_package(
+    event: &crate::avm_events::Event,
+    owner: &[u8; 32],
+    counter: u64,
+) -> Option<([u8; 32], [u8; 32])> {
+    let field = |name: &str| hex::decode(event.field(name, "data")?).ok();
+    (event.kind == "EXTERNAL"
+        && field("owner")? == owner
+        && field("salt")? == counter.to_le_bytes())
+    .then_some((
+        field("package")?.try_into().ok()?,
+        field("init_data_hash")?.try_into().ok()?,
+    ))
+}
+
+/// S1: the state in the data of a Stream account. B §5: after it the Stream keeps the minutes of
+/// its current mining report, which add up to the totals of that report.
+pub fn stream_state(account: &[u8]) -> Option<StreamState> {
+    let raw = account.strip_prefix(&[ROLE_STREAM])?;
+    let parts = raw
+        .split_last_chunk::<MINUTE_BUCKET_BYTES>()
+        .and_then(|(state, minutes)| Some((state.strip_suffix(b"MINS")?, minutes)));
+    if let Some((state, minutes)) = parts {
+        if let Ok(state) = StreamState::from_bytes(state) {
+            let minutes = MinuteBuckets::from_bytes(minutes).ok()?;
+            return minutes.validate(&state.epoch).is_ok().then_some(state);
+        }
+    }
+    StreamState::from_bytes(raw).ok()
+}
+
+/// P15, S5: the SHELL that a `close` sent at the chain time `now` brings: what the deal lacks for
+/// its last work report and its end after the storage rent that it owes when the message can still
+/// run (W1); 0 for an ended deal. `None`: the account state does not show it.
+pub fn close_funding(data: &[u8], shell: u128, rent: &Rent, now: u64) -> Option<u128> {
+    let state = stream_state(data)?;
+    let owed = rent.owed(now + EXTERNAL_EXPIRE_S)?;
+    let missing = economics::stream_close_shortfall(&state, shell.saturating_sub(owed), now);
+    Some(missing.map_or(0, |missing| match missing {
+        0 => 0,
+        missing => missing + owed.saturating_sub(shell),
+    }))
+}
 
 /// The native commitment to a protected or covered S1.
 pub struct ExtendedStream {
@@ -48,7 +97,7 @@ impl ExtendedStream {
     }
 
     pub fn committed_init(account: &[u8]) -> Option<Vec<u8>> {
-        let state = StreamState::from_bytes(account.strip_prefix(&[ROLE_STREAM])?).ok()?;
+        let state = stream_state(account)?;
         Some(k1::stream_init(&state.terms))
     }
 
@@ -77,5 +126,29 @@ impl ExtendedStream {
             .await?
             .as_deref()
             .and_then(|state| self.initialized(state)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tee_miner_provider_api::prices::PriceList as _;
+
+    /// S1, G12: the data of a Stream account after its Init on the local stand opens to the exact
+    /// Init, whose rates have two rows of five prices.
+    #[test]
+    fn a_native_stream_of_two_rows_opens_to_its_init() {
+        let account =
+            include_bytes!("../../tee-market-api/tests/fixtures/stream-pricing/two-lengths-v6.bin");
+        let init = ExtendedStream::committed_init(account).unwrap();
+        assert_eq!(init, account[1..660]);
+        let rates = StreamTerms::from_bytes(&init).unwrap().seller.rates;
+        assert_eq!(
+            rates,
+            tee_market_api::Rates::chat(
+                rates.text_sha256,
+                &[(32_000, [3, 1, 4, 5, 9]), (131_072, [4, 2, 5, 6, 10])]
+            )
+        );
     }
 }

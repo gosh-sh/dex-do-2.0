@@ -8,12 +8,12 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use bytes::Bytes;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use futures_util::StreamExt;
+use futures_util::{future::maybe_done, StreamExt};
 use hpke::{
     aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem, OpModeS,
     Serializable,
 };
-use http::{header, Method};
+use http::{header, HeaderMap, Method};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256, Sha512};
@@ -94,17 +94,17 @@ fn socket_directory() -> SocketDirectory {
 mod bench;
 mod buyer;
 mod capacity;
+mod connections;
 mod e2e;
 mod endpoint_grant;
 mod external_provider;
 mod formal_oracles;
 mod key_mark;
 mod market_run;
+mod model_ways;
 mod negative;
 mod owner_binding;
 mod protected;
-mod read_timeout;
-mod response_timeout;
 mod router;
 mod sandbox_sign;
 mod sealing;
@@ -126,6 +126,10 @@ const DUMMY_SECOND: &str = "https://second-dummy.provider.test/v1";
 
 const RAW_USAGE: &str = r#"{ "prompt_tokens":12, "completion_tokens":8, "cost":0.002 }"#;
 const RAW_SPEND: &str = r#"{ "usage":0.002, "limit":10, "limit_remaining":9.998 }"#;
+/// Scenario `provider_receipt`: the exact raw receipt of the provider, not UTF-8 text.
+const PROVIDER_RECEIPT: &[u8] = b"synthetic\0receipt\xff\n";
+/// Scenario `provenance`: the reference to TEE evidence that the plugin returns.
+const PROVENANCE: &str = r#"{ "evidence":"synthetic", "sha256":"5a" }"#;
 const SUCCESS_SSE: &[u8] = b": local dummy\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"id\":\"dummy-generation\",\"model\":\"provider/model\",\"usage\":{ \"prompt_tokens\":12, \"completion_tokens\":8, \"cost\":0.002 }}\n\ndata: [DONE]\n\n";
 
 #[derive(Default)]
@@ -147,15 +151,26 @@ impl Attestor for MockAttestor {
 }
 
 struct ProviderState {
+    tcp_connections: AtomicUsize,
     inference_count: AtomicUsize,
     saw_peer_certificate: AtomicBool,
     requests: Mutex<Vec<Value>>,
     /// The exact bytes of each inference request body.
     request_bytes: Mutex<Vec<Vec<u8>>>,
+    signed_wire: Mutex<Vec<(String, Vec<u8>)>>,
+    parser_sizes: Mutex<Vec<Result<usize, String>>>,
     probes: Mutex<Vec<Value>>,
     /// The probes still answered with success; later ones fail with `500`.
     probe_passes: AtomicUsize,
     authorizations: Mutex<Vec<String>>,
+    /// The credential of the session that each `parse` call received.
+    parsed: Mutex<Vec<String>>,
+    /// The response heads that the decoders received.
+    decoder_heads: Mutex<Vec<HeaderMap>>,
+    /// Further lines of a response head.
+    head_lines: Mutex<&'static str>,
+    /// How long each next held probe still generates once released.
+    probe_delays: Mutex<Vec<Duration>>,
     management_requests: Mutex<Vec<Value>>,
     started: Notify,
     proof_started: Notify,
@@ -164,6 +179,10 @@ struct ProviderState {
     proof_release: Semaphore,
     /// The operation identity that each `prepare` call received.
     operations: Mutex<Vec<([u8; 32], SessionRef)>>,
+    /// What each `activate` and `prepare` call can read, as text.
+    inputs: Mutex<Vec<String>>,
+    /// The raw receipt that the provider gives with each outcome, if any.
+    provider_receipt: Mutex<Option<Vec<u8>>>,
     qualified_drops: AtomicUsize,
     close_qualified: Notify,
     /// Scenario `hold_prepare`: `prepare` waits for a permit.
@@ -175,8 +194,18 @@ struct ProviderState {
     /// Probes are answered by this scenario: `large_usage`, a usage that the
     /// receipt bound cannot hold, or `error_event`, a provider error event.
     probe_scenario: Mutex<&'static str>,
+    /// The output tokens of a probe's answer; `None`: 8 for an answer that
+    /// takes 100 ms, 200 for one that a test holds, so that the test's own
+    /// waiting is never a slow provider (section 10.9).
+    probe_tokens: Mutex<Option<u64>>,
     /// Scenario `serial`: held by the probe whose response the provider is sending.
     serial: tokio::sync::Mutex<()>,
+    /// What happens to the next requests for evidence: `silent`, `late` (it waits for a permit of
+    /// `evidence_release`), `broken`, or `wrong`; without an entry the evidence comes.
+    evidence_faults: Mutex<std::collections::VecDeque<&'static str>>,
+    evidence_release: Semaphore,
+    /// The evidence of each request for it, in their order.
+    evidence_asked: Mutex<Vec<Vec<u8>>>,
 }
 
 /// `SUCCESS_SSE` with `pad` bytes more in its usage.
@@ -193,13 +222,21 @@ fn padded_usage_sse(pad: usize) -> Vec<u8> {
 impl Default for ProviderState {
     fn default() -> Self {
         Self {
+            tcp_connections: AtomicUsize::new(0),
             inference_count: AtomicUsize::new(0),
+            provider_receipt: Mutex::new(None),
             saw_peer_certificate: AtomicBool::new(false),
             requests: Mutex::new(vec![]),
             request_bytes: Mutex::new(vec![]),
             probes: Mutex::new(vec![]),
+            signed_wire: Mutex::default(),
+            parser_sizes: Mutex::default(),
             probe_passes: AtomicUsize::new(usize::MAX),
             authorizations: Mutex::new(vec![]),
+            parsed: Mutex::new(vec![]),
+            decoder_heads: Mutex::new(vec![]),
+            head_lines: Mutex::new(""),
+            probe_delays: Mutex::new(vec![]),
             management_requests: Mutex::new(vec![]),
             started: Notify::new(),
             proof_started: Notify::new(),
@@ -207,6 +244,7 @@ impl Default for ProviderState {
             release: Semaphore::new(0),
             proof_release: Semaphore::new(0),
             operations: Mutex::new(vec![]),
+            inputs: Mutex::new(vec![]),
             qualified_drops: AtomicUsize::new(0),
             close_qualified: Notify::new(),
             preparing: Notify::new(),
@@ -214,7 +252,11 @@ impl Default for ProviderState {
             activating: Notify::new(),
             activation_release: Semaphore::new(0),
             probe_scenario: Mutex::new("success"),
+            probe_tokens: Mutex::new(None),
             serial: tokio::sync::Mutex::new(()),
+            evidence_faults: Mutex::default(),
+            evidence_release: Semaphore::new(0),
+            evidence_asked: Mutex::default(),
         }
     }
 }
@@ -265,6 +307,8 @@ impl Harness {
         second: bool,
         openrouter: bool,
     ) -> Self {
+        // The guest's budgets follow the limit that the test compares with.
+        raise_descriptor_limit();
         let budgets = capacity.map(|capacity| crate::Budgets {
             capacity,
             ..crate::local_budgets()
@@ -308,6 +352,7 @@ impl Harness {
                 // A transient accept error such as EMFILE waits and retries, as the
                 // production listeners do, instead of ending the stand.
                 let (stream, _) = axum::serve::Listener::accept(&mut listener).await;
+                state.tcp_connections.fetch_add(1, Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 let state = state.clone();
                 // Each response head and chunk goes out at once, so the
@@ -320,16 +365,17 @@ impl Harness {
                 });
             }
         });
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .tls_info(true)
-            .add_root_certificate(reqwest::Certificate::from_der(certificate.as_ref()).unwrap())
-            .resolve("localhost", provider_address)
-            .resolve("openrouter.ai", provider_address)
-            .build()
-            .unwrap();
+        let root = reqwest::Certificate::from_der(certificate.as_ref()).unwrap();
+        let client = move || {
+            reqwest::Client::builder()
+                .https_only(true)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .tls_info(true)
+                .add_root_certificate(root.clone())
+                .resolve("localhost", provider_address)
+                .resolve("openrouter.ai", provider_address)
+        };
         let (id, plugin_name) = if openrouter {
             ("openrouter", "openrouter")
         } else {
@@ -342,8 +388,14 @@ impl Harness {
             "models":{"canonical":{"provider_model":"provider/model", "reported":["provider/model"]}}
         }}});
         let mut profiles = profiles;
+        if !openrouter {
+            profiles["profiles"][DUMMY]["origins"]["res"] = json!("https://*.dummy.test");
+        }
         if second {
             profiles["profiles"][DUMMY_SECOND] = profiles["profiles"][DUMMY].clone();
+            // Another provider: its connections are not those of the first one.
+            let other = format!("https://openrouter.ai:{}", provider_address.port());
+            profiles["profiles"][DUMMY_SECOND]["origins"]["api"] = json!(other);
         }
         let attestor = Arc::new(MockAttestor::default());
         let plugin: Box<dyn ProviderPlugin> = if openrouter {
@@ -549,6 +601,14 @@ impl Harness {
             .send()
             .await
             .unwrap()
+    }
+
+    /// The seller program ends its request of `context` (section 10.6, step 11).
+    async fn end(&self, context: [u8; 32]) {
+        let url = format!("http://localhost/v1/infer?context={}", hex::encode(context));
+        let response = self.tools[0].delete(url).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.json::<Value>().await.unwrap(), json!({}));
     }
 
     async fn receipt(&self, id: &str, sign: [u8; 32]) -> Value {
@@ -800,14 +860,18 @@ async fn infer_refusal(response: reqwest::Response, status: u16, code: &str) {
     );
 }
 
-/// Fields of an independently decoded `TMU3` request certificate.
+/// Fields of an independently decoded `TMU5` request certificate. The numbers of tokens are those
+/// of the five lines of a chat model; `input` counts all its parts.
 #[derive(Debug)]
-struct Tmu3 {
+struct Tmu5 {
+    counts: Vec<(u16, u32)>,
     context: [u8; 32],
     model_hash: [u8; 32],
     input: u32,
     output: u32,
     cached: u32,
+    write_short: u32,
+    write_long: u32,
     first_token_ms: u32,
     generation_ms: u32,
     status: u8,
@@ -817,22 +881,27 @@ struct Tmu3 {
 /// Decodes `{"preimage","sig"}` by the technical section 12.3 layout and checks
 /// `sig = Ed25519(sign, SHA-256(preimage))`. Any changed byte, including the
 /// context, the status and the code, and any other key must fail.
-fn request_certificate(certificate: &Value, sign: [u8; 32]) -> Tmu3 {
+fn request_certificate(certificate: &Value, sign: [u8; 32]) -> Tmu5 {
     assert_eq!(
         certificate.as_object().map(|object| object.len()),
         Some(2),
         "{certificate}"
     );
     let preimage = hex::decode(certificate["preimage"].as_str().unwrap()).unwrap();
-    assert_eq!(preimage.len(), 123);
-    assert_eq!(&preimage[..4], b"TMU3");
+    assert_eq!(certificate["sig"].as_str().unwrap().len(), 128);
+    let lines = usize::from(u16::from_be_bytes([preimage[111], preimage[112]]));
+    assert_eq!(preimage.len(), 113 + 6 * lines);
+    assert_eq!(&preimage[..4], b"TMU5");
     assert_eq!(&preimage[4..36], sign.as_slice());
     let signature =
         Signature::from_slice(&hex::decode(certificate["sig"].as_str().unwrap()).unwrap()).unwrap();
     let key = VerifyingKey::from_bytes(&sign).unwrap();
     key.verify_strict(&Sha256::digest(&preimage), &signature)
         .unwrap();
-    for index in [0, 4, 36, 67, 68, 100, 104, 108, 112, 116, 120, 121, 122] {
+    for index in [0, 4, 36, 67, 68, 100, 104]
+        .into_iter()
+        .chain(108..preimage.len())
+    {
         let mut changed = preimage.clone();
         changed[index] ^= 1;
         assert!(key
@@ -844,18 +913,35 @@ fn request_certificate(certificate: &Value, sign: [u8; 32]) -> Tmu3 {
         .verify_strict(&Sha256::digest(&preimage), &signature)
         .is_err());
     let word = |offset: usize| u32::from_be_bytes(preimage[offset..offset + 4].try_into().unwrap());
-    let fields = Tmu3 {
+    let counts: Vec<_> = (0..lines)
+        .map(|at| {
+            let at = 113 + 6 * at;
+            (
+                u16::from_be_bytes([preimage[at], preimage[at + 1]]),
+                word(at + 2),
+            )
+        })
+        .collect();
+    assert!(counts.is_sorted_by(|a, b| a.0 < b.0), "{counts:?}");
+    assert!(counts.iter().all(|(_, count)| *count > 0), "{counts:?}");
+    let of = |line: u16| {
+        let found = counts.iter().find(|(of, _)| *of == line);
+        found.map_or(0, |(_, count)| *count)
+    };
+    let fields = Tmu5 {
         context: preimage[36..68].try_into().unwrap(),
         model_hash: preimage[68..100].try_into().unwrap(),
-        input: word(100),
-        output: word(104),
-        cached: word(108),
-        first_token_ms: word(112),
-        generation_ms: word(116),
-        status: preimage[120],
-        code: u16::from_be_bytes([preimage[121], preimage[122]]),
+        input: of(0) + of(1) + of(2) + of(3),
+        output: of(4),
+        cached: of(1),
+        write_short: of(2),
+        write_long: of(3),
+        first_token_ms: word(100),
+        generation_ms: word(104),
+        status: preimage[108],
+        code: u16::from_be_bytes([preimage[109], preimage[110]]),
+        counts,
     };
-    assert!(fields.cached <= fields.input, "{fields:?}");
     assert!((1..=6).contains(&fields.status), "{fields:?}");
     assert!((100..=599).contains(&fields.code), "{fields:?}");
     fields
@@ -886,6 +972,18 @@ fn verify_envelope(envelope: Value, sign: [u8; 32], prefix: &[u8]) -> (Vec<u8>, 
 }
 
 struct DummyPlugin(Arc<ProviderState>);
+
+impl ProviderState {
+    fn given(&self, net: &Origins, profile: &Profile, further: String) {
+        let key = net.miner_pubkey();
+        let (id, origins, params) = (&profile.id, &profile.origins, &profile.params);
+        let text = format!(
+            "{key:?} {} {id} {origins:?} {params} {further}",
+            hex::encode(key)
+        );
+        self.inputs.lock().unwrap().push(text);
+    }
+}
 
 struct DummyQualification {
     nonce: Option<Zeroizing<[u8; 32]>>,
@@ -925,11 +1023,14 @@ impl ProviderPlugin for DummyPlugin {
     fn stream_format(&self) -> StreamFormat {
         StreamFormat::OpenAiChatCompletions
     }
-    fn probe_body(&self) -> Value {
-        json!({"messages":[], "scenario":"probe", "max_tokens":64})
+    fn probe_body(&self, messages: Value, limit: u32) -> Value {
+        json!({"messages":messages, "scenario":"probe", "max_tokens":limit})
     }
     fn check_profile(&self, profile: &Profile) -> Result<(), String> {
-        if profile.origins.len() == 1 && profile.params == json!({}) {
+        if (profile.origins.len() == 1
+            || (profile.origins.len() == 2 && profile.origins.contains_key("res")))
+            && profile.params == json!({})
+        {
             Ok(())
         } else {
             Err("bad dummy profile".into())
@@ -938,9 +1039,10 @@ impl ProviderPlugin for DummyPlugin {
     async fn activate(
         &self,
         net: &Origins,
-        _: &Profile,
+        profile: &Profile,
         credential: Zeroizing<Vec<u8>>,
     ) -> Result<Session, PluginError> {
+        self.0.given(net, profile, format!("{credential:?}"));
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Credential {
@@ -953,11 +1055,33 @@ impl ProviderPlugin for DummyPlugin {
                 "rejected dummy credential".into(),
             ));
         }
+        // The provider refuses the activation, or does not answer it in time.
+        match credential.token.as_str() {
+            "refused" => return Err(PluginError::Provider(503)),
+            "unanswered" => return Err(PluginError::Timeout),
+            _ => {}
+        }
         if credential.token == "hold" {
             self.0.activating.notify_one();
             self.0.activation_release.acquire().await.unwrap().forget();
         }
-        let (head, _) = net.send(request("/activate", vec![])).await?;
+        let path = match credential.token.as_str() {
+            "discovery_max" => "/exact_body",
+            "discovery_over" => "/one_more_byte",
+            "discovery_after_29" => "/delay_29",
+            "discovery_after_31" => "/delay_31",
+            _ => "/activate",
+        };
+        let (head, content) = net.send(request(path, vec![])).await?;
+        if path != "/activate" {
+            let expected = if path == "/exact_body" {
+                4 * 1024 * 1024
+            } else {
+                1
+            };
+            assert_eq!(content.len(), expected);
+            assert!(content.iter().all(|b| *b == b'P'));
+        }
         if head.status != 200 {
             return Err(PluginError::Provider(head.status));
         }
@@ -970,14 +1094,17 @@ impl ProviderPlugin for DummyPlugin {
     async fn prepare(
         &self,
         net: &Origins,
-        _: &Profile,
+        profile: &Profile,
         session: &Session,
         model: &ModelEntry,
         mut body: Value,
         stream: bool,
+        _: u32,
         operation: tee_miner_provider_api::OperationHandle,
     ) -> Result<Prepared, PluginError> {
         let identity = operation.snapshot();
+        let further = format!("{:?} {body} {identity:?}", session.key_id);
+        self.0.given(net, profile, further);
         self.0
             .operations
             .lock()
@@ -1014,7 +1141,41 @@ impl ProviderPlugin for DummyPlugin {
             header::AUTHORIZATION,
             format!("Bearer {}", token.as_str()).parse().unwrap(),
         ));
+        if scenario == "signed_wire" || scenario.starts_with("own_") {
+            request.headers.push((
+                header::HeaderName::from_static("x-channel"),
+                "blue  green".parse().unwrap(),
+            ));
+            let mut transcript = if scenario == "signed_wire" {
+                request.body =
+                    br#"{ "z" : 7, "scenario" : "signed_wire", "model" : "provider/model", "stream" : true, "a" : [ 1, 2 ] }"#.to_vec();
+                request.headers.push((
+                    header::HeaderName::from_static("x-mode"),
+                    "MiXeD".parse().unwrap(),
+                ));
+                b"POST /infer\ncontent-type:application/json\nx-channel:blue  green\nx-mode:MiXeD\n\n".to_vec()
+            } else {
+                b"POST /infer\ncontent-type:application/json\nx-channel:blue  green\n\n".to_vec()
+            };
+            transcript.extend_from_slice(&request.body);
+            request.headers.push((
+                header::HeaderName::from_static("x-test-mac"),
+                hex::encode(scripted_request_mac(&transcript))
+                    .parse()
+                    .unwrap(),
+            ));
+        }
         match scenario.as_str() {
+            "res" | "a.b" | "A" | "-a" | "a-" | "empty_label" | "long_label" => {
+                request.origin = "res".into();
+                request.subdomain = match scenario.as_str() {
+                    "res" => None,
+                    "empty_label" => Some(String::new()),
+                    "long_label" => Some("a".repeat(64)),
+                    label => Some(label.to_owned()),
+                };
+            }
+            "relative" => request.path = "infer".into(),
             "invalid_origin" => request.origin = "forbidden".into(),
             "invalid_subdomain" => request.subdomain = Some("a.b".into()),
             "own_host" => request
@@ -1026,15 +1187,33 @@ impl ProviderPlugin for DummyPlugin {
             "own_agent" => request
                 .headers
                 .push((header::USER_AGENT, "forbidden".parse().unwrap())),
+            "own_encoding" => request
+                .headers
+                .push((header::ACCEPT_ENCODING, "br".parse().unwrap())),
             "network_path" => request.path = "https://evil.invalid/exfiltrate".into(),
             "redirect" => request.path = "/redirect".into(),
             _ => {}
         }
         let decoder: Option<Box<dyn Decoder>> = match scenario.as_str() {
             "decoder_error" => Some(Box::new(FailingDecoder)),
+            "decoder_head_error" => Some(Box::new(HeadFailingDecoder)),
             "decode" => Some(Box::new(XorDecoder)),
+            "check_proof" | "plain_decoder" => Some(Box::new(PlainDecoder)),
             "decoder_finish_error" => Some(Box::new(FinishFailingDecoder)),
             _ => None,
+        };
+        let state = self.0.clone();
+        let decoder = if scenario == "plain_decoder" {
+            decoder
+        } else {
+            decoder.map(|inner| {
+                Box::new(HeadRecorder {
+                    state,
+                    inner,
+                    check: scenario == "check_proof",
+                    seen: false,
+                }) as Box<dyn Decoder>
+            })
         };
         Ok(Prepared {
             request,
@@ -1091,6 +1270,7 @@ impl ProviderPlugin for DummyPlugin {
         qualification: tee_miner_provider_api::QualifiedPreparation<'_>,
         body: Value,
         stream: bool,
+        cache_long_s: u32,
         operation: tee_miner_provider_api::OperationHandle,
     ) -> Result<Prepared, PluginError> {
         let bad = || PluginError::BadRequest("missing or spent dummy qualification state".into());
@@ -1110,7 +1290,16 @@ impl ProviderPlugin for DummyPlugin {
             _ => None,
         };
         let mut prepared = self
-            .prepare(net, profile, session, model, body, stream, operation)
+            .prepare(
+                net,
+                profile,
+                session,
+                model,
+                body,
+                stream,
+                cache_long_s,
+                operation,
+            )
             .await?;
         if let Some(nonce) = nonce {
             prepared.request.headers.push((
@@ -1123,9 +1312,10 @@ impl ProviderPlugin for DummyPlugin {
     async fn spend(
         &self,
         net: &Origins,
-        _: &Profile,
-        _: &Session,
+        profile: &Profile,
+        session: &Session,
     ) -> Result<Option<Spend>, PluginError> {
+        self.0.given(net, profile, format!("{:?}", session.key_id));
         let (head, body) = net.send(request("/spend", vec![])).await?;
         if head.status != 200 {
             return Err(PluginError::Provider(head.status));
@@ -1142,10 +1332,62 @@ struct DummyParser {
     scenario: String,
 }
 
+/// Records each response head that its decoder receives.
+struct HeadRecorder {
+    state: Arc<ProviderState>,
+    inner: Box<dyn Decoder>,
+    check: bool,
+    seen: bool,
+}
+impl Decoder for HeadRecorder {
+    fn head(&mut self, headers: &HeaderMap) -> Result<(), PluginError> {
+        let mut heads = self.state.decoder_heads.lock().unwrap();
+        heads.push(headers.clone());
+        if self.check && !headers.contains_key("x-proof") {
+            return Err(PluginError::Transport("missing proof".to_owned()));
+        }
+        self.seen = true;
+        self.inner.head(headers)
+    }
+    fn decode(&mut self, bytes: Bytes) -> Result<Bytes, PluginError> {
+        assert!(self.seen, "body before head");
+        self.inner.decode(bytes)
+    }
+    fn finish(&mut self) -> Result<Bytes, PluginError> {
+        self.inner.finish()
+    }
+    fn content_type(&self, value: header::HeaderValue) -> Option<header::HeaderValue> {
+        self.inner.content_type(value)
+    }
+}
+
+struct PlainDecoder;
+impl Decoder for PlainDecoder {
+    fn decode(&mut self, bytes: Bytes) -> Result<Bytes, PluginError> {
+        Ok(bytes)
+    }
+    fn finish(&mut self) -> Result<Bytes, PluginError> {
+        Ok(Bytes::new())
+    }
+}
 struct FailingDecoder;
 impl Decoder for FailingDecoder {
     fn decode(&mut self, _: Bytes) -> Result<Bytes, PluginError> {
         Err(PluginError::Transport("dummy decoder error".into()))
+    }
+    fn finish(&mut self) -> Result<Bytes, PluginError> {
+        Ok(Bytes::new())
+    }
+}
+
+struct HeadFailingDecoder;
+impl Decoder for HeadFailingDecoder {
+    fn head(&mut self, headers: &HeaderMap) -> Result<(), PluginError> {
+        assert!(headers.contains_key(header::CONTENT_TYPE));
+        Err(PluginError::Transport("dummy decoder head error".into()))
+    }
+    fn decode(&mut self, bytes: Bytes) -> Result<Bytes, PluginError> {
+        Ok(bytes)
     }
     fn finish(&mut self) -> Result<Bytes, PluginError> {
         Ok(Bytes::new())
@@ -1166,6 +1408,12 @@ impl Decoder for FinishFailingDecoder {
 
 struct XorDecoder;
 impl Decoder for XorDecoder {
+    fn content_type(&self, _: header::HeaderValue) -> Option<header::HeaderValue> {
+        Some(header::HeaderValue::from_static(
+            "text/event-stream; charset=utf-8",
+        ))
+    }
+
     fn decode(&mut self, bytes: Bytes) -> Result<Bytes, PluginError> {
         Ok(bytes
             .iter()
@@ -1183,11 +1431,14 @@ impl Parser for DummyParser {
     async fn parse(
         &mut self,
         net: &Origins,
-        _: &Session,
+        session: &Session,
         head: &Head,
         mut body: Body,
         progress: &mut dyn Progress,
     ) -> Outcome {
+        if let Some(token) = session.state.downcast_ref::<Zeroizing<String>>() {
+            self.state.parsed.lock().unwrap().push(token.to_string());
+        }
         self.state
             .saw_peer_certificate
             .store(!head.peer_certificate.is_empty(), Ordering::SeqCst);
@@ -1195,6 +1446,14 @@ impl Parser for DummyParser {
         let mut ended = false;
         while let Some(chunk) = body.next().await {
             bytes.extend_from_slice(&chunk);
+            // The token of the probe scenario `hold_content`.
+            let token = chunk.windows(4).any(|part| part == b"\"OK\"");
+            // Section 10.9: a probe's speed needs the time of its content.
+            let content =
+                self.scenario == "probe" && chunk.windows(7).any(|part| part == b"\"delta\"");
+            if token || content || self.scenario == "timed" {
+                progress.content();
+            }
             // Technical section 11.2: the end of the protocol as soon as it is read.
             if !ended && bytes.windows(14).any(|part| part == b"data: [DONE]\n\n") {
                 ended = true;
@@ -1210,6 +1469,7 @@ impl Parser for DummyParser {
             input_tokens: None,
             output_tokens: None,
             provenance: None,
+            provider_receipt: self.state.provider_receipt.lock().unwrap().clone(),
             ..Outcome::default()
         };
         for line in String::from_utf8_lossy(&bytes).lines() {
@@ -1237,16 +1497,67 @@ impl Parser for DummyParser {
                 outcome.upstream_id = value["id"].as_str().map(str::to_owned);
             }
         }
+        if self.scenario == "provider_receipt" {
+            outcome.provider_receipt = Some(PROVIDER_RECEIPT.to_vec());
+        }
+        if self.scenario == "large_provenance" {
+            let provenance = format!("\"{}\"", "p".repeat(65_535));
+            outcome.provenance = Some(RawValue::from_string(provenance).unwrap());
+        }
+        if self.scenario == "provenance" {
+            outcome.provenance = Some(RawValue::from_string(PROVENANCE.to_owned()).unwrap());
+        }
+        if self.scenario == "proof_until_deadline" {
+            // Complete calls share a single request deadline. A 30-second limit also
+            // applies to each provider connection, so one call cannot occupy 600 s.
+            for _ in 0..21 {
+                let _ = net.send(request("/proof", vec![])).await;
+            }
+        }
         if self.scenario == "after_body" {
             let result = net.send(request("/proof", vec![])).await;
             outcome.error |= !matches!(result, Ok((ref proof_head, ref proof_body))
                 if proof_head.status==200 && proof_head.peer_certificate==head.peer_certificate && proof_body.as_ref()==b"proof-ok");
+        }
+        if let Some(which) = self.scenario.strip_prefix("response_check_") {
+            let path = match which {
+                "limit" => "/exact_body",
+                "overflow" => "/one_more_byte",
+                "early" => "/delay_29",
+                "late" => "/delay_31",
+                _ => unreachable!(),
+            };
+            let answer = net
+                .send(request(path, vec![]))
+                .await
+                .map(|(_, bytes)| bytes.len())
+                .map_err(|e| format!("{e:?}"));
+            outcome.error |= answer.is_err();
+            self.state.parser_sizes.lock().unwrap().push(answer);
         }
         if self.scenario == "parser_timeout" {
             std::future::pending::<()>().await;
         }
         outcome
     }
+}
+
+/// HMAC-SHA256 for the synthetic provider's fixed 32-byte test credential.
+fn scripted_request_mac(bytes: &[u8]) -> [u8; 32] {
+    let mut pad = [0x36; 64];
+    for item in &mut pad[..32] {
+        *item ^= 0x34;
+    }
+    let mut inner = Sha256::new();
+    inner.update(pad);
+    inner.update(bytes);
+    for value in &mut pad {
+        *value ^= 0x36 ^ 0x5c;
+    }
+    let mut outer = Sha256::new();
+    outer.update(pad);
+    outer.update(inner.finalize());
+    outer.finalize().into()
 }
 
 async fn serve_dummy(
@@ -1295,16 +1606,37 @@ async fn serve_dummy(
             }
         }
         let request_body = pending[end..end + length].to_vec();
+        if head
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("x-test-mac:"))
+        {
+            state
+                .signed_wire
+                .lock()
+                .unwrap()
+                .push((head.clone(), request_body.clone()));
+        }
         pending.drain(..end + length);
         let (status, content_type, body) = match path.as_str() {
             "/activate" => (200, "application/json", b"{}".to_vec()),
             evidence if evidence.starts_with("/evidence/") => {
+                // Scenario `hold_evidence`: the evidence waits for a permit.
+                if *state.probe_scenario.lock().unwrap() == "hold_evidence" {
+                    state.preparing.notify_one();
+                    state.prepare_release.acquire().await.unwrap().forget();
+                }
                 qualified = true;
-                (
-                    200,
-                    "text/plain",
-                    protected::evidence_body(evidence, &exporter),
-                )
+                let mut body = protected::evidence_body(evidence, &exporter);
+                state.evidence_asked.lock().unwrap().push(body.clone());
+                let fault = state.evidence_faults.lock().unwrap().pop_front();
+                match fault {
+                    Some("silent") => return std::future::pending().await,
+                    Some("late") => state.evidence_release.acquire().await.unwrap().forget(),
+                    Some("broken") => return,
+                    Some("wrong") => body = vec![b'0'; 64],
+                    _ => {}
+                }
+                (200, "text/plain", body)
             }
             "/spend" => (200, "application/json", RAW_SPEND.as_bytes().to_vec()),
             "/redirect" => (307, "application/json", b"redirect-not-followed".to_vec()),
@@ -1334,6 +1666,7 @@ async fn serve_dummy(
                     .probe_passes
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     .is_ok();
+                let scenario = *state.probe_scenario.lock().unwrap();
                 // Scenario `hold`: a probe waits for a permit of `release`.
                 // A passing one has sent its response head first, so held
                 // members generate at the same time (section 10.9).
@@ -1341,51 +1674,140 @@ async fn serve_dummy(
                 // but the provider answers one at a time; each member's response
                 // head waits for the previous response to end and for a permit
                 // of `release` (section 10.9, forwarding without upstream overlap).
-                let serial = *state.probe_scenario.lock().unwrap() == "serial";
+                let serial = scenario == "serial";
+                let answer = |default: u64| {
+                    let tokens = state.probe_tokens.lock().unwrap().unwrap_or(default);
+                    String::from_utf8(SUCCESS_SSE.to_vec())
+                        .unwrap()
+                        .replace(
+                            "\"completion_tokens\":8",
+                            &format!("\"completion_tokens\":{tokens}"),
+                        )
+                        .into_bytes()
+                };
                 if serial && pass {
                     state.probes.lock().unwrap().push(request);
                     let _upstream = state.serial.lock().await;
                     state.release.acquire().await.unwrap().forget();
                     if stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n").await.is_err()
-                        || write_chunk(&mut stream, SUCCESS_SSE).await.is_err()
+                        || write_chunk(&mut stream, &answer(200)).await.is_err()
                         || stream.write_all(b"0\r\n\r\n").await.is_err()
                     {
                         return;
                     }
                     continue;
                 }
-                let hold = *state.probe_scenario.lock().unwrap() == "hold";
+                let hold = matches!(scenario, "hold" | "hold_content" | "timed_group");
                 if hold && pass {
                     if stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n").await.is_err()
                         || stream.flush().await.is_err()
                     {
                         return;
                     }
+                    if scenario == "timed_group" {
+                        // Move the first-token deadline out of the way, but
+                        // keep the entire upstream interval in generation_ms.
+                        let two_chunks = state.probe_delays.lock().unwrap().pop().is_some();
+                        let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n";
+                        if write_chunk(&mut stream, first).await.is_err() {
+                            return;
+                        }
+                        state.probes.lock().unwrap().push(request);
+                        if two_chunks {
+                            state.release.acquire().await.unwrap().forget();
+                            if write_chunk(&mut stream, first).await.is_err() {
+                                return;
+                            }
+                        }
+                        state.release.acquire().await.unwrap().forget();
+                        if write_chunk(&mut stream, &answer(200)).await.is_err()
+                            || stream.write_all(b"0\r\n\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                        continue;
+                    }
                     state.probes.lock().unwrap().push(request);
                     state.release.acquire().await.unwrap().forget();
-                    if write_chunk(&mut stream, SUCCESS_SSE).await.is_err()
+                    let delay = state.probe_delays.lock().unwrap().pop();
+                    tokio::time::sleep(delay.unwrap_or_default()).await;
+                    // Scenario `break` at the release: the answer ends after its head.
+                    if *state.probe_scenario.lock().unwrap() == "break" {
+                        return;
+                    }
+                    // Scenario `hold_content`: the released answer begins with a token.
+                    let token = b"data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n";
+                    if scenario == "hold_content" && write_chunk(&mut stream, token).await.is_err()
+                    {
+                        return;
+                    }
+                    if *state.probe_scenario.lock().unwrap() == "break_after_token" {
+                        if scenario != "hold_content" {
+                            let _ = write_chunk(&mut stream, token).await;
+                        }
+                        return;
+                    }
+                    if write_chunk(&mut stream, &answer(200)).await.is_err()
                         || stream.write_all(b"0\r\n\r\n").await.is_err()
                     {
                         return;
                     }
                     continue;
                 }
-                state.probes.lock().unwrap().push(request);
+                let ordinal = {
+                    let mut probes = state.probes.lock().unwrap();
+                    probes.push(request);
+                    probes.len()
+                };
                 if hold {
                     state.release.acquire().await.unwrap().forget();
+                } else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                if !pass {
-                    (500, "application/json", b"{}".to_vec())
+                if scenario == "mixed_absence" {
+                    // One successful baseline, then a group of two provider errors.
+                    (
+                        if ordinal == 2 { 500 } else { 404 },
+                        "application/json",
+                        b"{}".to_vec(),
+                    )
+                } else if !pass {
+                    (
+                        if scenario == "quota_refusal" {
+                            429
+                        } else {
+                            500
+                        },
+                        "application/json",
+                        b"{}".to_vec(),
+                    )
                 } else {
                     let body = match *state.probe_scenario.lock().unwrap() {
+                        "large_id" => {
+                            let mut usage =
+                                json!({"prompt_tokens":12,"completion_tokens":8,"extra":""});
+                            let size = 1024 - usage.to_string().len();
+                            usage["extra"] = json!("q".repeat(size));
+                            let tail = json!({"id":"g".repeat(60_000),"model":"provider/model","choices":[],"usage":usage});
+                            format!("data: {tail}\n\ndata: [DONE]\n\n").into_bytes()
+                        }
                         "large_usage" => padded_usage_sse(50_000),
                         "error_event" => {
                             [b"data: {\"error\":\"dummy failure\"}\n\n", SUCCESS_SSE].concat()
                         }
-                        _ => SUCCESS_SSE.to_vec(),
+                        _ => answer(8),
                     };
                     (200, "text/event-stream", body)
                 }
+            }
+            "/exact_body" | "/one_more_byte" => {
+                let n = (4 << 20) + usize::from(path == "/one_more_byte");
+                (200, "application/octet-stream", vec![b'P'; n])
+            }
+            "/delay_29" | "/delay_31" => {
+                let seconds = if path == "/delay_29" { 29 } else { 31 };
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                (200, "application/octet-stream", vec![b'P'])
             }
             "/proof" => {
                 state.proof_started.notify_one();
@@ -1397,6 +1819,13 @@ async fn serve_dummy(
                 assert_eq!(request["model"], "provider/model");
                 assert_eq!(request["stream"], true);
                 assert!(request.get("models").is_none());
+                if request["scenario"] == "operation_pair" {
+                    assert_eq!(
+                        state.operations.lock().unwrap().len(),
+                        state.requests.lock().unwrap().len() + 1,
+                        "prepare must precede every provider call"
+                    );
+                }
                 state.requests.lock().unwrap().push(request.clone());
                 state
                     .request_bytes
@@ -1415,8 +1844,19 @@ async fn serve_dummy(
                 state.inference_count.fetch_add(1, Ordering::SeqCst);
                 state.started.notify_one();
                 let scenario = request["scenario"].as_str().unwrap_or("success");
-                if matches!(scenario, "hold" | "hold_error" | "cancel" | "hold_prepare") {
+                if scenario == "no_head" {
+                    std::future::pending::<()>().await;
+                }
+                if matches!(
+                    scenario,
+                    "hold" | "hold_error" | "cancel" | "hold_prepare" | "timed"
+                ) {
+                    let mut permit = std::pin::pin!(maybe_done(state.release.acquire()));
+                    let _ = futures_util::poll!(permit.as_mut());
                     if stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n").await.is_err() { return; }
+                    if scenario == "timed" {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                     let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
                     if write_chunk(&mut stream, first).await.is_err() {
                         return;
@@ -1424,7 +1864,7 @@ async fn serve_dummy(
                     let mut one = [0u8; 1];
                     tokio::select! {
                         result = stream.read(&mut one) => { let _=result; state.cancelled.fetch_add(1,Ordering::SeqCst); return; },
-                        permit = state.release.acquire() => { permit.unwrap().forget(); }
+                        () = permit.as_mut() => { permit.take_output().unwrap().unwrap().forget(); }
                     }
                     let rest: &[u8] = match scenario {
                         "hold_error" => b"data: {\"error\":\"dummy failure\"}\n\n",
@@ -1483,6 +1923,12 @@ async fn serve_dummy(
                             .replace("dummy-generation", &"g".repeat(70_000))
                             .into_bytes()
                     }
+                    "large_model" => {
+                        body = String::from_utf8(body)
+                            .unwrap()
+                            .replace("provider/model", &"m".repeat(70_000))
+                            .into_bytes()
+                    }
                     "non200" => status = 503,
                     "decode" => body.iter_mut().for_each(|byte| *byte ^= 0x55),
                     _ => {}
@@ -1496,7 +1942,8 @@ async fn serve_dummy(
         } else {
             ""
         };
-        let head = format!("HTTP/1.1 {status} dummy\r\ncontent-type: {content_type}\r\n{location}content-length: {}\r\n\r\n",body.len());
+        let lines = *state.head_lines.lock().unwrap();
+        let head = format!("HTTP/1.1 {status} dummy\r\ncontent-type: {content_type}\r\n{location}{lines}content-length: {}\r\n\r\n",body.len());
         if stream.write_all(head.as_bytes()).await.is_err()
             || stream.write_all(&body).await.is_err()
             || stream.flush().await.is_err()
@@ -1510,9 +1957,7 @@ async fn serve_dummy(
 /// apart from the tool requests that the tests count.
 fn is_probe(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body).is_ok_and(|request| {
-        request["scenario"] == "probe"
-            || request["messages"]
-                == json!([{"role":"user","content":"Reply with the single word OK."}])
+        request["scenario"] == "probe" || crate::probe_tasks::is_task(&request["messages"])
     })
 }
 

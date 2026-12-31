@@ -363,8 +363,6 @@ macro_rules! x6_provider_appraise {
 pub struct AdmittedProfile {
     pub profile: EvidenceProfile,
     pub openings: ProfileOpenings,
-    /// The approved K3 source snapshot for the buyer's opening of this profile.
-    pub source_snapshot: Option<[u8; 32]>,
     pub evidence: EvidenceCheck,
     pub receipt: Option<ReceiptCheck>,
     pub package_bytes: usize,

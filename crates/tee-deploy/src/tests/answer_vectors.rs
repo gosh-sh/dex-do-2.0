@@ -57,7 +57,7 @@ fn tda1_exact_success_and_every_failure_step_bytes_and_signatures() {
             } => {
                 assert!(expected_step.is_none());
                 assert_eq!(machine_id, "123");
-                assert_eq!(address, "8.8.8.8");
+                assert_eq!(address, b"8.8.8.8");
             }
             AnswerBody::Failure {
                 code,
@@ -217,6 +217,25 @@ fn deletion_entries_are_nonempty_unique_and_length_bounded() {
     }
 }
 
+/// Section 22.6: a success names the machine and the image, each on its own.
+#[test]
+fn a_success_without_its_machine_or_without_its_image_is_refused() {
+    let raw = hex::decode(vectors()[0]["answer"].as_str().unwrap()).unwrap();
+    assert!(raw.ends_with(b"\x03123\x078.8.8.8\x03456"));
+    for (at, machine) in [(raw.len() - 16, true), (raw.len() - 4, false)] {
+        let mut bytes = raw.clone();
+        bytes.splice(at..at + 4, [0]);
+        assert!(answer::decode(&bytes).is_err());
+        let mut input = answer::decode(&raw).unwrap();
+        match &mut input.body {
+            AnswerBody::Success { machine_id, .. } if machine => machine_id.clear(),
+            AnswerBody::Success { image_id, .. } => image_id.clear(),
+            AnswerBody::Failure { .. } => panic!("the first vector is a success"),
+        }
+        assert!(answer::encode(&input).is_err());
+    }
+}
+
 #[test]
 fn order_labels_include_the_order_contract_and_big_endian_order_number() {
     assert_eq!(
@@ -227,6 +246,31 @@ fn order_labels_include_the_order_contract_and_big_endian_order_number() {
         crate::orders::order_label(&[0x12; 64], 0x0102030405060708),
         "070e514bed938070799f5ce00c3146cb46b630d8c89b27058835b4b8a6b82f6e"
     );
+}
+
+/// T §22.6: `address` is an opaque field of at most 255 bytes, empty for an ordering wallet
+/// without a key; its layout is that of the identifiers beside it.
+#[test]
+fn success_address_is_a_bounded_field_of_any_bytes() {
+    let vector = &vectors()[0];
+    let raw = hex::decode(vector["answer"].as_str().unwrap()).unwrap();
+    let head = raw.strip_suffix(b"\x078.8.8.8\x03456").unwrap();
+    let at = |address: &[u8]| {
+        let length = [address.len() as u8];
+        [head, &length, address, b"\x03456"].concat()
+    };
+    for box_ in [vec![0xff; 66], vec![0; 255], vec![]] {
+        let encoded = at(&box_);
+        let decoded = answer::decode(&encoded).unwrap();
+        assert!(matches!(&decoded.body, AnswerBody::Success { address, .. } if *address == box_));
+        assert_eq!(answer::encode(&decoded).unwrap(), encoded);
+    }
+    let mut long = answer::decode(&raw).unwrap();
+    let AnswerBody::Success { address, .. } = &mut long.body else {
+        panic!("expected success")
+    };
+    *address = vec![0; 256];
+    assert!(answer::encode(&long).is_err());
 }
 
 #[test]
@@ -270,4 +314,20 @@ fn success_image_is_an_exact_signed_bounded_utf8_field_after_address() {
         malformed.extend_from_slice(&suffix);
         assert!(answer::decode(&malformed).is_err());
     }
+}
+
+/// Section 22.6: an id is a byte string of 1 to 255 bytes that is UTF-8.
+#[test]
+fn a_deletion_id_of_255_bytes_is_kept_and_one_that_is_no_utf8_is_refused() {
+    let mut input = failure();
+    input.delete_failures = vec![DeleteFailure {
+        resource: Resource::Machine,
+        resource_id: "x".repeat(255),
+    }];
+    let mut bytes = answer::encode(&input).unwrap();
+    assert_eq!(bytes[144..147], [1, 0, 255]);
+    let decoded = answer::decode(&bytes).unwrap();
+    assert_eq!(decoded.delete_failures[0].resource_id, "x".repeat(255));
+    bytes[147..402].fill(0xff);
+    assert!(answer::decode(&bytes).is_err());
 }

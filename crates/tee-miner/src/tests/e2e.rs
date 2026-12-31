@@ -330,7 +330,7 @@ async fn operator_tcp_to_tool_unix_https_provider_end_to_end() {
 
     // Technical sections 10.8 and 12.3: the receipt carries this request's
     // certificate instead of a cumulative one.
-    assert_eq!(receipt["stalled"], false);
+    assert_eq!(receipt["ended_by_seller"], false);
     let certificate = request_certificate(&receipt["certificate"], sign);
     assert_eq!(certificate.context, context);
     assert_eq!(

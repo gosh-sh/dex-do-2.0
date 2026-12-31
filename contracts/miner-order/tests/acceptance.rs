@@ -12,7 +12,7 @@ fn sdk060_owner_key_is_initialized_and_retained_by_every_state_transition() {
         Some(OWNER.account_id)
     );
     for output in [
-        f.hosting(r#"[{"number":7,"name":"dummy","price":100}]"#),
+        f.hosting(r#"[{"name":"dummy","number":7,"price":100}]"#),
         f.admit(),
         f.order(100),
         f.call(OWNER, "miner.order.transfer", r#"{"amount":1}"#, 0),
@@ -54,7 +54,7 @@ fn r1_initialization_is_permissionless_empty_and_announces_hosting() {
 #[test]
 fn r1_hosting_replacement_applies_to_the_next_order_and_emits_stored_json() {
     let mut f = Fixture::ready();
-    let entries = r#"[{"number":7,"name":"other","price":150}]"#;
+    let entries = r#"[{"name":"other","number":7,"price":150}]"#;
     let output = f.hosting(entries);
     let stored = output.event_intents[0].fields_binary[16..].to_vec();
     event(
@@ -77,18 +77,18 @@ fn r1_hosting_rejects_bad_shape_duplicate_numbers_and_out_of_range_values() {
     let bad = [
         r#"{}"#,
         r#"null"#,
-        r#"[{"number":7,"name":"x","price":1},{"number":7,"name":"y","price":2}]"#,
-        r#"[{"number":65536,"name":"x","price":1}]"#,
-        r#"[{"number":-1,"name":"x","price":1}]"#,
-        r#"[{"number":1.0,"name":"x","price":1}]"#,
-        r#"[{"number":1,"name":"12345678901234567","price":1}]"#,
-        r#"[{"number":1,"name":"\u00e9","price":1}]"#,
-        r#"[{"number":1,"name":"x","price":-1}]"#,
-        r#"[{"number":1,"name":"x","price":340282366920938463463374607431768211456}]"#,
-        r#"[{"number":1,"name":"x","price":"1"}]"#,
-        r#"[{"number":1,"name":"x","price":1,"extra":0}]"#,
+        r#"[{"name":"x","number":7,"price":1},{"name":"y","number":7,"price":2}]"#,
+        r#"[{"name":"x","number":65536,"price":1}]"#,
+        r#"[{"name":"x","number":-1,"price":1}]"#,
+        r#"[{"name":"x","number":1.0,"price":1}]"#,
+        r#"[{"name":"12345678901234567","number":1,"price":1}]"#,
+        r#"[{"name":"\u00e9","number":1,"price":1}]"#,
+        r#"[{"name":"x","number":1,"price":-1}]"#,
+        r#"[{"name":"x","number":1,"price":340282366920938463463374607431768211456}]"#,
+        r#"[{"name":"x","number":1,"price":"1"}]"#,
+        r#"[{"extra":0,"name":"x","number":1,"price":1}]"#,
         r#"[{"number":1,"number":2,"name":"x","price":1}]"#,
-        r#"[{"number":1,"name":"x"}]"#,
+        r#"[{"name":"x","number":1}]"#,
     ];
     for entries in bad {
         let mut f = Fixture::ready();
@@ -103,7 +103,7 @@ fn r1_hosting_rejects_bad_shape_duplicate_numbers_and_out_of_range_values() {
 fn r1_valid_boundary_numbers_names_zero_and_u128_max_prices_are_preserved() {
     let mut f = Fixture::new();
     let entries = format!(
-        r#"[{{"number":0,"name":"","price":0}},{{"number":65535,"name":"1234567890123456","price":{}}}]"#,
+        r#"[{{"name":"","number":0,"price":0}},{{"name":"1234567890123456","number":65535,"price":{0}}}]"#,
         u128::MAX
     );
     assert_eq!(f.hosting(&entries).status_code, 0);
@@ -199,7 +199,11 @@ fn r2_each_semantic_refusal_has_legal_status_and_no_application_effects() {
 #[test]
 fn r2_local_change_returns_only_excess_to_original_wallet_with_receive_abi() {
     let mut f = Fixture::ready();
-    let output = f.order(123);
+    let route = tee_market_api::MINER_ORDER_REFUND_FUNDING;
+    for value in [101, 100 + route] {
+        refused(&f.order(value), 1007);
+    }
+    let output = f.order(100 + route + 21);
     order_event(&output, 1, 7, b"dummy", 100);
     assert_eq!(output.outbound_intents.len(), 1);
     let message = &output.outbound_intents[0];
@@ -216,9 +220,7 @@ fn r2_local_change_returns_only_excess_to_original_wallet_with_receive_abi() {
         message.extra,
         vec![avm_contract_sdk::CurrencyAmount {
             currency_id: SHELL,
-            amount: 23
-                - miner_order_contract::RECEIVE_RESERVE
-                - miner_order_contract::PAID_DELIVERY_FEE
+            amount: 21
         }]
     );
 }
@@ -333,7 +335,7 @@ fn r1_r3_r6_authority_checks_compare_complete_internal_address() {
 fn r6_code_store_admission_is_idempotent_and_enables_orders() {
     let mut f = Fixture::new();
     assert_eq!(
-        f.hosting(r#"[{"number":7,"name":"dummy","price":100}]"#)
+        f.hosting(r#"[{"name":"dummy","number":7,"price":100}]"#)
             .status_code,
         0
     );
@@ -584,11 +586,11 @@ fn r2_paid_reverse_route_change_pays_its_reserve_and_delivery_from_excess() {
     // The pinned delivery price is one SHELL. Actual owner debits are qualified separately.
     let reserve = miner_order_contract::RECEIVE_RESERVE;
     assert_ne!(reserve, 50);
+    let route = tee_market_api::MINER_ORDER_REFUND_FUNDING;
     for (attached, expected) in [
-        (100 + reserve, None),
-        (101 + reserve, None),
-        (102 + reserve, Some(1u128)),
-        (150 + reserve, Some(49)),
+        (100, None),
+        (100 + route + 1, Some(1u128)),
+        (100 + route + 49, Some(49)),
     ] {
         let input = frame(
             &f.state,
@@ -687,7 +689,17 @@ fn r5_callbacks_cannot_authorize_management_or_place_an_order() {
         ]
         .concat();
         input.splice(message_start + 176..message_start + 176, header);
-        refused(&invoke(&input, false), 1001);
+        let output = invoke(&input, false);
+        if method_name == "miner.order.transfer" {
+            // A genuine terminal callback ignores its body: this is not an
+            // operator withdrawal even when the body contains an amount.
+            assert_eq!(output.status_code, 0);
+            assert!(output.outbound_intents.is_empty() && output.callback_intents.is_empty());
+            assert!(output.event_intents.is_empty());
+            assert_eq!(state(&output), f.state);
+        } else {
+            refused(&output, 1001);
+        }
     }
 }
 
@@ -827,12 +839,9 @@ fn g6_r6_admit_and_retire_at_512_ids_at_the_largest_state_and_body() {
             let next = match output.state_update.as_ref().unwrap() {
                 StateUpdate::FullReplace(bytes) if !patch => bytes.clone(),
                 StateUpdate::DataPatchList(patches) if patch => {
-                    assert_eq!(patches.len(), 1);
-                    assert_eq!(
-                        (patches[0].offset, patches[0].old_len),
-                        (0, state.len() as u32)
-                    );
-                    patches[0].new_bytes.clone()
+                    assert!(patches.len() <= common::MAX_PATCH_RANGES);
+                    assert!(patches.iter().map(|p| p.new_bytes.len()).sum::<usize>() < state.len());
+                    common::testing::apply(&state, patches)
                 }
                 _ => panic!("the required state output mode"),
             };

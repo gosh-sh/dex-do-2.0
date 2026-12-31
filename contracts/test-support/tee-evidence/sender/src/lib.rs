@@ -80,8 +80,8 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
     let (key, parent) = match raw.len() {
         // The GOSH double initializes with its external signing key.
         32 => (raw, [0; 64]),
-        // The K1 code store and wallet doubles both use the ten market package IDs.
-        320 => {
+        // The K1 code store and wallet doubles both use the eleven market package IDs.
+        352 => {
             let owner = deploy.owner_id();
             let parent = [owner, owner].concat().try_into().map_err(|_| 1002u32)?;
             let key = match deploy.salt() {
@@ -104,7 +104,28 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
     if id == method("receive") {
         return Ok(success(input, input.state.to_vec()));
     }
-    let raw = id == method("test.send_raw");
+    if id == method("test.operational_key") {
+        // The key event of a K1 wallet; Python encodes its fields.
+        let Caller::Internal(parent) = input.caller else {
+            return Err(1001);
+        };
+        if state[32..96] != address_bytes(parent) {
+            return Err(1001);
+        }
+        let mut out = success(input, input.state.to_vec());
+        out.event_intents.push(EventIntent {
+            input_index: 0,
+            kind: EventKind::Internal,
+            event_class: method("tee.wallet.operational_key"),
+            event_name: "tee.wallet.operational_key".into(),
+            topics: vec![address_bytes(input.destination)],
+            fields_binary: bytes(input.message.body())?.to_vec(),
+        });
+        return Ok(out);
+    }
+    // The raw command, after the address of the wallet whose key event the message carries.
+    let read = id == method("test.send_read");
+    let raw = read || id == method("test.send_raw");
     if raw || id == method("test.send") {
         let authorized = match input.caller {
             Caller::External(key) => state[..32] == key && key != [0; 32],
@@ -113,7 +134,22 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
         if !authorized {
             return Err(1001);
         }
-        let command = bytes(input.message.body())?;
+        let mut command = bytes(input.message.body())?;
+        let mut reads = vec![];
+        if read {
+            let (source, rest) = command.split_at_checked(64).ok_or(1002u32)?;
+            command = rest;
+            reads.push(EventReadEntry {
+                outbound_index: 0,
+                reads: vec![InternalEventReadRequest {
+                    source: AccountAddress {
+                        dapp_id: source[..32].try_into().unwrap(),
+                        account_id: source[32..].try_into().unwrap(),
+                    },
+                    event_class: method("tee.wallet.operational_key"),
+                }],
+            });
+        }
         let (destination, method_id, shells, fuel, body) = if raw {
             raw_send(command)?
         } else {
@@ -132,6 +168,7 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
             )
         };
         let mut out = success(input, input.state.to_vec());
+        out.outbound_event_reads = reads;
         out.outbound_intents.push(OutboundIntent {
             input_index: 0,
             destination,

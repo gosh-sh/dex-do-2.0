@@ -5,7 +5,7 @@
 # The rootfs is the output of deploy/sandbox/build.sh; the verifiers are the platform and
 # the Nitro verifier executables of the approved release. OUTPUT/first holds the result. Re-running with a new OUTPUT
 # rebuilds every step from the current sources. Further arguments go to build.py, for example
-# --test-certificates for a test build, which holds the test CA and orders no certificate.
+# --test-certificates for a test build.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)

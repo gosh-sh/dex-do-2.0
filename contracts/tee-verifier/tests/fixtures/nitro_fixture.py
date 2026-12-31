@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic synthetic TEST Nitro signing; never hardware evidence.
 
-Stdin: {nonce, module_pubkey?, owner_contract?, block_time?}.
+Stdin: {nonce, module_pubkey?, owner_contract?, block_time?, tools?, network?}.
 Stdout: {policy, admit, verify, binding_digest}. The optional arbitrary
 module key must replace the placeholder miner signature itself.
 With --document, stdin: {nonce, user_data, public_key, block_time}, stdout:
@@ -59,9 +59,9 @@ def generate(request):
     module = request.get("module_pubkey", public(MODULE))
     owner_contract = request.get("owner_contract", {"dapp_id":"11"*32,"account_id":"21"*32})
     manifest = json.dumps({"kem":"55"*32,"operator":public(OWNER),"sign":module,
-        "tls_spki_sha256":"33"*32,"tools":{},"v":2},sort_keys=True,separators=(",", ":")).encode()
+        "tls_spki_sha256":"33"*32,"tools":request.get("tools",{}),"v":2},sort_keys=True,separators=(",", ":")).encode()
     attestation = document(nonce,hashlib.sha256(manifest).digest(),bytes([0x55])*32,request.get("block_time",1800000000))
-    binding = {"v":1,"network":"66"*32,"owner_contract":owner_contract,"owner_pubkey":public(OWNER),
+    binding = {"v":1,"network":request.get("network","66"*32),"owner_contract":owner_contract,"owner_pubkey":public(OWNER),
         "miner_pubkey":module,"nonce":"77"*32}
     preimage = (b"tee-miner/v1/owner-binding\0\x01"+bytes.fromhex(binding["network"])
         +bytes.fromhex(owner_contract["dapp_id"])+bytes.fromhex(owner_contract["account_id"])

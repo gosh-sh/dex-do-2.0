@@ -1,10 +1,7 @@
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, TcpListener},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::process::CommandExt,
-    },
+    net::{IpAddr, Ipv4Addr},
+    os::unix::process::CommandExt,
     process::Command,
 };
 
@@ -47,7 +44,8 @@ pub struct NetworkPlan {
     pub resolv_conf: String,
 }
 
-pub fn public_tls_ip(plan: &NetworkPlan) -> Result<Ipv4Addr, String> {
+/// T §8.1: the public address of a Sandbox server.
+pub fn public_ip(plan: &NetworkPlan) -> Result<Ipv4Addr, String> {
     match tee_miner_provider_api::select_public_ip(
         plan.addresses
             .iter()
@@ -395,7 +393,7 @@ pub fn parse_network(text: &str) -> Result<NetworkConfig, String> {
             lines.push((line.len() - line.trim_start().len(), line.trim_start()));
         }
     }
-    if lines.is_empty() || lines.len() > 4096 {
+    if lines.is_empty() {
         return Err("invalid network-config length".into());
     }
     let mut at = 0;
@@ -424,8 +422,8 @@ pub fn parse_network(text: &str) -> Result<NetworkConfig, String> {
         .iter()
         .map(|v| cidr(v.scalar()?))
         .collect::<Result<Vec<_>, String>>()?;
-    if addresses.is_empty() || addresses.len() > 8 {
-        return Err("one to eight static IPv4 addresses required".into());
+    if addresses.is_empty() {
+        return Err("a static IPv4 address is required".into());
     }
     let nameservers = match ethernet.get("nameservers")? {
         Some(value) => match value.get("addresses")? {
@@ -553,11 +551,12 @@ pub struct ToolRecord {
     pub argv: Option<Vec<String>>,
 }
 
-pub fn miner_arguments(tools: &[ToolRecord], tls_ip: Ipv4Addr) -> Vec<String> {
+pub fn miner_arguments(tools: &[ToolRecord], port: Option<u16>) -> Vec<String> {
+    let port = port.map(|port| ["--port".to_owned(), port.to_string()]);
     tools
         .iter()
         .flat_map(|tool| ["--tool".to_owned(), tool.id.clone()])
-        .chain(["--tls-ip".to_owned(), tls_ip.to_string()])
+        .chain(port.into_iter().flatten())
         .collect()
 }
 
@@ -627,47 +626,16 @@ pub fn keep_capabilities(capabilities: u64) -> io::Result<()> {
     Ok(())
 }
 
-pub fn configure_child(command: &mut Command, http01: Option<&TcpListener>) -> io::Result<()> {
-    let inherited = match http01 {
-        Some(listener) => {
-            let flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFD) };
-            if flags < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if unsafe {
-                libc::fcntl(
-                    listener.as_raw_fd(),
-                    libc::F_SETFD,
-                    flags | libc::FD_CLOEXEC,
-                )
-            } < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            // Keep the source above FD3 so dup2 always clears close-on-exec
-            // on the miner's one inherited descriptor.
-            let source = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 4) };
-            if source < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Some(unsafe { OwnedFd::from_raw_fd(source) })
-        }
-        None => None,
-    };
+/// T §3.4: a child runs with `no_new_privs`.
+pub fn configure_child(command: &mut Command) {
     unsafe {
-        command.pre_exec(move || {
-            if let Some(listener) = &inherited {
-                if libc::dup2(listener.as_raw_fd(), 3) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
+        command.pre_exec(|| {
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    Ok(())
 }
 
 /// Whether every number token of already parsed JSON `text` is a finite

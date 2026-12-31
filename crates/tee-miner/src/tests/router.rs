@@ -1,6 +1,6 @@
 //! Acceptance tests for the router in the TEE (technical sections 10.6-10.9,
 //! 11.2, 12.2, 12.3 and 17, OpenRouter plugin canon): one request certificate per request,
-//! failure certificates, drain, stall, keep-alive, channel probes and
+//! failure certificates, drain, silence, keep-alive, channel probes and
 //! isolation. Every provider is a scripted HTTPS server on the loopback
 //! interface; only `cargo test` builds it.
 
@@ -9,17 +9,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use tee_miner_provider_api::{OperationHandle, ProviderError};
 use tokio::time::Instant;
 
+mod delivery_bound;
+mod keep_alive;
+mod nonstream_bound;
 mod retirement_fence;
 mod retirement_handoff;
 mod retirement_review;
+mod rules;
+mod spend;
 
 const SSE: &str = "text/event-stream";
-/// The stall threshold T (section 17).
-const T: Duration = Duration::from_secs(20);
+/// A provider's silence that ends nothing (section 10.6, step 11).
+const SILENCE: Duration = Duration::from_secs(22);
 /// The upper bound for one awaited step of a test.
 const BOUND: Duration = Duration::from_secs(90);
-/// The fixed OpenRouter probe text (OpenRouter plugin canon section 4).
-const PROBE_TEXT: &str = "Reply with the single word OK.";
 /// A provider's own SSE comment; it is not a token (section 10.6, step 11).
 const PROVIDER_COMMENT: &[u8] = b": provider keep-alive\n\n";
 
@@ -73,9 +76,9 @@ fn success(model: &str, input: u64, output: u64, cached: Option<u64>) -> Vec<Ste
     ]
 }
 
-/// The default probe answer: two content events 20 ms apart, so that every
+/// A probe answer of `tokens`: two content events 20 ms apart, so that every
 /// interval of the probe is above zero.
-fn probe_success(model: &str) -> Vec<Step> {
+pub(super) fn probe_answer(model: &str, tokens: u64) -> Vec<Step> {
     let pause = Duration::from_millis(20);
     vec![
         Step::Head(200, SSE),
@@ -83,9 +86,15 @@ fn probe_success(model: &str) -> Vec<Step> {
         content("O"),
         Step::Sleep(pause),
         content("K"),
-        usage(model, 9, 1, None),
+        usage(model, 9, tokens, None),
         done(),
     ]
+}
+
+/// The full probe answer, long enough that a wait which a test adds to it is
+/// never a slow provider (section 10.9). The default answer is short.
+fn probe_success(model: &str) -> Vec<Step> {
+    probe_answer(model, 200)
 }
 
 /// The body bytes that a script sends.
@@ -102,17 +111,34 @@ pub(super) fn wire(script: &[Step]) -> Vec<u8> {
 
 /// A request as the provider saw it.
 #[derive(Clone)]
-struct Seen {
-    body: Value,
+pub(super) struct Seen {
+    pub(super) body: Value,
     authorization: String,
 }
+
+type Fixed = (u16, &'static str, Vec<u8>);
 
 /// A scripted provider. A request whose body has a `script` field runs that
 /// script; any other request is a channel probe and runs the probe script of
 /// its provider model, by default a successful stream.
 #[derive(Default)]
 pub(super) struct Provider {
-    seen: Mutex<Vec<Seen>>,
+    pub(super) request_heads: Mutex<Vec<String>>,
+    /// The answers in turn, with their status and content type, of a method and path. With any, the
+    /// profile is one of the shared adapter.
+    pub(super) fixed: Mutex<BTreeMap<&'static str, Vec<Fixed>>>,
+    /// The bodies of the requests that `fixed` answered.
+    pub(super) sent: Mutex<Vec<(String, Vec<u8>)>>,
+    /// The plugin also serves the operations beside chat.
+    pub(super) operations: AtomicBool,
+    console_status: std::sync::atomic::AtomicU16,
+    console_encoding: AtomicUsize,
+    late_report: AtomicBool,
+    // A one-shot TLS delay, including the handshake in the first-token bound.
+    handshake_ms: std::sync::atomic::AtomicU64,
+    /// New connections are accepted but get no TLS handshake.
+    silent: std::sync::atomic::AtomicBool,
+    pub(super) seen: Mutex<Vec<Seen>>,
     scripts: Mutex<BTreeMap<String, Vec<Step>>>,
     probe_scripts: Mutex<BTreeMap<String, Vec<Step>>>,
     gates: Mutex<BTreeMap<&'static str, Arc<Semaphore>>>,
@@ -121,6 +147,10 @@ pub(super) struct Provider {
     completions: Mutex<Vec<(String, bool)>>,
     probes_now: AtomicUsize,
     probes_max: AtomicUsize,
+    /// Every request that declares `tools` gets `400`, as from a model server without functions.
+    pub(super) refuses_tools: AtomicBool,
+    /// What each request of a buyer, and each probe, gets in place of its script.
+    pub(super) instead: Mutex<[Option<Vec<Step>>; 2]>,
     changed: Notify,
 }
 
@@ -170,16 +200,6 @@ impl Provider {
 
     pub(super) fn outcome(&self, label: &str) -> Option<bool> {
         self.ended.lock().unwrap().get(label).copied()
-    }
-
-    /// Count ordinary calls separately from recovery groups.
-    pub(super) fn buyer_calls(&self) -> usize {
-        self.seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.body["messages"] == json!([]))
-            .count()
     }
 
     pub(super) fn completion_count(&self) -> usize {
@@ -286,20 +306,84 @@ pub(super) async fn serve_script(mut stream: ProviderStream, provider: Arc<Provi
     let Some((head, body)) = read_request(&mut stream).await else {
         return;
     };
+    provider.request_heads.lock().unwrap().push(head.clone());
     let line = head.lines().next().unwrap_or_default();
-    // The key issue and a key report that echoes the issued key.
+    let asked = line.trim_end_matches(" HTTP/1.1");
+    let fixed = provider
+        .fixed
+        .lock()
+        .unwrap()
+        .get_mut(asked)
+        .map(|answers| {
+            answers.rotate_left(1);
+            answers.last().unwrap().clone()
+        });
+    if let Some((status, content_type, answer)) = fixed {
+        provider.sent.lock().unwrap().push((asked.to_owned(), body));
+        if status == 0 {
+            return;
+        }
+        let retry = if status == 429 {
+            "Retry-After: 0\r\n"
+        } else {
+            ""
+        };
+        let head = format!(
+            "HTTP/1.1 {status} Fixed\r\n{retry}Content-Type: {content_type}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            answer.len()
+        );
+        let _ = stream.write_all(&[head.as_bytes(), &answer].concat()).await;
+        let _ = stream.flush().await;
+        return;
+    }
+
+    if line.starts_with("GET /api/v1/key ") && provider.console_encoding.load(Ordering::SeqCst) != 0
+    {
+        let coding = match provider.console_encoding.load(Ordering::SeqCst) {
+            1 => "Content-Encoding: gzip\r\nTransfer-Encoding: chunked",
+            2 => "Transfer-Encoding: gzip, chunked",
+            _ => "Transfer-Encoding: chunked",
+        };
+        let report: &[u8] = if provider.console_encoding.load(Ordering::SeqCst) == 3 {
+            br#"{"data":{"usage":1.25}}"#
+        } else {
+            b"\x1f\x8b\x08\x00invalid"
+        };
+        let head = format!("HTTP/1.1 200 OK\r\n{coding}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
+        if stream.write_all(head.as_bytes()).await.is_ok() {
+            let _ = write_chunk(&mut stream, report).await;
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+            let _ = stream.flush().await;
+        }
+        return;
+    }
+    if line.starts_with("GET /api/v1/key ") && provider.late_report.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        return;
+    }
+    let status = provider.console_status.load(Ordering::SeqCst);
+    if line.starts_with("GET /api/v1/key ") && status != 0 {
+        let reply =
+            format!("HTTP/1.1 {status} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        let _ = stream.write_all(reply.as_bytes()).await;
+        let _ = stream.flush().await;
+        return;
+    }
+    // The key issue and a key report that repeats the issued key.
     let fixed: Option<(&str, &[u8])> = if line.contains(" /api/v1/keys ") {
         Some((
             "201 Created",
             br#"{"data":{"hash":"router-key-id"},"key":"sk-or-router-working-key"}"#,
         ))
+    } else if line.starts_with("GET /api/v1/models ") {
+        Some(("200 OK", br#"{"data":[{"id":"vendor/alpha"}]}"#))
     } else if line.starts_with("GET /openai/v1/models ") {
         // The model discovery of the shared adapter (section 10.9).
         Some(("200 OK", br#"{"data":[{"id":"vendor/alpha"}]}"#))
     } else if line.starts_with("GET /api/v1/key ") {
         Some((
             "200 OK",
-            br#"{"data":{"label":"sk-or-router-working-key","usage":0.5}}"#,
+            br#"{"data":{  "label" : "sk-or-router-working-key", "usage":0.10}}"#,
         ))
     } else {
         None
@@ -314,7 +398,7 @@ pub(super) async fn serve_script(mut stream: ProviderStream, provider: Arc<Provi
         let _ = stream.flush().await;
         return;
     }
-    let request: Value = serde_json::from_slice(&body).unwrap();
+    let request: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({"script":"form"}));
     provider.seen.lock().unwrap().push(Seen {
         body: request.clone(),
         authorization: header_value(&head, "authorization"),
@@ -331,8 +415,21 @@ pub(super) async fn serve_script(mut stream: ProviderStream, provider: Arc<Provi
         }
         None => {
             let script = provider.probe_scripts.lock().unwrap().get(&model).cloned();
-            let script = script.unwrap_or_else(|| probe_success(&model));
-            (format!("probe:{model}"), script, true)
+            let script = script.unwrap_or_else(|| probe_answer(&model, 8));
+            let refused =
+                provider.refuses_tools.load(Ordering::SeqCst) && !request["tools"].is_null();
+            let script = if refused {
+                vec![
+                    Step::Head(400, "application/json"),
+                    Step::Bytes(br#"{"error":{"message":"tools are not supported"}}"#.to_vec()),
+                ]
+            } else {
+                script
+            };
+            let instead = provider.instead.lock().unwrap();
+            let instead =
+                instead[usize::from(crate::probe_tasks::is_task(&request["messages"]))].clone();
+            (format!("probe:{model}"), instead.unwrap_or(script), true)
         }
     };
     if probe {
@@ -410,6 +507,9 @@ async fn closed_during(
 /// the response signature does (section 11.2), before it reads on.
 struct RouterPlugin;
 
+// A session whose access token expires after qualification.
+struct ExpiredSession(tokio::sync::OnceCell<String>);
+
 #[async_trait]
 impl ProviderPlugin for RouterPlugin {
     fn name(&self) -> &'static str {
@@ -417,9 +517,6 @@ impl ProviderPlugin for RouterPlugin {
     }
     fn stream_format(&self) -> StreamFormat {
         StreamFormat::OpenAiChatCompletions
-    }
-    fn probe_body(&self) -> Value {
-        json!({"messages":[{"role":"user","content":"probe"}], "max_tokens":64})
     }
     fn check_profile(&self, profile: &Profile) -> Result<(), String> {
         if profile.origins.len() == 1 && profile.origins.contains_key("api") {
@@ -430,36 +527,59 @@ impl ProviderPlugin for RouterPlugin {
     }
     async fn activate(
         &self,
-        _: &Origins,
+        net: &Origins,
         _: &Profile,
         credential: Zeroizing<Vec<u8>>,
     ) -> Result<Session, PluginError> {
         let credential: Value = serde_json::from_slice(&credential)
             .map_err(|_| PluginError::BadCredential("invalid router credential".into()))?;
+        if credential["discover"] == "denied" {
+            return Err(PluginError::Provider(403));
+        }
+        if credential["discover"] == "no_response" {
+            return Err(PluginError::Timeout);
+        }
+        if credential["discover"] == "timeout" {
+            let (_, body) = net
+                .send(request(
+                    "/v1/discover",
+                    serde_json::to_vec(&json!({"script":"discover_late"})).unwrap(),
+                ))
+                .await?;
+            serde_json::from_slice::<Value>(&body).map_err(|_| PluginError::Provider(502))?;
+        }
         let token = credential["token"]
             .as_str()
             .ok_or_else(|| PluginError::BadCredential("invalid router credential".into()))?
             .to_owned();
         Ok(Session {
             key_origin: KeyOrigin::Operator,
-            key_id: Some(token.clone()),
-            state: Box::new(Zeroizing::new(token)),
+            key_id: (!token.ends_with("-anonymous")).then(|| token.clone()),
+            state: if token == "expired" {
+                Box::new(ExpiredSession(tokio::sync::OnceCell::new()))
+            } else {
+                Box::new(Zeroizing::new(token))
+            },
         })
     }
     async fn prepare(
         &self,
-        _: &Origins,
+        net: &Origins,
         _: &Profile,
         session: &Session,
         model: &ModelEntry,
         mut body: Value,
         stream: bool,
+        _: u32,
         _: OperationHandle,
     ) -> Result<Prepared, PluginError> {
         match body["prepare"].as_str() {
             Some("reject") => return Err(PluginError::BadRequest("router rejection".into())),
+            Some("provider_500") => return Err(PluginError::Provider(500)),
             Some("provider") => return Err(PluginError::Provider(503)),
+            Some("unauthorized") => return Err(PluginError::Provider(401)),
             Some("timeout") => return Err(PluginError::Timeout),
+            Some("slow") => tokio::time::sleep(Duration::from_secs(1)).await,
             Some("credential") => {
                 return Err(PluginError::BadCredential(
                     "router credential refused".into(),
@@ -473,11 +593,32 @@ impl ProviderPlugin for RouterPlugin {
         };
         body["model"] = json!(model.provider_model);
         body["stream"] = json!(stream);
-        let token = session.state.downcast_ref::<Zeroizing<String>>().unwrap();
+        let token = if let Some(session) = session.state.downcast_ref::<ExpiredSession>() {
+            if body["script"] == "renewed" {
+                session
+                    .0
+                    .get_or_try_init(|| async {
+                        let (_, bytes) = net
+                            .send(request("/refresh", br#"{"script":"refresh"}"#.to_vec()))
+                            .await?;
+                        String::from_utf8(bytes.to_vec()).map_err(|_| PluginError::Provider(502))
+                    })
+                    .await?
+                    .as_str()
+            } else {
+                "before-expiry"
+            }
+        } else {
+            session
+                .state
+                .downcast_ref::<Zeroizing<String>>()
+                .unwrap()
+                .as_str()
+        };
         let mut request = request("/v1/chat", serde_json::to_vec(&body).unwrap());
         request.headers.push((
             header::AUTHORIZATION,
-            format!("Bearer {}", token.as_str()).parse().unwrap(),
+            format!("Bearer {token}").parse().unwrap(),
         ));
         Ok(Prepared {
             request,
@@ -497,6 +638,34 @@ impl ProviderPlugin for RouterPlugin {
         _: &Profile,
         session: &Session,
     ) -> Result<Option<Spend>, PluginError> {
+        // A credential named `key-spend-` reports its own spend, the first one after a release.
+        if session.key_id.is_none() {
+            let key = session.state.downcast_ref::<Zeroizing<String>>().unwrap();
+            let scope = if key.starts_with("account-") {
+                SpendScope::Account
+            } else {
+                SpendScope::Key
+            };
+            return Ok(Some(Spend {
+                scope,
+                data: RawValue::from_string(r#"{  "cost" : 0.10, "label": "public" }"#.to_owned())
+                    .unwrap(),
+            }));
+        }
+        if let Some(key) = session
+            .key_id
+            .as_deref()
+            .filter(|key| key.starts_with("key-spend-"))
+        {
+            if key == HELD_SPEND {
+                SPEND_STARTED.notify_one();
+                SPEND_RELEASE.acquire().await.unwrap().forget();
+            }
+            return Ok(Some(Spend {
+                scope: SpendScope::Key,
+                data: RawValue::from_string(json!({"spent_by":key}).to_string()).unwrap(),
+            }));
+        }
         // Only the credential named `account-scope` reports the spend of its whole account.
         if session.key_id.as_deref() != Some(ACCOUNT_SCOPE) {
             return Ok(None);
@@ -509,6 +678,9 @@ impl ProviderPlugin for RouterPlugin {
 }
 
 const ACCOUNT_SCOPE: &str = "account-scope";
+const HELD_SPEND: &str = "key-spend-one";
+static SPEND_STARTED: Notify = Notify::const_new();
+static SPEND_RELEASE: Semaphore = Semaphore::const_new(0);
 
 /// Fails on the first chunk that contains `POISON`.
 struct PoisonDecoder;
@@ -605,7 +777,13 @@ impl Parser for RouterParser {
                         continue;
                     };
                     // A protocol whose stream ends with a final event of its own.
-                    if value["type"] == "stream_end" {
+                    if value["type"] == "stream_end"
+                        || matches!(
+                            value["type"].as_str(),
+                            Some("message_stop" | "response.completed")
+                        )
+                        || value["choices"][0]["finish_reason"].is_string()
+                    {
                         outcome.terminated = true;
                         if !self.silent {
                             progress.terminated();
@@ -643,12 +821,28 @@ fn record(outcome: &mut Outcome, value: &Value) {
     if value["malformed"] == true {
         outcome.malformed = true;
     }
+    // Scripted independent accounting, with cache fills and hidden output counted separately.
+    if let Some(parts) = value.get("parts") {
+        outcome.input_tokens = Some(
+            parts["read"].as_u64().unwrap()
+                + parts["miss"].as_u64().unwrap()
+                + parts["write"].as_u64().unwrap(),
+        );
+        outcome.output_tokens =
+            Some(parts["visible"].as_u64().unwrap() + parts["reasoning"].as_u64().unwrap());
+        outcome.cached_tokens = parts["read"].as_u64();
+        outcome.model_reported = value["model"].as_str().map(str::to_owned);
+        outcome.usage = Some(RawValue::from_string(parts.to_string()).unwrap());
+    }
     if let Some(usage) = value.get("usage") {
         outcome.usage = Some(RawValue::from_string(usage.to_string()).unwrap());
         outcome.input_tokens = usage["prompt_tokens"].as_u64();
         outcome.output_tokens = usage["completion_tokens"].as_u64();
         outcome.cached_tokens = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
         outcome.model_reported = value["model"].as_str().map(str::to_owned);
+        if value["substitution"] == true {
+            outcome.error = true;
+        }
         outcome.upstream_id = value["id"].as_str().map(str::to_owned);
     }
 }
@@ -722,6 +916,15 @@ async fn stand(count: usize, profiles: impl FnOnce(&[u16]) -> Value) -> Stand {
                 let (stream, _) = axum::serve::Listener::accept(&mut listener).await;
                 let (acceptor, provider) = (acceptor.clone(), provider.clone());
                 tokio::spawn(async move {
+                    let lag = provider.handshake_ms.swap(0, Ordering::SeqCst);
+                    if lag > 0 {
+                        tokio::time::sleep(Duration::from_millis(lag)).await;
+                    }
+                    if provider.silent.load(Ordering::SeqCst) {
+                        let (mut stream, mut unread) = (stream, tokio::io::sink());
+                        let _ = tokio::io::copy(&mut stream, &mut unread).await;
+                        return;
+                    }
                     if let Ok(stream) = acceptor.accept(stream).await {
                         serve_script(stream, provider).await;
                     }
@@ -966,15 +1169,6 @@ fn joined(chunks: &[(Duration, Bytes)]) -> Vec<u8> {
         .collect()
 }
 
-/// When the delivered bytes first contained `needle`.
-fn first_at(chunks: &[(Duration, Bytes)], needle: &str) -> Option<Duration> {
-    let mut bytes = vec![];
-    chunks.iter().find_map(|(at, chunk)| {
-        bytes.extend_from_slice(chunk);
-        contains(&bytes, needle).then_some(*at)
-    })
-}
-
 fn contains(bytes: &[u8], needle: &str) -> bool {
     bytes
         .windows(needle.len())
@@ -1051,7 +1245,7 @@ fn terminal_error(bytes: &[u8], reason: &str) -> Value {
 }
 
 /// Checks the receipt of a refused request and returns its decoded certificate.
-fn failure(receipt: &Value, sign: [u8; 32]) -> Tmu3 {
+fn failure(receipt: &Value, sign: [u8; 32]) -> Tmu5 {
     assert_eq!(receipt["certified"], false, "{receipt}");
     let certificate = request_certificate(&receipt["certificate"], sign);
     assert!(matches!(certificate.status, 4 | 5), "{certificate:?}");
@@ -1124,9 +1318,15 @@ async fn openrouter_profile_end_to_end_probes_routes_and_certifies_each_request(
             .iter()
             .map(|probe| probe.body.clone())
             .collect::<Vec<_>>(),
-        ["vendor/alpha", "vendor/beta"].map(|model| json!({
-            "messages":[{"role":"user", "content":PROBE_TEXT}], "max_tokens":64,
-            "model":model, "stream":true, "provider":routing}))
+        ["vendor/alpha", "vendor/beta"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, model)| {
+                let task = crate::probe_tasks::task(index);
+                json!({"messages":task.messages,"max_tokens":task.limit,
+                    "model":model, "stream":true, "provider":routing})
+            })
+            .collect::<Vec<_>>()
     );
     assert!(probes
         .iter()
@@ -1153,7 +1353,7 @@ async fn openrouter_profile_end_to_end_probes_routes_and_certifies_each_request(
             assert_eq!((certificate.status, certificate.code), (2, 200));
             assert_eq!(
                 (certificate.input, certificate.output, certificate.cached),
-                (9, 1, 0)
+                (9, 8, 0)
             );
             assert_eq!(entry["first_token_ms"], certificate.first_token_ms);
         }
@@ -1203,7 +1403,7 @@ async fn openrouter_profile_end_to_end_probes_routes_and_certifies_each_request(
         ("http_status", json!(200)),
         ("stream", json!(true)),
         ("complete", json!(true)),
-        ("stalled", json!(false)),
+        ("ended_by_seller", json!(false)),
         ("certified", json!(true)),
         ("input_tokens", json!(12)),
         ("cached_tokens", json!(4)),
@@ -1437,13 +1637,17 @@ async fn seller_disconnect_drains_the_provider_and_still_issues_the_invoice() {
     let response = stand.stream([0x41; 32], "drain").await;
     let id = request_id(&response);
     provider.reached("first").await;
+    let mut response = response;
+    assert!(!response.chunk().await.unwrap().unwrap().is_empty());
     drop(response);
     tokio::time::sleep(Duration::from_millis(200)).await;
     provider.release("rest");
     assert!(provider.finished("drain").await);
     let receipt = stand.receipt(0, &id).await;
+    assert_eq!(receipt["request_id"], id);
+    assert_eq!(stand.receipt(0, &id).await, receipt);
     assert_eq!(receipt["complete"], false, "{receipt}");
-    assert_eq!(receipt["stalled"], false, "{receipt}");
+    assert_eq!(receipt["ended_by_seller"], false, "{receipt}");
     assert_eq!(receipt["certified"], true, "{receipt}");
     let certificate = request_certificate(&receipt["certificate"], stand.sign);
     assert_eq!((certificate.context, certificate.status), ([0x41; 32], 1));
@@ -1454,8 +1658,8 @@ async fn seller_disconnect_drains_the_provider_and_still_issues_the_invoice() {
 }
 
 /// Section 10.6, steps 9, 11 and 13: the drain after a seller disconnect
-/// keeps the deadlines and the conditions of the invoice; a provider error or
-/// a stall during it gives no invoice but a status 5 certificate.
+/// keeps the conditions of the invoice; a provider error or the end by the
+/// seller program during it gives no invoice but a status 5 certificate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failure_during_the_drain_gives_a_status_five_certificate() {
     let stand = router_stand(4).await;
@@ -1476,24 +1680,27 @@ async fn failure_during_the_drain_gives_a_status_five_certificate() {
         done(),
     ]);
     provider.script("drain_error", error);
-    let mut stall = first();
-    stall.extend([
-        Step::Signal("drain_stall"),
-        Step::Sleep(T * 2),
+    let mut silent = first();
+    silent.extend([
+        Step::Signal("drain_ended"),
+        Step::Sleep(BOUND),
         content("late"),
         usage("provider/m1", 3, 2, None),
         done(),
     ]);
-    provider.script("drain_stall", stall);
+    provider.script("drain_ended", silent);
     let mut receipts = vec![];
-    for (index, name) in ["drain_error", "drain_stall"].into_iter().enumerate() {
+    for (index, name) in ["drain_error", "drain_ended"].into_iter().enumerate() {
         let context = [0x46 + index as u8; 32];
         let response = stand.stream(context, name).await;
         let id = request_id(&response);
         provider.reached(name).await;
         drop(response);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        provider.release(name);
+        match name {
+            "drain_ended" => stand.api.end(context).await,
+            _ => provider.release(name),
+        }
         let receipt = stand.receipt(0, &id).await;
         assert_eq!(receipt["complete"], false, "{name}: {receipt}");
         let certificate = failure(&receipt, stand.sign);
@@ -1505,8 +1712,8 @@ async fn failure_during_the_drain_gives_a_status_five_certificate() {
         assert!(certificate.first_token_ms >= 40, "{name}: {certificate:?}");
         receipts.push(receipt);
     }
-    assert_eq!(receipts[1]["stalled"], true, "{}", receipts[1]);
-    assert!(!provider.finished("drain_stall").await);
+    assert_eq!(receipts[1]["ended_by_seller"], true, "{}", receipts[1]);
+    assert!(!provider.finished("drain_ended").await);
 }
 
 fn large_script(chunks: usize, output: u64) -> Vec<Step> {
@@ -1668,6 +1875,15 @@ async fn uncertifiable_responses_carry_failure_certificates_with_zero_tokens() {
             200,
         ),
         (
+            "not_found",
+            vec![
+                Step::Head(404, "application/json"),
+                Step::Bytes(br#"{"error":{"code":404}}"#.to_vec()),
+            ],
+            4,
+            404,
+        ),
+        (
             "non_200",
             vec![
                 Step::Head(503, "application/json"),
@@ -1711,7 +1927,7 @@ async fn uncertifiable_responses_carry_failure_certificates_with_zero_tokens() {
         let id = request_id(&response);
         response.bytes().await.unwrap();
         let receipt = stand.receipt(0, &id).await;
-        assert_eq!(receipt["stalled"], false, "{name}: {receipt}");
+        assert_eq!(receipt["ended_by_seller"], false, "{name}: {receipt}");
         let certificate = failure(&receipt, stand.sign);
         assert_eq!(certificate.context, context, "{name}");
         assert_eq!(certificate.model_hash, model_hash("m1"), "{name}");
@@ -1724,39 +1940,41 @@ async fn uncertifiable_responses_carry_failure_certificates_with_zero_tokens() {
     }
 }
 
-/// Section 10.6, steps 6 and 11: no provider headers within T gives `504
-/// provider_timeout` with a status 4 certificate and interrupts the provider.
+/// Section 10.6, steps 6 and 11: a seller program ends its request to a silent
+/// provider. Before the provider headers that gives
+/// `504 provider_timeout` with a status 4 certificate, interrupts the provider
+/// and frees the slot. A request of another program or context is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stall_before_provider_headers_returns_504_with_status_four() {
-    let stand = router_stand(4).await;
+async fn the_seller_ends_a_request_before_the_provider_headers_with_status_four() {
+    let stand = router_stand(1).await;
     let provider = &stand.providers[0];
-    provider.script(
-        "late_head",
-        vec![
-            Step::Sleep(T * 2),
-            Step::Head(200, SSE),
-            content("late"),
-            usage("provider/m1", 1, 1, None),
-            done(),
-        ],
-    );
-    let sent = Instant::now();
-    let response = stand.stream([0x61; 32], "late_head").await;
-    let elapsed = sent.elapsed();
+    provider.script("silent", vec![Step::Signal("silent"), Step::Sleep(BOUND)]);
+    let context = [0x61; 32];
+    let request = stand.stream(context, "silent");
+    let ending = async {
+        provider.reached("silent").await;
+        let url = format!("http://localhost/v1/infer?context={}", hex::encode(context));
+        let other = stand.api.tools[1].delete(url).send().await.unwrap();
+        assert_eq!(other.status(), 200);
+        stand.api.end([0x62; 32]).await;
+        let busy = stand.stream([0x63; 32], "silent").await;
+        infer_failure(busy, 429, "busy").await;
+        stand.api.end(context).await;
+    };
+    let (response, ()) = tokio::join!(request, ending);
     let id = request_id(&response);
     let refusal = infer_failure(response, 504, "provider_timeout").await;
-    assert!(elapsed >= T - Duration::from_secs(1), "{elapsed:?}");
-    assert!(elapsed < T + Duration::from_secs(10), "{elapsed:?}");
     let certificate = request_certificate(&refusal, stand.sign);
     assert_eq!(
         (certificate.context, certificate.status, certificate.code),
-        ([0x61; 32], 4, 504)
+        (context, 4, 504)
     );
     assert_eq!(certificate.first_token_ms, 0);
-    assert!(certificate.generation_ms >= 19_000, "{certificate:?}");
     let receipt = stand.receipt(0, &id).await;
+    assert_eq!(receipt["request_id"], id);
+    assert_eq!(stand.receipt(0, &id).await, receipt);
     assert_eq!(receipt["http_status"], Value::Null, "{receipt}");
-    assert_eq!(receipt["stalled"], true, "{receipt}");
+    assert_eq!(receipt["ended_by_seller"], true, "{receipt}");
     assert_eq!(
         receipt.get("first_token_at"),
         Some(&Value::Null),
@@ -1764,7 +1982,214 @@ async fn stall_before_provider_headers_returns_504_with_status_four() {
     );
     assert_eq!(receipt["certificate"], refusal);
     failure(&receipt, stand.sign);
-    assert!(!provider.finished("late_head").await);
+    assert!(!provider.finished("silent").await);
+    // The end of a request that has ended changes nothing.
+    stand.api.end(context).await;
+    assert_eq!(stand.receipt(0, &id).await, receipt);
+    provider.script("next", success("provider/m1", 1, 1, None));
+    assert_eq!(stand.stream([0x64; 32], "next").await.status(), 200);
+}
+
+/// Section 10.6, step 11: a seller program that ends its request before the
+/// first token gets a terminal `ended_by_seller` error and a status 4 certificate, after
+/// it a status 5 certificate; provider keep-alive comments are not tokens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_seller_ends_a_stream_with_a_terminal_error() {
+    let stand = router_stand(4).await;
+    let provider = &stand.providers[0];
+    for (index, (name, token, status)) in [("no_token", false, 4), ("token", true, 5)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut script = vec![
+            Step::Head(200, SSE),
+            Step::Sleep(Duration::from_millis(50)),
+            event(json!({"choices":[{"index":0, "delta":{"role":"assistant"}}]})),
+        ];
+        if token {
+            script.push(content("hello"));
+        }
+        script.extend([
+            Step::Bytes(PROVIDER_COMMENT.to_vec()),
+            Step::Signal(name),
+            Step::Sleep(BOUND),
+            content("late"),
+        ]);
+        provider.script(name, script);
+        let context = [0x71 + index as u8; 32];
+        let sent = Instant::now();
+        let mut response = stand.stream(context, name).await;
+        provider.reached(name).await;
+        // The provider's signal says that it sent, not that the miner has read.
+        let mut read = Vec::new();
+        let marker = if token { "hello" } else { "assistant" };
+        while !contains(&joined(&read), marker) {
+            let chunk = bounded(response.chunk()).await.unwrap().unwrap();
+            read.push((sent.elapsed(), chunk));
+        }
+        assert!(contains(&joined(&read), "assistant"));
+        stand.api.end(context).await;
+        let reason = "ended_by_seller";
+        let (_, certificate, receipt) =
+            ended_stream_after(read, &stand, response, sent, reason, status).await;
+        assert_eq!(certificate.context, context);
+        assert_eq!(certificate.first_token_ms >= 40, token, "{certificate:?}");
+        assert_eq!(receipt["ended_by_seller"], true, "{receipt}");
+        assert_eq!(receipt["http_status"], 200, "{receipt}");
+        assert!(!provider.finished(name).await);
+    }
+}
+
+/// Section 10.6, steps 10 and 11: a complete answer that the seller program does
+/// not read keeps its invoice when the seller program ends the request; only
+/// the unread bytes are dropped, and the slot is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_an_unread_complete_answer_keeps_its_invoice() {
+    let stand = router_stand(1).await;
+    let provider = &stand.providers[0];
+    provider.script("unread", large_script(45, 45));
+    let context = [0x7b; 32];
+    let response = stand.stream(context, "unread").await;
+    let id = request_id(&response);
+    assert!(provider.finished("unread").await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(stand.slots(ROUTER).await["busy"], 1);
+    stand.api.end(context).await;
+    let receipt = stand.receipt(0, &id).await;
+    assert_eq!(receipt["complete"], false, "{receipt}");
+    assert_eq!(receipt["ended_by_seller"], false, "{receipt}");
+    assert_eq!(receipt["certified"], true, "{receipt}");
+    stand.wait_busy(ROUTER, 0).await;
+    drop(response);
+}
+
+/// Section 10.7: `DELETE` of a running request's receipt ends the request too:
+/// its slot is free and no receipt is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_the_receipt_of_a_running_request_ends_it() {
+    let stand = router_stand(1).await;
+    let provider = &stand.providers[0];
+    provider.script(
+        "deleted",
+        vec![
+            Step::Head(200, SSE),
+            content("hello"),
+            Step::Signal("deleted"),
+            Step::Sleep(BOUND),
+        ],
+    );
+    let response = stand.stream([0x79; 32], "deleted").await;
+    let id = request_id(&response);
+    provider.reached("deleted").await;
+    let url = format!("http://localhost/v1/receipts/{id}");
+    let deleted = stand.api.tools[0].delete(&url).send().await.unwrap();
+    assert_eq!(deleted.status(), 200);
+    assert!(!provider.finished("deleted").await);
+    let _ = bounded(response.bytes()).await;
+    assert_error(
+        stand.api.tools[0].get(&url).send().await.unwrap(),
+        404,
+        "not_found",
+    )
+    .await;
+    stand.wait_busy(ROUTER, 0).await;
+    provider.script("next", success("provider/m1", 1, 1, None));
+    assert_eq!(stand.stream([0x7a; 32], "next").await.status(), 200);
+}
+
+/// Section 10.6, step 11: a provider silent before its headers, before its
+/// first token and between two tokens is waited for, and its complete answer
+/// is certified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_provider_that_finishes_late_is_certified() {
+    let stand = router_stand(4).await;
+    let provider = &stand.providers[0];
+    let pause = || Step::Sleep(SILENCE);
+    let head = || Step::Head(200, SSE);
+    let rest = || {
+        let mut steps = success("provider/m1", 3, 2, None);
+        steps.remove(0);
+        steps
+    };
+    let mut before_head = vec![pause(), head()];
+    before_head.extend(rest());
+    let mut before_token = vec![head(), pause()];
+    before_token.extend(rest());
+    let mut between = vec![head(), content("first"), pause()];
+    between.extend(rest());
+    let cases = [
+        ("before_head", before_head),
+        ("before_token", before_token),
+        ("between", between),
+    ];
+    let answers = cases
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, script))| {
+            provider.script(name, script);
+            let stand = &stand;
+            async move {
+                let context = [0x65 + index as u8; 32];
+                let response = stand.stream(context, name).await;
+                assert_eq!(response.status(), 200, "{name}");
+                let id = request_id(&response);
+                let body = bounded(response.bytes()).await.unwrap();
+                assert!(contains(&body, "hello"), "{name}");
+                let receipt = stand.receipt(0, &id).await;
+                assert_eq!(receipt["certified"], true, "{name}: {receipt}");
+                assert_eq!(receipt["ended_by_seller"], false, "{name}: {receipt}");
+                let certificate = request_certificate(&receipt["certificate"], stand.sign);
+                assert_eq!(
+                    (certificate.context, certificate.status),
+                    (context, 1),
+                    "{name}"
+                );
+                assert_eq!((certificate.input, certificate.output), (3, 2), "{name}");
+            }
+        });
+    futures_util::future::join_all(answers).await;
+}
+
+/// Section 10.9: a probe of a silent provider ends by a new claim for the pair,
+/// and the next claim asks the recovered provider again. A group whose provider
+/// has answered is left to finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_claim_ends_the_probe_of_a_silent_provider() {
+    let stand = router_stand(4).await;
+    let provider = &stand.providers[0];
+    provider.probe_script(
+        "provider/m1",
+        vec![Step::Signal("silent_probe"), Step::Sleep(BOUND)],
+    );
+    assert_eq!(stand.claim(ROUTER, "m1", 11).await["done"], false);
+    provider.reached("silent_probe").await;
+    assert_eq!(stand.claim(ROUTER, "m1", 11).await["done"], false);
+    assert_eq!(stand.claim(ROUTER, "m1", 12).await["ok"], false);
+    let ended = stand.finish_claim(ROUTER, "m1", 11).await;
+    assert_eq!(ended["ok"], false, "{ended}");
+    provider.probe_script(
+        "provider/m1",
+        vec![
+            Step::Head(200, SSE),
+            content("O"),
+            Step::Signal("slow_probe"),
+            Step::Wait("slow_probe"),
+            content("K"),
+            usage("provider/m1", 9, 1, None),
+            done(),
+        ],
+    );
+    assert_eq!(stand.claim(ROUTER, "m1", 13).await["done"], false);
+    provider.reached("slow_probe").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(stand.claim(ROUTER, "m1", 14).await["ok"], false);
+    provider.release("slow_probe");
+    // The provider answered, at fewer than ten tokens per second.
+    assert_eq!(stand.finish_claim(ROUTER, "m1", 13).await["ok"], false);
+    assert_eq!(
+        stand.api.status().await["profiles"][ROUTER]["probe"]["m1"]["paid"],
+        true
+    );
 }
 
 /// A stream that the core ended with its terminal error chunk: returns the
@@ -1776,10 +2201,22 @@ async fn ended_stream(
     sent: Instant,
     reason: &str,
     status: u8,
-) -> (Vec<(Duration, Bytes)>, Tmu3, Value) {
+) -> (Vec<(Duration, Bytes)>, Tmu5, Value) {
+    ended_stream_after(Vec::new(), stand, response, sent, reason, status).await
+}
+
+/// The same for a stream of which the client has already read `chunks`.
+async fn ended_stream_after(
+    mut chunks: Vec<(Duration, Bytes)>,
+    stand: &Stand,
+    response: reqwest::Response,
+    sent: Instant,
+    reason: &str,
+    status: u8,
+) -> (Vec<(Duration, Bytes)>, Tmu5, Value) {
     assert_eq!(response.status(), 200);
     let id = request_id(&response);
-    let chunks = timed(response, sent).await;
+    chunks.extend(timed(response, sent).await);
     let delivered = joined(&chunks);
     assert!(
         !contains(&delivered, "late"),
@@ -1788,9 +2225,9 @@ async fn ended_stream(
     let metadata = terminal_error(&delivered, reason);
     let certificate = request_certificate(&metadata["certificate"], stand.sign);
     assert_eq!(certificate.status, status, "{certificate:?}");
-    // Section 12.3: a stall before the first token gives 504; every other
+    // Section 12.3: an end before the first token gives 504; every other
     // refusal after the head of a 200 stream gives 502.
-    let code = if reason == "stalled" && status == 4 {
+    let code = if reason == "ended_by_seller" && status == 4 {
         504
     } else {
         502
@@ -1804,129 +2241,6 @@ async fn ended_stream(
     );
     assert_eq!(failure(&receipt, stand.sign).status, status);
     (chunks, certificate, receipt)
-}
-
-/// Section 10.6, step 11: without a first token for T the core ends the
-/// stream with a terminal `stalled` error and a status 4 certificate;
-/// provider keep-alive comments are not tokens.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stall_before_first_token_ends_the_stream_with_a_terminal_stalled_error() {
-    let stand = router_stand(4).await;
-    let provider = &stand.providers[0];
-    let pause = Duration::from_secs(8);
-    provider.script(
-        "no_token",
-        vec![
-            Step::Head(200, SSE),
-            event(json!({"choices":[{"index":0, "delta":{"role":"assistant"}}]})),
-            Step::Bytes(PROVIDER_COMMENT.to_vec()),
-            Step::Sleep(pause),
-            Step::Bytes(PROVIDER_COMMENT.to_vec()),
-            Step::Sleep(pause),
-            Step::Bytes(PROVIDER_COMMENT.to_vec()),
-            Step::Sleep(T),
-            content("late"),
-            usage("provider/m1", 1, 1, None),
-            done(),
-        ],
-    );
-    let sent = Instant::now();
-    let response = stand.stream([0x71; 32], "no_token").await;
-    let (chunks, certificate, receipt) = ended_stream(&stand, response, sent, "stalled", 4).await;
-    let ended = chunks.last().unwrap().0;
-    assert!(ended >= T - Duration::from_secs(1), "{ended:?}");
-    assert!(ended < T + Duration::from_secs(10), "{ended:?}");
-    assert!(core_comments(&joined(&chunks)) >= 1);
-    assert_eq!(certificate.context, [0x71; 32]);
-    assert_eq!(certificate.first_token_ms, 0);
-    assert!(certificate.generation_ms >= 19_000, "{certificate:?}");
-    assert_eq!(receipt["stalled"], true, "{receipt}");
-    assert_eq!(receipt["http_status"], 200, "{receipt}");
-    assert!(!provider.finished("no_token").await);
-}
-
-/// Section 10.6, step 11: a pause longer than T after the first token ends
-/// the stream with a terminal `stalled` error and a status 5 certificate;
-/// keep-alive comments of the core stop at the first token.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pause_longer_than_t_after_first_token_is_a_status_five_stall() {
-    let stand = router_stand(4).await;
-    let provider = &stand.providers[0];
-    provider.script(
-        "pause",
-        vec![
-            Step::Head(200, SSE),
-            Step::Sleep(Duration::from_millis(50)),
-            content("hello"),
-            Step::Bytes(PROVIDER_COMMENT.to_vec()),
-            // If this comment restarted T, the stall would come about 38 s
-            // after the first token, 8 s after the bound below.
-            Step::Sleep(T - Duration::from_secs(2)),
-            Step::Bytes(PROVIDER_COMMENT.to_vec()),
-            Step::Sleep(T),
-            content("late"),
-            usage("provider/m1", 1, 1, None),
-            done(),
-        ],
-    );
-    let sent = Instant::now();
-    let response = stand.stream([0x72; 32], "pause").await;
-    let (chunks, certificate, receipt) = ended_stream(&stand, response, sent, "stalled", 5).await;
-    let first = first_at(&chunks, "hello").unwrap();
-    let ended = first_at(&chunks, "finish_reason").unwrap();
-    assert!(
-        ended - first >= T - Duration::from_secs(1),
-        "{first:?} {ended:?}"
-    );
-    assert!(
-        ended - first < T + Duration::from_secs(10),
-        "{first:?} {ended:?}"
-    );
-    assert_eq!(core_comments(&joined(&chunks)), 0);
-    assert_eq!(certificate.context, [0x72; 32]);
-    assert!(certificate.first_token_ms >= 40, "{certificate:?}");
-    assert!(
-        certificate.generation_ms >= certificate.first_token_ms + 19_000,
-        "{certificate:?}"
-    );
-    assert_eq!(receipt["stalled"], true, "{receipt}");
-    assert!(!provider.finished("pause").await);
-}
-
-/// Sections 10.6, step 11, and 11.2: every `content()` after the first
-/// restarts the count of T, so a stream with a token every T/2 runs for
-/// 2.5 T after its first token and is invoiced.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn each_content_event_restarts_the_stall_count() {
-    let stand = router_stand(4).await;
-    let mut script = vec![
-        Step::Head(200, SSE),
-        Step::Sleep(Duration::from_millis(50)),
-        content("hello"),
-    ];
-    for _ in 0..5 {
-        script.extend([Step::Sleep(T / 2), content(" more")]);
-    }
-    script.extend([usage("provider/m1", 4, 6, None), done()]);
-    stand.providers[0].script("steady", script.clone());
-    let response = stand.stream([0x79; 32], "steady").await;
-    assert_eq!(response.status(), 200);
-    let id = request_id(&response);
-    let delivered = bounded(response.bytes()).await.unwrap();
-    assert_eq!(delivered.as_ref(), wire(&script).as_slice());
-    assert!(stand.providers[0].finished("steady").await);
-    let receipt = stand.receipt(0, &id).await;
-    assert_eq!(receipt["complete"], true, "{receipt}");
-    assert_eq!(receipt["stalled"], false, "{receipt}");
-    assert_eq!(receipt["certified"], true, "{receipt}");
-    let certificate = request_certificate(&receipt["certificate"], stand.sign);
-    assert_eq!((certificate.context, certificate.status), ([0x79; 32], 1));
-    assert_eq!((certificate.input, certificate.output), (4, 6));
-    assert!(certificate.first_token_ms >= 40, "{certificate:?}");
-    assert!(
-        certificate.generation_ms >= certificate.first_token_ms + 49_500,
-        "{certificate:?}"
-    );
 }
 
 /// Section 10.6, step 11 and section 11.2: a provider error reported through
@@ -2359,7 +2673,13 @@ async fn purchase_report_never_carries_the_working_key() {
     let envelope = response.json().await.unwrap();
     let (payload, report) = verify_envelope(envelope, stand.sign, b"tee-miner/v1/purchase\0");
     assert!(!contains(&payload, KEY));
-    assert_eq!(report["data"], json!({"label":"[REDACTED]","usage":0.5}));
+    let raw: RawEnvelopeFields = serde_json::from_slice(&payload).unwrap();
+    // With arbitrary_precision the parsed number retains the provider's trailing zero.
+    const EXPECTED: &str = r#"{  "label" : "[REDACTED]", "usage":0.10}"#;
+    assert_eq!(raw.data.unwrap().get(), EXPECTED);
+    assert_eq!(report["scope"], "key");
+    let data: Value = serde_json::from_str(EXPECTED).unwrap();
+    assert_eq!(report["data"], data);
 }
 
 /// Section 12.4: an account spend of an operator key is reported as exactly that,
@@ -2524,17 +2844,17 @@ async fn keep_alive_reaches_the_seller_only_until_the_first_token() {
     assert!(certificate.generation_ms >= 23_500, "{certificate:?}");
 }
 
-/// Sections 10.6 and 11.2: with `stream = false` there is no stall
-/// threshold, the parser reports content once, and `first_token_ms` equals
+/// Sections 10.6 and 11.2: with `stream = false` a late answer
+/// is waited for, the parser reports content once, and `first_token_ms` equals
 /// `generation_ms`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn nonstream_response_has_no_stall_threshold_and_one_content_event() {
+async fn a_late_nonstream_response_is_certified_with_one_content_event() {
     let stand = router_stand(4).await;
     let body = br#"{"id":"gen-router","model":"provider/m1","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":6,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2}}}"#;
     stand.providers[0].script(
         "json",
         vec![
-            Step::Sleep(T + Duration::from_secs(2)),
+            Step::Sleep(SILENCE),
             Step::Head(200, "application/json"),
             Step::Bytes(body.to_vec()),
         ],
@@ -2548,7 +2868,7 @@ async fn nonstream_response_has_no_stall_threshold_and_one_content_event() {
     assert_eq!(response.bytes().await.unwrap().as_ref(), body);
     let receipt = stand.receipt(0, &id).await;
     assert_eq!(receipt["stream"], false, "{receipt}");
-    assert_eq!(receipt["stalled"], false, "{receipt}");
+    assert_eq!(receipt["ended_by_seller"], false, "{receipt}");
     assert_eq!(receipt["certified"], true, "{receipt}");
     let certificate = request_certificate(&receipt["certificate"], stand.sign);
     assert_eq!(
@@ -2578,14 +2898,24 @@ async fn prepare_and_send_failures_return_status_four_certificates() {
         ("provider", 502, "provider_error", 503),
         ("timeout", 504, "provider_timeout", 504),
         ("credential", 400, "bad_secret", 401),
+        ("unauthorized", 502, "provider_error", 401),
     ]
     .into_iter()
     .enumerate()
     {
+        if prepare == "unauthorized" {
+            assert_eq!(stand.finish_claim(ROUTER, "m1", 2).await["ok"], true);
+        }
         let context = [0x81 + index as u8; 32];
         let body = json!({"messages":[], "script":"never", "prepare":prepare});
         let response = stand.infer(0, ROUTER, "m1", context, true, body).await;
+        let id = request_id(&response);
         let certificate = infer_failure(response, status, code).await;
+        assert_eq!(
+            stand.receipt(0, &id).await["certificate"],
+            certificate,
+            "{prepare}"
+        );
         let certificate = request_certificate(&certificate, stand.sign);
         assert_eq!(
             (certificate.context, certificate.status, certificate.code),
@@ -2605,7 +2935,7 @@ async fn prepare_and_send_failures_return_status_four_certificates() {
     }
     assert!(provider.tool_requests().is_empty());
 
-    assert_eq!(stand.finish_claim(ROUTER, "m1", 2).await["ok"], true);
+    assert_eq!(stand.finish_claim(ROUTER, "m1", 3).await["ok"], true);
     provider.script("hang_up", vec![]);
     let response = stand.stream([0x85; 32], "hang_up").await;
     let id = request_id(&response);
@@ -2618,7 +2948,7 @@ async fn prepare_and_send_failures_return_status_four_certificates() {
     assert_eq!(certificate.first_token_ms, 0);
     let receipt = stand.receipt(0, &id).await;
     assert_eq!(receipt["http_status"], Value::Null, "{receipt}");
-    assert_eq!(receipt["stalled"], false, "{receipt}");
+    assert_eq!(receipt["ended_by_seller"], false, "{receipt}");
     assert_eq!(receipt["certificate"], refusal, "{receipt}");
     failure(&receipt, stand.sign);
 }
@@ -2672,8 +3002,9 @@ async fn channel_probe_runs_per_model_one_at_a_time_and_occupies_slots() {
         let provider_model = format!("provider/{model}");
         vec![
             Step::Head(200, SSE),
+            Step::Sleep(Duration::from_millis(20)),
             content("OK"),
-            usage(&provider_model, 7, 1, None),
+            usage(&provider_model, 7, 200, None),
             done(),
         ]
     };
@@ -2715,9 +3046,15 @@ async fn channel_probe_runs_per_model_one_at_a_time_and_occupies_slots() {
             .iter()
             .map(|probe| probe.body.clone())
             .collect::<Vec<_>>(),
-        ["provider/m1", "provider/m2"].map(|model| json!({
-            "messages":[{"role":"user", "content":"probe"}], "max_tokens":64,
-            "model":model, "stream":true}))
+        ["provider/m1", "provider/m2"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, model)| {
+                let task = crate::probe_tasks::task(index);
+                json!({"messages":task.messages,"max_tokens":task.limit,
+                    "model":model, "stream":true})
+            })
+            .collect::<Vec<_>>()
     );
     assert!(probes
         .iter()
@@ -2743,7 +3080,7 @@ async fn channel_probe_runs_per_model_one_at_a_time_and_occupies_slots() {
             );
             assert_eq!(
                 (certificate.input, certificate.output, certificate.cached),
-                (7, 1, 0)
+                (7, 200, 0)
             );
         }
     }
@@ -2898,7 +3235,7 @@ async fn many_streams_across_tools_profiles_and_providers_stay_isolated() {
     ))
     .await;
     // The long stream still holds its slot when the others end. It is checked and ended before the
-    // receipts, whose checks may outlast the stall threshold T (section 17) that would end it.
+    // receipts.
     stand.wait_busy(ROUTER_B, 1).await;
     assert_eq!(
         stand.slots(ROUTER_B).await,
@@ -3089,7 +3426,7 @@ async fn provider_transport_break_ends_the_stream_with_a_terminal_error() {
         let (terminal, done) = terminal_then_done(&delivered);
         assert!(terminal.unwrap() < done.expect("one end marker"), "{name}");
         assert_eq!(certificate.context, context);
-        assert_eq!(receipt["stalled"], false, "{receipt}");
+        assert_eq!(receipt["ended_by_seller"], false, "{receipt}");
         if status == 5 {
             assert!(certificate.first_token_ms >= 40, "{certificate:?}");
         } else {
@@ -3131,7 +3468,7 @@ async fn channel_probes_of_two_profiles_run_concurrently() {
             Step::Head(200, SSE),
             Step::Sleep(Duration::from_millis(300)),
             content("OK"),
-            usage("provider/m1", 7, 1, None),
+            usage("provider/m1", 7, 200, None),
             done(),
         ],
     );
@@ -3669,7 +4006,7 @@ async fn failed_response_delivers_every_accepted_byte_to_a_slow_seller() {
 /// Sections 10.6, step 11, and 17: bytes after the provider's complete end
 /// marker are held without copying them again and count toward the 4 MiB
 /// delivery buffer; an overflow is an overrun by the seller, so even 128 MiB
-/// after the marker end within the stall threshold T with the invoice.
+/// after the marker end with the invoice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bytes_after_the_marker_count_toward_the_delivery_buffer() {
     let stand = router_stand(4).await;
@@ -3687,7 +4024,7 @@ async fn bytes_after_the_marker_count_toward_the_delivery_buffer() {
         let id = request_id(&response);
         let delivered = joined(&timed(response, sent).await);
         let receipt = stand.receipt(0, &id).await;
-        assert_eq!(receipt["stalled"], false, "{name}: {receipt}");
+        assert_eq!(receipt["ended_by_seller"], false, "{name}: {receipt}");
         assert_eq!(receipt["certified"], true, "{name}: {receipt}");
         if mib == 2 {
             assert_eq!(delivered, wire(&script), "{name}");
@@ -4078,9 +4415,9 @@ async fn a_critical_key_change_does_not_release_an_old_pending_certificate() {
     let stand = router_stand(4).await;
     let first = Mutex::new(Some(stand.api.miner.clone()));
     let found = crate::seal::Found::default();
-    let (key_mark, _failed) = crate::key_mark::KeyMark::new(found, move |_, mut stop| {
-        let miner = match first.lock().unwrap().take() {
-            Some(miner) => miner,
+    let (key_mark, _failed) =
+        crate::key_mark::KeyMark::new(found, move |_| match first.lock().unwrap().take() {
+            Some(miner) => Ok(miner),
             None => Miner::new_for_test(
                 &serde_json::to_vec(&json!({"v":1,"profiles":{
                     ROUTER:router_profile(1, &["m1"], 4)
@@ -4090,16 +4427,8 @@ async fn a_critical_key_change_does_not_release_an_old_pending_certificate() {
                 vec![Box::new(RouterPlugin)],
                 Arc::new(MockAttestor::default()),
                 reqwest::Client::new(),
-            )?,
-        };
-        let certificates = Arc::new(crate::tls::CertificateState::new(miner.tls_identity()));
-        let maintain: futures_util::future::BoxFuture<'static, Result<(), String>> =
-            Box::pin(async move {
-                let _ = stop.wait_for(|stopped| *stopped).await;
-                Ok(())
-            });
-        Ok((miner, certificates, maintain))
-    });
+            ),
+        });
     let admitted = |critical_at| {
         axum::http::Request::builder()
             .method("PUT")
@@ -4244,15 +4573,7 @@ async fn the_runtime_stop_ends_a_streaming_request_uncertified_and_succeeds() {
     // shutdown reaches the in-flight request through the production generation lifecycle.
     let miner = stand.api.miner.clone();
     let found = crate::seal::Found::default();
-    let (key_mark, failed) = crate::key_mark::KeyMark::new(found, move |_, mut stop| {
-        let certificates = Arc::new(crate::tls::CertificateState::new(miner.tls_identity()));
-        let maintain: futures_util::future::BoxFuture<'static, Result<(), String>> =
-            Box::pin(async move {
-                let _ = stop.wait_for(|stopped| *stopped).await;
-                Ok(())
-            });
-        Ok((miner.clone(), certificates, maintain))
-    });
+    let (key_mark, failed) = crate::key_mark::KeyMark::new(found, move |_| Ok(miner.clone()));
     let admitted = axum::http::Request::builder()
         .method("PUT")
         .uri("/v1/tool/admitted")
@@ -4278,17 +4599,23 @@ async fn the_runtime_stop_ends_a_streaming_request_uncertified_and_succeeds() {
     let id = request_id(&response);
     let (terminate, terminated) = tokio::sync::oneshot::channel::<()>();
     let mut servers = tokio::task::JoinSet::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let connect = || tokio::net::TcpStream::connect(address);
+    assert!(connect().await.is_ok());
     servers.spawn(std::future::pending());
     let stop = crate::runtime::serve_until(
         terminated,
         key_mark,
         failed,
-        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        listener,
         tokio::sync::watch::channel(false).0,
         servers,
     );
     terminate.send(()).unwrap();
     assert_eq!(stop.await, Ok(()));
+    // T §6: the stopped miner takes no new connection.
+    assert!(connect().await.is_err());
     let receipt = tokio::time::timeout(Duration::from_secs(5), stand.receipt(0, &id))
         .await
         .expect("the stop ends the request");
@@ -4336,7 +4663,7 @@ async fn stream_ending_before_the_protocol_end_ends_with_a_terminal_error() {
         assert_eq!(metadata["raw"], "", "{name}");
         let (terminal, done) = terminal_then_done(&delivered);
         assert!(terminal.unwrap() < done.expect("one end marker"), "{name}");
-        assert_eq!(receipt["stalled"], false, "{receipt}");
+        assert_eq!(receipt["ended_by_seller"], false, "{receipt}");
     }
 }
 
@@ -4497,15 +4824,14 @@ async fn ndjson_last_line_without_its_newline_is_no_final_event() {
 }
 
 /// Section 12.3: after the head of a `200` answer, streamed or not, a refusal
-/// gives `code` 502 unless it is a stall before the first token (504): a
+/// gives `code` 502 unless the seller program ends it before the first token (504): a
 /// provider error in a non-streamed body, a break, a body the parser does not
-/// read to the end of the protocol, a stream that runs past the total request
-/// time after its first token and the stop on SIGTERM. A non-streamed body
-/// without a response within the total time is a stall before the first token.
-/// The parser that overruns the total time is checked in
-/// `total_deadline_includes_post_body_parser_and_erases_unfinished_outcome`.
+/// read to the end of the protocol, a stream that the seller program ends after
+/// its first token and the stop on SIGTERM. The parser that the seller program
+/// ends is checked in
+/// `the_end_of_a_request_erases_the_outcome_of_its_unfinished_parser`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refusals_after_a_200_head_sign_502_unless_a_stall_before_the_first_token() {
+async fn refusals_after_a_200_head_sign_502_unless_ended_before_the_first_token() {
     // The production plugin reports a provider error in a non-streamed body.
     let openrouter = stand(1, |_| json!({OPENROUTER:openrouter_profile(json!({}))})).await;
     openrouter
@@ -4531,7 +4857,6 @@ async fn refusals_after_a_200_head_sign_502_unless_a_stall_before_the_first_toke
 
     let stand = router_stand(4).await;
     let provider = &stand.providers[0];
-    *stand.api.miner.request_timeout.write().unwrap() = Duration::from_secs(2);
     let cases = [
         (
             "json_break",
@@ -4554,7 +4879,8 @@ async fn refusals_after_a_200_head_sign_502_unless_a_stall_before_the_first_toke
             "json_slow",
             vec![
                 Step::Head(200, "application/json"),
-                Step::Sleep(Duration::from_secs(30)),
+                Step::Signal("json_slow"),
+                Step::Sleep(BOUND),
             ],
             504,
         ),
@@ -4562,31 +4888,44 @@ async fn refusals_after_a_200_head_sign_502_unless_a_stall_before_the_first_toke
     for (index, (name, script, code)) in cases.into_iter().enumerate() {
         provider.script(name, script);
         let body = json!({"messages":[], "script":name});
-        let response = stand
-            .infer(0, ROUTER, "m1", [0xb0 + index as u8; 32], false, body)
-            .await;
-        let id = request_id(&response);
-        let _ = response.bytes().await;
+        let context = [0xb0 + index as u8; 32];
+        let ending = async {
+            if code == 504 {
+                provider.reached("json_slow").await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                stand.api.end(context).await;
+            }
+        };
+        let answer = async {
+            let response = stand.infer(0, ROUTER, "m1", context, false, body).await;
+            let id = request_id(&response);
+            let _ = response.bytes().await;
+            id
+        };
+        let (id, ()) = tokio::join!(answer, ending);
         let receipt = stand.receipt(0, &id).await;
         let certificate = failure(&receipt, stand.sign);
         assert_eq!((certificate.status, certificate.code), (4, code), "{name}");
     }
-    // A stream past the total request time after its first token, within T.
+    // A stream that its seller program ends after the first token.
     provider.script(
         "stream_slow",
         vec![
             Step::Head(200, SSE),
             content("hello"),
-            Step::Sleep(Duration::from_secs(30)),
+            Step::Signal("stream_slow"),
+            Step::Sleep(BOUND),
         ],
     );
     let response = stand.stream([0xb8; 32], "stream_slow").await;
     let id = request_id(&response);
+    provider.reached("stream_slow").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stand.api.end([0xb8; 32]).await;
     let _ = response.bytes().await;
     let receipt = stand.receipt(0, &id).await;
     let certificate = failure(&receipt, stand.sign);
     assert_eq!((certificate.status, certificate.code), (5, 502));
-    *stand.api.miner.request_timeout.write().unwrap() = Duration::from_secs(600);
     provider.script(
         "stop",
         vec![
@@ -4606,13 +4945,13 @@ async fn refusals_after_a_200_head_sign_502_unless_a_stall_before_the_first_toke
 }
 
 /// Section 10.6, steps 11 and 12: a complete JSON body whose HTTP body stays
-/// open past the total request time is a stall before the first token. The
+/// open until the seller program ends the request is an end before the first token. The
 /// core aborts the parser before it closes its input, so the parser cannot
 /// read the body after the decision: (4, 504), `first_token_at` and the
 /// `Outcome` fields are null. Before the fix a parser on another worker read
 /// the body after the decision in some of the repeated requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_complete_json_body_held_open_past_the_total_time_is_a_stall_without_outcome() {
+async fn ending_a_complete_json_body_held_open_leaves_no_outcome() {
     let openrouter = stand(1, |_| json!({OPENROUTER:openrouter_profile(json!({}))})).await;
     openrouter
         .activate(OPENROUTER, 1, br#"{"management_key":"router-management"}"#)
@@ -4625,7 +4964,6 @@ async fn a_complete_json_body_held_open_past_the_total_time_is_a_stall_without_o
         (&openrouter, OPENROUTER, "alpha-model"),
         (&router, ROUTER, "m1"),
     ] {
-        *stand.api.miner.request_timeout.write().unwrap() = Duration::from_millis(300);
         stand.providers[0].script(
             "json_open",
             vec![
@@ -4636,17 +4974,24 @@ async fn a_complete_json_body_held_open_past_the_total_time_is_a_stall_without_o
         );
         for index in 0..8u8 {
             let body = json!({"messages":[], "script":"json_open"});
-            let response = stand
-                .infer(0, plugin, model, [0xd0 + index; 32], false, body)
-                .await;
-            let id = request_id(&response);
-            let _ = response.bytes().await;
+            let context = [0xd0 + index; 32];
+            let answer = async {
+                let response = stand.infer(0, plugin, model, context, false, body).await;
+                let id = request_id(&response);
+                let _ = response.bytes().await;
+                id
+            };
+            let ending = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                stand.api.end(context).await;
+            };
+            let (id, ()) = tokio::join!(answer, ending);
             let receipt = stand.receipt(0, &id).await;
             let certificate = failure(&receipt, stand.sign);
             let case = format!("{plugin} {index}");
             assert_eq!((certificate.status, certificate.code), (4, 504), "{case}");
             assert_eq!(certificate.first_token_ms, 0, "{case}");
-            assert_eq!(receipt["stalled"], true, "{case}");
+            assert_eq!(receipt["ended_by_seller"], true, "{case}");
             for field in [
                 "first_token_at",
                 "model_reported",
@@ -5040,6 +5385,8 @@ async fn check_against_oracle(
     let id = request_id(&response);
     let delivered = bounded(response.bytes()).await.unwrap().to_vec();
     let receipt = stand.receipt(0, &id).await;
+    assert_eq!(receipt["request_id"], id);
+    assert_eq!(stand.receipt(0, &id).await, receipt);
     // Section 10.6: the plugin substitutes the provider model and `stream`
     // from the query; the rest of the original body reaches the provider.
     let mut upstream: Value = serde_json::from_slice(original).unwrap();
@@ -5079,7 +5426,7 @@ async fn check_against_oracle(
         ("http_status", json!(expected.http)),
         ("stream", json!(true)),
         ("complete", json!(expected.complete)),
-        ("stalled", json!(false)),
+        ("ended_by_seller", json!(false)),
         ("certified", json!(expected.tokens.is_some())),
         (
             "request_sha256",
@@ -5168,6 +5515,13 @@ async fn every_status_matches_an_independent_head_and_fragment_oracle() {
                 event(json!({"choices":[], "malformed":true})),
                 usage("provider/m1", 7, 3, Some(1)),
                 done(),
+            ],
+        ),
+        (
+            "oracle_500",
+            vec![
+                Step::Head(500, "application/json"),
+                Step::Bytes(br#"{"error":{"code":500,"message":"failed"}}"#.to_vec()),
             ],
         ),
         (
@@ -5272,4 +5626,1435 @@ async fn every_status_matches_an_independent_head_and_fragment_oracle() {
         let response = send(context, original(name)).await.unwrap();
         check_against_oracle(&stand, name, script, context, &original(name), response).await;
     }
+}
+
+/// T section 10.9: a failed probe cost the seller money once the provider sent a
+/// token or a token count; a refusal and an answer without both cost nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t10_9_a_failed_probe_shows_whether_it_cost_money() {
+    let s = stand(
+        1,
+        |ports| json!({ROUTER: router_profile(ports[0], &["m1"], 1)}),
+    )
+    .await;
+    s.discover(ROUTER, 1, br#"{"token":"token-a"}"#).await;
+    s.api.configure_probes(&s.operator, 1).await;
+    let head = || Step::Head(200, SSE);
+    let other = || usage("provider/other", 9, 200, None);
+    let refusal = Step::Bytes(b"{}".to_vec());
+    let cases = [
+        (
+            vec![Step::Head(429, "application/json"), refusal],
+            false,
+            (429, None),
+        ),
+        (vec![head(), Step::Abort], false, (502, None)),
+        (vec![head(), content("O"), Step::Abort], true, (502, None)),
+        (
+            vec![head(), content("O"), other(), done()],
+            true,
+            (200, Some(200)),
+        ),
+        (vec![head(), other(), done()], true, (200, Some(200))),
+    ];
+    for (case, (steps, paid, (code, tokens))) in cases.into_iter().enumerate() {
+        s.providers[0].probe_script("provider/m1", steps);
+        let answer = s.finish_claim(ROUTER, "m1", case as u64 + 1).await;
+        assert_eq!(answer["ok"], false, "{case}");
+        let probe = s.api.status().await["profiles"][ROUTER]["probe"]["m1"].clone();
+        assert_eq!(probe["ok"], false, "{case}: {probe}");
+        assert_eq!(probe["paid"], paid, "{case}: {probe}");
+        // The task module gets the outcome once.
+        let seen = std::mem::take(&mut *s.api.miner.probe_tasks.seen.lock().unwrap());
+        let [ended] = &seen[..] else {
+            panic!("{case}: {seen:?}")
+        };
+        assert_eq!((ended.certified, ended.code), (false, code), "{case}");
+        assert_eq!(ended.output_tokens, tokens, "{case}");
+    }
+}
+
+mod case_rows;
+mod certified_rows;
+
+#[tokio::test]
+async fn purchase_scope_and_optional_id_are_independent() {
+    for (token, scope) in [
+        ("key-spend-two", "key"),
+        ("key-anonymous", "key"),
+        (ACCOUNT_SCOPE, "account"),
+        ("account-anonymous", "account"),
+        ("no-report", ""),
+    ] {
+        let miner = stand(
+            1,
+            |ports| json!({ROUTER:router_profile(ports[0], &["m1"], 1)}),
+        )
+        .await;
+        miner
+            .activate(ROUTER, 1, json!({"token":token}).to_string().as_bytes())
+            .await;
+        let response = miner.api.tools[0]
+            .get(format!(
+                "http://localhost/v1/purchase-report?profile={ROUTER}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        if scope.is_empty() {
+            assert_error(response, 409, "unsupported").await;
+            continue;
+        }
+        let (bytes, report) = verify_envelope(
+            response.json().await.unwrap(),
+            miner.sign,
+            b"tee-miner/v1/purchase\0",
+        );
+        let id = if token.ends_with("-anonymous") {
+            Value::Null
+        } else {
+            json!(token)
+        };
+        assert_eq!(report["scope"], scope);
+        assert_eq!(report["key_id"], id);
+        let raw: RawEnvelopeFields = serde_json::from_slice(&bytes).unwrap();
+        let data = raw.data.unwrap();
+        if id.is_null() {
+            assert_eq!(data.get(), r#"{  "cost" : 0.10, "label": "public" }"#);
+        }
+        let expected = format!(
+            r#"{{"v":1,"type":"purchase","signer":"{}","profile":"{}","key_origin":"operator","key_id":{},"scope":"{}","observed_at":{},"data":{}}}"#,
+            hex::encode(miner.sign),
+            ROUTER,
+            id,
+            scope,
+            report["observed_at"],
+            data.get()
+        );
+        assert_eq!(bytes, expected.as_bytes());
+    }
+}
+
+// Drive the production timers while allowing the local TLS sockets to make progress.
+pub(super) async fn on_test_clock<F: std::future::Future>(work: F) -> F::Output {
+    tokio::time::pause();
+    let clock = async {
+        for tick in 0..660 {
+            let start = std::time::Instant::now();
+            let quantum = Duration::from_millis(if tick == 0 { 180 } else { 6 });
+            while start.elapsed() < quantum {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        panic!("request outlived its deadline")
+    };
+    let result = tokio::select! {
+        result = work => result,
+        _ = clock => unreachable!(),
+    };
+    tokio::time::resume();
+    result
+}
+
+#[tokio::test]
+async fn active_streams_and_silent_json_finish_after_the_former_deadline() {
+    let stand = router_stand(5).await;
+    for (index, (stream, seconds, interval)) in [
+        (true, 599, 10),
+        (true, 601, 10),
+        (true, 601, 1),
+        (false, 599, 0),
+        (false, 601, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut steps = vec![];
+        if stream {
+            steps.push(Step::Head(200, SSE));
+            let mut left: u64 = seconds;
+            while left > 0 {
+                steps.push(content("word"));
+                let delay = left.min(interval);
+                steps.push(Step::Sleep(Duration::from_millis(1000 * delay - 1)));
+                left -= delay;
+            }
+            steps.extend([usage("provider/m1", 2, 3, Some(0)), done()]);
+        } else {
+            steps.extend([Step::Sleep(Duration::from_millis(1000 * seconds - 1)),Step::Head(200,"application/json"),Step::Bytes(br#"{"id":"gen-router","model":"provider/m1","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":6,"completion_tokens":3}}"#.to_vec())]);
+        }
+        let name = format!("deadline_{index}");
+        stand.providers[0].script(&name, steps);
+        on_test_clock(async {
+            let sent = Instant::now();
+            let response = stand
+                .infer(
+                    0,
+                    ROUTER,
+                    "m1",
+                    [index as u8; 32],
+                    stream,
+                    json!({"messages":[],"script":name}),
+                )
+                .await;
+            let id = request_id(&response);
+            let status = response.status();
+            let body = response.bytes().await;
+            let elapsed = sent.elapsed().as_secs();
+            let receipt = stand.receipt(0, &id).await;
+            let cert = request_certificate(&receipt["certificate"], stand.sign);
+            assert!(
+                (seconds.saturating_sub(1)..=seconds + 2).contains(&elapsed),
+                "{name}: {elapsed} {cert:?}"
+            );
+            assert_eq!(receipt["certified"], true, "{name}");
+            assert_eq!(status, 200);
+            assert!(!body.unwrap().is_empty());
+            assert_eq!(cert.status, 1);
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn metadata_and_busy_receipts_keep_the_requested_stream_flag() {
+    let stand = router_stand(1).await;
+    for stream in [true, false] {
+        for (name, http, named) in [
+            ("named", 200, true),
+            ("absent", 200, false),
+            ("missing", 404, false),
+        ] {
+            let mut answer = json!({"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":2}});
+            if named {
+                answer["id"] = json!("gen-router");
+                answer["model"] = json!("provider/m1");
+            }
+            let steps = if stream && http == 200 {
+                let mut script = vec![Step::Head(200, SSE), content("ok")];
+                answer["choices"] = json!([]);
+                script.extend([event(answer), done()]);
+                script
+            } else {
+                vec![
+                    Step::Head(http, "application/json"),
+                    Step::Bytes(answer.to_string().into_bytes()),
+                ]
+            };
+            stand.providers[0].script(name, steps);
+            let result = stand
+                .infer(
+                    0,
+                    ROUTER,
+                    "m1",
+                    [http as u8; 32],
+                    stream,
+                    json!({"messages":[],"script":name}),
+                )
+                .await;
+            let id = request_id(&result);
+            assert_eq!(result.status(), http);
+            result.bytes().await.unwrap();
+            let receipt = stand.receipt(0, &id).await;
+            assert_eq!(receipt["stream"], stream);
+            assert_eq!(receipt["http_status"], http);
+            if http == 200 {
+                for (field, expected) in [
+                    ("model_reported", "provider/m1"),
+                    ("upstream_id", "gen-router"),
+                ] {
+                    assert_eq!(
+                        receipt[field],
+                        if named { json!(expected) } else { Value::Null },
+                        "{name} {field}"
+                    );
+                }
+            }
+        }
+        let provider = &stand.providers[0];
+        provider.script(
+            "held_slot",
+            vec![
+                Step::Head(200, SSE),
+                content("one"),
+                Step::Signal("slot"),
+                Step::Wait("slot"),
+                usage("provider/m1", 1, 1, None),
+                done(),
+            ],
+        );
+        let held = stand.stream([0x45; 32], "held_slot").await;
+        provider.reached("slot").await;
+        let busy = stand
+            .infer(
+                0,
+                ROUTER,
+                "m1",
+                [0x46; 32],
+                stream,
+                json!({"messages":[],"script":"not_called"}),
+            )
+            .await;
+        let id = request_id(&busy);
+        let refusal = infer_failure(busy, 429, "busy").await;
+        let receipt = stand.receipt(0, &id).await;
+        assert_eq!(receipt["stream"], stream);
+        assert_eq!(receipt["http_status"], Value::Null);
+        assert_eq!(receipt["certificate"], refusal);
+        provider.release("slot");
+        held.bytes().await.unwrap();
+        stand.wait_busy(ROUTER, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn streaming_errors_have_one_ending_even_when_the_provider_breaks() {
+    let stand = router_stand(4).await;
+    for (name, tail, reason) in [
+        (
+            "half",
+            vec![
+                Step::Bytes(b"data: {".to_vec()),
+                Step::Signal("half"),
+                Step::Sleep(BOUND),
+            ],
+            Some("ended_by_seller"),
+        ),
+        (
+            "after_done",
+            vec![done(), Step::Sleep(Duration::from_millis(80)), Step::Abort],
+            None,
+        ),
+        (
+            "reported",
+            vec![
+                event(json!({"error":{"code":503,"message":"overloaded"}})),
+                done(),
+            ],
+            Some("provider_error"),
+        ),
+        (
+            "poisoned",
+            vec![Step::Bytes(b"POISON".to_vec())],
+            Some("decode_error"),
+        ),
+    ] {
+        let mut steps = vec![
+            Step::Head(200, SSE),
+            content("start"),
+            Step::Sleep(Duration::from_millis(80)),
+        ];
+        steps.extend(tail);
+        stand.providers[0].script(name, steps);
+        let response = stand
+            .infer(
+                0,
+                ROUTER,
+                "m1",
+                [0xd7; 32],
+                true,
+                json!({"messages":[],"script":name,"poison":name=="poisoned"}),
+            )
+            .await;
+        let id = request_id(&response);
+        if name == "half" {
+            stand.providers[0].reached(name).await;
+            // The bytes written before the signal reach the parser.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stand.api.end([0xd7; 32]).await;
+        }
+        let body = response.bytes().await.unwrap();
+        let receipt = stand.receipt(0, &id).await;
+        let cert = failure(&receipt, stand.sign);
+        assert_eq!(cert.status, 5, "{name}");
+        assert_eq!(
+            body.windows(b"data: [DONE]\n\n".len())
+                .filter(|slice| *slice == b"data: [DONE]\n\n")
+                .count(),
+            1,
+            "{name}"
+        );
+        let errors = data_events(&body)
+            .into_iter()
+            .filter(|v| v["error"]["metadata"]["certificate"].is_object())
+            .count();
+        assert_eq!(errors, usize::from(reason.is_some()), "{name}");
+        if let Some(reason) = reason {
+            let info = terminal_error(&body, reason);
+            assert_eq!(info["certificate"], receipt["certificate"]);
+            if name == "reported" {
+                assert_eq!(info["provider_code"], 503);
+                assert_eq!(info["raw"], "overloaded");
+            } else if name == "half" {
+                assert!(contains(&body, "data: {\n\n"));
+                assert_eq!(receipt["ended_by_seller"], true);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepare_failure_stops_before_transport_and_success_delivers_while_parsing() {
+    let stand = router_stand(4).await;
+    let provider = &stand.providers[0];
+
+    for (prepare, status, reason) in [
+        ("reject", 422, "rejected_by_plugin"),
+        ("provider_500", 502, "provider_error"),
+        ("timeout", 504, "provider_timeout"),
+    ] {
+        let sent = provider.tool_requests().len();
+        let response = stand
+            .infer(
+                0,
+                ROUTER,
+                "m1",
+                [0x21; 32],
+                true,
+                json!({"messages":[],"prepare":prepare,"script":"absent"}),
+            )
+            .await;
+        infer_failure(response, status, reason).await;
+        assert_eq!(provider.tool_requests().len(), sent);
+    }
+    provider.script(
+        "unlisted",
+        vec![
+            Step::Head(404, "application/json"),
+            Step::Bytes(b"{}".to_vec()),
+        ],
+    );
+    let response = stand.stream([0x22; 32], "unlisted").await;
+    assert_eq!(response.status(), 404);
+    response.bytes().await.unwrap();
+    let before = provider.tool_requests().len();
+    provider.script(
+        "first",
+        vec![
+            Step::Head(200, SSE),
+            content("now"),
+            Step::Sleep(Duration::from_secs(5)),
+            usage("provider/m1", 2, 1, Some(0)),
+            done(),
+        ],
+    );
+    let sent = Instant::now();
+    let mut response = stand.stream([0x23; 32], "first").await;
+    let id = request_id(&response);
+    let first = response.chunk().await.unwrap().unwrap();
+    assert!(contains(&first, "now"));
+    assert!(sent.elapsed() < Duration::from_secs(5));
+    assert_eq!(provider.completion(0, "first"), None);
+    response.bytes().await.unwrap();
+    let seen = provider.tool_requests();
+    assert_eq!(seen.len(), before + 1);
+    assert_eq!(seen[before].authorization, "Bearer token-a");
+    assert_eq!(
+        seen[before].body,
+        json!({"messages":[],"model":"provider/m1","script":"first","stream":true})
+    );
+    let receipt = stand.receipt(0, &id).await;
+    let cert = request_certificate(&receipt["certificate"], stand.sign);
+    assert_eq!(cert.status, 1);
+    assert!(sent.elapsed() >= Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_late_invalid_discovery_leaves_the_other_profile_ready() {
+    let stand = stand(2, |ports| {
+        let good = router_profile(ports[0], &["m1", "m2"], 1);
+        json!({ROUTER_A:good,ROUTER_B:router_profile(ports[1],&["m3"],1)})
+    })
+    .await;
+    stand
+        .discover(ROUTER_A, 1, br#"{"token":"operator-anonymous"}"#)
+        .await;
+    stand.providers[1].script(
+        "discover_late",
+        vec![
+            Step::Sleep(Duration::from_secs(31)),
+            Step::Head(200, "application/json"),
+            Step::Bytes(b"{".to_vec()),
+        ],
+    );
+    let response =
+        on_test_clock(stand.secret(ROUTER_B, 2, br#"{"token":"other","discover":"timeout"}"#))
+            .await;
+    assert_error(response, 502, "provider_error").await;
+    let status = stand.api.status().await;
+    let profiles = &status["profiles"];
+    assert_eq!(profiles.as_object().unwrap().len(), 2);
+    let first = &profiles[ROUTER_A];
+    assert_eq!(first["ready"], true);
+    assert_eq!(first["key_origin"], "operator");
+    assert_eq!(first["data_policy"], "unspecified");
+    for name in ["key_id", "region"] {
+        assert_eq!(first.get(name), Some(&Value::Null));
+    }
+    assert_eq!(first["models"], json!(["m1", "m2"]));
+    assert_eq!(first["context_lengths"], json!({"m1":null,"m2":null}));
+    assert_eq!(profiles[ROUTER_B]["ready"], false);
+    assert_eq!(status["last_seq"], 1);
+    assert_eq!(stand.providers[1].tool_requests().len(), 1);
+    let console = self::stand(1, |_| json!({OPENROUTER:openrouter_profile(json!({}))})).await;
+    console
+        .discover(OPENROUTER, 1, br#"{"management_key":"router-management"}"#)
+        .await;
+    for status in [401, 500] {
+        console.providers[0]
+            .console_status
+            .store(status, Ordering::SeqCst);
+        let response = console.api.tools[0]
+            .get(format!(
+                "http://localhost/v1/purchase-report?profile={OPENROUTER}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_error(response, 502, "provider_error").await;
+    }
+}
+
+#[tokio::test]
+async fn one_verified_receipt_per_id_through_completion_refusal_disconnect_and_end() {
+    let stand = router_stand(4).await;
+    let mut ids = BTreeSet::new();
+    for (label, steps, reason) in [
+        ("ok_request", success("provider/m1", 4, 1, None), 1),
+        (
+            "server_500",
+            vec![
+                Step::Head(500, "application/json"),
+                Step::Bytes(br#"{"error":{"code":500,"message":"offline"}}"#.to_vec()),
+            ],
+            4,
+        ),
+        (
+            "disconnected",
+            vec![
+                Step::Head(200, SSE),
+                content("start"),
+                Step::Signal("drop_now"),
+                Step::Wait("continue_now"),
+                usage("provider/m1", 4, 1, None),
+                done(),
+            ],
+            1,
+        ),
+        (
+            "ended",
+            vec![
+                Step::Head(200, SSE),
+                content("start"),
+                Step::Signal("ended"),
+                Step::Sleep(BOUND),
+            ],
+            5,
+        ),
+    ] {
+        stand.providers[0].script(label, steps);
+        let response = stand.stream([0x37; 32], label).await;
+        let id = request_id(&response);
+        assert!(ids.insert(id.clone()));
+        if label == "disconnected" {
+            stand.providers[0].reached("drop_now").await;
+            drop(response);
+            stand.providers[0].release("continue_now");
+        } else {
+            if label == "ended" {
+                stand.providers[0].reached(label).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                stand.api.end([0x37; 32]).await;
+            }
+            response.bytes().await.unwrap();
+        }
+        let url = format!("http://localhost/v1/receipts/{id}");
+        let client = &stand.api.tools[0];
+        let mut saved = None;
+        for _ in 0..2 {
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            let envelope = response.bytes().await.unwrap();
+            if let Some(first) = &saved {
+                assert_eq!(first, &envelope);
+            }
+            let (_, receipt) = verify_envelope(
+                serde_json::from_slice(&envelope).unwrap(),
+                stand.sign,
+                b"tee-miner/v1/receipt\0",
+            );
+            assert_eq!(receipt["request_id"], id);
+            assert_eq!(
+                request_certificate(&receipt["certificate"], stand.sign).status,
+                reason
+            );
+            saved = Some(envelope);
+        }
+        assert_eq!(client.delete(&url).send().await.unwrap().status(), 200);
+        assert_eq!(stand.receipt_status(0, &id).await, 404);
+        stand.wait_busy(ROUTER, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn busy_is_not_a_qualification_and_a_probe_waits_for_a_slot() {
+    let stand = stand(
+        1,
+        |ports| json!({ROUTER:router_profile(ports[0],&["m1","m2"],2)}),
+    )
+    .await;
+    stand
+        .discover(ROUTER, 1, br#"{"token":"probe-test"}"#)
+        .await;
+    stand.api.configure_probes(&stand.operator, 1).await;
+    assert_eq!(stand.finish_claim(ROUTER, "m1", 1).await["ok"], true);
+    stand.wait_busy(ROUTER, 0).await;
+    let provider = &stand.providers[0];
+    let mut responses = Vec::new();
+    for label in ["held_left", "held_right"] {
+        let mut steps = success("provider/m1", 4, 2, None);
+        steps.insert(2, Step::Signal(label));
+        steps.insert(3, Step::Wait(label));
+        provider.script(label, steps);
+        let response = stand.stream([0xa3; 32], label).await;
+        provider.reached(label).await;
+        responses.push(response);
+    }
+    let before = provider.probe_count();
+    let result = stand.claim(ROUTER, "m2", 2).await;
+    // A group with no slot has admitted no member. It may be claimed again.
+    assert_eq!(result, json!({"id":2,"done":true,"ok":false}));
+    assert!(stand.api.status().await["profiles"][ROUTER]["probe"]
+        .get("m2")
+        .is_none());
+    assert_eq!(provider.probe_count(), before);
+    assert_eq!(stand.slots(ROUTER).await["busy"], 2);
+    let response = stand.stream([0xa5; 32], "never").await;
+    let id = request_id(&response);
+    let cert = infer_failure(response, 429, "busy").await;
+    assert_eq!(stand.receipt(0, &id).await["certificate"], cert);
+    provider.release("held_left");
+    provider.release("held_right");
+    for response in responses {
+        response.bytes().await.unwrap();
+    }
+    stand.wait_busy(ROUTER, 0).await;
+    assert_eq!(stand.finish_claim(ROUTER, "m2", 3).await["ok"], true);
+    assert_eq!(provider.probe_count(), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_reads_and_reasoning_are_included_once_in_both_counts() {
+    let stand = router_stand(4).await;
+    for (index,report) in [
+        json!({"model":"provider/m1","usage":{"prompt_tokens":1200,"prompt_tokens_details":{"cached_tokens":200},"completion_tokens":800,"completion_tokens_details":{"reasoning_tokens":300}}}),
+        json!({"model":"provider/m1","parts":{"miss":900,"read":200,"write":100,"visible":500,"reasoning":300}}),
+        json!({"model":"provider/m1","usage":{"prompt_tokens":1200,"completion_tokens":800}})
+    ].into_iter().enumerate() {
+        let steps=vec![Step::Head(200,SSE),content("hi"),event(report),done()];
+        stand.providers[0].script("counts",steps.clone());
+        let response=stand.stream([index as u8;32],"counts").await;
+        let id=request_id(&response);
+        assert_eq!(response.bytes().await.unwrap().as_ref(),wire(&steps));
+        let receipt=stand.receipt(0,&id).await;
+        let c=request_certificate(&receipt["certificate"],stand.sign);
+        let cached=if index==2 {0} else {200};
+        assert_eq!((c.status,c.input,c.cached,c.output),(1,1200,cached,800));
+        assert_eq!(receipt["input_tokens"],1200);
+        if index==2 {assert_eq!(receipt.get("cached_tokens"),Some(&Value::Null));} else {assert_eq!(receipt["cached_tokens"],cached);}
+        assert_eq!(receipt["output_tokens"],800);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_protocol_needs_its_own_final_event_before_eof() {
+    let stand = router_stand(4).await;
+    for (n, last) in [
+        done(),
+        event(json!({"type":"message_stop"})),
+        event(json!({"type":"response.completed"})),
+        event(json!({"choices":[{"finish_reason":"stop","delta":{}}]})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for complete in [true, false] {
+            let mut steps = vec![
+                Step::Head(200, SSE),
+                content("ok"),
+                usage("provider/m1", 2, 3, None),
+            ];
+            if complete {
+                steps.push(last.clone());
+            }
+            stand.providers[0].script("marker", steps.clone());
+            let response = stand.stream([n as u8; 32], "marker").await;
+            let id = request_id(&response);
+            let bytes = response.bytes().await.unwrap();
+            let receipt = stand.receipt(0, &id).await;
+            if complete {
+                assert_eq!(bytes.as_ref(), wire(&steps));
+                assert_eq!(
+                    request_certificate(&receipt["certificate"], stand.sign).status,
+                    1
+                );
+                assert_eq!(receipt["certified"], true);
+            } else {
+                terminal_error(&bytes, "provider_error");
+                assert_eq!(failure(&receipt, stand.sign).status, 5);
+                assert_eq!(receipt["certified"], false);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_token_stops_working_comments_and_silence_gets_its_own_comment() {
+    let stand = stand(
+        1,
+        |ports| json!({ROUTER:router_profile(ports[0],&["m1"],4)}),
+    )
+    .await;
+    stand.activate(ROUTER, 1, br#"{"token":"token-a"}"#).await;
+    for (first, pause, expected) in [(16, 1, vec![10]), (5, 6, vec![]), (5, 18, vec![20])] {
+        let steps = vec![
+            Step::Head(200, SSE),
+            Step::Sleep(Duration::from_secs(first)),
+            content("first"),
+            Step::Sleep(Duration::from_secs(pause)),
+            content("last"),
+            usage("provider/m1", 2, 2, None),
+            done(),
+        ];
+        stand.providers[0].script("comments", steps.clone());
+        let start = Instant::now();
+        let response = stand.stream([0x25; 32], "comments").await;
+        let id = request_id(&response);
+        let chunks = timed(response, start).await;
+        let mut bytes = Vec::new();
+        let mut times = Vec::new();
+        for (elapsed, chunk) in chunks {
+            bytes.extend_from_slice(&chunk);
+            if core_comments(&bytes) > times.len() {
+                times.push(elapsed.as_secs());
+            }
+        }
+        assert_eq!(times.len(), expected.len(), "{times:?}");
+        for (t, expected) in times.into_iter().zip(expected) {
+            assert!((expected - 1..=expected + 1).contains(&t));
+        }
+        if pause == 18 {
+            assert!(bytes
+                .windows(b": keep-alive silent".len())
+                .any(|part| part == b": keep-alive silent"));
+        }
+        assert_eq!(without_core_comments(&bytes), wire(&steps));
+        assert_eq!(stand.receipt(0, &id).await["certified"], true);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn model_substitution_without_a_name_does_not_buy_an_invoice() {
+    let stand = router_stand(4).await;
+    for (index, model) in [json!("another/model"), Value::Null]
+        .into_iter()
+        .enumerate()
+    {
+        let steps = vec![
+            Step::Head(200, SSE),
+            content("hi"),
+            event(
+                json!({"model":model,"substitution":true,"usage":{"prompt_tokens":4,"completion_tokens":2}}),
+            ),
+            done(),
+        ];
+        stand.providers[0].script("changed", steps);
+        let response = stand.stream([index as u8; 32], "changed").await;
+        let id = request_id(&response);
+        response.bytes().await.unwrap();
+        let receipt = stand.receipt(0, &id).await;
+        assert_eq!(receipt["model_reported"], model);
+        assert_eq!(receipt["certified"], false);
+        assert_eq!(failure(&receipt, stand.sign).status, 5);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_idle_session_and_a_failed_refresh_keep_independent_status_entries() {
+    let stand=stand(1,|ports| json!({ROUTER:router_profile(ports[0],&["m1"],4),ROUTER_B:router_profile(ports[0],&["m1"],4)})).await;
+    let no_key = stand.stream([0x42; 32], "unreached").await;
+    assert!(!no_key.headers().contains_key("miner-request-id"));
+    infer_refusal(no_key, 503, "not_ready").await;
+    let absent = stand
+        .infer(
+            0,
+            "https://missing.example/v1",
+            "m1",
+            [0x43; 32],
+            false,
+            json!({}),
+        )
+        .await;
+    assert!(!absent.headers().contains_key("miner-request-id"));
+    infer_refusal(absent, 404, "not_found").await;
+    assert!(stand.providers[0].request_heads.lock().unwrap().is_empty());
+    stand
+        .discover(ROUTER, 1, br#"{"token":"operator-one"}"#)
+        .await;
+    let before = stand.api.status().await;
+    stand.providers[0].script(
+        "discover_late",
+        vec![
+            Step::Sleep(Duration::from_secs(31)),
+            Step::Head(200, "application/json"),
+            Step::Bytes(b"{".to_vec()),
+        ],
+    );
+    assert_eq!(
+        stand
+            .secret(ROUTER_B, 2, br#"{"token":"other","discover":"timeout"}"#)
+            .await
+            .status(),
+        502
+    );
+    let after = stand.api.status().await;
+    assert_eq!(before["profiles"][ROUTER], after["profiles"][ROUTER]);
+    assert_eq!(after["profiles"][ROUTER_B]["ready"], false);
+    assert_eq!(after["profiles"][ROUTER]["ready"], true);
+    assert_eq!(after["last_seq"], 1);
+    assert_eq!(stand.providers[0].tool_requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn console_and_channel_refuse_encodings_and_accept_plain_chunking() {
+    let stand = stand(1, |_| json!({OPENROUTER:openrouter_profile(json!({}))})).await;
+    stand
+        .activate(OPENROUTER, 1, br#"{"management_key":"router-management"}"#)
+        .await;
+    let provider = &stand.providers[0];
+    for (status, coding) in [(401, 0), (500, 0), (0, 1), (0, 2), (0, 3)] {
+        provider.console_status.store(status, Ordering::SeqCst);
+        provider.console_encoding.store(coding, Ordering::SeqCst);
+        let response = stand.api.tools[0]
+            .get(format!(
+                "http://localhost/v1/purchase-report?profile={OPENROUTER}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        if coding == 3 {
+            assert_eq!(response.status(), 200);
+            let (_, report) = verify_envelope(
+                response.json().await.unwrap(),
+                stand.sign,
+                b"tee-miner/v1/purchase\0",
+            );
+            assert_eq!(report["data"]["usage"], 1.25);
+        } else {
+            assert_eq!(response.status(), 502, "console {status} {coding}");
+            assert_error(response, 502, "provider_error").await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_only_requests_with_the_working_key_follow_the_profile_routes() {
+    let stand = stand(1, |_| json!({OPENROUTER:openrouter_profile(json!({}))})).await;
+    let provider = &stand.providers[0];
+    stand
+        .activate(OPENROUTER, 1, br#"{"management_key":"router-management"}"#)
+        .await;
+    stand.wait_busy(OPENROUTER, 0).await;
+    provider.script("usage", success("vendor/alpha", 30, 10, None));
+    let answer = stand
+        .infer(
+            0,
+            OPENROUTER,
+            "alpha-model",
+            [0xc1; 32],
+            true,
+            json!({"messages":[],"script":"usage"}),
+        )
+        .await;
+    let id = request_id(&answer);
+    let bytes = answer.bytes().await.unwrap();
+    let receipt = stand.receipt(0, &id).await;
+    let report = stand.api.tools[0]
+        .get(format!(
+            "http://localhost/v1/purchase-report?profile={OPENROUTER}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let heads = provider.request_heads.lock().unwrap();
+    let mut routes = Vec::new();
+    for head in heads.iter() {
+        let line = head.lines().next().unwrap();
+        assert_eq!(header_value(head, "host"), "openrouter.ai");
+        let auth = header_value(head, "authorization");
+        if line.starts_with("POST /api/v1/keys ") {
+            assert_eq!(auth, "Bearer router-management");
+        } else {
+            assert_eq!(auth, "Bearer sk-or-router-working-key");
+        }
+        routes.push(line);
+    }
+    assert_eq!(routes[0], "POST /api/v1/keys HTTP/1.1");
+    assert_eq!(routes.last().unwrap(), &"GET /api/v1/key HTTP/1.1");
+    assert!(routes[1..routes.len() - 1]
+        .iter()
+        .all(|l| *l == "POST /api/v1/chat/completions HTTP/1.1"));
+    assert_eq!(routes.len(), 5);
+    for value in [
+        bytes.as_ref(),
+        report.as_ref(),
+        &serde_json::to_vec(&receipt).unwrap(),
+    ] {
+        for key in ["router-management", "sk-or-router-working-key"] {
+            assert!(!contains(value, key));
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_mebibyte_is_sent_in_one_second_under_both_tool_read_patterns() {
+    use futures_util::StreamExt;
+    let stand = router_stand(4).await;
+    for (n, name) in ["left", "slowly"].into_iter().enumerate() {
+        let mut steps = large_script(16, 123);
+        steps.insert(2, Step::Sleep(Duration::from_secs(1)));
+        let upstream = wire(&steps);
+        assert!(upstream.len() >= 1024 * 1024);
+        let provider = &stand.providers[0];
+        provider.script(name, steps);
+        let sent = Instant::now();
+        let reply = stand.stream([n as u8; 32], name).await;
+        let id = request_id(&reply);
+        let mut stream = reply.bytes_stream();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(!first.is_empty());
+        let mut delivered = None;
+        if n == 0 {
+            drop(stream);
+        } else {
+            delivered = Some((stream, first.to_vec()));
+        }
+        let finished = provider.observe(|| provider.outcome(name)).await;
+        assert_eq!(finished, Some(true));
+        assert!((950..=2200).contains(&sent.elapsed().as_millis()), "{name}");
+        if let Some((mut stream, mut data)) = delivered {
+            let mut cursor = 1;
+            tokio::time::pause();
+            while cursor < upstream.len() {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                cursor = (cursor + 10 * 1024).min(upstream.len());
+                while data.len() < cursor {
+                    data.extend_from_slice(&stream.next().await.unwrap().unwrap());
+                }
+            }
+            assert!(stream.next().await.is_none());
+            tokio::time::resume();
+            assert_eq!(data, upstream);
+        }
+        let receipt = stand.receipt(0, &id).await;
+        assert_eq!(receipt["complete"], n == 1);
+        assert_eq!(receipt["certified"], true);
+        assert_eq!(receipt["input_tokens"], 30);
+        assert_eq!(receipt["output_tokens"], 123);
+        let certificate = request_certificate(&receipt["certificate"], stand.sign);
+        assert_eq!(
+            (certificate.status, certificate.input, certificate.output),
+            (1, 30, 123)
+        );
+    }
+}
+
+#[tokio::test]
+async fn ten_requests_share_a_refresh_without_holding_the_other_profile() {
+    let stand = stand(2, |ports| {
+        json!({
+            ROUTER_A:router_profile(ports[0], &["m1"], 12),
+            ROUTER_B:router_profile(ports[1], &["m1"], 2)
+        })
+    })
+    .await;
+    stand.activate(ROUTER_A, 1, br#"{"token":"expired"}"#).await;
+    stand
+        .activate(ROUTER_B, 3, br#"{"token":"independent"}"#)
+        .await;
+    let a = &stand.providers[0];
+    let b = &stand.providers[1];
+    a.script(
+        "refresh",
+        vec![
+            Step::Signal("refreshing"),
+            Step::Sleep(Duration::from_secs(5)),
+            Step::Head(200, "text/plain"),
+            Step::Bytes(b"replacement".to_vec()),
+        ],
+    );
+    a.script("renewed", success("provider/m1", 1, 2, None));
+    b.script("other", success("provider/m1", 1, 2, None));
+    let calls = futures_util::future::join_all((1..=10).map(|id| {
+        let stand = &stand;
+        async move {
+            let response = stand
+                .infer(
+                    0,
+                    ROUTER_A,
+                    "m1",
+                    [id; 32],
+                    true,
+                    json!({"messages":[],"script":"renewed"}),
+                )
+                .await;
+            assert_eq!(response.status(), 200);
+            assert!(response.text().await.unwrap().contains("hello"));
+        }
+    }));
+    let other = async {
+        a.reached("refreshing").await;
+        let response = stand
+            .infer(
+                1,
+                ROUTER_B,
+                "m1",
+                [11; 32],
+                true,
+                json!({"messages":[],"script":"other"}),
+            )
+            .await;
+        assert_eq!(response.status(), 200);
+        assert!(response.text().await.unwrap().contains("hello"));
+        assert_eq!(a.outcome("refresh"), None);
+        assert_eq!(a.tool_requests().len(), 1);
+        assert_eq!(b.tool_requests()[0].authorization, "Bearer independent");
+    };
+    tokio::join!(calls, other);
+    let seen = a.tool_requests();
+    assert_eq!(seen.len(), 11);
+    assert_eq!(seen[0].body["script"], "refresh");
+    for call in &seen[1..] {
+        assert_eq!(call.body["script"], "renewed");
+        assert_eq!(call.authorization, "Bearer replacement");
+    }
+}
+
+#[tokio::test]
+async fn the_reported_version_is_accepted_only_by_the_adapter_that_declares_it() {
+    let stand = stand(1, |ports| {
+        let mut profile = router_profile(ports[0], &["m"], 4);
+        profile["models"]["m"]["provider_model"] = json!("m");
+        profile["models"]["m"]["reported"] = json!(["m", "m-2026-01"]);
+        json!({ROUTER:profile})
+    })
+    .await;
+    stand
+        .activate(ROUTER, 1, br#"{"token":"version-test"}"#)
+        .await;
+    let provider = &stand.providers[0];
+    for (index, reported) in ["m-2026-01", "unlisted"].into_iter().enumerate() {
+        provider.script("alias", success(reported, 4, 3, None));
+        let answer = stand
+            .infer(
+                0,
+                ROUTER,
+                "m",
+                [index as u8; 32],
+                true,
+                json!({"messages":[],"script":"alias"}),
+            )
+            .await;
+        let id = request_id(&answer);
+        answer.bytes().await.unwrap();
+        let receipt = stand.receipt(0, &id).await;
+        assert_eq!(receipt["model_reported"], reported);
+        let cert = request_certificate(&receipt["certificate"], stand.sign);
+        if index == 0 {
+            assert_eq!(receipt["certified"], true);
+            assert_eq!(cert.status, 1);
+            assert_eq!(cert.model_hash, Sha256::digest(b"m")[..]);
+        } else {
+            assert_ne!(cert.status, 1);
+            assert_eq!(receipt["certified"], false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_query_refusal_precedes_receipt_and_provider_admission() {
+    let stand = stand(1, |ports| {
+        json!({
+            ROUTER_A:router_profile(ports[0], &["m"],4),
+            ROUTER_B:router_profile(ports[0], &["m"],4)
+        })
+    })
+    .await;
+    stand.activate(ROUTER_A, 1, br#"{"token":"active"}"#).await;
+    stand.activate(ROUTER_B, 3, br#"{"token":"gone"}"#).await;
+    let profile = stand.api.miner.profile(ROUTER_B).unwrap();
+    assert!(profile.session.write().unwrap().take().is_some());
+    let context = "42".repeat(32);
+    let query = |profile: &str, model: &str, context: &str| {
+        format!("profile={profile}&model={model}&context={context}")
+    };
+    let valid = query(ROUTER_A, "m", &context);
+    let sent = stand.providers[0].tool_requests().len();
+    let before = stand.api.miner.records.lock().unwrap().entries.len();
+    let body = r#"{"messages":[],"script":"valid"}"#;
+    let send = |params: String, body: &str| {
+        stand.api.tools[0]
+            .post(format!("http://localhost/v1/infer?{params}"))
+            .header("Content-Type", "application/json")
+            .body(body.to_owned())
+            .send()
+    };
+    for (params, bytes, status, why) in [
+        (format!("model=m&context={context}"), body, 400, "malformed"),
+        (
+            format!("profile={ROUTER_A}&context={context}"),
+            body,
+            400,
+            "malformed",
+        ),
+        (
+            format!("profile={ROUTER_A}&model=m"),
+            body,
+            400,
+            "malformed",
+        ),
+        (
+            query("https://a.router.provider.test/v1?x=y", "m", &context),
+            body,
+            404,
+            "not_found",
+        ),
+        (
+            query("https://unknown.example/v1", "m", &context),
+            body,
+            404,
+            "not_found",
+        ),
+        (query(ROUTER_B, "m", &context), body, 503, "not_ready"),
+        (
+            query(ROUTER_A, "M", &context),
+            body,
+            422,
+            "model_not_enabled",
+        ),
+        (
+            query(ROUTER_A, "m", &"a".repeat(63)),
+            body,
+            400,
+            "malformed",
+        ),
+        (
+            query(ROUTER_A, "m", &"a".repeat(65)),
+            body,
+            400,
+            "malformed",
+        ),
+        (
+            query(ROUTER_A, "m", &format!("{}g", "1".repeat(63))),
+            body,
+            400,
+            "malformed",
+        ),
+        (format!("{valid}&stream=1"), body, 400, "malformed"),
+        (valid.clone(), "[]", 400, "malformed"),
+        (valid.clone(), "{", 400, "malformed"),
+    ] {
+        let response = send(params, bytes).await.unwrap();
+        assert!(!response.headers().contains_key("miner-request-id"));
+        infer_refusal(response, status, why).await;
+        assert_eq!(
+            stand.api.miner.records.lock().unwrap().entries.len(),
+            before
+        );
+        assert_eq!(stand.providers[0].tool_requests().len(), sent);
+    }
+    stand.providers[0].script("valid",vec![Step::Head(200,"application/json"),
+        Step::Bytes(br#"{"model":"provider/m","choices":[{"message":{"content":"yes"}}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#.to_vec())]);
+    let response = send(valid, body).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let id = request_id(&response);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["model"],
+        "provider/m"
+    );
+    assert_eq!(stand.receipt(0, &id).await["stream"], false);
+    assert_eq!(stand.providers[0].tool_requests().len(), sent + 1);
+}
+
+/// A second grant and its withdrawal cannot redirect calls or retain a stale credential.
+#[tokio::test]
+async fn each_grant_authorizes_only_its_catalog_and_completions() {
+    let stand = stand(1, |_| json!({})).await;
+    const BASE: &str = "https://api.groq.com/openai/v1";
+    let provider = &stand.providers[0];
+    for (n, key) in [(1, "test-first"), (3, "test-next")] {
+        let grant = json!({"base_url":BASE,"api_key":key}).to_string();
+        stand.activate(BASE, n, grant.as_bytes()).await;
+        provider.script("grant_log", success("vendor/alpha", 10, 3, None));
+        let answer = stand
+            .infer(
+                0,
+                BASE,
+                "vendor/alpha",
+                [n as u8; 32],
+                true,
+                json!({"messages":[],"script":"grant_log"}),
+            )
+            .await;
+        assert_eq!(answer.status(), 200);
+        let id = request_id(&answer);
+        answer.bytes().await.unwrap();
+        assert_eq!(stand.receipt(0, &id).await["certified"], true);
+        let heads = std::mem::take(&mut *provider.request_heads.lock().unwrap());
+        assert_eq!(heads.len(), 3);
+        for (request, path) in heads.iter().zip([
+            "GET /openai/v1/models",
+            "POST /openai/v1/chat/completions",
+            "POST /openai/v1/chat/completions",
+        ]) {
+            assert_eq!(request.lines().next().unwrap(), format!("{path} HTTP/1.1"));
+            assert_eq!(header_value(request, "host"), "api.groq.com");
+            assert_eq!(
+                header_value(request, "authorization"),
+                format!("Bearer {key}")
+            );
+        }
+    }
+    let revoke = json!({"base_url":BASE,"api_key":null}).to_string();
+    assert_eq!(stand.secret(BASE, 4, revoke.as_bytes()).await.status(), 200);
+    assert!(stand.api.status().await["profiles"].get(BASE).is_none());
+    assert!(provider.request_heads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn all_activation_refusals_keep_the_preceding_grant_usable() {
+    let stand = router_stand(4).await;
+    let provider = &stand.providers[0];
+    provider.script("retained", success("provider/m1", 6, 2, None));
+    let before = stand.api.status().await;
+    for (i, (credential, code, error)) in [
+        (json!({}), 400, "bad_secret"),
+        (
+            json!({"token":"invalid","discover":"denied"}),
+            502,
+            "provider_error",
+        ),
+        (
+            json!({"token":"missing","discover":"no_response"}),
+            504,
+            "provider_timeout",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = stand
+            .secret(ROUTER, 3, credential.to_string().as_bytes())
+            .await;
+        assert_error(reply, code, error).await;
+        let status = stand.api.status().await;
+        assert_eq!(status["last_seq"], before["last_seq"]);
+        assert_eq!(status["profiles"][ROUTER]["key_id"], "token-a");
+        let answer = stand.stream([i as u8; 32], "retained").await;
+        let id = request_id(&answer);
+        assert!(answer.text().await.unwrap().contains("hello"));
+        assert_eq!(stand.receipt(0, &id).await["certified"], true);
+        let calls = provider.tool_requests();
+        assert_eq!(calls.len(), i + 1);
+        assert_eq!(calls[i].authorization, "Bearer token-a");
+    }
+}
+
+#[tokio::test]
+async fn each_operator_key_stays_on_the_working_routes_until_its_replacement() {
+    let stand = stand(1, |_| json!({})).await;
+    let provider = &stand.providers[0];
+    for (number, token) in [(1, "operator-token-one"), (3, "operator-token-two")] {
+        let data = json!({"base_url":OPENROUTER,"api_key":token}).to_string();
+        stand.activate(OPENROUTER, number, data.as_bytes()).await;
+        assert_eq!(
+            stand.api.status().await["profiles"][OPENROUTER]["key_origin"],
+            "operator"
+        );
+        provider.script("user_only", success("vendor/alpha", 10, 2, None));
+        let answer = stand
+            .infer(
+                0,
+                OPENROUTER,
+                "vendor/alpha",
+                [number as u8; 32],
+                true,
+                json!({"messages":[],"script":"user_only"}),
+            )
+            .await;
+        assert_eq!(answer.status(), 200);
+        let id = request_id(&answer);
+        let body = answer.bytes().await.unwrap();
+        assert!(!contains(&body, token));
+        let receipt = stand.receipt(0, &id).await;
+        assert_eq!(receipt["certified"], true);
+        assert!(!receipt.to_string().contains(token));
+        let headers = std::mem::take(&mut *provider.request_heads.lock().unwrap());
+        assert_eq!(headers.len(), 3);
+        for (request, path) in headers.iter().zip([
+            "GET /api/v1/models",
+            "POST /api/v1/chat/completions",
+            "POST /api/v1/chat/completions",
+        ]) {
+            assert_eq!(request.lines().next().unwrap(), format!("{path} HTTP/1.1"));
+            assert_eq!(header_value(request, "host"), "openrouter.ai");
+            assert_eq!(
+                header_value(request, "authorization"),
+                format!("Bearer {token}")
+            );
+        }
+    }
+    let revoke = json!({"base_url":OPENROUTER,"api_key":null}).to_string();
+    assert_eq!(
+        stand
+            .secret(OPENROUTER, 4, revoke.as_bytes())
+            .await
+            .status(),
+        200
+    );
+    assert!(stand.api.status().await["profiles"]
+        .get(OPENROUTER)
+        .is_none());
+    assert!(provider.request_heads.lock().unwrap().is_empty());
+}
+
+/// Section 11.2: an answer that begins with reasoning in `reasoning_content` has its first token
+/// there, after the chunk with only the role, and goes to the buyer byte for byte, through the
+/// production OpenRouter plugin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reasoning_content_is_the_first_token() {
+    let stand = stand(1, |_| json!({OPENROUTER:openrouter_profile(json!({}))})).await;
+    stand
+        .activate(OPENROUTER, 1, br#"{"management_key":"router-management"}"#)
+        .await;
+    let delta = |delta: Value| event(json!({"choices":[{"index":0,"delta":delta}]}));
+    let script = vec![
+        Step::Head(200, SSE),
+        delta(json!({"role":"assistant","content":""})),
+        Step::Sleep(Duration::from_millis(100)),
+        delta(json!({"content":null,"reasoning_content":"think"})),
+        Step::Sleep(Duration::from_secs(2)),
+        content("hello"),
+        usage("vendor/alpha", 4, 6, None),
+        done(),
+    ];
+    stand.providers[0].script("reasoned", script.clone());
+    let body = json!({"messages":[{"role":"user", "content":"hi"}], "script":"reasoned"});
+    let response = stand
+        .infer(0, OPENROUTER, "alpha-model", [0x7a; 32], true, body)
+        .await;
+    assert_eq!(response.status(), 200);
+    let id = request_id(&response);
+    let delivered = bounded(response.bytes()).await.unwrap();
+    assert_eq!(delivered.as_ref(), wire(&script).as_slice());
+    let receipt = stand.receipt(0, &id).await;
+    let certificate = request_certificate(&receipt["certificate"], stand.sign);
+    assert_eq!(certificate.status, 1);
+    assert!(certificate.first_token_ms >= 90, "{certificate:?}");
+    assert!(
+        certificate.generation_ms >= certificate.first_token_ms + 1_900,
+        "{certificate:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn model_recovery_429() {
+    check_model_recovery(429).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn model_recovery_503() {
+    check_model_recovery(503).await;
+}
+
+async fn check_model_recovery(code: u16) {
+    let s = stand(
+        1,
+        |ports| json!({ROUTER:router_profile(ports[0], &["m1", "m2"], 1)}),
+    )
+    .await;
+    s.discover(ROUTER, 1, br#"{"token":"token-a"}"#).await;
+    s.api.configure_probes(&s.operator, 25).await;
+    s.api.qualify_profile(ROUTER, 1).await;
+    let provider = &s.providers[0];
+    provider.probe_script(
+        "provider/m1",
+        vec![
+            Step::Head(code, "application/json"),
+            Step::Bytes(b"{}".to_vec()),
+        ],
+    );
+    assert_eq!(s.finish_claim(ROUTER, "m1", 3).await["ok"], false);
+    assert_eq!(s.api.status().await["profiles"][ROUTER]["slots"]["max"], 1);
+    // A real overlapping group of the other model can still raise the limit.
+    let mut held = probe_success("provider/m2");
+    held.insert(1, Step::Wait("probe"));
+    provider.probe_script("provider/m2", held);
+    let heads = s.api.miner.heads.load(Ordering::SeqCst);
+    assert_eq!(
+        send_probe_claim(&s.api.seller, ROUTER, "m2", 4, 2, 2).await["done"],
+        false
+    );
+    bounded(async {
+        while provider.probes_now.load(Ordering::SeqCst) != 2
+            || s.api.miner.heads.load(Ordering::SeqCst) < heads + 2
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    provider.release("probe");
+    provider.release("probe");
+    finish_probe_claim(&s.api.seller, ROUTER, "m2", 4, 2, 2).await;
+    assert_eq!(
+        s.api.status().await["profiles"][ROUTER]["slots"]["max"],
+        2,
+        "overlapping members raise the limit to two"
+    );
+    // Seed the incident's prior level after demonstrating growth from one.
+    let profile = s.api.miner.profile(ROUTER).unwrap();
+    profile.limit.store(25, Ordering::SeqCst);
+    profile.slots.add_permits(23);
+    let other = s.api.status().await["profiles"][ROUTER]["probe"]["m2"].clone();
+    assert_eq!(other["ok"], true);
+    for id in 5..7 {
+        provider.probe_script(
+            "provider/m1",
+            vec![
+                Step::Head(code, "application/json"),
+                Step::Bytes(b"{}".to_vec()),
+            ],
+        );
+        // Recovery claims from an older seller.
+        let size = 2;
+        assert_eq!(
+            finish_probe_claim(&s.api.seller, ROUTER, "m1", id, size, size).await["ok"],
+            false
+        );
+        let status = s.api.status().await;
+        let entry = &status["profiles"][ROUTER];
+        assert_eq!(entry["probe"]["m1"]["ok"], false);
+        assert_eq!(entry["probe"]["m2"], other);
+        assert_eq!(entry["slots"]["max"], 25);
+    }
+    provider.probe_script("provider/m1", probe_success("provider/m1"));
+    assert_eq!(s.finish_claim(ROUTER, "m1", 7).await["ok"], true);
+    assert_eq!(
+        s.api.status().await["profiles"][ROUTER]["probe"]["m1"]["ok"],
+        true
+    );
 }

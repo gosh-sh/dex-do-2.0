@@ -1,4 +1,7 @@
-//! Real Nitro V12 stand acceptance. Wallets and the console remain test doubles.
+//! Real Nitro V12 stand acceptance: the Nitro verifier and the order contract are the real ones, the wallets
+//! and the console are test doubles. The market's Wallet contract does not run here. The double stands at the
+//! canonical address of the module's Wallet, emits its key event and writes its registration in front of an answer.
+//! The real Wallet does all of this in `contracts/test_market_stand.py` and `tests/e2e/market_run.py`.
 
 use super::*;
 use std::process::Stdio;
@@ -21,7 +24,7 @@ pub(super) fn unbound_for_release(
         releases:vec![Release {release_id:release,image:IMAGE.to_vec()}],daughters:vec![],
         policy:target.policy(release),collateral:vec![target.collateral()],module_release_id,verifier_executables:vec![],
     },vec![Box::new(DummyConsole(state.clone()))],attestor,Arc::new(Target(target,state)),Origins::new,
-    TestOptions {origins_client:reqwest::Client::builder().no_proxy().build().unwrap(),nonces:vec![[0x55;32];64],now_seconds,first_try:Duration::ZERO,poll_interval:Duration::from_secs(10)}).unwrap()
+    TestOptions {origins_client:reqwest::Client::builder().no_proxy().build().unwrap(),nonces:vec![[0x55;32];64],now_seconds, poll_interval:Duration::from_secs(10)}).unwrap()
 }
 
 fn module_for_release(
@@ -129,15 +132,21 @@ pub(super) fn fixture(config: &Value, input: &Value) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-// The package is explicitly a wallet relay double. Its K1 address still uses
-// the module public key as raw salt, so V12 performs its real sender check.
+// The package is explicitly a wallet relay double. Its K1 address uses the wallet id
+// `id` of `owner` as raw salt, so V12 performs its real sender check, and its key event
+// names the installed `key`.
 fn deploy_module_wallet(
     stand: &Stand,
     config: &Value,
     init: &Value,
-    key: [u8; 32],
+    (owner, nonce, key): (&str, [u8; 32], [u8; 32]),
     gosh: &str,
-) -> String {
+) -> (String, [u8; 32]) {
+    let id = tee_market_api::wallet_account::multisig_identity(
+        tee_market_api::Address(chain_address(owner)),
+        &nonce,
+        false,
+    );
     let artifacts = PathBuf::from(config["module_wallet_artifacts"].as_str().unwrap());
     let mut args = if let Some((package, selection)) = stand.selections.borrow().get(&artifacts) {
         vec![
@@ -159,7 +168,7 @@ fn deploy_module_wallet(
     args.extend([
         "--check-memory".into(),
         "--salt-hex".into(),
-        hex::encode(key),
+        hex::encode(id),
         "--owner-id".into(),
         gosh.split_once(':').unwrap().1.into(),
         "--init-json".into(),
@@ -170,9 +179,39 @@ fn deploy_module_wallet(
     assert!(!ok);
     assert_eq!(needed["error"], "funding_required");
     let address = needed["address"].as_str().unwrap().to_owned();
-    stand.fund(&address, 10_000_000);
+    stand.fund(&address, DEPLOY_FUNDING);
     stand.ok("deploy", &args);
-    address
+    let installed = json!({"name":"tee.wallet.operational_key","deployment_nonce":hex::encode(nonce),
+        "generation":GENERATION,"operational_key":hex::encode(key),"owner":owner,"wallet_id":hex::encode(id)});
+    let (accepted, value) = stand.call_as(&address, "stand.event", &installed, "developer", "");
+    assert!(accepted, "the key event: {value}");
+    (address, id)
+}
+
+/// V12: the module's `verify` input of the fixture `generated`, signed by `sign` for the Wallet `id`.
+fn module_verify(
+    inputs: &ChainInputs,
+    generated: &Value,
+    id: &[u8; 32],
+    sign: impl Fn(&[u8; 32]) -> String,
+) -> Value {
+    let mut verify = generated["verify"].clone();
+    let binding: [u8; 32] = hex::decode(generated["binding_digest"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    verify["binding"]["miner_sig"] = json!(sign(&binding));
+    let nonce = hex::decode(verify["evidence"]["nonce"].as_str().unwrap()).unwrap();
+    let digest = Sha256::digest([nonce.as_slice(), &binding].concat()).into();
+    let digest = v2_digest(
+        inputs,
+        tee_market_api::module_identity::REGISTRATION,
+        id,
+        &digest,
+    );
+    verify["module_wallet"] =
+        json!({"wallet_id":hex::encode(id),"generation":GENERATION,"signature":sign(&digest)});
+    verify
 }
 
 /// The code store's owner key is the multisig's account id, which signs nothing (K1); the multisig relays
@@ -186,10 +225,16 @@ fn relay_through(
     body: &Value,
 ) {
     // The inner relay attaches the method's fixed tariff, which the outer relay brings it.
-    let inner_body = relay_args(destination, method, &serde_json::to_vec(body).unwrap(), 0);
+    let mut body = body.clone();
+    body.sort_all_objects();
+    let inner_body = relay_args(destination, method, &serde_json::to_vec(&body).unwrap(), 0);
     let shells = inner_body["shells"].as_u64().unwrap();
     stand.relay(gosh, inner, "stand.relay", &inner_body, shells);
 }
+
+/// V12, G6: what an answer brings: the call fee and the route of the result to the ordering wallet.
+const ANSWER_VALUE: u64 =
+    (tee_market_api::CALL_FEE + tee_market_api::VERIFIER_DEPLOY_RESULT_ROUTE) as u64;
 
 struct ModuleWalletChain {
     stand: std::sync::Mutex<Stand>,
@@ -199,15 +244,22 @@ struct ModuleWalletChain {
     sent: std::sync::Mutex<Vec<Value>>,
 }
 
-// This adapter only relays the module's signed answer behind 72 bytes that the wallet double writes over with
+// This adapter only relays the module's signed answer behind 112 bytes that the wallet double writes over with
 // its registration (W4). It performs no core verification, V12 checks or verifier event emission.
 #[async_trait::async_trait]
 impl DeploymentChain for ModuleWalletChain {
+    // The double emits no `tee.module.active_v2`: the scenario has registered the module before.
     async fn snapshot(&self) -> Result<ChainSnapshot, String> {
-        self.chain.snapshot().await
+        let mut view = self.chain.snapshot().await?;
+        view.registration_active = view.module_authority.is_some();
+        Ok(view)
     }
     async fn next_event(&self) -> Result<(), String> {
         self.chain.next_event().await
+    }
+    // The wallet double is no K1 wallet: its key is the one of the test.
+    async fn wallet_key(&self, _: &[u8; 64], _: u64) -> Result<Option<[u8; 32]>, String> {
+        Ok(Some(ordering_key().verifying_key().to_bytes()))
     }
     async fn send(
         &self,
@@ -216,13 +268,13 @@ impl DeploymentChain for ModuleWalletChain {
     ) -> Result<Option<u64>, crate::orders::SendFailure> {
         assert_eq!(target, chain_address(&self.verifier));
         let stand = self.stand.lock().unwrap();
-        stand.fund_verifier_calls(&self.module_wallet, 1);
+        stand.fund(&self.module_wallet, ANSWER_VALUE);
         stand.relay_body(
             &self.module_wallet,
             &self.verifier,
-            "tee.deploy_answer",
+            "tee.deploy_answer_v2",
             &envelope.body(),
-            0,
+            ANSWER_VALUE,
         );
         let fields = serde_json::from_str(&envelope.fields()).unwrap();
         self.sent.lock().unwrap().push(fields);
@@ -251,8 +303,7 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
     let stand = Stand::configured();
     stand.ok("init", &[]);
     let gosh = stand.deploy(&stand.receiver_artifacts, "gosh-double", &json!("0x"), None);
-    // Two challenges and one verification pay the fixed verifier tariff.
-    stand.fund_verifier_calls(&gosh, 3);
+    stand.fund_verifier_calls(&gosh, 1);
     let ordering_wallet = stand.deploy(
         &stand.receiver_artifacts,
         "ordering-wallet-double",
@@ -309,7 +360,15 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
         .unwrap();
     let deployment = module_for_release(console.clone(), module_release_id, &gosh);
     let key = deployment.core.signing_pubkey();
-    let module_wallet = deploy_module_wallet(&stand, &config, &init, key, &gosh);
+    let inputs = ChainInputs {
+        nitro_verifier: chain_address(&nitro),
+        code_store: chain_address(&code_store),
+        package_ids: PackageIds::fresh(package_ids),
+    };
+    let (module_wallet, id) =
+        deploy_module_wallet(&stand, &config, &init, (&gosh, [0; 32], key), &gosh);
+    assert_eq!(id, inputs.module_id());
+    assert_eq!(chain_address(&module_wallet), inputs.wallet_of(&id));
     assert_ne!(module_wallet, ordering_wallet);
     let request = json!({"nonce":hex::encode([0;32]),"module_pubkey":hex::encode(key),
         "owner_contract":address_json(&gosh),"block_time":stand.time.get()});
@@ -327,12 +386,16 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
         stand.receipts(&module_wallet).is_empty(),
         "admission cannot inject module registration"
     );
-    // Nitro module registration is submitted by the authenticated bound owner, the module operator.
-    stand.relay(&gosh, &nitro, "tee.challenge", &json!({}), 0);
+    // V12: the module's Wallet submits its registration.
+    stand.fund_verifier_calls(&module_wallet, 2);
+    stand.relay(&module_wallet, &nitro, "tee.challenge", &json!({}), 0);
     let challenge = event_fields(&stand, &nitro, "tee.challenge")
         .pop()
         .expect("real verifier challenge");
-    assert_eq!(challenge["caller"], hex::encode(chain_address(&gosh)));
+    assert_eq!(
+        challenge["caller"],
+        hex::encode(chain_address(&module_wallet))
+    );
     assert_eq!(
         hex::decode(challenge["nonce"].as_str().unwrap())
             .unwrap()
@@ -345,13 +408,9 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
         "owner_contract":address_json(&gosh),"block_time":stand.time.get()+1}),
     );
     assert_eq!(generated["policy"], test_policy);
-    let mut verify = generated["verify"].clone();
-    let digest: [u8; 32] = hex::decode(generated["binding_digest"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    verify["binding"]["miner_sig"] = json!(deployment.core.sign_digest(&digest));
-    stand.relay(&gosh, &nitro, "tee.verify", &verify, 0);
+    let sign = |digest: &[u8; 32]| deployment.core.sign_digest(digest);
+    let verify = module_verify(&inputs, &generated, &id, sign);
+    stand.relay(&module_wallet, &nitro, "tee.verify", &verify, 0);
     assert!(
         stand.receipts(&gosh).is_empty(),
         "V6 sends a module's verified to no bound owner"
@@ -360,9 +419,13 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
     assert_eq!(
         registration.len(),
         1,
-        "V6 sends a module's verified to the wallet of its key"
+        "V6 sends a module's verified to its Wallet"
     );
-    assert_eq!(registration[0]["submitter"], address_json(&gosh));
+    assert_eq!(registration[0]["submitter"], address_json(&module_wallet));
+    assert_eq!(
+        registration[0]["module_wallet"],
+        json!({"wallet_id":hex::encode(id),"generation":GENERATION})
+    );
     assert_eq!(
         registration[0]["binding"], verify["binding"],
         "V6 preserves the authenticated owner binding"
@@ -390,11 +453,6 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
     );
     let registered_state = stand.raw_state(&nitro);
 
-    let inputs = ChainInputs {
-        nitro_verifier: chain_address(&nitro),
-        code_store: chain_address(&code_store),
-        package_ids: PackageIds::Legacy(package_ids),
-    };
     assert_eq!(
         inputs.order_contract(&chain_owner(&gosh)[1]),
         chain_address(&order),
@@ -407,7 +465,8 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
         inputs.clone(),
         true,
     )
-    .unwrap();
+    .unwrap()
+    .with_wallet(chain_address(&module_wallet), "user");
     let delivery_stand = Stand::configured();
     delivery_stand.time.set(stand.time.get());
     let chain = ModuleWalletChain {
@@ -450,6 +509,20 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
     let mut malformed = valid.clone();
     malformed["answer"] = json!("00");
     let mut negatives = vec![(&chain.module_wallet, malformed)];
+    let answer_digest = |bytes: &[u8]| {
+        let digest = Sha256::digest(bytes).into();
+        v2_digest(
+            &inputs,
+            tee_market_api::module_identity::ANSWER,
+            &id,
+            &digest,
+        )
+    };
+    // V12: the former signature, over the answer alone.
+    let mut former = valid.clone();
+    let bytes = hex::decode(valid["answer"].as_str().unwrap()).unwrap();
+    former["answer_sig"] = json!(sign(&Sha256::digest(&bytes).into()));
+    negatives.push((&chain.module_wallet, former));
     let mut bad_signature = valid.clone();
     bad_signature["answer_sig"] = json!("00".repeat(64));
     negatives.push((&chain.module_wallet, bad_signature));
@@ -465,7 +538,7 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
         let bytes = answer::encode(&mismatched).unwrap();
         let mut body = valid.clone();
         body["answer"] = json!(hex::encode(&bytes));
-        body["answer_sig"] = json!(deployment.core.sign_digest(&Sha256::digest(&bytes).into()));
+        body["answer_sig"] = json!(sign(&answer_digest(&bytes)));
         negatives.push((&chain.module_wallet, body));
     }
     // V12: the answer of another module, from the wallet of this one.
@@ -473,20 +546,26 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
     let mut foreign = original.clone();
     foreign.module_pubkey = other.verifying_key().to_bytes();
     let bytes = answer::encode(&foreign).unwrap();
-    let signature = ed25519_dalek::Signer::sign(&other, &Sha256::digest(&bytes));
+    let signature = ed25519_dalek::Signer::sign(&other, &answer_digest(&bytes));
     let mut body = valid.clone();
     body["answer"] = json!(hex::encode(&bytes));
     body["answer_sig"] = json!(hex::encode(signature.to_bytes()));
     negatives.push((&chain.module_wallet, body));
-    for (source, body) in negatives {
-        stand.fund_verifier_calls(source, 1);
+    let mut negatives: Vec<_> = negatives
+        .into_iter()
+        .map(|(source, body)| (source, "tee.deploy_answer_v2", body))
+        .collect();
+    // V12: the former method admits no answer, not even the valid one.
+    negatives.push((&chain.module_wallet, "tee.deploy_answer", valid));
+    for (source, method, body) in negatives {
+        stand.fund(source, ANSWER_VALUE);
         let before = stand.ok("events", &[]);
         let before_receipts = stand.receipts(&ordering_wallet);
         chain
             .stand
             .lock()
             .unwrap()
-            .relay(source, &nitro, "tee.deploy_answer", &body, 0);
+            .relay(source, &nitro, method, &body, ANSWER_VALUE);
         assert_eq!(
             stand.ok("events", &[]),
             before,
@@ -504,6 +583,10 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
         );
     }
     tokio::time::advance(RETRY).await;
+    deployment.process_chain(&chain, &inputs).await.unwrap();
+    // D4: the first finalized failure delays this order by one second.
+    assert_eq!(stand.receipts(&ordering_wallet).len(), 1);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
     deployment.process_chain(&chain, &inputs).await.unwrap();
     let receipts = stand.receipts(&ordering_wallet);
     assert_eq!(
@@ -529,6 +612,7 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
             answer::decode(&hex::decode(sent["answer"].as_str().unwrap()).unwrap()).unwrap();
         expected["order"] = json!(signed.order);
         expected["module_pubkey"] = json!(hex::encode(signed.module_pubkey));
+        expected["module_wallet"] = json!({"wallet_id":hex::encode(id),"generation":GENERATION});
         // V12: the operator of the registration stamp that the module's wallet wrote.
         expected["operator"] = json!(gosh.split_once(':').unwrap().1);
         expected["_sender"] = json!(nitro);
@@ -621,25 +705,16 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
                     }
             })
             .sum::<usize>();
-    assert!(
-        success_size <= 484,
-        "actual success event obeys the canonical aggregate payload bound"
-    );
+    assert_eq!(success_size, 274, "the canonical payload of deploy.success");
     let answer =
         answer::decode(&hex::decode(receipts[1]["answer"].as_str().unwrap()).unwrap()).unwrap();
-    let AnswerBody::Success {
-        certificate,
-        address,
-        ..
-    } = answer.body
-    else {
+    let AnswerBody::Success { address, .. } = answer.body else {
         panic!("expected successful retry")
     };
     assert_eq!(
         success_fields[0],
         json!({"order":1,"wallet":hex::encode(chain_address(&ordering_wallet)),
-        "operator":gosh.split_once(':').unwrap().1,
-        "deploy_cert":format!("{}{}",certificate.preimage,certificate.sig),"address":hex::encode(address)})
+        "operator":gosh.split_once(':').unwrap().1,"address":hex::encode(address)})
     );
     let verifier_state = stand.raw_state(&nitro);
     tokio::time::advance(RETRY).await;
@@ -663,19 +738,22 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
         address: MACHINE_ADDRESS.into(),
         running: true,
         image_id: Some("456".into()),
+        launch_sha256: None,
     };
+    let at = given(&console);
     let certified = deployment
         .certify(
             "dummy",
             &crate::tests::support::unused_session(),
             machine,
+            at.port(),
             None,
         )
         .await;
     let certified = certified.map_err(|error| error.code).unwrap();
-    let wallet = deployment.delivered_to("dummy", "123").unwrap();
-    assert_eq!(wallet, chain_address(&ordering_wallet));
-    let queued = deployment.queue_recheck(wallet, &certified, "123".into(), "456".into());
+    let (number, wallet) = deployment.delivered_to("dummy", "123").unwrap();
+    assert_eq!((number, wallet), (1, chain_address(&ordering_wallet)));
+    let queued = deployment.queue_recheck(wallet, &certified, at, "123".into(), "456".into());
     queued.map_err(|error| error.code).unwrap();
     for _ in 0..2 {
         deployment.send_rechecks(&chain, &inputs).await;
@@ -693,14 +771,25 @@ async fn real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet() {
             "failed_ids":""
         })
     );
-    let certificate = &certified["deploy_cert"];
+    let answer = answer::decode(&hex::decode(sent[2]["answer"].as_str().unwrap()).unwrap());
+    let AnswerBody::Success { address, .. } = answer.unwrap().body else {
+        panic!("a success answer")
+    };
+    let successes = event_fields(&stand, &nitro, "deploy.success");
     assert_eq!(
-        event_fields(&stand, &nitro, "deploy.success")[1],
-        json!({"order":0,"wallet":wallet,"operator":operator,
-            "deploy_cert":format!("{}{}",certificate["preimage"].as_str().unwrap(),certificate["sig"].as_str().unwrap()),
-            "address":hex::encode(certified["address"].as_str().unwrap())})
+        successes[1],
+        json!({"order":0,"wallet":wallet,"operator":operator,"address":hex::encode(address)})
     );
+    // The ordering wallet's key opens both events, and nothing on the chain shows the address.
+    for success in successes {
+        let sealed = hex::decode(success["address"].as_str().unwrap()).unwrap();
+        assert_eq!(opened(&chain_address(&ordering_wallet), &sealed), Some(at));
+    }
     let receipts = stand.receipts(&ordering_wallet);
+    let events = stand.ok("events", &[]);
+    for shown in [&events, &json!(receipts), &json!(sent)] {
+        addresses::assert_hidden(shown.to_string().as_bytes(), at);
+    }
     assert_eq!(receipts.len(), 3);
     assert_eq!(receipts[2]["_method"], "deploy.order.success");
     assert_eq!(receipts[2]["_sender"], nitro);
@@ -777,10 +866,24 @@ fn an_operators_module_answers_its_order() {
         stand.fund(contract, 1_000_000);
     }
 
-    // The operator registers its module, with the fixture's module key, in the wallet of that key.
+    // The operator registers its module, with the fixture's module key, in the Wallet of which it is the owner.
     let module_key = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
     let module_pubkey = module_key.verifying_key().to_bytes();
-    let module_wallet = deploy_module_wallet(&stand, &config, &init, module_pubkey, &gosh);
+    let inputs = ChainInputs {
+        nitro_verifier: chain_address(&nitro),
+        code_store: chain_address(&code_store),
+        package_ids: PackageIds::fresh(stand.package_ids()),
+    };
+    let (module_wallet, id) = deploy_module_wallet(
+        &stand,
+        &config,
+        &init,
+        (&operator, [0; 32], module_pubkey),
+        &gosh,
+    );
+    let sign = |digest: &[u8; 32]| {
+        hex::encode(ed25519_dalek::Signer::sign(&module_key, digest).to_bytes())
+    };
     let admitted = fixture(
         &config,
         &json!({"nonce":hex::encode([0; 32]),
@@ -794,22 +897,27 @@ fn an_operators_module_answers_its_order() {
         "tee.admit",
         &admitted["admit"],
     );
-    stand.fund_verifier_calls(&operator, 2);
-    stand.relay(&operator, &nitro, "tee.challenge", &json!({}), 0);
+    // Its messages reach the GOSH DApp from its own one (G6).
+    stand.fund(&module_wallet, DEPLOY_FUNDING);
+    stand.relay(&module_wallet, &nitro, "tee.challenge", &json!({}), 0);
     let challenge = event_fields(&stand, &nitro, "tee.challenge").pop().unwrap();
-    assert_eq!(challenge["caller"], hex::encode(chain_address(&operator)));
+    assert_eq!(
+        challenge["caller"],
+        hex::encode(chain_address(&module_wallet))
+    );
     let generated = fixture(
         &config,
         &json!({"nonce":challenge["nonce"],
         "owner_contract":address_json(&operator),"block_time":stand.time.get()+1}),
     );
-    stand.relay(&operator, &nitro, "tee.verify", &generated["verify"], 0);
+    let verify = module_verify(&inputs, &generated, &id, sign);
+    stand.relay(&module_wallet, &nitro, "tee.verify", &verify, 0);
     assert!(stand.receipts(&operator).is_empty());
     let registration = stand.receipts(&module_wallet);
     assert_eq!(registration.len(), 1, "the module is registered");
     assert_eq!(registration[0]["_sender"], nitro);
     assert_eq!(registration[0]["evidence"], "module");
-    assert_eq!(registration[0]["submitter"], address_json(&operator));
+    assert_eq!(registration[0]["submitter"], address_json(&module_wallet));
 
     // An order of the operator's contract.
     let release = match &tdx {
@@ -925,13 +1033,23 @@ fn an_operators_module_answers_its_order() {
         },
     })
     .unwrap();
-    let signature = ed25519_dalek::Signer::sign(&module_key, &Sha256::digest(&bytes));
-    let answered =
-        json!({"answer":hex::encode(&bytes),"answer_sig":hex::encode(signature.to_bytes())});
-    stand.fund_verifier_calls(&module_wallet, 1);
-    stand.relay(&module_wallet, &nitro, "tee.deploy_answer", &answered, 0);
+    let digest = Sha256::digest(&bytes).into();
+    let signature = sign(&v2_digest(
+        &inputs,
+        tee_market_api::module_identity::ANSWER,
+        &id,
+        &digest,
+    ));
+    let answered = json!({"answer":hex::encode(&bytes),"answer_sig":signature});
+    stand.relay(
+        &module_wallet,
+        &nitro,
+        "tee.deploy_answer_v2",
+        &answered,
+        ANSWER_VALUE,
+    );
     let mut call = json!({"order":1,"module_pubkey":hex::encode(module_pubkey),
-        "answer":hex::encode(&bytes),"answer_sig":hex::encode(signature.to_bytes())});
+        "answer":hex::encode(&bytes),"answer_sig":signature});
     for (event, name) in [(&nitro, "deploy.result"), (&nitro, "deploy.success")] {
         let fields = event_fields(&stand, event, name);
         assert_eq!(fields.len(), 1, "{name}");
@@ -942,6 +1060,7 @@ fn an_operators_module_answers_its_order() {
         );
     }
     call["operator"] = json!(account(&operator));
+    call["module_wallet"] = json!({"wallet_id":hex::encode(id),"generation":GENERATION});
     call["_method"] = json!("deploy.order.success");
     call["_sender"] = json!(nitro);
     call["hw_identity"] = json!(hex::encode(hw_identity));

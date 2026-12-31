@@ -3,8 +3,8 @@
 //! challenge, the model view and the leaf certificate.
 
 use crate::{
-    appraise_tinfoil, encode_tinfoil_capture, sha256, tinfoil_session_descriptor, Appraisal,
-    Binding, Reject, TinfoilPolicy, Trust, Verified,
+    appraise_tinfoil, encode_tinfoil_capture, reduce_tinfoil_answers, sha256,
+    tinfoil_session_descriptor, Appraisal, Binding, Reject, TinfoilPolicy, Trust, Verified,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -35,9 +35,7 @@ fn challenge() -> [u8; 32] {
 
 struct Opening {
     snp: VerificationPolicy,
-    project: String,
     repository: String,
-    artifact: [u8; 32],
     roots: Value,
 }
 
@@ -45,12 +43,7 @@ fn opening() -> Opening {
     let policy: Value = serde_json::from_slice(POLICY).unwrap();
     Opening {
         snp: serde_json::from_value(policy["snp"].clone()).unwrap(),
-        project: policy["model_project"].as_str().unwrap().to_owned(),
         repository: policy["repository"].as_str().unwrap().to_owned(),
-        artifact: hex::decode(policy["artifact_sha256"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap(),
         roots: serde_json::from_slice(ROOTS).unwrap(),
     }
 }
@@ -72,10 +65,8 @@ fn appraise_with(
     let policy = TinfoilPolicy {
         endpoint: ENDPOINT,
         model: MODEL,
-        model_project: &opening.project,
         snp: &opening.snp,
         repository: &opening.repository,
-        artifact_sha256: &opening.artifact,
         sigstore_roots: &opening.roots,
     };
     appraise_tinfoil(
@@ -116,6 +107,27 @@ fn edited_proxy(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
     serde_json::to_vec(&proxy).unwrap()
 }
 
+/// The attestation with an edited Sigstore collateral of the router release.
+fn edited_code(document: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut document: Value = serde_json::from_slice(document).unwrap();
+    let entries = document["collateral"].as_array_mut().unwrap();
+    let code = entries.iter_mut().find(|entry| entry["id"] == "code");
+    edit(&mut code.unwrap()["data"]);
+    serde_json::to_vec(&document).unwrap()
+}
+
+/// Another collateral of the captured attestation: its artifact digest and
+/// its Sigstore bundle.
+fn collateral(id: &str) -> (Value, Value) {
+    let document: Value = serde_json::from_slice(ATTESTATION).unwrap();
+    let mut entries = document["collateral"].as_array().unwrap().iter();
+    let data = &entries.find(|entry| entry["id"] == id).unwrap()["data"];
+    let bundle = data["sigstore_bundle"].clone();
+    let statement = STANDARD.decode(bundle["dsseEnvelope"]["payload"].as_str().unwrap());
+    let statement: Value = serde_json::from_slice(&statement.unwrap()).unwrap();
+    (statement["subject"][0]["digest"]["sha256"].clone(), bundle)
+}
+
 fn spki_sha256() -> [u8; 32] {
     crate::certificate_spki(LEAF, CAPTURED_AT).unwrap()
 }
@@ -131,23 +143,7 @@ fn genuine_router_evidence_verifies_for_every_binding() {
     assert_eq!(verified.model, MODEL);
     assert_eq!(verified.valid_until_seconds, FRESH_UNTIL);
     assert_eq!(verified.receipt_key, None);
-    // The endorsed X25519 HPKE key is the workload key.
-    let document: Value = serde_json::from_slice(ATTESTATION).unwrap();
-    let crypto: Value = serde_json::from_slice(
-        &STANDARD
-            .decode(document["crypto_material"].as_str().unwrap())
-            .unwrap(),
-    )
-    .unwrap();
-    let hpke = crypto["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == "hpke")
-        .unwrap()["data"]
-        .as_str()
-        .unwrap();
-    assert_eq!(verified.workload_key, Some(hex::decode(hpke).unwrap()));
+    assert_eq!(verified.workload_key, None);
 
     assert_eq!(appraise(&evidence, Binding::Listing).unwrap(), verified);
     let session = verified.session_sha256;
@@ -266,47 +262,102 @@ fn mutated_or_mismatched_keys_are_refused() {
     );
 }
 
+/// X6: a router release counts only when a workflow of the router's own
+/// repository signed it, on a tag, and the transparency log has the entry.
 #[test]
-fn unapproved_release_or_measurement_is_refused() {
-    let challenge = challenge();
-    let evidence = genuine();
-    let mut other = opening();
-    other.artifact[0] ^= 1;
-    assert!(matches!(
-        appraise_with(&other, &evidence, live(&challenge, LEAF), CAPTURED_AT),
-        Err(Reject::Release(_))
-    ));
-    let mut other = opening();
-    other.repository = "tinfoilsh/other-router".to_owned();
-    assert!(matches!(
-        appraise_with(&other, &evidence, live(&challenge, LEAF), CAPTURED_AT),
-        Err(Reject::Release(_))
-    ));
+fn a_release_without_the_repositorys_signature_and_log_entry_is_refused() {
+    let refused = |document: &[u8]| {
+        let evidence = capture(document, PROXY, LEAF);
+        match appraise(&evidence, live(&challenge(), LEAF)) {
+            Err(Reject::Release(reason)) => reason,
+            other => panic!("{other:?}"),
+        }
+    };
+    // A genuine release that a workflow of another repository signed on a
+    // tag, and a genuine statement of a third repository's workflow over the
+    // very same router release.
+    let (router, _) = collateral("code");
+    for (id, same_artifact) in [("platform", false), ("code-freshness", true)] {
+        let (digest, bundle) = collateral(id);
+        assert_eq!(digest == router, same_artifact, "{id}");
+        let foreign = edited_code(ATTESTATION, |code| {
+            code["digest"] = digest;
+            code["sigstore_bundle"] = bundle;
+        });
+        assert_eq!(
+            refused(&foreign),
+            "certificate workflow identity mismatch",
+            "{id}"
+        );
+    }
+    let renamed = edited_code(ATTESTATION, |code| {
+        code["repo"] = json!("tinfoilsh/another-router");
+    });
+    assert_eq!(refused(&renamed), "another repository");
 
-    // The genuine signed release of another router version names another
-    // measurement than the report signs.
+    let unlogged = edited_code(ATTESTATION, |code| {
+        code["sigstore_bundle"]["verificationMaterial"]["tlogEntries"] = json!([]);
+    });
+    assert_eq!(
+        refused(&unlogged),
+        "expected exactly one transparency entry"
+    );
+    // The log entry of another signature, and the entry without the log's own.
+    let (_, other) = collateral("code-freshness");
+    let borrowed = edited_code(ATTESTATION, |code| {
+        let entries = &other["verificationMaterial"]["tlogEntries"];
+        code["sigstore_bundle"]["verificationMaterial"]["tlogEntries"] = entries.clone();
+    });
+    refused(&borrowed);
+    let unsigned = edited_code(ATTESTATION, |code| {
+        let entries = &mut code["sigstore_bundle"]["verificationMaterial"]["tlogEntries"];
+        entries[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("inclusionPromise");
+    });
+    refused(&unsigned);
+    // The signature covers another artifact than the document names.
+    let relabelled = edited_code(ATTESTATION, |code| code["digest"] = json!("00".repeat(32)));
+    assert_eq!(refused(&relabelled), "artifact digest mismatch");
+}
+
+/// X6: no router version is named. Another genuine release verifies for the
+/// machine that runs it, and for no machine that runs this one.
+#[test]
+fn another_release_counts_only_with_its_own_measurement() {
     const OLD_DIGEST: &str = "adc71cdb94b8762993777156f3290463f3a8ee2ea42665289a83d502cdf69d76";
     let old: Value = serde_json::from_str(include_str!(
         "../../tests/fixtures/sigstore_bundle_fixture.json"
     ))
     .unwrap();
-    let replaced = edited(|document| {
-        for entry in document["collateral"].as_array_mut().unwrap() {
-            if entry["id"] == "code" {
-                entry["data"]["digest"] = json!(OLD_DIGEST);
-                entry["data"]["sigstore_bundle"] = old.clone();
-            }
-        }
-    });
-    let mut pinned = opening();
-    pinned.artifact = hex::decode(OLD_DIGEST).unwrap().try_into().unwrap();
+    let statement = STANDARD.decode(old["dsseEnvelope"]["payload"].as_str().unwrap());
+    let statement: Value = serde_json::from_slice(&statement.unwrap()).unwrap();
+    let measurement = statement["predicate"]["snp_measurement"].as_str().unwrap();
+    let measurement = hex::decode(measurement).unwrap();
+    let released = |document: &[u8]| {
+        let document = edited_code(document, |code| {
+            code["digest"] = json!(OLD_DIGEST);
+            code["sigstore_bundle"] = old.clone();
+        });
+        capture(&document, PROXY, LEAF)
+    };
+    let challenge = challenge();
     assert_eq!(
-        appraise_with(
-            &pinned,
-            &capture(&replaced, PROXY, LEAF),
-            live(&challenge, LEAF),
-            CAPTURED_AT
-        ),
+        appraise(&released(ATTESTATION), live(&challenge, LEAF)),
+        Err(Reject::Measurement)
+    );
+    let (running, opening) = resigned_with(|report| {
+        report[144..192].copy_from_slice(&measurement);
+        // The launch configuration is then the one of the measured command line.
+        report[192..224].fill(0);
+    });
+    let at =
+        |evidence: &[u8]| appraise_with(&opening, evidence, live(&challenge, LEAF), CAPTURED_AT);
+    let verified = at(&released(&running)).unwrap();
+    assert_eq!(verified.measurements, vec![measurement]);
+    assert_eq!(
+        at(&capture(&running, PROXY, LEAF)),
         Err(Reject::Measurement)
     );
 }
@@ -365,11 +416,204 @@ fn the_qualification_ends_at_its_earliest_cutoff() {
     );
 }
 
+/// The captured attestation with its report signed again by the test-only
+/// Genoa hierarchy, whose VCEK ends first of all cutoffs, and the policy that
+/// pins that hierarchy.
+fn resigned() -> (Vec<u8>, Opening) {
+    resigned_with(|_| ())
+}
+
+/// As `resigned`, with `edit` of the report before its signature.
+fn resigned_with(edit: impl FnOnce(&mut Vec<u8>)) -> (Vec<u8>, Opening) {
+    use ring::signature::{EcdsaKeyPair, ECDSA_P384_SHA384_FIXED_SIGNING};
+    use x509_cert::der::Decode;
+
+    let ark = include_bytes!("../../tests/fixtures/synthetic-genoa/ark.der");
+    let ask = include_bytes!("../../tests/fixtures/synthetic-genoa/ask.der");
+    let vcek = include_bytes!("../../tests/fixtures/synthetic-genoa/vcek.der");
+    let crl = include_bytes!("../../tests/fixtures/synthetic-genoa/ark-crl.der");
+    let pem = |der: &[u8]| {
+        let text = STANDARD.encode(der);
+        let lines: Vec<_> = text
+            .as_bytes()
+            .chunks(64)
+            .map(String::from_utf8_lossy)
+            .collect();
+        let body = lines.join("\n");
+        format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n")
+    };
+    let certificate = x509_cert::Certificate::from_der(vcek).unwrap();
+    let public = certificate
+        .tbs_certificate()
+        .subject_public_key_info()
+        .subject_public_key
+        .as_bytes()
+        .unwrap();
+    let random = ring::rand::SystemRandom::new();
+    let key = EcdsaKeyPair::from_private_key_and_public_key(
+        &ECDSA_P384_SHA384_FIXED_SIGNING,
+        &[0x73; 48],
+        public,
+        &random,
+    )
+    .unwrap();
+    let attestation = edited(|document| {
+        let mut report = report(document);
+        edit(&mut report);
+        let signature = key.sign(&random, &report[..672]).unwrap();
+        for (at, limb) in [(672, 0..48), (744, 48..96)] {
+            let limb = signature.as_ref()[limb].iter().rev().copied();
+            report.splice(at..at + 48, limb);
+        }
+        document["cpu_evidence"]["report_base64"] = json!(STANDARD.encode(report));
+        for entry in document["collateral"].as_array_mut().unwrap() {
+            if entry["id"] == "cpu-endorsement" {
+                entry["data"]["vcek_der_base64"] = json!(STANDARD.encode(vcek));
+                entry["data"]["cert_chain_pem"] = json!(pem(ask) + &pem(ark));
+            } else if entry["id"] == "cpu-crl" {
+                entry["data"]["crl_der_base64"] = json!(STANDARD.encode(crl));
+            }
+        }
+    });
+    let mut opening = opening();
+    opening.snp.snp.platforms[0].ark_sha256 = sha256(ark);
+    (attestation, opening)
+}
+
+fn report(document: &Value) -> Vec<u8> {
+    STANDARD
+        .decode(document["cpu_evidence"]["report_base64"].as_str().unwrap())
+        .unwrap()
+}
+
+/// GOSH Sandbox security protocol: the qualification never outlives the AMD
+/// certificates that its appraisal checked.
+#[test]
+fn the_qualification_ends_with_the_checked_amd_certificate_chain() {
+    /// The test VCEK's notAfter, 2026-12-25T00:00:00Z.
+    const VCEK_NOT_AFTER: u64 = 1_798_156_800;
+    const { assert!(CAPTURED_AT < VCEK_NOT_AFTER && VCEK_NOT_AFTER < FRESH_UNTIL) };
+    let challenge = challenge();
+    let (attestation, opening) = resigned();
+    let evidence = capture(&attestation, PROXY, LEAF);
+    let at = |now| appraise_with(&opening, &evidence, live(&challenge, LEAF), now);
+    assert_eq!(at(CAPTURED_AT).unwrap().valid_until_seconds, VCEK_NOT_AFTER);
+    assert_eq!(at(VCEK_NOT_AFTER + 1), Err(Reject::Backend));
+}
+
+/// A report whose HOST_DATA names another launch configuration than the
+/// release is refused.
+#[test]
+fn a_foreign_launch_configuration_is_refused() {
+    let challenge = challenge();
+    let (attestation, opening) = resigned_with(|report| report[192..224].fill(0x5a));
+    let evidence = capture(&attestation, PROXY, LEAF);
+    assert_eq!(
+        appraise_with(&opening, &evidence, live(&challenge, LEAF), CAPTURED_AT),
+        Err(Reject::MissingLaunchConfigBinding)
+    );
+}
+
+/// The report's guest policy, VMPL and version are those of the platform
+/// policy.
+#[test]
+fn a_report_outside_the_platform_policy_is_refused() {
+    let evidence = genuine();
+    let challenge = challenge();
+    let edits: [fn(&mut Opening); 3] = [
+        |opening| *opening.snp.snp.platforms[0].guest_policy.as_mut().unwrap() ^= 1,
+        |opening| opening.snp.snp.platforms[0].vmpl = 1,
+        |opening| opening.snp.snp.platforms[0].allowed_report_versions = vec![3],
+    ];
+    for edit in edits {
+        let mut opening = opening();
+        assert_eq!(opening.snp.snp.platforms.len(), 1);
+        edit(&mut opening);
+        assert_eq!(
+            appraise_with(&opening, &evidence, live(&challenge, LEAF), CAPTURED_AT),
+            Err(Reject::Policy)
+        );
+    }
+}
+
+/// A policy that does not decide about a machine admits none (technical
+/// specification section 20.2).
+#[test]
+fn an_undecided_platform_policy_admits_no_machine() {
+    use tee_miner_verifier::{GovernedTcbStatus, SnpPlatformPolicy, TcbRule};
+
+    const DEBUG: u64 = 1 << 19;
+    const MIGRATION: u64 = 1 << 18;
+    let listing = |opening: &Opening, evidence: &[u8]| {
+        appraise_with(opening, evidence, Binding::Listing, CAPTURED_AT)
+    };
+    let evidence = genuine();
+    let mut admitted = opening();
+    listing(&admitted, &evidence).unwrap();
+    let edits: [fn(&mut SnpPlatformPolicy); 3] = [
+        |row| row.min_reported_tcb.fmc = Some(0),
+        |row| row.up_to_date_tcb = None,
+        |row| row.up_to_date_tcb.as_mut().unwrap().fmc = Some(0),
+    ];
+    let row = admitted.snp.snp.platforms[0].clone();
+    for (case, edit) in edits.into_iter().enumerate() {
+        edit(&mut admitted.snp.snp.platforms[0]);
+        assert_eq!(listing(&admitted, &evidence), Err(Reject::Policy), "{case}");
+        admitted.snp.snp.platforms[0] = row.clone();
+    }
+    // One row that admits is enough, but the rows that apply name one minimum.
+    admitted.snp.snp.platforms.push(row.clone());
+    admitted.snp.snp.platforms[1].allowed_report_versions = vec![3];
+    listing(&admitted, &evidence).unwrap();
+    let minimum = &mut admitted.snp.snp.platforms[1].up_to_date_tcb;
+    minimum.as_mut().unwrap().snp += 1;
+    assert_eq!(listing(&admitted, &evidence), Err(Reject::Policy));
+    // A guest policy or a VMPL that is never admitted, also when the row names it.
+    let named = row.guest_policy.unwrap();
+    for (guest_policy, vmpl) in [(named | DEBUG, 0), (named | MIGRATION, 0), (named, 4)] {
+        let (attestation, mut opening) = resigned_with(|report| {
+            report[8..16].copy_from_slice(&guest_policy.to_le_bytes());
+            report[48] = vmpl;
+        });
+        let row = &mut opening.snp.snp.platforms[0];
+        (row.guest_policy, row.vmpl) = (Some(guest_policy), vmpl.into());
+        let refused = listing(&opening, &capture(&attestation, PROXY, LEAF));
+        assert_eq!(refused, Err(Reject::Policy), "{guest_policy:#x} {vmpl}");
+    }
+
+    // The recorded server is one version below this minimum: only a single
+    // running exception admits it.
+    let mut opening = opening();
+    let current = report(&serde_json::from_slice(ATTESTATION).unwrap())[390];
+    let minimum = &mut opening.snp.snp.platforms[0].up_to_date_tcb;
+    minimum.as_mut().unwrap().snp = current + 1;
+    let mut admits = |deadlines: &[u64]| {
+        let rules = deadlines.iter().map(|deadline| TcbRule {
+            status: GovernedTcbStatus::OutOfDate,
+            allowed_advisory_ids: Vec::new(),
+            valid_until_seconds: Some(*deadline),
+        });
+        opening.snp.tcb.rules = rules.collect();
+        match listing(&opening, &evidence) {
+            Ok(_) => true,
+            Err(refused) => {
+                assert_eq!(refused, Reject::Policy);
+                false
+            }
+        }
+    };
+    let (past, running) = (CAPTURED_AT, CAPTURED_AT + 1);
+    assert!(admits(&[running]));
+    for deadlines in [&[][..], &[past], &[past, past], &[running, running]] {
+        assert!(!admits(deadlines), "{deadlines:?}");
+    }
+}
+
 #[test]
 fn model_stage_needs_the_routers_verified_enclaves() {
     let challenge = challenge();
     type Edit = Box<dyn Fn(&mut Value)>;
-    let cases: [(&str, Edit); 8] = [
+    let cases: [(&str, Edit); 10] = [
         (
             "missing freshness",
             Box::new(|proxy| {
@@ -400,9 +644,15 @@ fn model_stage_needs_the_routers_verified_enclaves() {
             }),
         ),
         (
-            "other project",
+            "service of the router",
             Box::new(|proxy| {
-                proxy["models"][MODEL]["project"] = json!("tinfoil-inference/other");
+                proxy["models"][MODEL] = proxy["models"]["websearch"].clone();
+            }),
+        ),
+        (
+            "no project",
+            Box::new(|proxy| {
+                proxy["models"][MODEL]["project"] = json!(null);
             }),
         ),
         (
@@ -415,6 +665,14 @@ fn model_stage_needs_the_routers_verified_enclaves() {
             "expired enclave",
             Box::new(|proxy| {
                 proxy["models"][MODEL]["verification"]["expired"] = json!(1);
+            }),
+        ),
+        (
+            "an enclave without a verification",
+            Box::new(|proxy| {
+                let verification = &mut proxy["models"][MODEL]["verification"];
+                let verified = verification["verified"].as_u64().unwrap();
+                verification["verified"] = json!(verified - 1);
             }),
         ),
         (
@@ -441,10 +699,8 @@ fn another_endpoint_model_or_noncanonical_capture_is_refused() {
     let policy = TinfoilPolicy {
         endpoint: ENDPOINT,
         model: MODEL,
-        model_project: &opening.project,
         snp: &opening.snp,
         repository: &opening.repository,
-        artifact_sha256: &opening.artifact,
         sigstore_roots: &opening.roots,
     };
     let at = |evidence: &[u8], endpoint, model| {
@@ -467,6 +723,96 @@ fn another_endpoint_model_or_noncanonical_capture_is_refused() {
     let mut trailing = evidence.clone();
     trailing.push(b'\n');
     assert_eq!(at(&trailing, ENDPOINT, MODEL), Err(Reject::Malformed));
+}
+
+/// X6, X6.1: the domain profile serves every model that the router's view
+/// lists under a model project, and none of the router's own services. The
+/// opening of a protected offer travels in one native message body: the
+/// reduced answers keep every fact that the appraisal reads, and only that
+/// model's route.
+#[test]
+fn every_listed_model_verifies_from_its_reduced_answers_and_no_other() {
+    use sandbox_records::protected::{AppraisalError, AppraisalTime, EvidenceBinding};
+    use sandbox_records::Record as _;
+    // The largest raw evidence that the seller wallet's W1 body carries with
+    // the longest endpoint (`protected_sizes`).
+    const NATIVE_EVIDENCE_BYTES: usize = 65_536 - 742;
+    let time = AppraisalTime {
+        chain_time: CAPTURED_AT,
+        policy_selection: [0x27; 32],
+        policy_effective_at: 20,
+        release_id: [0x55; 32],
+        measurements_sha256: [0x56; 32],
+    };
+    let view: Value = serde_json::from_slice(PROXY).unwrap();
+    let (models, services): (Vec<_>, Vec<_>) = view["models"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .partition(|(_, entry)| entry["project"].is_string());
+    let models: Vec<&str> = models.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!((models.len(), services.len()), (20, 3));
+    assert!(genuine().len() > NATIVE_EVIDENCE_BYTES);
+    let mut digests = std::collections::BTreeSet::new();
+    for (at, model) in models.iter().enumerate() {
+        let profile = crate::release_profile(ENDPOINT, model).unwrap();
+        assert!(digests.insert(profile.profile.sha256()));
+        let (attestation, proxy) = reduce_tinfoil_answers(ATTESTATION, PROXY, model).unwrap();
+        let evidence = capture(&attestation, &proxy, LEAF);
+        assert!(evidence.len() <= NATIVE_EVIDENCE_BYTES, "{model}");
+        let listing = |evidence: &[u8]| profile.appraise(time, evidence, EvidenceBinding::Listing);
+        let verified = listing(&evidence).unwrap();
+        let full = listing(&genuine()).unwrap();
+        assert_eq!(verified.session_sha256, full.session_sha256, "{model}");
+        assert_eq!(verified.valid_until, full.valid_until, "{model}");
+        let other = models[(at + 1) % models.len()];
+        let other = crate::release_profile(ENDPOINT, other).unwrap();
+        assert_eq!(
+            other.appraise(time, &evidence, EvidenceBinding::Listing),
+            Err(AppraisalError::RouteProof),
+            "{model}"
+        );
+    }
+    let services = services.iter().map(|(name, _)| name.as_str());
+    for model in services.chain(["auto", "gpt-oss-120b/", ""]) {
+        assert_eq!(
+            reduce_tinfoil_answers(ATTESTATION, PROXY, model),
+            Err(Reject::MissingTinfoilRouteProof),
+            "{model}"
+        );
+        let profile = crate::release_profile(ENDPOINT, model).unwrap();
+        assert_eq!(
+            profile.appraise(time, &genuine(), EvidenceBinding::Listing),
+            Err(AppraisalError::RouteProof),
+            "{model}"
+        );
+    }
+    for malformed in [
+        b"[]".as_slice(),
+        b"\"text\"",
+        b"{\"models\":[],\"models\":{}}",
+    ] {
+        assert!(reduce_tinfoil_answers(malformed, PROXY, MODEL).is_err());
+        assert!(reduce_tinfoil_answers(ATTESTATION, malformed, MODEL).is_err());
+    }
+}
+
+/// The evidence of an offer is one exact text (X12.1), not any JSON of the same content.
+#[test]
+fn another_text_of_the_same_capture_is_refused() {
+    let exact = genuine();
+    let capture: Value = serde_json::from_slice(&exact).unwrap();
+    let members = capture.as_object().unwrap().clone();
+    let reversed: serde_json::Map<_, _> = members.into_iter().rev().collect();
+    assert!(appraise(&exact, Binding::Listing).is_ok());
+    for text in [
+        serde_json::to_vec_pretty(&capture).unwrap(),
+        [b" ", &exact[..]].concat(),
+        serde_json::to_vec(&reversed).unwrap(),
+    ] {
+        assert_eq!(serde_json::from_slice::<Value>(&text).unwrap(), capture);
+        assert_eq!(appraise(&text, Binding::Listing), Err(Reject::Malformed));
+    }
 }
 
 #[test]

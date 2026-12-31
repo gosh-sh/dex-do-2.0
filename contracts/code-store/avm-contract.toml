@@ -1,6 +1,6 @@
 [descriptor]
 execution_mode = "message_isolated"
-state_schema_id = "d21ce9ef1985d9b115483cedd0877b6b29453f8f27efd1834a83f9d62bfa5679"
+state_schema_id = "5dd8e08771dc89c0543e27694e918dc3ceaf011f8d8a39ce6cb7e31daf835691"
 
 [abi]
 state_root_type_id = 1
@@ -8,7 +8,7 @@ state_root_type_id = 1
 [[abi.types]]
 id = 1
 kind = "bytes"
-name = "code_store_state_v5"
+name = "code_store_state_v7"
 
 [[abi.types]]
 id = 2
@@ -76,16 +76,21 @@ name = "tee.release.admitted"
 
 [[abi.events.fields]]
 id = 1
-type_id = 5
-name = "measurements_sha256"
+type_id = 2
+name = "admission"
 
 [[abi.events.fields]]
 id = 2
 type_id = 5
-name = "platform"
+name = "measurements_sha256"
 
 [[abi.events.fields]]
 id = 3
+type_id = 5
+name = "platform"
+
+[[abi.events.fields]]
+id = 4
 type_id = 5
 name = "release_id"
 
@@ -184,6 +189,41 @@ id = 1
 type_id = 5
 name = "answer_sha256"
 
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "image_id_sha256"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "machine_id_sha256"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "module_generation"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "module_release_id"
+
+[[abi.events.fields]]
+id = 6
+type_id = 2
+name = "order"
+
+[[abi.events.fields]]
+id = 7
+type_id = 4
+name = "order_contract"
+
+[[abi.events.fields]]
+id = 8
+type_id = 5
+name = "submitting_release_id"
+
 [[abi.events]]
 name = "deploy.daughter.refund_authorized"
 
@@ -222,8 +262,87 @@ name = "status"
 
 [[abi.events.fields]]
 id = 4
+type_id = 2
+name = "ticket"
+
+[[abi.events.fields]]
+id = 5
 type_id = 4
 name = "to"
+
+[[abi.events]]
+name = "tee.call.sent"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "answer_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "method"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "order"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "ticket"
+
+[[abi.events.fields]]
+id = 5
+type_id = 4
+name = "to"
+
+[[abi.events]]
+name = "tee.release.body"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "admission"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "data"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "part"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "parts"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "release_id"
+
+[[abi.events]]
+name = "tee.daughter_release.body"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "data"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "part"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "parts"
 
 [[abi.events]]
 name = "tee.code.locked"

@@ -18,10 +18,10 @@ import sys
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 # The members of `network.json` other than `fees` and `STORAGE` (`tee_seller::network::Inputs`).
-FACTS = {"block_manager", "roots", "node", "network_id", "system_minters", "time_to_produce_block_millis",
-         "max_message_execution_fuel", "fuel_per_shell", "gosh", "packages", "platform"}
+FACTS = {"block_managers", "roots", "nodes", "network_id", "time_to_produce_block_millis",
+         "gosh", "packages", "platform"}
 # Members of older facts, which the seller program accepts and does not read (market 3.1).
-IGNORED = {"bk_set", "bk_set_height"}
+IGNORED = {"bk_set", "bk_set_height", "system_minters", "retired_system_minters"}
 # GOSH Sandbox Security Protocol S8.4: the SHELL base units that the seller attaches for each started
 # interval of unpaid storage of an ordering wallet or a CLOSED order, operational parameters.
 STORAGE = {"storage_attachment": "1000000000", "storage_interval_s": 864_000}
@@ -37,7 +37,7 @@ def module(name, path):
 def fees(codec):
     """T §15 `FeeInputs` from the fixed market constants (G8): one day of a stream's storage
     rent, one payout route, one work delivery and the deploy with its callback."""
-    amounts = {"rent_per_day": codec.RENT_BYTES * 86_400, "payout": codec.PAYOUT_FEE,
+    amounts = {"rent_per_day": (codec.RENT_BYTES + codec.MINUTE_STREAM_STATE_BYTES) * 86_400, "payout": codec.PAYOUT_FEE,
                "work": codec.WORK_DELIVERY_COST, "deploy": codec.INIT_FEE + codec.CALLBACK_FEE}
     return {name: str(amount) for name, amount in amounts.items()}
 
@@ -45,6 +45,10 @@ def fees(codec):
 def network_json(facts, codec):
     if not isinstance(facts, dict) or set(facts) - IGNORED != FACTS:
         raise ValueError("network facts must hold exactly " + ", ".join(sorted(FACTS)))
+    for name in ("nodes", "block_managers"):
+        if (not isinstance(facts[name], list) or not facts[name]
+                or not all(isinstance(url, str) and url.strip() for url in facts[name])):
+            raise ValueError(f"{name} must list the network's addresses")
     return json.dumps({**facts, "fees": fees(codec), **STORAGE}, sort_keys=True, separators=(",", ":")).encode()
 
 

@@ -52,7 +52,7 @@ const NONPUBLIC: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 2);
 const OWN: [Ipv4Addr; 3] = [
     Ipv4Addr::new(10, 99, 0, 1),
     Ipv4Addr::new(198, 18, 0, 1),
-    Ipv4Addr::new(212, 73, 134, 32),
+    Ipv4Addr::new(8, 8, 8, 8),
 ];
 
 fn report(name: &str, ok: bool, detail: &str) {
@@ -137,7 +137,11 @@ fn main() {
         .copied()
         .filter(|m| !loaded.iter().any(|l| l == m))
         .collect();
-    report("modules", missing.is_empty(), &format!("missing={missing:?}"));
+    report(
+        "modules",
+        missing.is_empty(),
+        &format!("missing={missing:?}"),
+    );
     let (ok, text) = run(&["/usr/sbin/nft", "-c", "-f", RULESET]);
     report("ruleset-check", ok, &text);
 
@@ -164,9 +168,7 @@ fn main() {
     let egress = vec![
         argv(&format!("/usr/sbin/nft -f {RULESET}")),
         argv("/usr/sbin/ip netns add gosh-lease"),
-        argv(
-            "/usr/sbin/ip link add gosh-byop0 type veth peer name gosh-byop1 netns gosh-lease",
-        ),
+        argv("/usr/sbin/ip link add gosh-byop0 type veth peer name gosh-byop1 netns gosh-lease"),
         argv("/usr/sbin/ip addr add 198.18.0.1/30 dev gosh-byop0"),
         argv("/usr/sbin/ip link set gosh-byop0 up"),
         argv("/usr/sbin/ip -n gosh-lease addr add 198.18.0.2/30 dev gosh-byop1"),
@@ -228,7 +230,8 @@ fn main() {
     for (address, socket) in dropped_world.iter().chain(own.iter()) {
         socket.set_nonblocking(true).unwrap();
         let mut buffer = [0u8; 16];
-        let absent = matches!(socket.recv(&mut buffer), Err(e) if e.kind() == ErrorKind::WouldBlock);
+        let absent =
+            matches!(socket.recv(&mut buffer), Err(e) if e.kind() == ErrorKind::WouldBlock);
         report(&format!("dropped {address}"), absent, "");
     }
     println!("daughter-probe: done");

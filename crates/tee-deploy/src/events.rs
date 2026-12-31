@@ -1,42 +1,24 @@
-//! The decoding of the canonical AVM event frames that the deployment module follows (market
-//! 3.1, D1, D3): the same frames whether a proved Block Manager row or the local stand serves them.
+//! The decoding of the events that the deployment module follows (market 3.1, D1, D3): the same
+//! rows whether the Block Manager or the local stand serves them.
 
 use crate::{
-    answer, event_log_capnp,
-    orders::{ChainInputs, ChainSnapshot, DeployOrder, DeployResult},
+    answer,
+    orders::{ChainInputs, ChainSnapshot, DeployOrder, DeployResult, RefusedCall},
+    registration::{Challenge, POLICY_REJECTED},
 };
-use capnp::message::{Reader, ReaderOptions, SegmentArray};
-use std::collections::BTreeMap;
+use tee_seller::avm_events::Event;
+
+type Error = Box<dyn std::error::Error>;
 
 pub(crate) fn decode_event(
-    bytes: &[u8],
+    event: &Event,
     inputs: &ChainInputs,
     wallet: Option<[u8; 64]>,
     snapshot: &mut ChainSnapshot,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if bytes.is_empty() || !bytes.len().is_multiple_of(8) || bytes.len() > 8 * 1024 * 1024 {
-        return Err("invalid event size".into());
-    }
-    let segments = [bytes];
-    let options = ReaderOptions {
-        traversal_limit_in_words: Some(1024 * 1024),
-        nesting_limit: 64,
-    };
-    let reader = Reader::new(SegmentArray::new(&segments), options);
-    if !reader.is_canonical()? {
-        return Err("noncanonical event".into());
-    }
-    let event = reader.get_root::<event_log_capnp::avm_event::Reader<'_>>()?;
-    let dapp: [u8; 32] = event.get_src_dapp()?.try_into()?;
-    let account: [u8; 32] = event.get_src_account()?.try_into()?;
-    let _: [u8; 32] = event.get_tx_hash()?.try_into()?;
-    let emitter: [u8; 64] = [dapp.as_slice(), account.as_slice()]
-        .concat()
-        .try_into()
-        .map_err(|_| "invalid emitter")?;
-    let kind = event.get_kind()?;
-    let name = event.get_event_name()?.to_str()?;
-    if kind != event_log_capnp::EventKind::External {
+) -> Result<(), Error> {
+    let emitter: [u8; 64] = bytes(&[&event.src_dapp_id[..], &event.src_account[..]].concat())?;
+    let name = &event.event_name[..];
+    if event.kind != "EXTERNAL" {
         return Ok(());
     }
     // P10: an event that does not have the form its rule fixes is skipped.
@@ -52,39 +34,63 @@ pub(crate) fn decode_event(
         }
         return Ok(());
     }
-    if name == "tee.policy" && emitter == inputs.nitro_verifier {
-        if let Ok(Some(effective_at)) = critical_nitro_change(event) {
-            snapshot.critical_nitro.push(effective_at);
+    if emitter == inputs.nitro_verifier {
+        if let Some(wallet) = wallet {
+            registration(event, &wallet, snapshot)?;
         }
-        return Ok(());
+        // V1, K4: another policy or release can admit what the last one refused.
+        if ["tee.code.selected", "tee.release.admitted"].contains(&name) {
+            snapshot
+                .verified
+                .take_if(|(_, code)| POLICY_REJECTED.contains(code));
+        }
     }
     // K4: a malformed selection fails the read closed.
     if name == "tee.code.selected" && emitter == inputs.nitro_verifier {
         snapshot.nitro_selection = Some(code_selection(event)?);
         return Ok(());
     }
-    if name == "tee.module.active" && wallet == Some(emitter) {
-        snapshot.registration_active = true;
-        if let Ok((_, operator)) = module_active(event) {
-            snapshot.operator = Some(operator);
+    if wallet == Some(emitter) {
+        if let Some(proof) = inputs.authority(&emitter, event) {
+            snapshot.module_authority = Some(proof);
+            snapshot.registration_active = false;
+            snapshot.verified = None;
+            return Ok(());
         }
-        return Ok(());
     }
-    if name == "tee.module.active" {
-        // D3: an earlier module wallet, only the canonical wallet of its module key (W3, V8).
-        if let Ok((module_pubkey, operator)) = module_active(event) {
-            if inputs.wallet_of(&module_pubkey) == emitter
-                && !snapshot.prior_module_wallets.contains(&(emitter, operator))
+    if name == "tee.module.active_v2" {
+        if let Ok((key, operator, id, generation)) = module_active(event) {
+            if inputs.wallet_of(&id) != emitter {
+                return Ok(());
+            }
+            let prior = (emitter, operator, key);
+            if !snapshot.prior_module_wallets.contains(&prior) {
+                snapshot.prior_module_wallets.push(prior);
+            }
+            if wallet == Some(emitter)
+                && snapshot.module_authority.is_some_and(|p| {
+                    p.wallet_id == id
+                        && p.generation == generation
+                        && p.operational_key == key
+                        && key != [0; 32]
+                })
             {
-                snapshot.prior_module_wallets.push((emitter, operator));
+                snapshot.operator = Some(operator);
+                snapshot.registration_active = true;
             }
         }
         return Ok(());
     }
     if name == "tee.call.failed" && wallet == Some(emitter) {
-        // G11, D3: a historical method-only event has no nonce and matches nothing.
         if let Ok(Some(refusal)) = answer_refused(event, &inputs.nitro_verifier) {
             snapshot.answer_refusals.push(refusal);
+        }
+        return Ok(());
+    }
+    // V12: a refused daughter notification of the Nitro verifier contract or of K3.
+    if name == "tee.call.failed" && [inputs.nitro_verifier, inputs.code_store].contains(&emitter) {
+        if let Ok(refused) = refused_call(event, emitter) {
+            snapshot.refused_calls.push(refused);
         }
         return Ok(());
     }
@@ -98,303 +104,275 @@ pub(crate) fn decode_event(
     Ok(())
 }
 
+/// V3, V5: the challenge of the module's own `wallet` and the result that consumes it.
+fn registration(
+    event: &Event,
+    wallet: &[u8; 64],
+    snapshot: &mut ChainSnapshot,
+) -> Result<(), Error> {
+    if event.field("caller", "data") != Some(&hex::encode(wallet)) {
+        return Ok(());
+    }
+    match event.event_name.as_str() {
+        "tee.challenge" => {
+            let expires_at = event
+                .field("expires_at", "u64")
+                .ok_or("invalid challenge")?;
+            snapshot.challenge = Some(Challenge {
+                nonce: bytes(event.field("nonce", "data").ok_or("invalid challenge")?)?,
+                expires_at: expires_at.parse()?,
+            });
+            snapshot.verified = None;
+        }
+        "tee.verify.result" => {
+            let code = event
+                .field("code", "u64")
+                .ok_or("invalid result")?
+                .parse()?;
+            if let Some(challenge) = snapshot.challenge.take() {
+                snapshot.verified = Some((challenge.nonce, code));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The values of an event whose fields are exactly `names`, each with its kind.
+fn fields<'a, const N: usize>(
+    event: &'a Event,
+    names: [(&str, &str); N],
+) -> Result<[&'a str; N], Error> {
+    if event.fields.len() != N {
+        return Err("invalid event fields".into());
+    }
+    let mut values = [""; N];
+    for ((name, kind), value) in names.into_iter().zip(&mut values) {
+        let field = event.fields.iter().find(|field| field.name == name);
+        let field = field.ok_or("missing event field")?;
+        if field.kind != kind {
+            return Err("wrong event value type".into());
+        }
+        *value = field.value.as_deref().ok_or("missing event value")?;
+    }
+    Ok(values)
+}
+
+/// As `fields`, of an event whose fields must also stand in the order of `names`.
+fn ordered<'a, const N: usize>(
+    event: &'a Event,
+    names: [(&str, &str); N],
+) -> Result<[&'a str; N], Error> {
+    if !event
+        .fields
+        .iter()
+        .map(|f| &f.name[..])
+        .eq(names.map(|n| n.0))
+    {
+        return Err("invalid event fields".into());
+    }
+    fields(event, names)
+}
+
+fn bytes<const N: usize>(value: &str) -> Result<[u8; N], Error> {
+    Ok(hex::decode(value)?
+        .try_into()
+        .map_err(|_| "invalid event data size")?)
+}
+
 /// Adds the order or the result summary of an event to the snapshot.
 pub(crate) fn decode_deployment(
-    event: event_log_capnp::avm_event::Reader<'_>,
+    event: &Event,
     emitter: [u8; 64],
     snapshot: &mut ChainSnapshot,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let event_name = event.get_event_name()?.to_str()?;
-    let mut fields = BTreeMap::new();
-    let mut previous = "";
-    for field in event.get_fields()?.iter() {
-        let name = field.get_name()?.to_str()?;
-        if name <= previous {
-            return Err("unsorted event fields".into());
-        }
-        previous = name;
-        fields.insert(name, field.get_value()?);
-    }
-    let data = |name| -> Result<&[u8], Box<dyn std::error::Error>> {
-        match fields.get(name).ok_or("missing event field")?.which()? {
-            event_log_capnp::event_value::DataValue(value) => Ok(value?),
-            _ => Err("wrong event data type".into()),
-        }
-    };
-    let number = |name| -> Result<u64, Box<dyn std::error::Error>> {
-        match fields.get(name).ok_or("missing event field")?.which()? {
-            event_log_capnp::event_value::U64Value(value) => Ok(value),
-            _ => Err("wrong event integer type".into()),
-        }
-    };
-    let order = number("order")?;
-    let wallet = data("wallet")?.try_into()?;
-    if event_name == "deploy.order" {
-        if fields.len() != 6 {
-            return Err("invalid order fields".into());
-        }
-        u16::try_from(number("provider")?)?;
-        if !matches!(
-            fields.get("price").ok_or("missing price")?.which()?,
-            event_log_capnp::event_value::U128Value(_)
-        ) {
-            return Err("wrong price type".into());
-        }
+) -> Result<(), Error> {
+    if event.event_name == "deploy.order" {
+        let [name, order, _, provider, release_id, wallet] = ordered(
+            event,
+            [
+                ("name", "data"),
+                ("order", "u64"),
+                ("price", "u128"),
+                ("provider", "u64"),
+                ("release_id", "data"),
+                ("wallet", "data"),
+            ],
+        )?;
+        let _: u16 = provider.parse()?;
         snapshot.orders.push(DeployOrder {
             order_contract: emitter,
-            order,
-            wallet,
-            provider: std::str::from_utf8(data("name")?)?.to_owned(),
-            release_id: data("release_id")?.try_into()?,
+            order: order.parse()?,
+            wallet: bytes(wallet)?,
+            provider: String::from_utf8(hex::decode(name)?)?,
+            release_id: bytes(release_id)?,
         });
     } else {
-        if fields.len() != 11 {
-            return Err("invalid result fields".into());
-        }
-        let failed_ids = data("failed_ids")?;
+        let [answer_sha256, attempt, code, failed_ids, image_id_sha256, kind, machine_id_sha256, operator, order, step, wallet] =
+            ordered(
+                event,
+                [
+                    ("answer_sha256", "data"),
+                    ("attempt", "u64"),
+                    ("code", "data"),
+                    ("failed_ids", "data"),
+                    ("image_id_sha256", "data"),
+                    ("kind", "u64"),
+                    ("machine_id_sha256", "data"),
+                    ("operator", "data"),
+                    ("order", "u64"),
+                    ("step", "u64"),
+                    ("wallet", "data"),
+                ],
+            )?;
+        let failed_ids = hex::decode(failed_ids)?;
         if failed_ids.len() % 4 != 0 || failed_ids.len() > 64 {
             return Err("invalid result failed ids".into());
         }
-        let code = data("code")?;
-        if code.len() != 32 {
-            return Err("invalid result error code size".into());
-        }
+        let code: [u8; 32] = bytes(code)?;
         let end = code.iter().position(|byte| *byte == 0).unwrap_or(32);
         if !code[..end].is_ascii() || code[end..].iter().any(|byte| *byte != 0) {
             return Err("invalid result error code padding".into());
         }
-        let step = match number("step")? {
-            0 => answer::Step::Request,
-            1 => answer::Step::Order,
-            2 => answer::Step::Upload,
-            3 => answer::Step::Start,
-            4 => answer::Step::Certify,
-            5 => answer::Step::Stop,
+        let step = match step {
+            "0" => answer::Step::Request,
+            "1" => answer::Step::Order,
+            "2" => answer::Step::Upload,
+            "3" => answer::Step::Start,
+            "4" => answer::Step::Certify,
+            "5" => answer::Step::Stop,
             _ => return Err("invalid result step".into()),
         };
         let result = DeployResult {
             nitro_verifier: emitter,
-            order,
-            wallet,
-            operator: data("operator")?.try_into()?,
-            attempt: u32::try_from(number("attempt")?)?,
-            kind: number("kind")?,
+            order: order.parse()?,
+            wallet: bytes(wallet)?,
+            operator: bytes(operator)?,
+            attempt: attempt.parse()?,
+            kind: kind.parse()?,
             step,
             code: std::str::from_utf8(&code[..end])?.to_owned(),
-            machine_id_sha256: data("machine_id_sha256")?.try_into()?,
-            image_id_sha256: data("image_id_sha256")?.try_into()?,
-            answer_sha256: data("answer_sha256")?.try_into()?,
+            machine_id_sha256: bytes(machine_id_sha256)?,
+            image_id_sha256: bytes(image_id_sha256)?,
+            answer_sha256: bytes(answer_sha256)?,
             failed_ids: failed_ids.as_chunks::<4>().0.to_vec(),
         };
         if !result.valid() {
             return Err("invalid result summary".into());
+        }
+        if result.kind == 0 {
+            let of = (result.operator, result.order);
+            snapshot.succeeded_at.insert(of, event.time);
         }
         snapshot.results.push(result);
     }
     Ok(())
 }
 
-/// The `effective_at` of a `tee.policy` whose `critical` is 1 and whose scope
-/// names the platform `nitro`, or none for another change; `scope` is ASCII,
-/// `effective_at` a u64 and `critical` one byte, 0 or 1 (§3.1, K4).
-pub(crate) fn critical_nitro_change(
-    event: event_log_capnp::avm_event::Reader<'_>,
-) -> Result<Option<u64>, Box<dyn std::error::Error>> {
-    let fields = event.get_fields()?;
-    if fields.len() != 3 {
-        return Err("invalid policy fields".into());
-    }
-    let (mut critical, mut effective_at, mut scope) = (false, 0, &[][..]);
-    for (field, name) in fields.iter().zip(["critical", "effective_at", "scope"]) {
-        if field.get_name()?.to_str()? != name {
-            return Err("invalid event field name".into());
-        }
-        match (name, field.get_value()?.which()?) {
-            ("critical", event_log_capnp::event_value::DataValue(data)) => {
-                critical = match data? {
-                    [0] => false,
-                    [1] => true,
-                    _ => return Err("invalid critical flag".into()),
-                }
-            }
-            ("effective_at", event_log_capnp::event_value::U64Value(value)) => effective_at = value,
-            ("scope", event_log_capnp::event_value::DataValue(data)) => {
-                scope = data?;
-                if !scope.is_ascii() {
-                    return Err("invalid policy scope".into());
-                }
-            }
-            _ => return Err("invalid policy field".into()),
-        }
-    }
-    let nitro = scope.split(|&byte| byte == b':').next() == Some(&b"nitro"[..]);
-    Ok((critical && nitro).then_some(effective_at))
-}
-
 /// The `code_hash` of a `tee.code.selected{selected_code_id, code_hash}`, two
 /// Data32 fields in any order (K4).
-pub(crate) fn code_selection(
-    event: event_log_capnp::avm_event::Reader<'_>,
-) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    let fields = event.get_fields()?;
-    let (mut selected, mut code_hash) = (None, None);
-    for field in fields.iter() {
-        let slot = match field.get_name()?.to_str()? {
-            "selected_code_id" => &mut selected,
-            "code_hash" => &mut code_hash,
-            _ => return Err("invalid selection field".into()),
-        };
-        let event_log_capnp::event_value::DataValue(data) = field.get_value()?.which()? else {
-            return Err("invalid selection field".into());
-        };
-        let value: [u8; 32] = data?.try_into()?;
-        if slot.replace(value).is_some() {
-            return Err("duplicate selection field".into());
-        }
-    }
-    selected.ok_or("missing selected code")?;
-    Ok(code_hash.ok_or("missing code hash")?)
-}
-
-/// The values of an event whose fields are exactly `names`, in order, all bytes.
-pub(crate) fn data_fields<'a, const N: usize>(
-    event: event_log_capnp::avm_event::Reader<'a>,
-    names: [&str; N],
-) -> Result<[&'a [u8]; N], Box<dyn std::error::Error>> {
-    let fields = event.get_fields()?;
-    if fields.len() as usize != N {
-        return Err("invalid event fields".into());
-    }
-    let mut values: [&[u8]; N] = [&[]; N];
-    for ((field, name), value) in fields.iter().zip(names).zip(&mut values) {
-        if field.get_name()?.to_str()? != name {
-            return Err("invalid event field name".into());
-        }
-        match field.get_value()?.which()? {
-            event_log_capnp::event_value::DataValue(data) => *value = data?,
-            _ => return Err("wrong event data type".into()),
-        }
-    }
-    Ok(values)
-}
-
-/// The `nonce`, the `to` address and the `status`, if any, of a wallet event.
-pub(crate) type NonceToStatus = (u64, Vec<u8>, Option<u64>);
-
-/// The nonce and destination of a wallet event whose fields are exactly `names` (in any order),
-/// with `nonce` u64 and `to` an address.
-pub(crate) fn nonce_and_to(
-    event: event_log_capnp::avm_event::Reader<'_>,
-    names: [&str; 3],
-) -> Result<NonceToStatus, Box<dyn std::error::Error>> {
-    let fields = event.get_fields()?;
-    let mut seen = [false; 3];
-    let (mut nonce, mut to, mut status) = (None, None, None);
-    for field in fields.iter() {
-        let name = field.get_name()?.to_str()?;
-        let index = names
-            .iter()
-            .position(|known| *known == name)
-            .ok_or("unknown event field")?;
-        if std::mem::replace(&mut seen[index], true) {
-            return Err("duplicate event field".into());
-        }
-        match (name, field.get_value()?.which()?) {
-            ("nonce", event_log_capnp::event_value::U64Value(value)) => nonce = Some(value),
-            ("to", event_log_capnp::event_value::Address(address)) => {
-                let address = address?;
-                to = Some([address.get_dapp_id()?, address.get_account_id()?].concat());
-            }
-            ("status", event_log_capnp::event_value::U64Value(value)) => status = Some(value),
-            ("nonce" | "to" | "status", _) => return Err("wrong event value type".into()),
-            _ => {}
-        }
-    }
-    if seen != [true; 3] {
-        return Err("missing event field".into());
-    }
-    Ok((
-        nonce.ok_or("missing nonce")?,
-        to.ok_or("missing to")?,
-        status,
-    ))
+pub(crate) fn code_selection(event: &Event) -> Result<[u8; 32], Error> {
+    let [selected, code_hash] =
+        fields(event, [("selected_code_id", "data"), ("code_hash", "data")])?;
+    let _: [u8; 32] = bytes(selected)?;
+    bytes(code_hash)
 }
 
 /// The original W1 ingress nonce of a wallet's `tee.call.failed{to, nonce, status}` (G11) whose
-/// `to` is `nitro_verifier`. A historical method-only event has no nonce and matches nothing.
+/// `to` is `nitro_verifier`.
 pub(crate) fn answer_refused(
-    event: event_log_capnp::avm_event::Reader<'_>,
+    event: &Event,
     nitro_verifier: &[u8; 64],
-) -> Result<Option<(u64, u64)>, Box<dyn std::error::Error>> {
-    let (nonce, to, status) = nonce_and_to(event, ["to", "nonce", "status"])?;
-    let status = status.ok_or("missing status")?;
-    Ok((to == nitro_verifier[..]).then_some((nonce, status)))
+) -> Result<Option<(u64, u64)>, Error> {
+    let [to, nonce, status] = fields(
+        event,
+        [("to", "address"), ("nonce", "u64"), ("status", "u64")],
+    )?;
+    let refusal = (nonce.parse()?, status.parse()?);
+    Ok((address(to)? == *nitro_verifier).then_some(refusal))
 }
 
-/// `module_pubkey` and `operator` of a `tee.module.active{module_pubkey, release_id, operator,
-/// nitro_epoch}` (W3).
-pub(crate) fn module_active(
-    event: event_log_capnp::avm_event::Reader<'_>,
-) -> Result<([u8; 32], [u8; 32]), Box<dyn std::error::Error>> {
-    let fields = event.get_fields()?;
-    if fields.len() != 4 {
-        return Err("invalid module registration fields".into());
-    }
-    let (mut key, mut operator) = (None, None);
-    for field in fields.iter() {
-        match (field.get_name()?.to_str()?, field.get_value()?.which()?) {
-            ("module_pubkey", event_log_capnp::event_value::DataValue(value)) if key.is_none() => {
-                key = Some(value?.try_into()?)
-            }
-            ("operator", event_log_capnp::event_value::DataValue(value)) if operator.is_none() => {
-                operator = Some(value?.try_into()?)
-            }
-            ("release_id", event_log_capnp::event_value::DataValue(value)) => {
-                let _: [u8; 32] = value?.try_into()?;
-            }
-            ("nitro_epoch", event_log_capnp::event_value::U64Value(_)) => {}
-            _ => return Err("invalid module registration field".into()),
-        }
-    }
+/// The nonce and the target of a wallet's `tee.wallet.sent{body_sha256, method, nonce, to, value}`
+/// (W1).
+#[cfg(any(test, feature = "test-stand"))]
+pub(crate) fn sent(event: &Event) -> Result<(u64, [u8; 64]), Error> {
+    let names = [
+        ("body_sha256", "data"),
+        ("method", "u64"),
+        ("nonce", "u64"),
+        ("to", "address"),
+        ("value", "u128"),
+    ];
+    let [_, _, nonce, to, _] = fields(event, names)?;
+    Ok((nonce.parse()?, address(to)?))
+}
+
+fn address(value: &str) -> Result<[u8; 64], Error> {
+    let (dapp, account) = value.split_once(':').ok_or("invalid event address")?;
+    bytes(&[dapp, account].concat())
+}
+
+/// The call of `source` that its `tee.call.failed{to, method, status, cause_msg_hash, ticket}`
+/// (G11) names.
+fn refused_call(event: &Event, source: [u8; 64]) -> Result<RefusedCall, Error> {
+    let names = [
+        ("cause_msg_hash", "data"),
+        ("method", "u64"),
+        ("status", "u64"),
+        ("ticket", "u64"),
+        ("to", "address"),
+    ];
+    let [cause, method, status, ticket, to] = fields(event, names)?;
+    let _: u64 = status.parse()?;
+    let _: [u8; 32] = bytes(cause)?;
+    Ok(RefusedCall {
+        source,
+        to: address(to)?,
+        method: method.parse()?,
+        ticket: ticket.parse()?,
+        at: event.time,
+    })
+}
+
+/// W3: the stable identity and exact operational generation of this registration.
+type ActiveModule = ([u8; 32], [u8; 32], [u8; 32], u64);
+pub(crate) fn module_active(event: &Event) -> Result<ActiveModule, Error> {
+    let [key, release, operator, epoch, id, generation] = fields(
+        event,
+        [
+            ("module_pubkey", "data"),
+            ("release_id", "data"),
+            ("operator", "data"),
+            ("nitro_epoch", "u64"),
+            ("wallet_id", "data"),
+            ("generation", "u64"),
+        ],
+    )?;
+    let _: [u8; 32] = bytes(release)?;
+    epoch.parse::<u64>()?;
     Ok((
-        key.ok_or("missing module key")?,
-        operator.ok_or("missing operator")?,
+        bytes(key)?,
+        bytes(operator)?,
+        bytes(id)?,
+        generation.parse()?,
     ))
 }
 
 /// The module release that a `tee.release.added` names (K3).
-pub(crate) fn module_release(
-    event: event_log_capnp::avm_event::Reader<'_>,
-) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-    let [release, snapshot] = data_fields(event, ["module_release_id", "snapshot_hash"])?;
-    let _: [u8; 32] = snapshot.try_into()?;
-    Ok(release.try_into()?)
+pub(crate) fn module_release(event: &Event) -> Result<[u8; 32], Error> {
+    let names = [("module_release_id", "data"), ("snapshot_hash", "data")];
+    let [release, snapshot] = ordered(event, names)?;
+    let _: [u8; 32] = bytes(snapshot)?;
+    bytes(release)
 }
 
 /// `challenge_s` of a `tee.verifier.times` whose two lifetimes are u64 values
 /// in V11's u32 range and at least 1 (§3.1, V11).
-pub(crate) fn challenge_lifetime(
-    event: event_log_capnp::avm_event::Reader<'_>,
-) -> Result<u32, Box<dyn std::error::Error>> {
-    let fields = event.get_fields()?;
-    if fields.len() != 2 {
-        return Err("invalid times fields".into());
+pub(crate) fn challenge_lifetime(event: &Event) -> Result<u32, Error> {
+    let times = ordered(event, [("challenge_s", "u64"), ("registration_s", "u64")])?;
+    let [challenge, registration] = times.map(str::parse::<u32>);
+    let (challenge, registration) = (challenge?, registration?);
+    if challenge == 0 || registration == 0 {
+        return Err("invalid lifetime".into());
     }
-    let mut times = [0; 2];
-    for ((field, name), time) in fields
-        .iter()
-        .zip(["challenge_s", "registration_s"])
-        .zip(&mut times)
-    {
-        if field.get_name()?.to_str()? != name {
-            return Err("invalid event field name".into());
-        }
-        match field.get_value()?.which()? {
-            event_log_capnp::event_value::U64Value(value) if value != 0 => {
-                *time = u32::try_from(value)?
-            }
-            _ => return Err("invalid lifetime".into()),
-        }
-    }
-    Ok(times[0])
+    Ok(challenge)
 }

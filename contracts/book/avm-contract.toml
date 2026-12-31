@@ -1,6 +1,6 @@
 [descriptor]
 execution_mode = "message_isolated"
-state_schema_id = "fef59bd0282c7ad9d92583c76796e1624727e18ec298f276b60c5181510f4ea9"
+state_schema_id = "a6422586ec6af29b0bea481a705f312a1bcb6968e437b87e4a473d1cc574c51d"
 
 [abi]
 state_root_type_id = 1
@@ -8,7 +8,7 @@ state_root_type_id = 1
 [[abi.types]]
 id = 1
 kind = "bytes"
-name = "book_state_v9"
+name = "book_state_v19"
 
 [[abi.types]]
 id = 2
@@ -83,58 +83,48 @@ id = 2
 type_id = 5
 name = "model_hash"
 
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "model_name"
+
 [[abi.events]]
 name = "tee.offer.stored"
 
 [[abi.events.fields]]
 id = 1
 type_id = 2
-name = "context_length"
-
-[[abi.events.fields]]
-id = 2
-type_id = 2
 name = "expires_at"
 
 [[abi.events.fields]]
-id = 3
+id = 2
 type_id = 5
 name = "miner_pubkey"
 
 [[abi.events.fields]]
-id = 4
-type_id = 5
-name = "offer_sig"
-
-[[abi.events.fields]]
-id = 5
-type_id = 5
-name = "prices"
-
-[[abi.events.fields]]
-id = 6
+id = 3
 type_id = 5
 name = "provider"
 
 [[abi.events.fields]]
-id = 7
+id = 4
+type_id = 5
+name = "rates_sha256"
+
+[[abi.events.fields]]
+id = 5
 type_id = 4
 name = "seller_wallet"
 
 [[abi.events.fields]]
-id = 8
+id = 6
 type_id = 2
 name = "signed_at"
 
 [[abi.events.fields]]
-id = 9
+id = 7
 type_id = 5
 name = "tls_spki_sha256"
-
-[[abi.events.fields]]
-id = 10
-type_id = 5
-name = "wallet_pubkey"
 
 [[abi.events]]
 name = "tee.offer.deleted"
@@ -163,48 +153,104 @@ type_id = 5
 name = "terms"
 
 [[abi.events]]
+name = "tee.stream.rates"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "part"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "parts"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "rates"
+
+[[abi.events.fields]]
+id = 4
+type_id = 4
+name = "stream"
+
+[[abi.events]]
+name = "tee.offer.list"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "data"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "part"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "parts"
+
+[[abi.events]]
 name = "tee.offer.protected"
 
 [[abi.events.fields]]
 id = 1
 type_id = 5
-name = "offer_sha256"
+name = "offer_evidence_sha256"
 
 [[abi.events.fields]]
 id = 2
 type_id = 5
-name = "provider"
+name = "offer_sha256"
 
 [[abi.events.fields]]
 id = 3
+type_id = 5
+name = "provider"
+
+[[abi.events.fields]]
+id = 4
 type_id = 4
 name = "seller_wallet"
 
 [[abi.events.fields]]
-id = 4
+id = 5
 type_id = 2
 name = "signed_at"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "tee_profile_sha256"
 
 [[abi.events]]
 name = "tee.stream.extended"
 
 [[abi.events.fields]]
 id = 1
+type_id = 5
+name = "buyer_pubkey"
+
+[[abi.events.fields]]
+id = 2
 type_id = 2
 name = "counter"
 
 [[abi.events.fields]]
-id = 2
+id = 3
 type_id = 5
 name = "init_data_hash"
 
 [[abi.events.fields]]
-id = 3
+id = 4
 type_id = 2
 name = "mask"
 
 [[abi.events.fields]]
-id = 4
+id = 5
 type_id = 4
 name = "stream"
 
@@ -239,56 +285,26 @@ name = "amount"
 
 [[abi.events.fields]]
 id = 2
-type_id = 2
-name = "cached"
-
-[[abi.events.fields]]
-id = 3
-type_id = 2
-name = "code"
-
-[[abi.events.fields]]
-id = 4
 type_id = 3
 name = "commission"
 
 [[abi.events.fields]]
+id = 3
+type_id = 2
+name = "count"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "report_hash"
+
+[[abi.events.fields]]
 id = 5
-type_id = 2
-name = "first_token_ms"
-
-[[abi.events.fields]]
-id = 6
-type_id = 2
-name = "generation_ms"
-
-[[abi.events.fields]]
-id = 7
-type_id = 2
-name = "input"
-
-[[abi.events.fields]]
-id = 8
-type_id = 2
-name = "n"
-
-[[abi.events.fields]]
-id = 9
-type_id = 2
-name = "output"
-
-[[abi.events.fields]]
-id = 10
 type_id = 4
 name = "seller_wallet"
 
 [[abi.events.fields]]
-id = 11
-type_id = 2
-name = "status"
-
-[[abi.events.fields]]
-id = 12
+id = 6
 type_id = 4
 name = "stream"
 
@@ -309,6 +325,70 @@ name = "seller_wallet"
 id = 3
 type_id = 4
 name = "stream"
+
+[[abi.events]]
+name = "tee.offer.endpoint"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "endpoint"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "provider"
+
+[[abi.events.fields]]
+id = 3
+type_id = 4
+name = "seller_wallet"
+
+[[abi.events.fields]]
+id = 4
+type_id = 2
+name = "signed_at"
+
+[[abi.events.fields]]
+id = 5
+type_id = 2
+name = "slots"
+
+[[abi.events]]
+name = "tee.offer.evidence"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "data"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "part"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "parts"
+
+[[abi.events]]
+name = "tee.request.rows"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "part"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "parts"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "rows"
 
 [[abi.errors]]
 status_code = 1001

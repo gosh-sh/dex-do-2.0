@@ -58,8 +58,16 @@ impl Keys {
         }
     }
 
+    pub fn sign_key(&self) -> SigningKey {
+        SigningKey::from_bytes(&self.sign)
+    }
+
     pub fn sign_digest(&self, digest: &[u8]) -> String {
-        hex::encode(SigningKey::from_bytes(&self.sign).sign(digest).to_bytes())
+        hex::encode(self.sign_raw(digest))
+    }
+
+    pub(crate) fn sign_raw(&self, digest: &[u8]) -> [u8; 64] {
+        self.sign_key().sign(digest).to_bytes()
     }
 
     pub fn open_secret(&self, enc: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, ()> {
@@ -190,44 +198,6 @@ pub(crate) fn secret_digest(
     hash.finalize().into()
 }
 
-/// Fields of the 123-byte `TMU3` request certificate preimage (technical section 12.3).
-#[derive(Clone, Copy)]
-pub(crate) struct RequestCertificate {
-    pub miner_pubkey: [u8; 32],
-    pub context: [u8; 32],
-    pub model_hash: [u8; 32],
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-    pub cached_tokens: u32,
-    pub first_token_ms: u32,
-    pub generation_ms: u32,
-    pub status: u8,
-    /// The HTTP status of the outcome.
-    pub code: u16,
-}
-
-impl RequestCertificate {
-    pub fn preimage(&self) -> [u8; 123] {
-        let mut bytes = [0u8; 123];
-        bytes[..4].copy_from_slice(b"TMU3");
-        bytes[4..36].copy_from_slice(&self.miner_pubkey);
-        bytes[36..68].copy_from_slice(&self.context);
-        bytes[68..100].copy_from_slice(&self.model_hash);
-        for (offset, value) in [
-            (100, self.input_tokens),
-            (104, self.output_tokens),
-            (108, self.cached_tokens),
-            (112, self.first_token_ms),
-            (116, self.generation_ms),
-        ] {
-            bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
-        }
-        bytes[120] = self.status;
-        bytes[121..].copy_from_slice(&self.code.to_be_bytes());
-        bytes
-    }
-}
-
 /// A request certificate as the receipt and the error bodies carry it
 /// (technical sections 10.6 and 12.2): `sig = Ed25519(sign, SHA-256(preimage))`.
 #[derive(Clone, Debug, Serialize)]
@@ -237,10 +207,10 @@ pub(crate) struct SignedCertificate {
 }
 
 impl Keys {
-    pub fn certify(&self, certificate: &RequestCertificate) -> SignedCertificate {
+    pub fn certify(&self, certificate: &tee_market_api::Tmu5) -> SignedCertificate {
         let preimage = certificate.preimage();
         SignedCertificate {
-            preimage: hex::encode(preimage),
+            preimage: hex::encode(&preimage),
             sig: self.sign_digest(&Sha256::digest(preimage)),
         }
     }
@@ -257,4 +227,16 @@ pub(crate) fn decode_hex<const N: usize>(text: &str) -> Result<[u8; N], ()> {
     let mut bytes = [0u8; N];
     hex::decode_to_slice(text, &mut bytes).map_err(|_| ())?;
     Ok(bytes)
+}
+
+/// T §5: the secret bytes of `sign` and `kem` are held only in types that wipe them on release.
+#[cfg(test)]
+#[test]
+fn t5_the_types_of_the_secret_keys_wipe_them_on_release() {
+    fn wiped(_: &impl zeroize::ZeroizeOnDrop) {}
+    let Keys {
+        sign, kem_secret, ..
+    } = Keys::new();
+    wiped(&sign);
+    wiped(&kem_secret);
 }

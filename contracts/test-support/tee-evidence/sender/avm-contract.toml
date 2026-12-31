@@ -20,6 +20,14 @@ name = "test.send_raw"
 input_type_id = 1
 
 [[abi.methods]]
+name = "test.send_read"
+input_type_id = 1
+
+[[abi.methods]]
+name = "test.operational_key"
+input_type_id = 1
+
+[[abi.methods]]
 name = "tee.verified"
 input_type_id = 1
 

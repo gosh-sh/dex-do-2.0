@@ -7,22 +7,22 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use tee_market_api::{
-    k1, migration::SignedBoostsMigration, Address, BoostsBuyArgs, BoostsVote, BoostsVoteReclaim,
-    Decode, Encode, Propose, Shared, ACTION_ADMIT, ACTION_REMOVE, BOOSTS_BUY_FUNDING, CALLBACK_FEE,
-    CHOICE_NO, CHOICE_YES, ELIGIBILITY_PAGE, MINING_ROUTE, PROPOSAL_CREATION_FEE, ROOT_FEE,
-    ROOT_REPLY, VOTE_FINALIZE_FUNDING,
+    k1,
+    migration::SignedBoostsMigration,
+    provider_admission::ObservedAdmission,
+    provider_funding::{FINALIZE_FUNDING, PROPOSE_ATTACHMENT},
+    Address, BoostsBuyArgs, BoostsVote, BoostsVoteReclaim, Decode, Encode, Propose, Shared,
+    ACTION_ADMIT, ACTION_REMOVE, BOOSTS_BUY_ATTACHMENT, BOOSTS_MEMBERSHIP_FUNDING, BOOSTS_ROUTE,
+    BOOSTS_VOTE_FUNDING, CHOICE_NO, CHOICE_YES, PROPOSAL_CREATION_FEE, ROOT_CLAIM_FUNDING,
 };
 pub use tee_seller::mining::Migration;
 use tee_seller::{
-    method_id,
-    mining::{book_list, epoch_of, level_price, Ballot, Boosts, PendingBallot, Proposal, Root},
-    tariff, Event, NativeAccount, SendError, WalletCall,
+    mining::{
+        admissions, admitted, epoch_of, level_price, Ballot, Boosts, PendingBallot, Proposal, Root,
+    },
+    Event, NativeAccount, SendError, WalletCall,
 };
 use tokio::sync::{watch, MutexGuard};
-
-/// G6: what a request of Boosts with an answer costs it: its route, the answer and the refusal
-/// callback. The wallet attaches it, so a call never spends the storage money of Boosts.
-const REQUEST: u128 = MINING_ROUTE + ROOT_REPLY + CALLBACK_FEE;
 
 /// What the seller wallet mines with, and every condition of a reward as its own fact.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,8 +45,8 @@ pub struct Mining {
     pub code_listed: bool,
     /// Work earns NACKL only while the mining root has reward parameters.
     pub rewards_set: bool,
-    /// Work counts only for an endpoint of the mining list: each endpoint of the current
-    /// `models`, and whether its work counts in this epoch.
+    /// Work counts only while its endpoint is on the mining list: each endpoint of the current
+    /// `models`, and whether it is on the list now.
     pub endpoints: BTreeMap<String, bool>,
     /// The phase of a wallet created in the migration mode.
     pub migration: Option<Migration>,
@@ -66,10 +66,10 @@ pub struct Levels {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MiningProvider {
     pub endpoint: String,
-    /// The first 1000-block epoch whose work counts, by its first block.
-    pub from_epoch: u64,
-    /// The first epoch whose work no longer counts; `None` while admitted.
-    pub until_epoch: Option<u64>,
+    /// The chain time in seconds from which its work counts.
+    pub from: u64,
+    /// The chain time in seconds of its removal; `None` while admitted.
+    pub until: Option<u64>,
 }
 
 /// A vote on the mining list.
@@ -89,8 +89,8 @@ pub struct MiningProposal {
 }
 
 /// The one mining call under observation.
-#[derive(Default)]
 pub(crate) struct MiningSend {
+    to: [u8; 64],
     nonce: u64,
     /// The node that queued the message, and its hash.
     queued: Option<(String, String)>,
@@ -98,15 +98,11 @@ pub(crate) struct MiningSend {
     sent: Option<u64>,
     /// The status of its refusal and the chain time of that.
     refused: Option<(u64, u64)>,
-    /// W1: the wallet executed a later nonce first, so this call can no longer run.
-    overtaken: bool,
 }
 
 impl MiningSend {
     pub(crate) fn observe(&mut self, event: &Event) {
-        let nonce = event.data["nonce"].as_u64();
-        self.overtaken |= event.name == "tee.wallet.sent" && nonce > Some(self.nonce);
-        if nonce != Some(self.nonce) {
+        if event.data["nonce"].as_u64() != Some(self.nonce) {
             return;
         }
         match event.name.as_str() {
@@ -196,9 +192,19 @@ impl SellerClient {
         events.map_err(Error::Unavailable)
     }
 
+    /// B §5: the admissions and removals of `endpoint`, from the events of its own account.
+    async fn admissions(
+        &self,
+        market: &Shared,
+        endpoint: &str,
+    ) -> Result<Vec<ObservedAdmission>, Error> {
+        let history = admissions(&*self.chain, market, &provider_id(endpoint)).await;
+        history.map_err(Error::Unavailable)
+    }
+
     /// B: the wallet's mining state, and separately each condition of a reward.
     pub async fn mining(&self) -> Result<Mining, Error> {
-        let (_, root, boosts_account) = self.mining_accounts()?;
+        let (market, root, boosts_account) = self.mining_accounts()?;
         let seq_no = self
             .chain
             .block_seq_no()
@@ -206,7 +212,7 @@ impl SellerClient {
             .map_err(Error::Unavailable)?;
         let epoch = epoch_of(seq_no);
         let root = self.account(root, "mining root").await?;
-        let root = Root::read(&root.data).map_err(|_| unknown("mining root"))?;
+        let root = Root::read(&root.data, &market).map_err(|_| unknown("mining root"))?;
         let (account, boosts) = self.boosts_account(boosts_account).await?;
         // The code that recorded the newest work, else the code of the account's Init.
         let recorded = boosts.work.iter().rev().map(|work| work.code);
@@ -221,7 +227,11 @@ impl SellerClient {
                     .and_then(|e| hex32(&e.data["selected_code"]))
             }
         };
-        let endpoints = self.sold_endpoints().await;
+        let mut endpoints = BTreeMap::new();
+        for endpoint in self.sold_endpoints().await {
+            let counts = admitted(&self.admissions(&market, &endpoint).await?);
+            endpoints.insert(endpoint, counts);
+        }
         let mut votes = BTreeMap::new();
         for ballot in boosts.ballots() {
             *votes.entry(ballot.id).or_insert(0) += ballot.amount;
@@ -235,21 +245,15 @@ impl SellerClient {
             boosts_nackl: account.nackl,
             claimable: boosts.due(epoch).filter_map(|w| root.reward_of(w)).sum(),
             code_listed: code.is_some_and(|code| root.accepts(&code, epoch)),
-            rewards_set: root.reward.reward_adjustment > 0,
-            endpoints: endpoints
-                .into_iter()
-                .map(|endpoint| {
-                    let counts = root.eligible(&provider_id(&endpoint), epoch);
-                    (endpoint, counts)
-                })
-                .collect(),
+            rewards_set: root.reward_configured,
+            endpoints,
             migration: boosts.migration,
         })
     }
 
     /// B §3: buys the next `levels` Mamaboard levels for at most `max_boosts` Boosts units, the
     /// price of the catalog right before the send. From level 72 on each call is one attempt at
-    /// one level. Attaches 0.03 SHELL.
+    /// one level. Attaches `BOOSTS_BUY_ATTACHMENT`.
     pub async fn buy_levels(&self, levels: u8, max_boosts: u128) -> Result<Levels, Error> {
         let sends = self.sends.lock().await;
         let (market, _, boosts) = self.mining_accounts()?;
@@ -263,14 +267,14 @@ impl SellerClient {
             return Err(Error::Invalid(format!("the price is {price} Boosts")));
         }
         let args = BoostsBuyArgs {
-            wallet_key: self.wallet_pubkey,
+            wallet_key: self.wallet_id,
             levels,
             expected_level: state.level,
             expected_generation: state.generation,
         };
         let args = args.to_bytes();
         let mut call = self
-            .mining_call(sends, boosts, "boosts.buy", args, BOOSTS_BUY_FUNDING)
+            .mining_call(sends, boosts, "boosts.buy", args, BOOSTS_BUY_ATTACHMENT)
             .await?;
         loop {
             for name in [
@@ -294,10 +298,10 @@ impl SellerClient {
     }
 
     /// B §5: claims the reward of the finished epochs and returns the NACKL that the mining root
-    /// minted into the lock. Without one it sends nothing. Attaches 0.010100002 SHELL per epoch.
+    /// minted into the lock. Without one it sends nothing. Attaches `ROOT_CLAIM_FUNDING` per epoch.
     pub async fn claim_reward(&self) -> Result<u128, Error> {
         let sends = self.sends.lock().await;
-        let (_, root, boosts) = self.mining_accounts()?;
+        let (market, root, boosts) = self.mining_accounts()?;
         // Boosts also claims by itself, maybe before this call runs. Such an answer counts too, so
         // everything after this read does.
         let from = self.view().block_ms / 1000;
@@ -311,7 +315,7 @@ impl SellerClient {
             .map_err(Error::Unavailable)?;
         let due: BTreeSet<u64> = {
             let account = self.account(root, "mining root").await?;
-            let root = Root::read(&account.data).map_err(|_| unknown("mining root"))?;
+            let root = Root::read(&account.data, &market).map_err(|_| unknown("mining root"))?;
             let state = self.boosts(boosts).await?;
             let rewarded = state.due(epoch_of(seq_no));
             let rewarded = rewarded.filter(|work| root.reward_of(work) > Some(0));
@@ -320,7 +324,7 @@ impl SellerClient {
         if due.is_empty() {
             return Ok(0);
         }
-        let value = REQUEST * due.len() as u128;
+        let value = ROOT_CLAIM_FUNDING * due.len() as u128;
         let mut call = self
             .mining_call(sends, boosts, "boosts.get_reward", Vec::new(), value)
             .await?;
@@ -349,11 +353,11 @@ impl SellerClient {
     }
 
     /// B §5: returns the locked NACKL to the wallet and sets the Mamaboard to level 0. Votes
-    /// stay. Attaches 0.010200002 SHELL.
+    /// stay. Attaches the funding of the payout and of the change of the level.
     pub async fn withdraw_nackl(&self) -> Result<u128, Error> {
         let sends = self.sends.lock().await;
         let (_, _, boosts) = self.mining_accounts()?;
-        let value = 2 * MINING_ROUTE + ROOT_FEE;
+        let value = BOOSTS_ROUTE + BOOSTS_MEMBERSHIP_FUNDING;
         let mut call = self
             .mining_call(sends, boosts, "boosts.withdraw", Vec::new(), value)
             .await?;
@@ -368,71 +372,35 @@ impl SellerClient {
 
     /// The mining list: every admission so far, oldest first.
     pub async fn mining_providers(&self) -> Result<Vec<MiningProvider>, Error> {
-        let (_, root_account, _) = self.mining_accounts()?;
-        let account = self.account(root_account, "mining root").await?;
-        let root = Root::read(&account.data).map_err(|_| unknown("mining root"))?;
-        // The root keeps the SHA-256 of an endpoint; its proposal names it.
-        let proposed = self.mining_events(root_account, PROPOSED).await?;
-        let names: BTreeMap<_, _> = proposed
-            .iter()
-            .map(text)
-            .map(|endpoint| (provider_id(&endpoint), endpoint))
-            .collect();
-        let name = |id: &[u8; 32]| names.get(id).cloned().unwrap_or_else(|| hex::encode(id));
-        let list = root.windows.iter().map(|window| MiningProvider {
-            endpoint: name(&window.endpoint),
-            from_epoch: window.admitted_epoch,
-            until_epoch: window.removed_epoch(),
-        });
-        Ok(list.collect())
-    }
-
-    /// B §5: pays for the Book of `model` to read the current mining list; a Book that holds it
-    /// costs nothing. Attaches 0.02 SHELL, and 0.01 SHELL more per further 64 admissions.
-    pub async fn sync_mining_providers(&self, model: &str) -> Result<(), Error> {
-        let sends = self.sends.lock().await;
-        let (_, root, _) = self.mining_accounts()?;
-        let book = self.chain.book_address(model);
-        let book = book.ok_or(Error::Unavailable("no Book address".into()))?;
-        let root = self.account(root, "mining root").await?;
-        let root = Root::read(&root.data).map_err(|_| unknown("mining root"))?;
-        let list = root.changes();
-        let held = async || {
-            let book = self.account(book, "Book").await?;
-            let held = book_list(&book.data).map_err(|_| unknown("Book"))?;
-            Ok(held.is_some_and(|held| held >= list))
-        };
-        if held().await? {
-            return Ok(());
+        let (market, root, _) = self.mining_accounts()?;
+        // A provider has an account of its own, and only a proposal names it.
+        let proposed = self.mining_events(root, PROPOSED).await?;
+        let endpoints: BTreeSet<_> = proposed.iter().map(text).collect();
+        let mut list = Vec::new();
+        for endpoint in endpoints {
+            let history = self.admissions(&market, &endpoint).await?;
+            for (at, event) in history.iter().enumerate() {
+                if event.admission.admitted {
+                    list.push(MiningProvider {
+                        endpoint: endpoint.clone(),
+                        from: event.time.into(),
+                        until: history.get(at + 1).map(|removed| removed.time.into()),
+                    });
+                }
+            }
         }
-        let pages = root
-            .windows
-            .len()
-            .div_ceil(ELIGIBILITY_PAGE as usize)
-            .max(1);
-        // The Book's own fee is part of the call (`tee_seller::tariff`).
-        let value = ROOT_REPLY * pages as u128;
-        let mut call = self
-            .mining_call(sends, book, "book.eligibility_sync", Vec::new(), value)
-            .await?;
-        // The Book emits no event for it: its state names the list it holds.
-        while !held().await.unwrap_or(false) {
-            call.next().await?;
-        }
-        Ok(())
+        list.sort_by_key(|admission| admission.from);
+        Ok(list)
     }
 
     /// The NACKL vote §3: opens a vote to admit `endpoint` to the mining list, or to remove it,
-    /// and votes yes with `nackl` of the lock. Costs 1000 SHELL, which nobody gets back, and
-    /// 0.000100002 SHELL of routes. Returns the proposal's id. While such a vote is open it sends
-    /// no second one and names the open proposal: `vote` on that one.
+    /// and votes yes with `nackl` of the lock. Costs 1000 SHELL, which nobody gets back; attaches
+    /// `PROPOSE_ATTACHMENT`, which holds them. Returns the proposal's id. While such a vote is open
+    /// it sends no second one and names the open proposal: `vote` on that one.
     pub async fn propose(&self, endpoint: &str, admit: bool, nackl: u128) -> Result<u64, Error> {
         let sends = self.sends.lock().await;
-        let (_, root, boosts) = self.mining_accounts()?;
-        let account = self.account(root, "mining root").await?;
-        let listed = Root::read(&account.data)
-            .map_err(|_| unknown("mining root"))?
-            .listed(&provider_id(endpoint));
+        let (market, _, boosts) = self.mining_accounts()?;
+        let listed = admitted(&self.admissions(&market, endpoint).await?);
         // The wallet refuses the first two without an event. The root refuses the last one too,
         // but then the fee stays in Boosts.
         if nackl == 0 || !tee_market_api::canonical_endpoint(endpoint.as_bytes()) || listed == admit
@@ -442,6 +410,7 @@ impl SellerClient {
             ));
         }
         let (sends, before) = self.settle(sends, boosts).await?;
+        import_counted(&before.1)?;
         let proposals = self.proposals().await?;
         let known = |id: u64| proposals.iter().any(|p| p.id == id);
         if unanswered(&before.1, 0) || before.1.ballots.iter().any(|b| !known(b.id)) {
@@ -458,13 +427,18 @@ impl SellerClient {
             amount: nackl,
             request_id: 0,
             choice: CHOICE_YES,
-            wallet_key: self.wallet_pubkey,
+            wallet_key: self.wallet_id,
             endpoint: endpoint.into(),
             action: if admit { ACTION_ADMIT } else { ACTION_REMOVE },
         };
-        let value = PROPOSAL_CREATION_FEE + MINING_ROUTE + CALLBACK_FEE;
         let call = self
-            .mining_call(sends, boosts, "boosts.propose", args.to_bytes(), value)
+            .mining_call(
+                sends,
+                boosts,
+                "boosts.propose",
+                args.to_bytes(),
+                PROPOSE_ATTACHMENT,
+            )
             .await?;
         self.vote_answer(call, boosts, &before, 0, |state| {
             let mut ids = state.ballots.iter().map(|ballot| ballot.id);
@@ -484,15 +458,15 @@ impl SellerClient {
     ) -> Result<(Sends<'a>, (NativeAccount, Boosts)), Error> {
         let args = BoostsVoteReclaim {
             id: 0,
-            wallet_key: self.wallet_pubkey,
+            wallet_key: self.wallet_id,
         };
         let mut call = self
             .mining_call(sends, boosts, "boosts.vote_reclaim", args.to_bytes(), 0)
             .await?;
         loop {
             if let Some((_, refused)) = self.refusal() {
-                let read = self.boosts_account(boosts).await?;
-                if read.0.time_ms / 1000 > refused {
+                let read = self.boosts_account(boosts).await.ok();
+                if let Some(read) = read.filter(|(a, _)| a.time_ms / 1000 > refused) {
                     return Ok((call._sends, read));
                 }
             }
@@ -532,14 +506,15 @@ impl SellerClient {
     }
 
     /// The NACKL vote §4: votes with `nackl` of the lock, at least 1 NACKL. The proposal keeps it
-    /// until `reclaim_votes`. Attaches 0.010100002 SHELL. While an earlier vote on it has no answer
-    /// it sends no second one.
+    /// until `reclaim_votes`. Attaches `BOOSTS_VOTE_FUNDING`. While an earlier vote on it has no
+    /// answer it sends no second one.
     pub async fn vote(&self, id: u64, yes: bool, nackl: u128) -> Result<(), Error> {
         let sends = self.sends.lock().await;
         let (_, _, boosts) = self.mining_accounts()?;
         let proposal = self.proposal_account(id).await?;
         // An earlier vote that is still on its way would answer for this one.
         let (sends, before) = self.settle(sends, boosts).await?;
+        import_counted(&before.1)?;
         if unanswered(&before.1, id) {
             return Err(Error::Unresolved("a vote on it has no answer yet".into()));
         }
@@ -548,14 +523,20 @@ impl SellerClient {
             proposal: Address(proposal),
             choice: if yes { CHOICE_YES } else { CHOICE_NO },
             amount: nackl,
-            wallet_key: self.wallet_pubkey,
+            wallet_key: self.wallet_id,
         };
         let voted = |state: &Boosts| {
             let of = |ballot: &&Ballot| ballot.id == id && ballot.choice == args.choice;
             state.ballots.iter().find(of).map_or(0, |b| b.amount)
         };
         let call = self
-            .mining_call(sends, boosts, "boosts.vote", args.to_bytes(), REQUEST)
+            .mining_call(
+                sends,
+                boosts,
+                "boosts.vote",
+                args.to_bytes(),
+                BOOSTS_VOTE_FUNDING,
+            )
             .await?;
         self.vote_answer(call, boosts, &before, id, |state| {
             (voted(state) > voted(&before.1)).then_some(())
@@ -564,8 +545,8 @@ impl SellerClient {
     }
 
     /// The NACKL vote §3: counts the votes after the end; anyone may call it. Returns whether the
-    /// proposal was accepted; its change of the list counts from the next epoch. Attaches
-    /// 0.030200002 SHELL.
+    /// proposal was accepted; the event of the provider's own account then changes the list.
+    /// Attaches `FINALIZE_FUNDING`.
     pub async fn finalize_vote(&self, id: u64) -> Result<bool, Error> {
         let sends = self.sends.lock().await;
         let (_, root, _) = self.mining_accounts()?;
@@ -585,7 +566,7 @@ impl SellerClient {
                 proposal,
                 "mining_vote.finalize",
                 Vec::new(),
-                VOTE_FINALIZE_FUNDING,
+                FINALIZE_FUNDING,
             )
             .await?;
         loop {
@@ -597,7 +578,7 @@ impl SellerClient {
     }
 
     /// The NACKL vote §4: takes the votes of a finalized proposal back into the lock and returns
-    /// their NACKL. Attaches 0.010100002 SHELL per side voted.
+    /// their NACKL. Attaches `BOOSTS_VOTE_FUNDING` per side voted.
     pub async fn reclaim_votes(&self, id: u64) -> Result<u128, Error> {
         let sends = self.sends.lock().await;
         let (_, _, boosts) = self.mining_accounts()?;
@@ -613,9 +594,9 @@ impl SellerClient {
         }
         let args = BoostsVoteReclaim {
             id,
-            wallet_key: self.wallet_pubkey,
+            wallet_key: self.wallet_id,
         };
-        let value = REQUEST * sides as u128;
+        let value = BOOSTS_VOTE_FUNDING * sides as u128;
         let call = self
             .mining_call(sends, boosts, "boosts.vote_reclaim", args.to_bytes(), value)
             .await?;
@@ -664,8 +645,10 @@ impl SellerClient {
     }
 
     /// The Boosts migration: deposits `nackl` of the wallet, in one part or more, before or after
-    /// the record. Returns whether the import is active. Attaches no SHELL.
+    /// the record. Returns whether the import is active. Attaches no SHELL. The Boosts must exist.
     pub async fn fund_migration(&self, nackl: u128) -> Result<bool, Error> {
+        let (_, _, boosts) = self.mining_accounts()?;
+        self.boosts(boosts).await?;
         self.migrate("boosts.migration_fund", Vec::new(), nackl)
             .await
     }
@@ -748,7 +731,7 @@ impl SellerClient {
     }
 
     /// W1, P19: sends one call and waits until the wallet executed it. A call that the wallet
-    /// refuses, or that is lost, leaves no event: only a later send of the wallet ends that wait.
+    /// refuses, or that is lost, leaves no event: wait for proof of non-execution.
     async fn mining_call<'a>(
         &'a self,
         sends: Sends<'a>,
@@ -757,14 +740,23 @@ impl SellerClient {
         args: Vec<u8>,
         value: u128,
     ) -> Result<MiningCall<'a>, Error> {
-        // V4: a wallet that cannot pay the money, the route and the callback consumes the message and
+        // V4: a wallet that cannot pay the money and the network's fees consumes the message and
         // sends nothing, so no event would answer it.
         let wallet = self.account(self.seller.wallet, "wallet").await?;
-        let (shell, nackl) = match method {
-            "boosts.migration_fund" => (0, value),
-            _ => (value + tariff(method_id(method)), 0),
+        let call = WalletCall {
+            to,
+            method: method.into(),
+            body: json!({"bytes":hex::encode(args)}),
+            value,
         };
-        let shell = shell + MINING_ROUTE + CALLBACK_FEE;
+        let nackl = if method == "boosts.migration_fund" {
+            value
+        } else {
+            0
+        };
+        let shell = call
+            .wallet_cost()
+            .map_err(|e| Error::Unavailable(e.to_string()))?;
         if wallet.shell < shell || wallet.nackl < nackl {
             return Err(Error::Unavailable(format!(
                 "the wallet holds {} SHELL and {} NACKL base units and the call takes {shell} and \
@@ -772,16 +764,14 @@ impl SellerClient {
                 wallet.shell, wallet.nackl
             )));
         }
-        let call = WalletCall {
-            to,
-            method: method.into(),
-            body: json!({"bytes":hex::encode(args)}),
-            value,
-        };
         let mut changed = self.changed.clone();
         self.queue_refusal().await;
         let (nonce, submitted) = loop {
             let sending = self.wallet_nonce.sending.lock().await;
+            let signing_key = self
+                .wallet_nonce
+                .signing_key(&self.seller, &*self.chain)
+                .await?;
             let (nonce, block) = {
                 let mut view = self.view();
                 // P19: a cancelled call that the wallet may still execute precedes the next one.
@@ -795,13 +785,16 @@ impl SellerClient {
                 let nonce = nonce.ok_or(Error::Unavailable("no next wallet nonce".into()))?;
                 view.mining = Some(MiningSend {
                     nonce,
-                    ..MiningSend::default()
+                    to,
+                    queued: None,
+                    sent: None,
+                    refused: None,
                 });
                 (nonce, view.block_ms)
             };
             let submitted = self
                 .chain
-                .wallet_send(&self.seller.wallet_key, nonce, call.clone())
+                .wallet_send(&signing_key, nonce, call.clone())
                 .await;
             drop(sending);
             let Err(SendError::Refused(reason)) = &submitted else {
@@ -811,8 +804,6 @@ impl SellerClient {
             self.wait_after_refusal(&mut changed, block, nonce, reason)
                 .await?;
         };
-        // A chain that says that it ran the call is right, also when a later nonce came first.
-        let ran = submitted.is_ok();
         if let Err(SendError::Unknown {
             message_hash: Some(hash),
             node: Some(node),
@@ -824,10 +815,8 @@ impl SellerClient {
         }
 
         loop {
-            if !ran {
-                if let Some(text) = self.queue_refusal().await {
-                    return Err(Error::Refused(text));
-                }
+            if let Some(text) = self.queue_refusal().await {
+                return Err(Error::Refused(text));
             }
             let sent = self.view().mining.as_ref().and_then(|send| send.sent);
             if let Some(sent) = sent {
@@ -843,19 +832,24 @@ impl SellerClient {
         }
     }
 
-    /// P19: why the last call never ran: the wallet executed a later nonce before it, or the node
-    /// that queued it says that it left the queue unexecuted.
+    /// P19: the native proof or queue refusal of a call without a wallet event.
     async fn queue_refusal(&self) -> Option<String> {
-        let (node, hash) = {
-            let mut view = self.view();
+        let (nonce, to, block, queued) = {
+            let view = self.view();
             let send = view.mining.as_ref().filter(|send| send.sent.is_none())?;
-            if send.overtaken {
-                view.mining = None;
-                return Some("the wallet ran a later send first".into());
-            }
-            send.queued.clone()?
+            (send.nonce, send.to, view.block_ms, send.queued.clone())
         };
-        let text = self.chain.message_status(&node, &hash).await?;
+        let text = self
+            .seller
+            .refusal(
+                &*self.chain,
+                nonce,
+                &to,
+                block,
+                &self.wallet_nonce,
+                queued.as_ref(),
+            )
+            .await?;
         self.view().mining = None;
         Some(text)
     }
@@ -866,6 +860,7 @@ impl SellerClient {
     }
 
     async fn next_view(&self, changed: &mut watch::Receiver<u64>, nonce: u64) -> Result<(), Error> {
+        let _own = crate::Hurry::of(&*self.chain, &self.wallet_nonce);
         if self.task.is_finished() || changed.changed().await.is_err() {
             return Err(unresolved(nonce));
         }
@@ -883,6 +878,16 @@ fn unresolved(nonce: u64) -> Error {
 
 fn unknown(name: &str) -> Error {
     Error::Unavailable(format!("the {name} state has another form"))
+}
+
+/// The NACKL vote §4: Boosts refuses every vote until the root has counted its imported NACKL.
+fn import_counted(boosts: &Boosts) -> Result<(), Error> {
+    if boosts.import_counted {
+        return Ok(());
+    }
+    Err(Error::Unavailable(
+        "the mining root has not counted the imported NACKL yet: vote once it has".into(),
+    ))
 }
 
 /// Whether a vote or a proposal (id 0) that Boosts sent has no answer yet.

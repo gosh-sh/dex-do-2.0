@@ -3,9 +3,10 @@
 //! The capture carries the router's v3 attestation document for the issued
 //! challenge, the TLS leaf of the connection that carried it and the router's
 //! `/.well-known/tinfoil-proxy` answer from that same connection. The SEV-SNP
-//! report binds the challenge and the endorsed keys; the signed router release
-//! fixes the measured code that verifies each model enclave before it lists
-//! the enclave and routes to it.
+//! report binds the challenge and the endorsed keys; the router release that
+//! its repository's workflow signed fixes the measured code, which verifies
+//! each model enclave before it lists the enclave and routes to it. No router
+//! version and no model is named here.
 
 use crate::{
     base64, certificate_spki, parse_capture, sha256, sigstore, snp, tinfoil, Appraisal, Reject,
@@ -13,19 +14,17 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tee_miner_verifier::{SnpCollateral, VerificationPolicy};
 use x509_cert::{der::Decode, Certificate};
 
-/// The release profile's trust opening for one exact router model route.
+/// The release profile's trust opening for one model of the router's domain.
 pub struct TinfoilPolicy<'a> {
     pub endpoint: &'a str,
     pub model: &'a str,
-    /// The model's project that the measured router release pins.
-    pub model_project: &'a str,
     pub snp: &'a VerificationPolicy,
+    /// The repository whose release workflow signs every router release.
     pub repository: &'a str,
-    pub artifact_sha256: &'a [u8; 32],
     pub sigstore_roots: &'a Value,
 }
 
@@ -40,10 +39,12 @@ const SNP_REPORT_FORMAT: &str = "https://tinfoil.sh/format/sev-snp-report/v1";
 const CRYPTO_MATERIAL_FORMAT: &str = "https://tinfoil.sh/crypto-material/v1";
 const DEVICE_EVIDENCE_FORMAT: &str = "https://tinfoil.sh/device-evidence/v1";
 const TLS_KEY_FORMAT: &str = "https://tinfoil.sh/key/spki-fp-sha256/v1";
-const HPKE_KEY_FORMAT: &str = "https://tinfoil.sh/key/x25519-hpke/v1";
 const VCEK_FORMAT: &str = "https://tinfoil.sh/collateral/amd-vcek/v1";
 const CRL_FORMAT: &str = "https://tinfoil.sh/collateral/amd-crl/v1";
 const CODE_FORMAT: &str = "https://tinfoil.sh/collateral/sigstore-code/v1";
+const ENDORSEMENT_ID: &str = "cpu-endorsement";
+const CRL_ID: &str = "cpu-crl";
+const CODE_ID: &str = "code";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -145,7 +146,6 @@ struct Bound {
     nonce: [u8; 32],
     report_data: [u8; 64],
     tls_spki_sha256: [u8; 32],
-    hpke_key: [u8; 32],
     report: Vec<u8>,
     collateral: Vec<Collateral>,
 }
@@ -201,18 +201,15 @@ fn bind_document(raw: &[u8], nonce: &str) -> Result<Bound> {
     if crypto.format != CRYPTO_MATERIAL_FORMAT {
         return Err(Reject::Schema);
     }
-    let key = |id: &str, format: &str| -> Result<[u8; 32]> {
-        let mut items = crypto.items.iter().filter(|item| item.id == id);
-        match (items.next(), items.next()) {
-            (Some(item), None) if item.format == format => hex32(&item.data),
-            _ => Err(Reject::Key),
-        }
+    let mut keys = crypto.items.iter().filter(|item| item.id == "tls");
+    let tls_spki_sha256 = match (keys.next(), keys.next()) {
+        (Some(key), None) if key.format == TLS_KEY_FORMAT => hex32(&key.data)?,
+        _ => return Err(Reject::Key),
     };
     Ok(Bound {
         nonce,
         report_data,
-        tls_spki_sha256: key("tls", TLS_KEY_FORMAT)?,
-        hpke_key: key("hpke", HPKE_KEY_FORMAT)?,
+        tls_spki_sha256,
         report: base64(&doc.cpu_evidence.report_base64)?,
         collateral: doc.collateral,
     })
@@ -246,16 +243,49 @@ fn pem_chain(pem: &str) -> Result<Vec<Vec<u8>>> {
     Ok(ders)
 }
 
-fn session_descriptor(
-    tls_spki_sha256: &[u8; 32],
-    hpke_key: &[u8; 32],
-    nonce: &[u8; 32],
-) -> Vec<u8> {
-    [SESSION_DOMAIN, tls_spki_sha256, hpke_key, nonce].concat()
+fn session_descriptor(tls_spki_sha256: &[u8; 32], nonce: &[u8; 32]) -> Vec<u8> {
+    [SESSION_DOMAIN, tls_spki_sha256, nonce].concat()
 }
 
-/// Package the router's exact answers and the actual TLS leaf of the one
-/// connection that carried them.
+/// The parts of the router's answers that the appraisal reads, each value
+/// unchanged: the opening of a protected offer travels in one native message
+/// body (X6.1, X11), which the complete answers exceed. A view without verified
+/// enclaves of `model` is `MissingTinfoilRouteProof`.
+pub fn reduce_tinfoil_answers(
+    attestation: &[u8],
+    proxy: &[u8],
+    model: &str,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut document = unique_json(attestation)?;
+    document
+        .get_mut("collateral")
+        .and_then(Value::as_array_mut)
+        .ok_or(Reject::Malformed)?
+        .retain(|entry| {
+            matches!(
+                entry["id"].as_str(),
+                Some(ENDORSEMENT_ID | CRL_ID | CODE_ID)
+            )
+        });
+    let mut view = unique_json(proxy)?;
+    let mut entry = view
+        .get_mut("models")
+        .and_then(|models| models.get_mut(model))
+        .ok_or(Reject::MissingTinfoilRouteProof)?
+        .take();
+    verified_model(&entry)?;
+    if let Some(verification) = entry.get_mut("verification").and_then(Value::as_object_mut) {
+        verification.remove("hosts");
+    }
+    let wire = |value: &Value| serde_json::to_vec(value).map_err(|_| Reject::Malformed);
+    Ok((
+        wire(&document)?,
+        wire(&json!({ "models": { model: entry } }))?,
+    ))
+}
+
+/// Package the router's answers and the actual TLS leaf of the one connection
+/// that carried them.
 pub fn encode_tinfoil_capture(
     challenge: &[u8; 32],
     peer_certificate: &[u8],
@@ -280,11 +310,7 @@ pub fn encode_tinfoil_capture(
 pub fn tinfoil_session_descriptor(evidence: &[u8]) -> Result<Vec<u8>> {
     let capture: Capture = parse_capture(evidence)?;
     let bound = bind_document(&base64(&capture.attestation_base64)?, &capture.nonce)?;
-    Ok(session_descriptor(
-        &bound.tls_spki_sha256,
-        &bound.hpke_key,
-        &bound.nonce,
-    ))
+    Ok(session_descriptor(&bound.tls_spki_sha256, &bound.nonce))
 }
 
 /// A JSON value whose objects have unique keys at every depth.
@@ -343,14 +369,18 @@ impl<'de> Deserialize<'de> for UniqueKeys {
     }
 }
 
-/// The router lists a model enclave only after it verified the enclave's
-/// hardware evidence against the project its measured release pins. Returns
-/// the exclusive cutoff in seconds of the earliest freshness witness of the
-/// listed enclaves, which must still hold at `now`.
-fn check_proxy(raw: &[u8], model: &str, project: &str, now: u64) -> Result<u64> {
+fn unique_json(raw: &[u8]) -> Result<Value> {
     serde_json::from_slice::<UniqueKeys>(raw).map_err(|_| Reject::Malformed)?;
-    let proxy: Value = serde_json::from_slice(raw).map_err(|_| Reject::Malformed)?;
-    let entry = &proxy["models"][model];
+    serde_json::from_slice(raw).map_err(|_| Reject::Malformed)
+}
+
+/// The router does not sign this view: it is genuine because the measured core
+/// reads it on the pinned connection, and a buyer relies on that core's
+/// signature for it. The router lists a model enclave only after it verified
+/// the enclave's hardware evidence against the model's project. The router's
+/// own services (web search, document converter, PII filter) have a repository
+/// and no project: such an entry is no model.
+fn verified_model(entry: &Value) -> Result<()> {
     let verification = &entry["verification"];
     let enclaves = entry["enclaves"]
         .as_object()
@@ -363,8 +393,7 @@ fn check_proxy(raw: &[u8], model: &str, project: &str, now: u64) -> Result<u64> 
             .as_str()
             .is_some_and(|fp| hex32(fp).is_ok())
     });
-    if entry["project"].as_str() != Some(project)
-        || entry["repo"].as_str() != Some("")
+    if entry["project"].as_str().is_none_or(str::is_empty)
         || enclaves.is_empty()
         || !listed
         || verification["verified"].as_u64() != Some(enclaves.len() as u64)
@@ -373,7 +402,16 @@ fn check_proxy(raw: &[u8], model: &str, project: &str, now: u64) -> Result<u64> 
     {
         return Err(Reject::MissingTinfoilRouteProof);
     }
-    let fresh_until = verification["earliest_freshness_expires_at"]
+    Ok(())
+}
+
+/// The exclusive cutoff in seconds of the earliest freshness witness of the
+/// enclaves that the view lists for `model`, which must still hold at `now`.
+fn check_proxy(raw: &[u8], model: &str, now: u64) -> Result<u64> {
+    let proxy = unique_json(raw)?;
+    let entry = &proxy["models"][model];
+    verified_model(entry)?;
+    let fresh_until = entry["verification"]["earliest_freshness_expires_at"]
         .as_str()
         .and_then(crate::sigstore_sct::timestamp_ns)
         .map(|nanos| u64::try_from(nanos.div_ceil(1_000_000_000)).unwrap_or(u64::MAX))
@@ -382,15 +420,6 @@ fn check_proxy(raw: &[u8], model: &str, project: &str, now: u64) -> Result<u64> 
         return Err(Reject::MissingTinfoilRouteProof);
     }
     Ok(fresh_until)
-}
-
-/// The exclusive nextUpdate cutoff of the AMD CRL that the appraisal used.
-fn crl_next_update(der: &[u8]) -> Result<u64> {
-    let crl = <x509_cert::crl::CertificateList>::from_der(der).map_err(|_| Reject::Backend)?;
-    crl.tbs_cert_list
-        .next_update
-        .map(|time| time.to_unix_duration().as_secs())
-        .ok_or(Reject::Backend)
 }
 
 pub fn appraise_tinfoil(input: &Appraisal<'_>, trust: &Trust<'_>) -> Result<Verified> {
@@ -421,12 +450,8 @@ pub fn appraise_tinfoil(input: &Appraisal<'_>, trust: &Trust<'_>) -> Result<Veri
         return Err(Reject::Key);
     }
 
-    let vcek: Vcek = typed(collateral(
-        &bound.collateral,
-        "cpu-endorsement",
-        VCEK_FORMAT,
-    )?)?;
-    let crl: Crl = typed(collateral(&bound.collateral, "cpu-crl", CRL_FORMAT)?)?;
+    let vcek: Vcek = typed(collateral(&bound.collateral, ENDORSEMENT_ID, VCEK_FORMAT)?)?;
+    let crl: Crl = typed(collateral(&bound.collateral, CRL_ID, CRL_FORMAT)?)?;
     let [ask, ark]: [Vec<u8>; 2] = pem_chain(&vcek.cert_chain_pem)?
         .try_into()
         .map_err(|_| Reject::Certificate)?;
@@ -441,15 +466,17 @@ pub fn appraise_tinfoil(input: &Appraisal<'_>, trust: &Trust<'_>) -> Result<Veri
         return Err(Reject::Challenge);
     }
 
-    let code: Code = typed(collateral(&bound.collateral, "code", CODE_FORMAT)?)?;
-    let digest = hex::encode(policy.artifact_sha256);
-    if code.repo != policy.repository || code.digest != digest {
-        return Err(Reject::Release("unapproved router release".to_owned()));
+    let code: Code = typed(collateral(&bound.collateral, CODE_ID, CODE_FORMAT)?)?;
+    if code.repo != policy.repository {
+        return Err(Reject::Release("another repository".to_owned()));
     }
+    // Every release of the repository's workflow, whatever its version: the
+    // bundle signs `code.digest` with the measurement that the live report
+    // must show.
     let release = sigstore::verify_tinfoil_sigstore_release(
         &code.sigstore_bundle,
         policy.repository,
-        &digest,
+        &code.digest,
         policy.sigstore_roots,
         input.now_seconds,
     )?;
@@ -465,26 +492,27 @@ pub fn appraise_tinfoil(input: &Appraisal<'_>, trust: &Trust<'_>) -> Result<Veri
     let fresh_until = check_proxy(
         &base64(&capture.proxy_base64)?,
         policy.model,
-        policy.model_project,
         input.now_seconds,
     )?;
 
     let certificate = Certificate::from_der(&leaf).map_err(|_| Reject::Certificate)?;
-    // The earliest of the model freshness, the AMD CRL and the TLS leaf.
+    // The earliest of the model freshness, the AMD certificates and CRL and
+    // the TLS leaf.
     let valid_until = certificate
         .tbs_certificate()
         .validity()
         .not_after
         .to_unix_duration()
         .as_secs()
-        .min(crl_next_update(&amd.crls_der[0])?)
+        .min(facts.valid_until)
         .min(fresh_until);
     Ok(Verified {
         model: policy.model.to_owned(),
-        session_sha256: sha256(&session_descriptor(&spki, &bound.hpke_key, &bound.nonce)),
+        session_sha256: sha256(&session_descriptor(&spki, &bound.nonce)),
         instance: hex::encode(spki),
         peer_spki_sha256: spki,
-        workload_key: Some(bound.hpke_key.to_vec()),
+        // The channel ends at the TLS key, which is then the upstream live key.
+        workload_key: None,
         measurements: vec![facts.measurement.to_vec()],
         receipt_key: None,
         valid_until_seconds: valid_until,

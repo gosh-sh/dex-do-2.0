@@ -21,8 +21,8 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, SystemTime},
 };
+use tee_miner_provider_api::attested_tls::client_config;
 use tee_miner_provider_api::{
     ModelEntry, OperationHandle, Origins, PluginError, Prepared, Profile, ProviderPlugin, Session,
     Spend, StreamFormat,
@@ -348,6 +348,7 @@ impl ProviderPlugin for BoundedAdapter {
         model: &ModelEntry,
         mut body: Value,
         stream: bool,
+        cache_long_s: u32,
         operation: OperationHandle,
     ) -> Result<Prepared, PluginError> {
         let reject = || PluginError::BadRequest("local request guard".into());
@@ -360,6 +361,9 @@ impl ProviderPlugin for BoundedAdapter {
         if !selected {
             return Err(reject());
         }
+        // The stand profile fixes the buyer's output size before prepare.
+        // Only the exact built-in questions carry the section 17 probe budget.
+        let probe = crate::probe_tasks::is_task(&body["messages"]);
         let object = body.as_object_mut().ok_or_else(reject)?;
         let messages = object
             .get("messages")
@@ -381,7 +385,7 @@ impl ProviderPlugin for BoundedAdapter {
                 return Err(reject());
             }
         }
-        if words >= 20
+        if (!probe && words >= 20)
             || words == 0
             || object.keys().any(|k| {
                 !matches!(
@@ -400,14 +404,33 @@ impl ProviderPlugin for BoundedAdapter {
             return Err(reject());
         }
         object.remove("max_completion_tokens");
-        object.insert("max_tokens".into(), json!(self.max_tokens));
+        let mut route;
+        let (profile, max_tokens) = if probe {
+            route = profile.clone();
+            if let Some(Value::Object(fixed)) = &mut route.request_overrides {
+                fixed.remove("max_tokens");
+            }
+            (&route, crate::probe_tasks::LIMIT)
+        } else {
+            (profile, self.max_tokens)
+        };
+        object.insert("max_tokens".into(), json!(max_tokens));
         if self.matrix_models.is_none() {
             object.insert("reasoning_effort".into(), json!("low"));
             object.insert("temperature".into(), json!(0));
             object.insert("n".into(), json!(1));
         }
         let prepared = tee_miner_provider_openai::OpenAiCompatible
-            .prepare(net, profile, session, model, body, stream, operation)
+            .prepare(
+                net,
+                profile,
+                session,
+                model,
+                body,
+                stream,
+                cache_long_s,
+                operation,
+            )
             .await?;
         let Some(budget) = &self.budget else {
             return Ok(prepared);
@@ -420,7 +443,7 @@ impl ProviderPlugin for BoundedAdapter {
             .map_err(|_| reject())?
             + 1;
         let mut entry = json!({"request":count,"profile":profile.id,"model":model.provider_model,
-            "max_tokens":self.max_tokens,"prompt_words":words});
+            "max_tokens":max_tokens,"prompt_words":words});
         if self.matrix_models.is_none() {
             entry["reasoning_effort"] = json!("low");
             entry["temperature"] = json!(0);
@@ -440,15 +463,6 @@ impl ProviderPlugin for BoundedAdapter {
         tee_miner_provider_openai::OpenAiCompatible
             .spend(net, profile, session)
             .await
-    }
-    fn probe_body(&self) -> Value {
-        let mut body =
-            json!({"messages":[{"role":"user","content":"Say hi."}],"max_tokens":self.max_tokens});
-        if self.matrix_models.is_none() {
-            body["reasoning_effort"] = json!("low");
-            body["temperature"] = json!(0);
-        }
-        body
     }
 }
 
@@ -494,26 +508,6 @@ impl Controller {
             .json()
             .await
             .map_err(|_| "invalid local status".into())
-    }
-
-    async fn ready(
-        &self,
-        profile: &str,
-        model: &str,
-        previous: Option<&str>,
-    ) -> Result<(), String> {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let status = self.status().await?;
-                let probe = &status["profiles"][profile]["probe"][model];
-                if probe["ok"] == true && probe["request_id"].as_str() != previous {
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| "local probe did not pass")?
     }
 }
 
@@ -729,25 +723,19 @@ async fn run(options: Options) -> Result<(), String> {
         operator.local_addr().map_err(|_| "invalid local address")?
     );
     let identity = miner.tls_identity();
-    let certificates = Arc::new(crate::tls::CertificateState::new(identity.clone()));
-    let ip = "127.0.0.1".parse().map_err(|_| "invalid local IP")?;
-    certificates.install(crate::test_ca::issue(&identity, ip, SystemTime::now())?, ip)?;
+    let certificate = rustls::sign::SingleCertAndKey::from(identity.self_signed()?);
     let (_stop_sender, stop) = tokio::sync::watch::channel(false);
     tokio::spawn(crate::tls::serve(
         operator,
         miner.clone().operator_router(),
-        certificates,
+        Arc::new(certificate),
         stop,
     ));
     let client = reqwest::Client::builder()
-        .use_rustls_tls()
+        .use_preconfigured_tls(client_config(Some(identity.spki_sha256()))?)
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .add_root_certificate(
-            reqwest::Certificate::from_der(crate::test_ca::CERTIFICATE)
-                .map_err(|_| "invalid local miner CA")?,
-        )
         .build()
         .map_err(|_| "cannot construct local operator client")?;
     let status: Value = client
@@ -851,7 +839,11 @@ async fn run(options: Options) -> Result<(), String> {
         .secret(
             "tool_data",
             "seller/wallet",
-            b"LOCAL TEST-ONLY WALLET FORMAT",
+            &[
+                &controller.owner.verifying_key().to_bytes()[..],
+                b"LOCAL TEST-ONLY WALLET FORMAT",
+            ]
+            .concat(),
         )
         .await?;
     // T section 10.9: outside the load stand the requested deals stay within
@@ -920,9 +912,7 @@ async fn run(options: Options) -> Result<(), String> {
         serde_json::to_vec(&ready).map_err(|_| "invalid local ready state")?,
     )
     .map_err(|_| "cannot publish local ready state")?;
-    axum::serve(unix, router)
-        .await
-        .map_err(|_| "local miner server stopped".into())
+    crate::runtime::serve_tools(unix, router).await
 }
 
 #[cfg(test)]

@@ -1,13 +1,66 @@
 use alloc::vec::Vec;
 
 use crate::codec::{Decode, DecodeError, Encode, Fixed, Reader};
-use crate::{
-    CERT_LEN, CERT_PREIMAGE_LEN, DEPLOY_CERT_LEN, DEPLOY_CERT_PREIMAGE_LEN, OWNER_BINDING_DOMAIN,
-};
+use crate::{Rates, StreamTerms, DEPLOY_CERT_LEN, DEPLOY_CERT_PREIMAGE_LEN, OWNER_BINDING_DOMAIN};
 
 pub type Hash = [u8; 32];
 pub type PublicKey = [u8; 32];
 pub type Signature = [u8; 64];
+
+/// The exact canonical provider API model name, visible ASCII, 1..=128 bytes.
+/// Fixed state uses zero padding (not part of the name or address preimage).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ModelName([u8; 128]);
+
+impl ModelName {
+    pub const MAX_LEN: usize = 128;
+
+    pub const fn new(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > Self::MAX_LEN {
+            return None;
+        }
+        let mut data = [0; Self::MAX_LEN];
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] < b'!' || bytes[i] > b'~' {
+                return None;
+            }
+            data[i] = bytes[i];
+            i += 1;
+        }
+        Some(Self(data))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0[..self.0.iter().position(|&b| b == 0).unwrap_or(Self::MAX_LEN)]
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Constructed only from visible ASCII; callers of Fixed::read must validate before use.
+        core::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+}
+
+impl Fixed for ModelName {
+    const LEN: usize = Self::MAX_LEN;
+    fn read(b: &[u8]) -> Self {
+        Self(<[u8; 128] as Fixed>::read(b))
+    }
+}
+impl Encode for ModelName {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+}
+impl Decode for ModelName {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let name = Self::read(r.bytes(Self::LEN)?);
+        if Self::new(name.as_bytes()) != Some(name) {
+            return Err(DecodeError::Invalid);
+        }
+        Ok(name)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Address(pub [u8; 64]);
@@ -27,13 +80,6 @@ impl Address {
     pub fn account_id(&self) -> [u8; 32] {
         self.0[32..].try_into().unwrap_or([0; 32])
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Prices {
-    pub input: u64,
-    pub cached: u64,
-    pub output: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,16 +125,16 @@ pub struct Ids {
 /// its DApp id), and `ids`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shared {
-    pub root_account: Hash,
     pub gosh: Hash,
     pub ids: Ids,
+    /// Existing MiningRoot account id in the same GOSH DApp; zero derives it normally.
+    pub root_account: Hash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarketValues {
     pub offer_lifetime_s: u32,
-    pub closing_s: u32,
-    pub stream_idle_s: u32,
+    pub invoice_s: u32,
     pub book_keep: u64,
     pub top_up: u64,
     pub commission_bp: u32,
@@ -116,20 +162,14 @@ pub struct Registration {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Offer {
-    pub prices: Prices,
-    pub provider: Vec<u8>,
-    pub context_length: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredOffer {
     pub seller_wallet: Address,
-    /// G10: the provider id, SHA-256 of the exact endpoint in `offer`.
+    /// G10: the provider id, SHA-256 of the exact endpoint in `provider`.
     pub provider_id: Hash,
     pub wallet_pubkey: PublicKey,
     pub registration: Registration,
-    pub offer: Offer,
+    pub provider: Vec<u8>,
+    pub rates_sha256: Hash,
     pub signed_at: u64,
     pub offer_sig: Signature,
     pub expires_at: u64,
@@ -144,89 +184,10 @@ pub struct StoredOffer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Certificate(pub [u8; CERT_LEN]);
-
-impl Certificate {
-    pub fn preimage(&self) -> &[u8] {
-        &self.0[..CERT_PREIMAGE_LEN]
-    }
-
-    pub fn signature(&self) -> Signature {
-        self.0[CERT_PREIMAGE_LEN..].try_into().unwrap_or([0; 64])
-    }
-
-    pub fn fields(&self) -> Option<Tmu3> {
-        Tmu3::parse(self.preimage())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tmu3 {
-    pub miner_pubkey: PublicKey,
-    pub context: Hash,
-    pub model_hash: Hash,
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-    pub cached_tokens: u32,
-    pub first_token_ms: u32,
-    pub generation_ms: u32,
-    pub status: u8,
-    pub code: u16,
-}
-
-impl Tmu3 {
-    pub fn parse(p: &[u8]) -> Option<Tmu3> {
-        if p.len() != CERT_PREIMAGE_LEN || &p[..4] != b"TMU3" {
-            return None;
-        }
-        let be = |at: usize| u32::from_be_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
-        Some(Tmu3 {
-            miner_pubkey: p[4..36].try_into().ok()?,
-            context: p[36..68].try_into().ok()?,
-            model_hash: p[68..100].try_into().ok()?,
-            input_tokens: be(100),
-            output_tokens: be(104),
-            cached_tokens: be(108),
-            first_token_ms: be(112),
-            generation_ms: be(116),
-            status: p[120],
-            code: u16::from_be_bytes([p[121], p[122]]),
-        })
-    }
-
-    pub fn preimage(&self) -> [u8; CERT_PREIMAGE_LEN] {
-        let mut p = [0u8; CERT_PREIMAGE_LEN];
-        p[..4].copy_from_slice(b"TMU3");
-        p[4..36].copy_from_slice(&self.miner_pubkey);
-        p[36..68].copy_from_slice(&self.context);
-        p[68..100].copy_from_slice(&self.model_hash);
-        p[100..104].copy_from_slice(&self.input_tokens.to_be_bytes());
-        p[104..108].copy_from_slice(&self.output_tokens.to_be_bytes());
-        p[108..112].copy_from_slice(&self.cached_tokens.to_be_bytes());
-        p[112..116].copy_from_slice(&self.first_token_ms.to_be_bytes());
-        p[116..120].copy_from_slice(&self.generation_ms.to_be_bytes());
-        p[120] = self.status;
-        p[121..123].copy_from_slice(&self.code.to_be_bytes());
-        p
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClosedEntry {
-    pub status: u8,
-    pub code: u16,
-    pub input: u64,
-    pub cached: u64,
-    pub output: u64,
-    pub first_token_ms: u32,
-    pub generation_ms: u32,
-    pub amount: u128,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BookInit {
     pub shared: Shared,
     pub model_hash: Hash,
+    pub model_name: ModelName,
     pub flags: u64,
 }
 
@@ -262,71 +223,13 @@ pub struct CoveredTerms {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SellArgs {
-    pub wallet_pubkey: PublicKey,
-    pub registration: Registration,
-    pub offer: Offer,
-    pub signed_at: u64,
-    pub boost_previous_signed_at: u64,
-    pub boost_through: u64,
-    pub add_slots: u32,
-    pub slot_backing: u128,
-    pub expires_at: u64,
-    pub offer_sig: Signature,
-    pub protected: Option<ProtectedSell>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithdrawArgs {
     pub provider: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OrderArgs {
-    pub seller_wallet: Address,
-    pub provider: Vec<u8>,
-    pub buyer_pubkey: PublicKey,
-    pub buyer_box_pubkey: PublicKey,
-    pub prices: Prices,
-    pub context_length: u32,
-    pub protected: Option<Protected>,
-    pub covered: Option<CoveredOrder>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FundArgs {
     pub payer: Address,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReclaimArgs {
-    pub counter: u64,
-    pub terms: StreamTerms,
-}
-
-/// `market.closed`: the result of request `n`. The book proves the stream
-/// by its DApp (K1); the body carries only what the book uses.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClosedArgs {
-    pub n: u64,
-    pub entry: ClosedEntry,
-    pub seller_wallet: Address,
-    pub prices: Prices,
-    /// SHA-256 of the seller endpoint in the Stream's terms (B §5).
-    pub provider_id: Hash,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvoiceArgs {
-    pub registration: Registration,
-    pub n: u64,
-    pub cert: Certificate,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RefusalArgs {
-    pub n: u64,
-    pub cert: Certificate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,16 +295,35 @@ impl Decode for FailedDeploys {
     }
 }
 
-/// Fully paid usage; cached input is disjoint from uncached input. `k` is
-/// the raw token-volume × per-million-rate numerator, without division.
-/// `class` is the Sandbox X7.2 seller classification of the same entries.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Paid work is grouped only by the canonical numerical pricing keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyTotal {
+    pub key: crate::RateKey,
+    pub count: u64,
+    /// Actual allocated payment, in base SHELL multiplied by 1,000,000.
+    pub paid: u128,
+}
+
+pub const MAX_PRICE_KEYS: usize = 441;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HourTotals {
-    pub u: u128,
-    pub c: u128,
-    pub o: u128,
+    pub keys: Vec<KeyTotal>,
+    pub n: u64,
     pub k: u128,
+    /// Sum of the effective request lengths of positively paid, eligible rows.
+    pub effective_length: u128,
     pub class: SellerClass,
+}
+
+impl HourTotals {
+    // n, k, effective length, fixed seller class, u16 key count, and 27 bytes per key.
+    pub const FIXED_LEN: usize = 107;
+    pub const KEY_LEN: usize = 27;
+
+    pub fn encoded_len(&self) -> usize {
+        Self::FIXED_LEN + Self::KEY_LEN * self.keys.len()
+    }
 }
 
 /// Sandbox X7.2 `seller_class`: the distinct seller wallets of benchmark
@@ -435,7 +357,7 @@ impl SellerClass {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HourBucket {
     pub hour: u64,
     pub totals: HourTotals,
@@ -452,41 +374,13 @@ pub struct BookBoosts {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-/// The seller of S1, by its wallet's address:
-/// the book proved it at `sell`.
-pub struct Seller {
-    pub wallet: Address,
-    pub miner_pubkey: PublicKey,
-    pub tls_spki_sha256: Hash,
-    pub prices: Prices,
-    pub context_length: u32,
-    pub provider: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-/// The terms of S1, 360 bytes plus the provider id and its one-byte length.
-/// The stream's init data omits `book` (it is
-/// `{dapp_id, dapp_id}` of the stream's own address) and the seller's wallet
-/// address in place of its key.
-pub struct StreamTerms {
-    pub model_hash: Hash,
-    pub buyer_wallet: Address,
-    pub buyer_pubkey: PublicKey,
-    pub buyer_box_pubkey: PublicKey,
-    pub seller: Seller,
-    pub closing_s: u32,
-    pub stream_idle_s: u32,
-    pub commission_bp: u32,
-    pub deal_money: u128,
-    pub handover_backing: u128,
-    pub protected: Option<Protected>,
-    pub covered: Option<CoveredTerms>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamState {
     pub terms: StreamTerms,
+    /// Fresh Stream: last accepted seller protocol message, with Init time as
+    /// fallback while awaiting its first handover.
     pub last_activity: u64,
+    /// Existing wire slot, now the close request time (zero means no request).
+    /// Never a closing deadline in the fresh Stream package.
     pub ends_at: u64,
     pub done: bool,
     /// The first handover is done (it returned the handover fee, S5).
@@ -584,10 +478,12 @@ impl StreamState {
 
 /// `wallet.paid`: a stream's work of one small mining
 /// epoch; the receiver proves the stream by the DApp of
-/// `book(model_hash, 0)` (N2: only flags 0).
+/// `book(model_name, 0)` (N2: only flags 0).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaidArgs {
     pub model_hash: Hash,
+    pub model_name: ModelName,
+    pub flags: u64,
     pub totals: EpochTotals,
     /// G10 provider id of the stream's seller: SHA-256 of its exact endpoint.
     pub provider_id: Hash,
@@ -613,19 +509,23 @@ pub struct EndedArgs {
 }
 
 /// `wallet.deal_opened`: the wallet proves the stream by the DApp of
-/// `book(model_hash, 0)` (N2: only flags 0).
+/// `book(model_name, 0)` (N2: only flags 0).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DealOpenedArgs {
     pub role: u8,
     pub model_hash: Hash,
+    pub model_name: ModelName,
+    pub flags: u64,
     pub money: u128,
-    pub prices: Prices,
+    pub rates: Rates,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DealEndedArgs {
     pub role: u8,
     pub model_hash: Hash,
+    pub model_name: ModelName,
+    pub flags: u64,
     pub refunded: u128,
     pub paid_total: u128,
     /// False for a terminal deployment that never opened a deal.
@@ -635,6 +535,7 @@ pub struct DealEndedArgs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OfferNotice {
     pub model_hash: Hash,
+    pub model_name: ModelName,
     pub flags: u64,
     pub earned_from: u64,
     pub earned_to: u64,
@@ -953,8 +854,7 @@ macro_rules! fixed {
     };
 }
 
-/// A record whose last field, a hash added for B §5, is absent in the body of
-/// a sender built before it: then it decodes as zero (no provider).
+/// A record with its mandatory provider digest.
 macro_rules! record_hash_tail {
     ($name:ident { $($field:ident),* ; $tail:ident }) => {
         impl Encode for $name {
@@ -967,7 +867,7 @@ macro_rules! record_hash_tail {
         impl Decode for $name {
             fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
                 $(let $field = r.get()?;)*
-                let $tail = if r.remaining() == 0 { [0; 32] } else { r.get()? };
+                let $tail = r.get()?;
                 Ok($name { $($field,)* $tail })
             }
         }
@@ -999,11 +899,6 @@ fixed!(EpochTotals {
     commission: u128,
     paid_n: u32,
     refused_n: u32
-});
-fixed!(Prices {
-    input: u64,
-    cached: u64,
-    output: u64
 });
 fixed!(Amount {
     currency_id: u32,
@@ -1037,8 +932,7 @@ fixed!(Shared {
 });
 fixed!(MarketValues {
     offer_lifetime_s: u32,
-    closing_s: u32,
-    stream_idle_s: u32,
+    invoice_s: u32,
     book_keep: u64,
     top_up: u64,
     commission_bp: u32,
@@ -1049,14 +943,38 @@ fixed!(ModuleRegistration {
     release_id: Hash,
     nitro_epoch: u64
 });
-fixed!(Registration {
-    miner_pubkey: PublicKey,
-    tls_spki_sha256: Hash,
-    platform: u8,
-    release_id: Hash,
-    issued_at: u64,
-    expires_at: u64
-});
+impl Encode for Registration {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.miner_pubkey.encode(out);
+        self.tls_spki_sha256.encode(out);
+        self.platform.encode(out);
+        self.release_id.encode(out);
+        self.issued_at.encode(out);
+        self.expires_at.encode(out);
+    }
+}
+impl Fixed for Registration {
+    const LEN: usize = 32 + 32 + 1 + 32 + 8 + 8;
+    fn read(b: &[u8]) -> Self {
+        Self {
+            miner_pubkey: Fixed::read(b),
+            tls_spki_sha256: Fixed::read(&b[32..]),
+            platform: b[64],
+            release_id: Fixed::read(&b[65..]),
+            issued_at: Fixed::read(&b[97..]),
+            expires_at: Fixed::read(&b[105..]),
+        }
+    }
+}
+impl Decode for Registration {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let value = <Self as Fixed>::read(r.bytes(Self::LEN)?);
+        if crate::platform::name(value.platform).is_none() {
+            return Err(DecodeError::Invalid);
+        }
+        Ok(value)
+    }
+}
 /// Technical section 4: the canonical inference endpoint, `https://` + a
 /// lower-case public DNS host + an optional non-default port + an optional
 /// fixed base path without a trailing slash, 1..255 ASCII bytes in total. Any
@@ -1133,21 +1051,6 @@ fn base_path(path: &[u8]) -> bool {
 }
 
 /// G12: `sell`, `reclaim` and S1 carry the exact canonical endpoint.
-fn read_provider(r: &mut Reader<'_>, len: usize) -> Result<Vec<u8>, DecodeError> {
-    let provider = r.bytes(len)?;
-    if !canonical_endpoint(provider) {
-        return Err(DecodeError::Invalid);
-    }
-    Ok(provider.to_vec())
-}
-
-fn read_call_provider(r: &mut Reader<'_>) -> Result<Vec<u8>, DecodeError> {
-    let len = r.get::<u32>()? as usize;
-    read_provider(r, len)
-}
-
-/// G12: `withdraw` and `order` carry exactly the 32 raw bytes of the
-/// endpoint digest, with the length prefix exactly 32.
 fn read_provider_digest(r: &mut Reader<'_>) -> Result<Vec<u8>, DecodeError> {
     if r.get::<u32>()? != 32 {
         return Err(DecodeError::Invalid);
@@ -1191,29 +1094,13 @@ fixed!(CoveredTerms {
     lease_ends_at: u64
 });
 
-impl Encode for Offer {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.prices.encode(out);
-        self.provider.encode(out);
-        self.context_length.encode(out);
-    }
-}
-
-impl Decode for Offer {
-    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            prices: r.get()?,
-            provider: read_call_provider(r)?,
-            context_length: r.get()?,
-        })
-    }
-}
 record!(StoredOffer {
     seller_wallet,
     provider_id,
     wallet_pubkey,
     registration,
-    offer,
+    provider,
+    rates_sha256,
     signed_at,
     offer_sig,
     expires_at,
@@ -1225,79 +1112,57 @@ record!(StoredOffer {
     replay_horizon,
     protected
 });
-fixed!(ClosedEntry {
-    status: u8,
-    code: u16,
-    input: u64,
-    cached: u64,
-    output: u64,
-    first_token_ms: u32,
-    generation_ms: u32,
-    amount: u128
-});
-fixed!(BookInit {
-    shared: Shared,
-    model_hash: Hash,
-    flags: u64
-});
-impl Encode for SellArgs {
+impl Encode for BookInit {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.wallet_pubkey.encode(out);
-        self.registration.encode(out);
-        self.offer.encode(out);
-        self.add_slots.encode(out);
-        self.slot_backing.encode(out);
-        self.expires_at.encode(out);
-        self.boost_previous_signed_at.encode(out);
-        self.boost_through.encode(out);
-        self.signed_at.encode(out);
-        self.offer_sig.encode(out);
-        if let Some(p) = &self.protected {
-            write_mask(out, 1);
-            p.protected.encode(out);
-            (p.evidence.len() as u32).encode(out);
-            out.extend_from_slice(&p.evidence);
+        self.shared.encode(out);
+        self.model_hash.encode(out);
+        self.model_name.encode(out);
+        self.flags.encode(out);
+    }
+}
+
+impl Fixed for BookInit {
+    const LEN: usize = Shared::LEN + Hash::LEN + ModelName::LEN + u64::LEN;
+    fn read(b: &[u8]) -> Self {
+        // Fixed::read is an unchecked fixed-width read; public decoding validates
+        // the embedded model identity below.
+        let hash_at = Shared::LEN;
+        let name_at = hash_at + Hash::LEN;
+        let flags_at = name_at + ModelName::LEN;
+        Self {
+            shared: Shared::read(b),
+            model_hash: Hash::read(&b[hash_at..]),
+            model_name: ModelName::read(&b[name_at..]),
+            flags: u64::read(&b[flags_at..]),
         }
     }
 }
 
-impl Decode for SellArgs {
+impl Decode for BookInit {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let wallet_pubkey = r.get()?;
-        let registration = r.get()?;
-        let offer = r.get()?;
-        let add_slots = r.get()?;
-        let slot_backing = r.get()?;
-        let expires_at = r.get()?;
-        let boost_previous_signed_at = r.get()?;
-        let boost_through = r.get()?;
-        let signed_at = r.get()?;
-        let offer_sig = r.get()?;
-        let protected = if read_mask(r, 1)? == 1 {
-            let protected = r.get()?;
-            let len = r.get::<u32>()? as usize;
-            Some(ProtectedSell {
-                protected,
-                evidence: r.bytes(len)?.to_vec(),
-            })
-        } else {
-            None
+        let shared = r.get()?;
+        let model_hash = r.get()?;
+        let model_name: ModelName = r.get()?;
+        let flags = r.get()?;
+        #[cfg(target_arch = "wasm32")]
+        let expected = avm_contract_sdk::crypto::sha256(model_name.as_bytes());
+        #[cfg(not(target_arch = "wasm32"))]
+        let expected: Hash = {
+            use sha2::Digest;
+            sha2::Sha256::digest(model_name.as_bytes()).into()
         };
+        if model_hash != expected {
+            return Err(DecodeError::Invalid);
+        }
         Ok(Self {
-            wallet_pubkey,
-            registration,
-            offer,
-            signed_at,
-            boost_previous_signed_at,
-            boost_through,
-            add_slots,
-            slot_backing,
-            expires_at,
-            offer_sig,
-            protected,
+            shared,
+            model_hash,
+            model_name,
+            flags,
         })
     }
 }
+
 impl Encode for WithdrawArgs {
     fn encode(&self, out: &mut Vec<u8>) {
         self.provider.encode(out);
@@ -1312,86 +1177,8 @@ impl Decode for WithdrawArgs {
     }
 }
 
-impl Encode for OrderArgs {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.seller_wallet.encode(out);
-        self.provider.encode(out);
-        self.buyer_pubkey.encode(out);
-        self.buyer_box_pubkey.encode(out);
-        self.prices.encode(out);
-        self.context_length.encode(out);
-        write_mask(
-            out,
-            u8::from(self.protected.is_some()) | u8::from(self.covered.is_some()) << 1,
-        );
-        if let Some(p) = &self.protected {
-            p.encode(out);
-        }
-        if let Some(c) = &self.covered {
-            c.encode(out);
-        }
-    }
-}
-
-impl Decode for OrderArgs {
-    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let seller_wallet = r.get()?;
-        let provider = read_provider_digest(r)?;
-        let buyer_pubkey = r.get()?;
-        let buyer_box_pubkey = r.get()?;
-        let prices = r.get()?;
-        let context_length = r.get()?;
-        let mask = read_mask(r, 3)?;
-        Ok(Self {
-            seller_wallet,
-            provider,
-            buyer_pubkey,
-            buyer_box_pubkey,
-            prices,
-            context_length,
-            protected: if mask & 1 != 0 { Some(r.get()?) } else { None },
-            covered: if mask & 2 != 0 { Some(r.get()?) } else { None },
-        })
-    }
-}
-
 fixed!(FundArgs { payer: Address });
-impl Encode for ReclaimArgs {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.counter.encode(out);
-        self.terms.encode_with_provider_len(out, false);
-        self.terms.encode_extension(out);
-    }
-}
 
-impl Decode for ReclaimArgs {
-    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            counter: r.get()?,
-            terms: {
-                let mut terms = StreamTerms::decode_with_provider_len(r, false)?;
-                terms.decode_extension(r)?;
-                terms
-            },
-        })
-    }
-}
-record_hash_tail!(ClosedArgs {
-    n,
-    entry,
-    seller_wallet,
-    prices;
-    provider_id
-});
-fixed!(InvoiceArgs {
-    registration: Registration,
-    n: u64,
-    cert: Certificate
-});
-fixed!(RefusalArgs {
-    n: u64,
-    cert: Certificate
-});
 impl Encode for BookState {
     fn encode(&self, out: &mut Vec<u8>) {
         crate::book::encode_snapshot(self, out);
@@ -1407,13 +1194,63 @@ fixed!(FailedDeploy {
     stream: Address,
     amount: u128
 });
-fixed!(HourTotals {
-    u: u128,
-    c: u128,
-    o: u128,
-    k: u128,
-    class: SellerClass
-});
+impl Encode for HourTotals {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.n.encode(out);
+        self.k.encode(out);
+        self.effective_length.encode(out);
+        self.class.encode(out);
+        (self.keys.len() as u16).encode(out);
+        for entry in &self.keys {
+            entry.key.kind.encode(out);
+            entry.key.size.encode(out);
+            entry.key.variant.encode(out);
+            entry.count.encode(out);
+            entry.paid.encode(out);
+        }
+    }
+}
+
+impl Decode for HourTotals {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let n = r.get()?;
+        let k = r.get()?;
+        let effective_length = r.get()?;
+        let class = r.get()?;
+        let len = usize::from(r.get::<u16>()?);
+        if len > MAX_PRICE_KEYS || r.remaining() < len * Self::KEY_LEN {
+            return Err(DecodeError::Invalid);
+        }
+        let mut keys: Vec<KeyTotal> = Vec::with_capacity(len);
+        for _ in 0..len {
+            let key = crate::RateKey {
+                kind: r.get()?,
+                size: r.get()?,
+                variant: r.get()?,
+            };
+            let count = r.get()?;
+            let paid = r.get()?;
+            if !key.valid() || keys.last().is_some_and(|last| last.key >= key) {
+                return Err(DecodeError::Invalid);
+            }
+            keys.push(KeyTotal { key, count, paid });
+        }
+        if keys
+            .iter()
+            .try_fold(0u128, |sum, entry| sum.checked_add(entry.paid))
+            != Some(k)
+        {
+            return Err(DecodeError::Invalid);
+        }
+        Ok(Self {
+            keys,
+            n,
+            k,
+            effective_length,
+            class,
+        })
+    }
+}
 impl Encode for SellerClass {
     fn encode(&self, out: &mut Vec<u8>) {
         let (tag, wallet) = match self {
@@ -1442,20 +1279,105 @@ impl Decode for SellerClass {
         Ok(Self::read(r.bytes(Self::LEN)?))
     }
 }
-fixed!(HourBucket {
-    hour: u64,
-    totals: HourTotals
-});
-record!(BookBoosts {
-    first_paid,
-    hour,
-    current,
-    buckets,
-    snapshot
-});
+record!(HourBucket { hour, totals });
+impl Encode for BookBoosts {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.encode_lazy(out);
+        self.snapshot.encode(out);
+    }
+}
+impl Decode for BookBoosts {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let mut value = Self::decode_lazy(r)?;
+        value.snapshot = r.get()?;
+        Ok(value)
+    }
+}
+impl BookBoosts {
+    pub fn encode_lazy(&self, out: &mut Vec<u8>) {
+        self.first_paid.encode(out);
+        self.hour.encode(out);
+        self.current.encode(out);
+        self.buckets.encode(out);
+    }
+    fn decode_lazy(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let first_paid = r.get()?;
+        let hour = r.get()?;
+        let current = r.get()?;
+        let len = r.get::<u32>()? as usize;
+        if len > 24 {
+            return Err(DecodeError::Invalid);
+        }
+        let mut buckets: Vec<HourBucket> = Vec::with_capacity(len);
+        for _ in 0..len {
+            let bucket: HourBucket = r.get()?;
+            if buckets.last().is_some_and(|old| old.hour >= bucket.hour)
+                || bucket.hour >= hour
+                || hour - bucket.hour > 24
+            {
+                return Err(DecodeError::Invalid);
+            }
+            buckets.push(bucket);
+        }
+        Ok(Self {
+            first_paid,
+            hour,
+            current,
+            buckets,
+            snapshot: HourTotals::default(),
+        })
+    }
+    /// Offline/inspection decoder for BK11. Materialize the exact logical
+    /// preceding-hour snapshot only here, never in the guest hot path.
+    pub fn from_lazy_bytes(raw: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(raw);
+        let mut value = Self::decode_lazy(&mut r)?;
+        if !r.is_empty() {
+            return Err(DecodeError::Invalid);
+        }
+        let mut totals = HourTotals::default();
+        let mut keys = alloc::collections::BTreeMap::<crate::RateKey, (u64, u128)>::new();
+        for b in &value.buckets {
+            let t = &b.totals;
+            totals.n = totals.n.checked_add(t.n).ok_or(DecodeError::Invalid)?;
+            totals.k = totals.k.checked_add(t.k).ok_or(DecodeError::Invalid)?;
+            totals.effective_length = totals
+                .effective_length
+                .checked_add(t.effective_length)
+                .ok_or(DecodeError::Invalid)?;
+            totals.class = totals.class.union(t.class);
+            for k in &t.keys {
+                let a = keys.entry(k.key).or_default();
+                a.0 = a.0.checked_add(k.count).ok_or(DecodeError::Invalid)?;
+                a.1 = a.1.checked_add(k.paid).ok_or(DecodeError::Invalid)?;
+            }
+        }
+        totals.keys = keys
+            .into_iter()
+            .map(|(key, (count, paid))| KeyTotal { key, count, paid })
+            .collect();
+        value.snapshot = totals;
+        Ok(value)
+    }
+}
+impl BookBoosts {
+    pub fn encoded_len(&self) -> usize {
+        1 + 8 * usize::from(self.first_paid.is_some())
+            + 8
+            + self.current.encoded_len()
+            + 4
+            + self
+                .buckets
+                .iter()
+                .map(|b| 8 + b.totals.encoded_len())
+                .sum::<usize>()
+            + self.snapshot.encoded_len()
+    }
+}
 impl Encode for OfferNotice {
     fn encode(&self, out: &mut Vec<u8>) {
         self.model_hash.encode(out);
+        self.model_name.encode(out);
         self.flags.encode(out);
         if self.earned_from != 0 || self.earned_to != 0 {
             self.earned_from.encode(out);
@@ -1468,15 +1390,16 @@ impl Encode for OfferNotice {
 impl Decode for OfferNotice {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let model_hash = r.get()?;
+        let model_name = r.get()?;
         let flags = r.get()?;
         let (earned_from, earned_to, endpoint) = match r.remaining() {
             0 => (0, 0, [0; 32]),
-            16 => (r.get()?, r.get()?, [0; 32]),
             48 => (r.get()?, r.get()?, r.get()?),
             _ => return Err(DecodeError::Trailing),
         };
         Ok(Self {
             model_hash,
+            model_name,
             flags,
             earned_from,
             earned_to,
@@ -1484,126 +1407,7 @@ impl Decode for OfferNotice {
         })
     }
 }
-impl StreamTerms {
-    fn encode_with_provider_len(&self, out: &mut Vec<u8>, short: bool) {
-        self.model_hash.encode(out);
-        self.buyer_wallet.encode(out);
-        self.buyer_pubkey.encode(out);
-        self.buyer_box_pubkey.encode(out);
-        self.seller.wallet.encode(out);
-        self.seller.miner_pubkey.encode(out);
-        self.seller.tls_spki_sha256.encode(out);
-        self.seller.prices.encode(out);
-        self.seller.context_length.encode(out);
-        if short {
-            (self.seller.provider.len() as u8).encode(out);
-            out.extend_from_slice(&self.seller.provider);
-        } else {
-            self.seller.provider.encode(out);
-        }
-        self.closing_s.encode(out);
-        self.stream_idle_s.encode(out);
-        self.commission_bp.encode(out);
-        self.deal_money.encode(out);
-        // X11.1: compatible S1 and reclaim always carry the G8 backing.
-        self.handover_backing.encode(out);
-    }
 
-    /// Sandbox X11.1: the S1 extension in bit order, nothing when ordinary.
-    pub fn encode_extension(&self, out: &mut Vec<u8>) {
-        write_mask(out, self.extension_mask());
-        self.encode_extension_fields(out);
-    }
-
-    fn extension_mask(&self) -> u8 {
-        u8::from(self.protected.is_some()) | u8::from(self.covered.is_some()) << 1
-    }
-
-    fn encode_extension_fields(&self, out: &mut Vec<u8>) {
-        if let Some(p) = &self.protected {
-            p.encode(out);
-        }
-        if let Some(c) = &self.covered {
-            c.encode(out);
-        }
-    }
-
-    /// Sandbox X11.1: reads the S1 extension that follows the ordinary fields.
-    pub fn decode_extension(&mut self, r: &mut Reader<'_>) -> Result<(), DecodeError> {
-        let mask = read_mask(r, 3)?;
-        self.decode_extension_fields(r, mask)
-    }
-
-    fn decode_extension_fields(&mut self, r: &mut Reader<'_>, mask: u8) -> Result<(), DecodeError> {
-        if mask & 1 != 0 {
-            self.protected = Some(r.get()?);
-        }
-        if mask & 2 != 0 {
-            self.covered = Some(r.get()?);
-        }
-        Ok(())
-    }
-
-    fn decode_with_provider_len(r: &mut Reader<'_>, short: bool) -> Result<Self, DecodeError> {
-        let model_hash = r.get()?;
-        let buyer_wallet = r.get()?;
-        let buyer_pubkey = r.get()?;
-        let buyer_box_pubkey = r.get()?;
-        let seller_wallet = r.get()?;
-        let seller_miner_pubkey = r.get()?;
-        let seller_tls = r.get()?;
-        let prices = r.get()?;
-        let context_length = r.get()?;
-        let provider = if short {
-            let len = r.get::<u8>()? as usize;
-            read_provider(r, len)?
-        } else {
-            read_call_provider(r)?
-        };
-        let closing_s = r.get()?;
-        let stream_idle_s = r.get()?;
-        let commission_bp = r.get()?;
-        let deal_money = r.get()?;
-        let handover_backing = r.get()?;
-        Ok(Self {
-            model_hash,
-            buyer_wallet,
-            buyer_pubkey,
-            buyer_box_pubkey,
-            seller: Seller {
-                wallet: seller_wallet,
-                miner_pubkey: seller_miner_pubkey,
-                tls_spki_sha256: seller_tls,
-                prices,
-                context_length,
-                provider,
-            },
-            closing_s,
-            stream_idle_s,
-            commission_bp,
-            deal_money,
-            handover_backing,
-            protected: None,
-            covered: None,
-        })
-    }
-}
-
-/// S1: the ordinary fields, then the X11.1 extension to the end of the init.
-impl Encode for StreamTerms {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.encode_with_provider_len(out, true);
-        self.encode_extension(out);
-    }
-}
-
-impl Decode for StreamTerms {
-    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let mut terms = Self::decode_with_provider_len(r, true)?;
-        terms.decode_extension(r)?;
-        Ok(terms)
-    }
-}
 /// The allocation bounds are a state-only extension after the S1 fields.
 /// Bit 2 remains invalid, since it carried the retired Book selection.
 const STREAM_STATE_ALLOCATION_MASK: u8 = 8;
@@ -1611,7 +1415,7 @@ const STREAM_STATE_ALLOCATION_MASK: u8 = 8;
 /// State keeps the X11.1 extension after the fixed request window.
 impl Encode for StreamState {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.terms.encode_with_provider_len(out, true);
+        self.terms.encode_base(out, true);
         self.last_activity.encode(out);
         self.ends_at.encode(out);
         self.done.encode(out);
@@ -1633,7 +1437,7 @@ impl Encode for StreamState {
 
 impl Decode for StreamState {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let mut terms = StreamTerms::decode_with_provider_len(r, true)?;
+        let mut terms = StreamTerms::decode_base(r, true)?;
         let last_activity = r.get()?;
         let ends_at = r.get()?;
         let done: bool = r.get()?;
@@ -1656,11 +1460,6 @@ impl Decode for StreamState {
             }
             Some(bounds)
         } else {
-            // Older covered Stream state carried a final count after its terms.
-            // Existing account readers can still recover that immutable S1.
-            if terms.covered.is_some() && r.remaining() == 8 {
-                r.bytes(8)?;
-            }
             None
         };
         Ok(Self {
@@ -1680,6 +1479,8 @@ impl Decode for StreamState {
 }
 record_hash_tail!(PaidArgs {
     model_hash,
+    model_name,
+    flags,
     totals;
     provider_id
 });
@@ -1698,12 +1499,16 @@ record!(EndedArgs {
 record!(DealOpenedArgs {
     role,
     model_hash,
+    model_name,
+    flags,
     money,
-    prices
+    rates
 });
 record!(DealEndedArgs {
     role,
     model_hash,
+    model_name,
+    flags,
     refunded,
     paid_total,
     opened
@@ -1865,15 +1670,10 @@ impl Encode for BoostsCounts {
     }
 }
 
-/// A wallet built before B §5 sends the 24-byte counts: no endpoint or key.
 impl Decode for BoostsCounts {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let (offers, deals, earned_from, earned_to) = (r.get()?, r.get()?, r.get()?, r.get()?);
-        let (endpoint, wallet_key) = if r.remaining() == 0 {
-            ([0; 32], [0; 32])
-        } else {
-            (r.get()?, r.get()?)
-        };
+        let (endpoint, wallet_key) = (r.get()?, r.get()?);
         Ok(Self {
             offers,
             deals,
@@ -1962,25 +1762,6 @@ impl Fixed for Address {
 impl Decode for Address {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(Address(r.array()?))
-    }
-}
-
-impl Encode for Certificate {
-    fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.0);
-    }
-}
-
-impl Fixed for Certificate {
-    const LEN: usize = core::mem::size_of::<Certificate>();
-    fn read(b: &[u8]) -> Self {
-        Certificate(Fixed::read(b))
-    }
-}
-
-impl Decode for Certificate {
-    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Certificate(r.array()?))
     }
 }
 

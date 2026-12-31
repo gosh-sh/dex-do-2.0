@@ -8,6 +8,8 @@
 //! `withdraw`. P7: no offer before its created book. Local test-only miner and
 //! node doubles.
 mod support;
+#[path = "start_order/unread_state.rs"]
+mod unread_state;
 use async_trait::async_trait;
 use axum::{body::Bytes, extract::State, http::Method, http::Uri, response::Response, Router};
 use serde_json::{json, Value};
@@ -16,18 +18,23 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
 use support::*;
 use tee_seller::{
-    BookAccount, Chain, ChainUpdate, Event, Fees, GuestClock, Identities, Runtime, Seller,
-    TlsIdentity, WalletCall,
+    daughter_chain::package, network::code, sandbox::Rent, BookAccount, Chain, ChainUpdate, Event,
+    Fees, Funds, GuestClock, Identities, Runtime, Seller, TlsIdentity, WalletCall,
 };
 use tokio::net::UnixListener;
 
+/// One base time for selection events and their packaged openings.
+fn policy_time() -> u64 {
+    static AT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| now_ms() / 1000)
+}
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -39,8 +46,11 @@ fn now_ms() -> u64 {
 /// `fail_reads` reads fail.
 #[derive(Default)]
 struct Node {
-    recovery: Mutex<Vec<tokio::time::Instant>>,
-    fail_recovery: AtomicBool,
+    recovery: Mutex<Vec<(tokio::time::Instant, u64)>>,
+    recovery_failures: AtomicU64,
+    outcomes: Mutex<Vec<Event>>,
+    invoices: AtomicU64,
+
     reads: AtomicU64,
     batches: Mutex<VecDeque<Vec<Event>>>,
     fail_reads: AtomicU64,
@@ -51,6 +61,18 @@ struct Node {
     /// How far the blocks are ahead of the host clock.
     ahead_ms: AtomicU64,
     challenge_sent: AtomicBool,
+    /// K4: that many asks for the code of the verifier come before the network has given it.
+    code_unread: AtomicU64,
+    /// The same for the code of an earlier selection.
+    earlier_unread: AtomicU64,
+}
+/// K4: the published code of `selected`, as the chain link gives it.
+fn verifier_code(selected: code::Selected) -> Option<Arc<[u8]>> {
+    let at = policy_time();
+    let critical = [1, at - 109, at - 91, at - 5, at + 5].map(|at| support::selected(at, true).0);
+    let mut codes = critical.into_iter().chain([support::selected(0, false).0]);
+    let code = codes.find(|wasm| package(blake3::hash(wasm).as_bytes()) == selected.package);
+    code.map(Arc::from)
 }
 impl Node {
     fn block(&self) -> u64 {
@@ -60,18 +82,37 @@ impl Node {
 }
 #[async_trait]
 impl Chain for Node {
+    async fn earlier_code(&self, selected: code::Selected) -> Option<Arc<[u8]>> {
+        let one_less = |n: u64| n.checked_sub(1);
+        let unread = &self.earlier_unread;
+        let unread = unread.fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        verifier_code(selected).filter(|_| unread.is_err())
+    }
+    async fn selected_code(&self, _: [u8; 64], selected: code::Selected) -> Option<Arc<[u8]>> {
+        let one_less = |n: u64| n.checked_sub(1);
+        let unread = &self.code_unread;
+        let unread = unread.fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        verifier_code(selected).filter(|_| unread.is_err())
+    }
+    async fn wallet_binding(&self, _: [u8; 64]) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        Ok((WALLET, Some(WALLET)))
+    }
     fn wallet_public_key(&self, _: &[u8]) -> Result<[u8; 32], String> {
         Ok(WALLET)
     }
     async fn restored_calls(&self, _: &[u64]) -> Result<Vec<Event>, String> {
-        self.recovery
-            .lock()
-            .unwrap()
-            .push(tokio::time::Instant::now());
-        if self.fail_recovery.swap(false, Ordering::SeqCst) {
+        self.recovery.lock().unwrap().push((
+            tokio::time::Instant::now(),
+            self.reads.load(Ordering::SeqCst),
+        ));
+        if self
+            .recovery_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
             return Err("Wallet history unavailable".into());
         }
-        Ok(Vec::new())
+        Ok(self.outcomes.lock().unwrap().clone())
     }
     async fn next_events(&self) -> Result<ChainUpdate, String> {
         let gate = self.gate.lock().unwrap().clone();
@@ -99,15 +140,15 @@ impl Chain for Node {
             block_time_ms: self.block(),
         })
     }
-    async fn lookup_deal(&self, _: [u8; 64]) -> Result<ChainUpdate, String> {
-        Err("not used".into())
-    }
     async fn wallet_send(
         &self,
         _: &[u8],
         _: u64,
         call: WalletCall,
     ) -> Result<(), tee_seller::SendError> {
+        if call.method == "invoice" {
+            self.invoices.fetch_add(1, Ordering::SeqCst);
+        }
         if call.method == "challenge" {
             self.challenge_sent.store(true, Ordering::SeqCst);
         }
@@ -128,6 +169,7 @@ impl Chain for Node {
 /// `FRESH_SIGN`, and its tool data and the seller program's state are gone.
 #[derive(Default)]
 struct Miner {
+    signing: Mutex<Vec<u64>>,
     calls: Mutex<Vec<(String, Value, u64)>>,
     refuse_admitted: AtomicU64,
     withhold_wallet: AtomicBool,
@@ -156,6 +198,65 @@ struct Miner {
     slow_capacity: AtomicBool,
     /// The tool data `seller/policy` under `Miner-Seq` 4 (T §15).
     policy: Option<Vec<u8>>,
+    /// The requests so far and the one that gets no answer.
+    requests: AtomicUsize,
+    fault: Option<(usize, Fault)>,
+    outage: Mutex<Option<tokio::time::Instant>>,
+}
+
+/// How a request goes without its answer.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// A front answers with this status.
+    Status(u16),
+    /// The connection breaks before the miner has the request.
+    Broken,
+    /// The connection breaks after the miner did it.
+    Lost,
+    /// This request and all others get a 502 for this time.
+    Outage(Duration),
+}
+const FAULTS: [Fault; 4] = [
+    Fault::Status(502),
+    Fault::Status(429),
+    Fault::Broken,
+    Fault::Lost,
+];
+
+async fn faults(
+    State(m): State<Arc<Miner>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let front = |status: u16| {
+        let page = Response::builder().status(status);
+        page.body("<html>front</html>".into()).unwrap()
+    };
+    let at = m.requests.fetch_add(1, Ordering::SeqCst);
+    let Some((number, fault)) = m.fault else {
+        return next.run(request).await;
+    };
+    if let Fault::Outage(time) = fault {
+        let began = {
+            let mut outage = m.outage.lock().unwrap();
+            if at == number {
+                *outage = Some(tokio::time::Instant::now());
+            }
+            *outage
+        };
+        if began.is_some_and(|began| began.elapsed() < time) {
+            return front(502);
+        }
+    } else if at == number {
+        match fault {
+            Fault::Status(status) => return front(status),
+            Fault::Lost => drop(next.run(request).await),
+            _ => {}
+        }
+        // The server drops the connection of a handler that panics.
+        panic!("the connection breaks off");
+    }
+    next.run(request).await
 }
 const FRESH_SIGN: [u8; 32] = [0x5a; 32];
 const NOT_READY: &str = r#"{"error":{"code":"not_ready","message":"x"}}"#;
@@ -177,17 +278,24 @@ async fn miner(
             .unwrap()
             .push((uri.path().to_owned(), seen));
     }
-    let admitted = m
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(c, _, _)| c == "PUT /v1/tool/admitted");
+    let admitted = m.calls.lock().unwrap().iter().any(|(c, body, _)| {
+        // T 6.1, 10.13: a cleared release view makes no keys.
+        c == "PUT /v1/tool/admitted"
+            && (*body != json!({"release_view":null}) || m.restored.load(Ordering::SeqCst))
+    });
     let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     m.calls
         .lock()
         .unwrap()
         .push((call.clone(), value.clone(), now_ms()));
+    if call == "POST /v1/invoice" {
+        let n = u64::from_le_bytes(body[98..106].try_into().unwrap());
+        m.signing.lock().unwrap().push(n);
+        return Response::builder()
+            .status(200)
+            .body(invoice_signer(body).await.into())
+            .unwrap();
+    }
     let stored = m.state.lock().unwrap().clone();
     let (status, body): (u16, String) = match (call.as_str(), admitted) {
         ("GET /v1/tool/data/wallet", _) if m.fail_wallet.load(Ordering::SeqCst) => {
@@ -200,7 +308,11 @@ async fn miner(
             wait_for_newer(&headers, 1).await;
             return Response::builder()
                 .header("miner-seq", "1")
-                .body("LOCAL TEST-ONLY WALLET FORMAT".into())
+                .body(
+                    [&WALLET[..], b"LOCAL TEST-ONLY WALLET FORMAT"]
+                        .concat()
+                        .into(),
+                )
                 .unwrap();
         }
         ("GET /v1/tool/data/config", true) if m.config.is_some() => {
@@ -277,6 +389,9 @@ async fn miner(
         }
         // K4, T §10.13: an unresolved selection clears the view.
         ("PUT /v1/tool/admitted", _) if value == json!({"release_view":null}) => (200, "{}".into()),
+        ("PUT /v1/tool/admitted", true) if value.get("local_release").is_some() => {
+            (200, "{}".into())
+        }
         ("PUT /v1/tool/admitted", _) => {
             let critical_at = value["critical_at"].as_u64().unwrap();
             let mut mark = m.mark.lock().unwrap();
@@ -318,6 +433,10 @@ fn harness(miner_state: Miner) -> Harness {
     let miner_state = Arc::new(miner_state);
     let router = Router::new()
         .fallback(miner)
+        .layer(axum::middleware::from_fn_with_state(
+            miner_state.clone(),
+            faults,
+        ))
         .with_state(miner_state.clone());
     let listener = UnixListener::bind(&socket).unwrap();
     let task = tokio::spawn(async move {
@@ -339,7 +458,7 @@ fn seller_of(
     wallet: [u8; 32],
     miner: [u8; 32],
 ) -> Result<Seller, String> {
-    Seller::new(
+    let mut s = Seller::new(
         Identities {
             wallet,
             // M K1: the wallet's address follows from its key.
@@ -363,10 +482,20 @@ fn seller_of(
             work: 0,
             deploy: DEPLOY_FEE,
         },
-    )
+    )?;
+    let data = selected(0, false).1;
+    s.observe(event("init", VERIFIER, "avm.account.init", data, 0))
+        .unwrap();
+    Ok(s)
 }
 fn event(id: &str, source: [u8; 64], name: &str, data: Value, block_time: u64) -> Event {
     Event {
+        chain_order: match id {
+            "sent" => "02",
+            "failed" => "03",
+            _ => "01",
+        }
+        .into(),
         id: id.as_bytes().to_vec(),
         source,
         name: name.into(),
@@ -440,7 +569,7 @@ async fn p1_a_fresh_start_reads_wallet_and_then_sends_the_admitted_body() {
         body,
         json!({"releases":[{"release_id":hex::encode([1u8;32]),
             "measurements_sha256":hex::encode([0x81u8;32]),"retire_at":null}],"critical_at":0,
-            "transfer_critical_at":0,"policy_selection":hex::encode([0u8; 32])})
+            "transfer_critical_at":0,"policy_selection":hex::encode([1u8; 32])})
     );
     assert!(
         calls.iter().any(|(c, _, _)| c == "PUT /v1/tool/state"),
@@ -468,8 +597,8 @@ async fn p13_a_transient_chain_read_error_does_not_end_the_start() {
 }
 
 /// P1, P17: a restored `wallet` that cannot be read is not an absent one:
-/// the start ends before any admitted body, so no body can make the miner
-/// destroy keys that an offer or a deal of that wallet holds.
+/// the start reads it again and sends no admitted body before, so no body can
+/// make the miner destroy keys that an offer or a deal of that wallet holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn p1_an_unknown_wallet_at_start_withholds_the_admitted_body() {
     let h = harness(Miner {
@@ -482,12 +611,88 @@ async fn p1_an_unknown_wallet_at_start_withholds_the_admitted_body() {
         .lock()
         .unwrap()
         .push_back(vec![market_event(now_ms() / 1000 - 1)]);
-    assert!(start(&h, node.clone()).await.is_err());
+    let starting = tokio::spawn({
+        let (socket, node) = (h.socket.clone(), node.clone());
+        async move { Runtime::start(socket, node, seller, Arc::new(FakeClock::default())).await }
+    });
+    observed("a second read of the wallet", || {
+        h.miner.calls.lock().unwrap().len() >= 2
+    })
+    .await;
+    assert!(!starting.is_finished());
     let calls = h.miner.calls.lock().unwrap().clone();
     let calls: Vec<_> = calls.iter().map(|(c, _, _)| c.as_str()).collect();
-    assert_eq!(calls, ["GET /v1/tool/data/wallet"]);
+    assert_eq!(calls, ["GET /v1/tool/data/wallet"; 2]);
     assert_eq!(node.reads.load(Ordering::SeqCst), 0, "no chain read");
+    h.miner.fail_wallet.store(false, Ordering::SeqCst);
+    let started = tokio::time::timeout(Duration::from_secs(20), starting).await;
+    drop(started.unwrap().unwrap().expect("the start completes"));
+    assert_eq!(admitted_puts(&h.miner).len(), 1);
     h.task.abort();
+}
+
+/// P1, P3, P17: whichever request of the start gets no answer, the start completes, with the TLS
+/// key that the miner keeps, and it sends no admitted body before it knows the wallet.
+async fn start_despite(restored: bool, fault: Option<(usize, Fault)>) -> usize {
+    let key = json!({"tls":hex::encode([7u8; 32]),"unsent":[]});
+    let h = harness(Miner {
+        restored: AtomicBool::new(restored),
+        state: Mutex::new(restored.then(|| key.clone())),
+        accept_keys: AtomicBool::new(true),
+        fault,
+        ..Miner::default()
+    });
+    let node = Arc::new(Node::default());
+    let market = market_event(now_ms() / 1000 - 1);
+    node.batches.lock().unwrap().push_back(vec![market]);
+    let started = tokio::time::timeout(
+        Duration::from_secs(40),
+        Runtime::start(
+            h.socket.clone(),
+            node,
+            seller,
+            Arc::new(FakeClock::default()),
+        ),
+    );
+    let started = started
+        .await
+        .unwrap_or_else(|_| panic!("{restored} {fault:?}: the start hangs"));
+    if let Err(error) = started {
+        panic!("{restored} {fault:?}: the start ends: {error}");
+    }
+    let states = h.miner.states.lock().unwrap().clone();
+    assert_eq!(
+        states.len(),
+        usize::from(!restored),
+        "{fault:?}: {states:?}"
+    );
+    let calls = h.miner.calls.lock().unwrap().clone();
+    assert_eq!(calls[0].0, "GET /v1/tool/data/wallet", "{fault:?}");
+    h.task.abort();
+    h.miner.requests.load(Ordering::SeqCst)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn p1_p17_the_start_survives_each_request_without_an_answer() {
+    let mut starts = tokio::task::JoinSet::new();
+    for restored in [false, true] {
+        let requests = start_despite(restored, None).await;
+        assert!(requests >= 6, "{requests}");
+        for number in 0..requests {
+            for fault in FAULTS {
+                starts.spawn(start_despite(restored, Some((number, fault))));
+            }
+        }
+        for number in [0, requests / 2] {
+            let outage = Fault::Outage(Duration::from_secs(5));
+            starts.spawn(start_despite(restored, Some((number, outage))));
+        }
+    }
+    let mut failed = 0;
+    while let Some(start) = starts.join_next().await {
+        failed += usize::from(start.is_err());
+    }
+    assert_eq!(failed, 0, "starts that did not complete");
 }
 
 /// Until `seen` holds, within a test observation window.
@@ -690,6 +895,7 @@ async fn p1_a_start_stores_only_the_tls_key_and_a_restart_stores_nothing() {
     node.batches.lock().unwrap().push_back(vec![
         market_event(time),
         event("deal", BOOK, "tee.stream.deployed", pack(&deal), time),
+        event("rates", BOOK, "tee.stream.rates", rates(&deal), time),
     ]);
     let runtime = start(&h, node).await.unwrap();
     let _ = runtime.refresh().await;
@@ -716,7 +922,7 @@ async fn p3_a_restart_restores_a_stored_state_above_256_kib() {
     state["unsent"] = (1..=600u64)
         .map(|n| {
             json!({"stream":hex::encode(STREAM),"n":n,"method":"invoice",
-                "cert":certificate(STREAM, n, 1),"cost":"1"})
+                "cert":certificate(STREAM, n, 1),"cost":"1","sequence":n,"completed_ms":0,"due":false,"settled":false})
         })
         .collect();
     let size = state.to_string().len();
@@ -737,10 +943,16 @@ async fn p3_a_restart_restores_a_stored_state_above_256_kib() {
     h.task.abort();
 }
 
+/// AVM `errors.md`.
+const VM_ACCOUNT_FROZEN: u64 = 12;
+const VM_INSUFFICIENT_BALANCE: u64 = 56;
 /// A node with books. `calls` are those that the seller wallet accepted and
 /// executed (W1); it accepts none to a book of `refused`.
 #[derive(Default)]
 struct BookNode {
+    /// The reads of the wallet's Boosts account, on a network whose packages are known; the first
+    /// one gets no answer.
+    boosts_reads: Option<AtomicUsize>,
     node: Node,
     refused: Mutex<Vec<[u8; 64]>>,
     /// While set, the node accepts no `sell`; how many it refused.
@@ -751,14 +963,23 @@ struct BookNode {
     /// The called contract is frozen; the reads of its state.
     frozen: AtomicBool,
     /// While set, the read of that state fails.
-    frozen_unknown: AtomicBool,
-    frozen_reads: AtomicUsize,
+    funds_unknown: AtomicBool,
+    funds_reads: AtomicUsize,
+    /// How long that read takes, in milliseconds.
+    funds_ms: AtomicU64,
+    /// `BOOK`'s money and unpaid storage rent, and the time of its last storage phase.
+    shell: Mutex<u128>,
+    liabilities: Mutex<u128>,
+    debt: Mutex<u128>,
+    paid_at: AtomicU32,
+    /// The account bytes of `BOOK`, which pay rent.
+    bytes: AtomicU32,
     calls: Mutex<Vec<WalletCall>>,
     stored_offers: Mutex<BTreeMap<[u8; 64], Value>>,
     /// The book `BOOK` has its code.
     exists: AtomicBool,
-    /// The book `BOOK` had its money before the start.
-    funded: AtomicBool,
+    /// While set, a payment to `BOOK` leaves the wallet and stays on its way.
+    late: AtomicBool,
     /// For each deploy of that book, whether it succeeds and whether the book exists then.
     deploys: Mutex<VecDeque<(bool, bool)>>,
     /// The native account reads of `BOOK`.
@@ -773,32 +994,97 @@ struct BookNode {
     /// unconsumed; the status reads.
     deploy_status: Mutex<Option<String>>,
     status_reads: AtomicUsize,
-    idle_eligible: bool,
+    idle_eligible: Option<bool>,
     idle_reads: Mutex<Vec<([u8; 32], u64, u64)>>,
 }
 #[async_trait]
 impl Chain for BookNode {
+    async fn earlier_code(&self, selected: code::Selected) -> Option<Arc<[u8]>> {
+        self.node.earlier_code(selected).await
+    }
+    async fn selected_code(
+        &self,
+        verifier: [u8; 64],
+        selected: code::Selected,
+    ) -> Option<Arc<[u8]>> {
+        self.node.selected_code(verifier, selected).await
+    }
+    async fn wallet_binding(&self, _: [u8; 64]) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        Ok((WALLET, Some(WALLET)))
+    }
     fn wallet_public_key(&self, _: &[u8]) -> Result<[u8; 32], String> {
         Ok(WALLET)
     }
     async fn next_events(&self) -> Result<ChainUpdate, String> {
         self.node.next_events().await
     }
-    async fn lookup_deal(&self, _: [u8; 64]) -> Result<ChainUpdate, String> {
-        Err("not used".into())
+    async fn native_account(
+        &self,
+        address: [u8; 64],
+    ) -> Result<Option<tee_seller::NativeAccount>, String> {
+        let wallet = tee_market_api::Address(SELLER_WALLET);
+        let boosts = tee_market_api::k1::boosts(&common::testing::shared(), &wallet).0;
+        if self.boosts_reads.is_none() || address != boosts {
+            return Ok(None);
+        }
+        // Init with no work, pending purchases, elections or migration.
+        let mut data = vec![tee_market_api::ROLE_BOOSTS];
+        data.extend(wallet.0);
+        data.extend(
+            [0; 64 + 4 + 4 + 8 + 16 + 16 + 1 + 16 + 1 + 1 + 8 + 8 + 2 + 2 + 64 + 1 + 4 + 1 + 8],
+        );
+        Ok(Some(tee_seller::NativeAccount {
+            data,
+            code: [1; 32],
+            shell: tee_market_api::ROOT_CLAIM_FUNDING,
+            nackl: 0,
+            time_ms: u64::MAX,
+        }))
     }
-    async fn idle_boost_eligible(&self, endpoint: [u8; 32], from: u64, through: u64) -> bool {
+    async fn active_balance(&self, _: [u8; 64]) -> Result<Option<(u128, u128)>, String> {
+        let Some(reads) = &self.boosts_reads else {
+            return Ok(None);
+        };
+        match reads.fetch_add(1, Ordering::SeqCst) {
+            0 => Err("no answer".into()),
+            // The account falls below its minimum after its first good read.
+            1 => Ok(Some((tee_market_api::ROOT_CLAIM_FUNDING, 0))),
+            _ => Ok(Some((0, 0))),
+        }
+    }
+    fn market(&self) -> Option<tee_market_api::Shared> {
+        let known = self.boosts_reads.is_some();
+        known.then(common::testing::shared)
+    }
+    async fn idle_boost_eligible(
+        &self,
+        endpoint: [u8; 32],
+        from: u64,
+        through: u64,
+    ) -> Option<bool> {
         self.idle_reads
             .lock()
             .unwrap()
             .push((endpoint, from, through));
         self.idle_eligible
     }
-    async fn frozen(&self, account: [u8; 64]) -> Option<bool> {
-        assert_eq!(account, BOOK);
-        self.frozen_reads.fetch_add(1, Ordering::SeqCst);
-        let known = !self.frozen_unknown.load(Ordering::SeqCst);
-        known.then(|| self.frozen.load(Ordering::SeqCst))
+    async fn funds(&self, account: [u8; 64]) -> Option<Funds> {
+        let rent = Rent {
+            frozen: self.frozen.load(Ordering::SeqCst),
+            due: *self.debt.lock().unwrap(),
+            last_paid: self.paid_at.load(Ordering::SeqCst),
+            bytes: self.bytes.load(Ordering::SeqCst),
+        };
+        // Only `BOOK` has such a state here; any other book has its rent paid.
+        assert!(account == BOOK || rent == Rent::default());
+        self.funds_reads.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(self.funds_ms.load(Ordering::SeqCst))).await;
+        let known = !self.funds_unknown.load(Ordering::SeqCst);
+        known.then(|| Funds {
+            shell: *self.shell.lock().unwrap(),
+            rent,
+            held: *self.liabilities.lock().unwrap(),
+        })
     }
     async fn wallet_send(
         &self,
@@ -825,7 +1111,23 @@ impl Chain for BookNode {
             sent,
             nonce.div_ceil(1000),
         )];
-        if let Some(status) = self.fails.lock().unwrap().take() {
+        let mut fails = self.fails.lock().unwrap().take();
+        let mut debt = self.debt.lock().unwrap();
+        if call.to == BOOK && call.method == "receive" && self.late.load(Ordering::SeqCst) {
+            // The test credits it.
+        } else if call.to == BOOK && call.method == "receive" {
+            *self.shell.lock().unwrap() += call.value - std::mem::take(&mut *debt);
+            let at = u32::try_from(nonce.div_ceil(1000)).unwrap();
+            self.paid_at.store(at, Ordering::SeqCst);
+            self.frozen.store(false, Ordering::SeqCst);
+        } else if call.to == BOOK && *debt > 0 {
+            fails = Some(if self.frozen.load(Ordering::SeqCst) {
+                VM_ACCOUNT_FROZEN
+            } else {
+                VM_INSUFFICIENT_BALANCE
+            });
+        }
+        if let Some(status) = fails {
             outcomes.push(event(
                 &format!("failed {nonce}"),
                 SELLER_WALLET,
@@ -855,16 +1157,16 @@ impl Chain for BookNode {
         }
         Ok(())
     }
-    /// P7: the native account of `BOOK`: with code once deployed, else funded once its
-    /// `receive` ran or it had its money before the start, else absent.
-    async fn book_account(&self, model: &str) -> Result<BookAccount, String> {
+    /// P7: the native account of `BOOK`: with code once deployed, else with the money that it
+    /// received, else absent.
+    async fn book_account(&self, model: &str, _: u64) -> Result<BookAccount, String> {
         assert_eq!(model, MODEL);
         self.reads.fetch_add(1, Ordering::SeqCst);
-        let sent = self.calls.lock().unwrap().iter().any(|c| c.to == BOOK);
+        let shell = *self.shell.lock().unwrap();
         Ok(if self.exists.load(Ordering::SeqCst) {
             BookAccount::Initialized
-        } else if sent || self.funded.load(Ordering::SeqCst) {
-            BookAccount::Uninitialized
+        } else if shell > 0 {
+            BookAccount::Uninitialized { shell }
         } else {
             BookAccount::Absent
         })
@@ -877,11 +1179,15 @@ impl Chain for BookNode {
     async fn book_init_funding(&self) -> Result<u128, String> {
         Ok(BOOK_INIT_FUNDING)
     }
-    async fn deploy_book(&self, wallet: &[u8], model: &str) -> Result<(), tee_seller::SendError> {
+    async fn deploy_book(
+        &self,
+        wallet: &[u8],
+        model: &str,
+        _: u64,
+    ) -> Result<(), tee_seller::SendError> {
         assert_eq!(wallet, b"LOCAL TEST-ONLY WALLET FORMAT");
         assert_eq!(model, MODEL);
-        let sent = self.calls.lock().unwrap().iter().any(|c| c.to == BOOK);
-        let funded = sent || self.funded.load(Ordering::SeqCst);
+        let funded = *self.shell.lock().unwrap() >= BOOK_INIT_FUNDING;
         assert!(funded, "the book's address has its money before the deploy");
         let deploy = self.deploys.lock().unwrap().pop_front();
         let (deployed, exists) = deploy.expect("no other deploy");
@@ -902,7 +1208,7 @@ impl Chain for BookNode {
 }
 
 /// P7, K2: the Book startup funding of this chain double.
-const BOOK_INIT_FUNDING: u128 = 5_010;
+const BOOK_INIT_FUNDING: u128 = tee_market_api::ACCOUNT_START;
 const SECOND: &str = "second";
 const SECOND_BOOK: [u8; 64] = [0x28; 64];
 type BookEvent = ([u8; 64], &'static str, Value);
@@ -919,7 +1225,7 @@ fn book_deployed() -> Event {
 }
 fn created(model: &str, book: [u8; 64]) -> BookEvent {
     let model_hash = hex::encode(Sha256::digest(model.as_bytes()));
-    let data = json!({"model_hash":model_hash,"flags":0});
+    let data = json!({"model_hash":model_hash,"flags":0,"model_name":model});
     (book, "tee.book.created", data)
 }
 /// A restarted runtime of `node` with every P8 condition met for `models`,
@@ -957,7 +1263,7 @@ async fn selling(
         config: Some(serde_json::to_vec(&config).unwrap()),
         ..Miner::default()
     });
-    let time = now_ms() / 1000 - 100;
+    let time = policy_time() - 100;
     let mut events = vec![
         (PARAMETERS, "tee.params.tuning", json!({"tuning":tuning()})),
         (PARAMETERS, "tee.params.market", json!({"market":market()})),
@@ -991,7 +1297,10 @@ async fn selling(
         .spki_sha256();
     let mut registered = registration(time, time + 86_400);
     registered["tls_spki_sha256"] = json!(hex::encode(spki));
-    let registered = event((usize::MAX, (SELLER_WALLET, "tee.registration", registered)));
+    let registered = event((
+        usize::MAX,
+        (SELLER_WALLET, "tee.registration_v2", registered),
+    ));
     node.node
         .batches
         .lock()
@@ -1057,19 +1366,27 @@ async fn renew_stored_offer(node: &Arc<BookNode>) -> (u64, u64, Value) {
 /// B §2 and §5: an ordinary renewal still signs when mining eligibility cannot be confirmed.
 #[tokio::test(flavor = "multi_thread")]
 async fn b2_a_renewal_without_confirmed_eligibility_signs_no_idle_interval() {
-    let node = Arc::new(BookNode::default());
-    let (_, _, renewal) = renew_stored_offer(&node).await;
-    assert_eq!(renewal["boost_previous_signed_at"], 0);
-    assert_eq!(renewal["boost_through"], 0);
-    assert_eq!(node.idle_reads.lock().unwrap().len(), 1);
+    // The events of the provider say no, or cannot be read.
+    for idle_eligible in [Some(false), None] {
+        let node = Arc::new(BookNode {
+            shell: Mutex::new(tee_market_api::ACCOUNT_MINIMUM),
+            idle_eligible,
+            ..BookNode::default()
+        });
+        let (_, _, renewal) = renew_stored_offer(&node).await;
+        assert_eq!(renewal["boost_previous_signed_at"], 0);
+        assert_eq!(renewal["boost_through"], 0);
+        assert_eq!(node.idle_reads.lock().unwrap().len(), 1);
+    }
 }
 
-/// B §2 and §5: the root confirms the interval from the original Book store, and the signature
+/// B §2 and §5: the provider's events confirm the interval from the original Book store, and the signature
 /// names the original version.
 #[tokio::test(flavor = "multi_thread")]
 async fn b2_a_renewal_signs_the_interval_confirmed_for_the_original_endpoint() {
     let node = Arc::new(BookNode {
-        idle_eligible: true,
+        shell: Mutex::new(tee_market_api::ACCOUNT_MINIMUM),
+        idle_eligible: Some(true),
         ..BookNode::default()
     });
     let (signed_at, stored_at, renewal) = renew_stored_offer(&node).await;
@@ -1090,6 +1407,7 @@ async fn b2_a_renewal_signs_the_interval_confirmed_for_the_original_endpoint() {
 #[tokio::test(flavor = "multi_thread")]
 async fn p8_the_first_sell_to_a_book_waits_for_its_accepted_withdraw() {
     let node = Arc::new(BookNode::default());
+    *node.shell.lock().unwrap() = tee_market_api::ACCOUNT_MINIMUM;
     node.refused.lock().unwrap().push(BOOK);
     let (h, runtime) = offering(&node, &[(MODEL, BOOK), (SECOND, SECOND_BOOK)]).await;
     let sell = |book| (book, "sell", OFFER_RENT + 4 * DEAL_NETWORK_FEE);
@@ -1124,54 +1442,108 @@ fn executed(node: &BookNode, method: &str) -> usize {
 }
 
 /// P19: money that makes a frozen Book active again comes without an event. The seller program
-/// reads the state of the contract that refused as frozen, and of no other, and sends the call
-/// again once it is active.
+/// reads the state of the contract that refused as frozen, and of no other, pays the debt of the Book
+/// of its offer, and sends the call again once it is active.
 #[tokio::test(flavor = "multi_thread")]
 async fn p19_a_call_that_a_frozen_book_refused_goes_out_again_once_it_is_active() {
     let node = Arc::new(BookNode::default());
+    *node.shell.lock().unwrap() = tee_market_api::ACCOUNT_MINIMUM;
     node.frozen.store(true, Ordering::SeqCst);
-    const VM_ACCOUNT_FROZEN: u64 = 12;
-    *node.fails.lock().unwrap() = Some(VM_ACCOUNT_FROZEN);
+    *node.debt.lock().unwrap() = 1_044;
+    *node.shell.lock().unwrap() = 0;
+    // An unknown state neither pays nor sends again.
+    node.funds_unknown.store(true, Ordering::SeqCst);
     let (h, runtime) = offering(&node, &[(MODEL, BOOK)]).await;
-    let refresh = || async {
-        for _ in 0..6 {
-            let _ = runtime.refresh().await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    refresh().await;
-    assert_eq!(
-        (executed(&node, "withdraw"), executed(&node, "sell")),
-        (1, 0)
-    );
-    // An unknown state is not an active one.
-    node.frozen_unknown.store(true, Ordering::SeqCst);
-    let reads = node.frozen_reads.load(Ordering::SeqCst);
-    refresh().await;
-    assert!(node.frozen_reads.load(Ordering::SeqCst) > reads);
-    assert_eq!(executed(&node, "withdraw"), 1);
-    node.frozen_unknown.store(false, Ordering::SeqCst);
-    node.frozen.store(false, Ordering::SeqCst);
-    refresh().await;
-    assert_eq!(
-        (executed(&node, "withdraw"), executed(&node, "sell")),
-        (2, 1)
-    );
-    // Nothing waits for a frozen contract any more: no further read.
-    let reads = node.frozen_reads.load(Ordering::SeqCst);
-    refresh().await;
-    assert_eq!(node.frozen_reads.load(Ordering::SeqCst), reads);
+    refresh(&runtime).await;
+    assert!(node.funds_reads.load(Ordering::SeqCst) > 1);
+    assert_eq!(book_calls(&node), ["withdraw"]);
+    node.funds_unknown.store(false, Ordering::SeqCst);
+    refresh(&runtime).await;
+    let calls = ["withdraw", "receive", "withdraw", "sell"];
+    assert_eq!(book_calls(&node), calls);
+    // A new event from the recovered Book prompts a fresh read without a second payment.
+    let signed_at = node.calls.lock().unwrap().last().unwrap().body["signed_at"]
+        .as_u64()
+        .unwrap();
+    node.node.batches.lock().unwrap().push_back(vec![event(
+        "recovered book", BOOK, "tee.offer.stored",
+        json!({"seller_wallet":hex::encode(SELLER_WALLET),"provider":hex::encode(endpoint_digest(PROVIDER)),
+            "miner_pubkey":hex::encode(miner_key()),"signed_at":signed_at}),
+        signed_at + 1,
+    )]);
+    let reads = node.funds_reads.load(Ordering::SeqCst);
+    refresh(&runtime).await;
+    assert!(node.funds_reads.load(Ordering::SeqCst) > reads);
+    assert_eq!(book_calls(&node), calls);
     drop(runtime);
     h.task.abort();
+}
+
+/// P7, P19: a Book that owes storage rent refuses every call and emits no event. The seller program
+/// pays exactly that rent with one `receive`; the refused `withdraw` then goes out again, and
+/// the offer after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn p7_a_book_that_owes_rent_is_paid_and_takes_the_refused_withdraw_and_the_offer() {
+    let node = Arc::new(BookNode::default());
+    *node.shell.lock().unwrap() = tee_market_api::ACCOUNT_MINIMUM;
+    *node.debt.lock().unwrap() = 1_044;
+    *node.shell.lock().unwrap() = 0;
+    // The first native view is unavailable until the refusal.
+    node.funds_unknown.store(true, Ordering::SeqCst);
+    let (h, runtime) = offering(&node, &[(MODEL, BOOK)]).await;
+    refresh(&runtime).await;
+    assert_eq!(book_calls(&node), ["withdraw"]);
+    node.funds_unknown.store(false, Ordering::SeqCst);
+    refresh(&runtime).await;
+    let calls = ["withdraw", "receive", "withdraw", "sell"];
+    assert_eq!(book_calls(&node), calls);
+    assert_eq!(node.calls.lock().unwrap()[1].value, 2_000_001_044);
+    drop(runtime);
+    h.task.abort();
+}
+
+/// P7, P8: a Book whose money ends before the offer does gets, before the `sell`, what its rent up to
+/// that time costs above its own money.
+#[tokio::test(flavor = "multi_thread")]
+async fn p7_a_book_gets_the_rent_up_to_the_expiry_of_an_offer_before_it() {
+    let node = Arc::new(BookNode::default());
+    *node.shell.lock().unwrap() = tee_market_api::ACCOUNT_MINIMUM;
+    let paid = u32::try_from(now_ms() / 1000).unwrap();
+    node.paid_at.store(paid, Ordering::SeqCst);
+    node.bytes.store(5_000, Ordering::SeqCst);
+    *node.shell.lock().unwrap() = 1_000_000;
+    let (h, runtime) = offering(&node, &[(MODEL, BOOK)]).await;
+    refresh(&runtime).await;
+    assert_eq!(book_calls(&node), ["receive", "withdraw", "sell"]);
+    let calls = node.calls.lock().unwrap().clone();
+    assert_eq!(calls[0].value, 1_999_000_000);
+    drop(runtime);
+    h.task.abort();
+}
+
+async fn refresh(runtime: &Runtime) {
+    for _ in 0..8 {
+        let _ = runtime.refresh().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The methods of the seller wallet's calls to `BOOK`, its only book, in their order.
+fn book_calls(node: &BookNode) -> Vec<String> {
+    let calls = node.calls.lock().unwrap();
+    assert!(calls.iter().all(|call| call.to == BOOK));
+    calls.iter().map(|call| call.method.clone()).collect()
 }
 
 /// P19: the running program reads that state itself, after each read of the event view.
 #[tokio::test(flavor = "multi_thread")]
 async fn p19_the_served_program_follows_a_frozen_book() {
     let node = Arc::new(BookNode::default());
+    *node.shell.lock().unwrap() = tee_market_api::ACCOUNT_MINIMUM;
     node.frozen.store(true, Ordering::SeqCst);
-    const VM_ACCOUNT_FROZEN: u64 = 12;
-    *node.fails.lock().unwrap() = Some(VM_ACCOUNT_FROZEN);
+    *node.debt.lock().unwrap() = 1_044;
+    *node.shell.lock().unwrap() = 0;
+    node.funds_unknown.store(true, Ordering::SeqCst);
     let (h, runtime) = offering(&node, &[(MODEL, BOOK)]).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let served = tokio::spawn(runtime.serve(listener));
@@ -1186,12 +1558,44 @@ async fn p19_the_served_program_follows_a_frozen_book() {
             tokio::time::timeout(Duration::from_secs(20), wait).await
         }
     };
-    let read = until(|node| node.frozen_reads.load(Ordering::SeqCst) > 1).await;
+    let read = until(|node| node.funds_reads.load(Ordering::SeqCst) > 1).await;
     read.expect("the program reads the frozen book");
     assert_eq!(executed(&node, "withdraw"), 1);
-    node.frozen.store(false, Ordering::SeqCst);
+    node.funds_unknown.store(false, Ordering::SeqCst);
     let sent = until(|node| executed(node, "withdraw") == 2 && executed(node, "sell") == 1).await;
     sent.expect("the refused withdraw goes out again");
+    served.abort();
+    h.task.abort();
+}
+
+/// P7, P8: the running program makes the offer that waits for the money of its Book after the block
+/// whose read shows it, and waits for no other block.
+#[tokio::test(flavor = "multi_thread")]
+async fn p7_a_held_offer_goes_out_after_the_block_that_shows_the_money() {
+    let node = Arc::new(BookNode::default());
+    *node.shell.lock().unwrap() = 0;
+    node.late.store(true, Ordering::SeqCst);
+    let (h, runtime) = offering(&node, &[(MODEL, BOOK)]).await;
+    refresh(&runtime).await;
+    assert_eq!(book_calls(&node), ["receive", "withdraw"]);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *node.node.gate.lock().unwrap() = Some(gate.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let served = tokio::spawn(runtime.serve(listener));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    *node.shell.lock().unwrap() = 1_000_000_000_000;
+    let now = u32::try_from(now_ms() / 1000).unwrap();
+    node.paid_at.store(now + 1, Ordering::SeqCst);
+    // The read ends after the pass that starts with the block.
+    node.funds_ms.store(500, Ordering::SeqCst);
+    gate.add_permits(1);
+    let sold = async {
+        while executed(&node, "sell") == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let sold = tokio::time::timeout(Duration::from_secs(20), sold).await;
+    sold.expect("the offer goes out without another block");
     served.abort();
     h.task.abort();
 }
@@ -1201,6 +1605,7 @@ async fn p19_the_served_program_follows_a_frozen_book() {
 #[tokio::test(flavor = "multi_thread")]
 async fn p8_a_sell_that_the_node_refused_goes_out_again() {
     let node = Arc::new(BookNode::default());
+    *node.shell.lock().unwrap() = tee_market_api::ACCOUNT_MINIMUM;
     node.refuse_sells.store(true, Ordering::SeqCst);
     let (h, runtime) = selling(&node, &[(MODEL, BOOK)], vec![created(MODEL, BOOK)]).await;
     let refresh = || async {
@@ -1237,8 +1642,14 @@ async fn p7_an_offer_waits_for_its_created_book() {
         (false, vec![(false, false), (true, true)]),
     ] {
         let case = format!("{exists} {deploys:?}");
+        let balance = if exists {
+            tee_market_api::ACCOUNT_MINIMUM
+        } else {
+            0
+        };
         let node = Arc::new(BookNode {
             exists: AtomicBool::new(exists),
+            shell: Mutex::new(balance),
             deploys: Mutex::new(deploys.into()),
             ..BookNode::default()
         });
@@ -1406,7 +1817,7 @@ async fn p7_an_executed_receive_with_a_lost_reply_deploys_from_the_native_accoun
 #[tokio::test(flavor = "multi_thread")]
 async fn p7_a_deploy_without_a_native_outcome_is_awaited_not_sent_again() {
     let node = Arc::new(BookNode {
-        funded: AtomicBool::new(true),
+        shell: Mutex::new(BOOK_INIT_FUNDING),
         deploy_unknown: Mutex::new(Some(tee_seller::SendError::Unknown {
             message_hash: Some("deploy-hash".into()),
             node: Some("http://node.invalid".into()),
@@ -1440,7 +1851,7 @@ async fn p7_a_deploy_without_a_native_outcome_is_awaited_not_sent_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn p7_a_lost_deploy_response_does_not_authorize_another_deploy() {
     let node = Arc::new(BookNode {
-        funded: AtomicBool::new(true),
+        shell: Mutex::new(BOOK_INIT_FUNDING),
         deploy_unknown: Mutex::new(Some(tee_seller::SendError::unknown())),
         deploys: Mutex::new([(true, false), (true, true)].into()),
         ..BookNode::default()
@@ -1456,12 +1867,52 @@ async fn p7_a_lost_deploy_response_does_not_authorize_another_deploy() {
     h.task.abort();
 }
 
+/// P7, P19: a lost deploy goes out again each time that the event view passed its `expire_at` while
+/// the book's account still has no code: no attempt can run any more. The book is not funded again.
+#[tokio::test(flavor = "multi_thread")]
+async fn p7_a_lost_deploy_goes_out_again_past_its_expire_at() {
+    let named = || tee_seller::SendError::Unknown {
+        message_hash: Some("deploy-hash".into()),
+        node: Some("http://node.invalid".into()),
+    };
+    let unknowns: [fn() -> tee_seller::SendError; 2] = [tee_seller::SendError::unknown, named];
+    for unknown in unknowns {
+        let node = Arc::new(BookNode {
+            deploy_unknown: Mutex::new(Some(unknown())),
+            deploys: Mutex::new([(true, false), (true, false), (true, false), (true, true)].into()),
+            ..BookNode::default()
+        });
+        let (h, runtime) = selling(&node, &[(MODEL, BOOK)], vec![]).await;
+        let refresh = || async {
+            for _ in 0..8 {
+                let _ = runtime.refresh().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        refresh().await;
+        for (left, ahead_ms) in [(3, 400_000), (2, 800_000), (1, 1_200_000)] {
+            assert_eq!(node.deploys.lock().unwrap().len(), left, "one deploy");
+            let lost = (left > 1).then(unknown);
+            *node.deploy_unknown.lock().unwrap() = lost;
+            node.node.ahead_ms.store(ahead_ms, Ordering::SeqCst);
+            refresh().await;
+        }
+        assert!(node.deploys.lock().unwrap().is_empty());
+        assert!(node.exists.load(Ordering::SeqCst));
+        let calls = std::mem::take(&mut *node.calls.lock().unwrap());
+        let funding = calls.iter().filter(|c| c.method == "receive").count();
+        assert_eq!(funding, 1, "one funding");
+        drop(runtime);
+        h.task.abort();
+    }
+}
+
 /// P7: the book's actual native account decides after a start, not the seller
-/// program's memory. An absent book receives its startup funding and deploy, a funded book
-/// without code only deploy, and an initialized book needs no further action.
-async fn book_from_native_account(funded: bool, exists: bool) -> (Vec<(String, u128)>, bool) {
+/// program's memory. A book without code receives what it lacks of its startup funding and its
+/// deploy, and an initialized book needs no further action.
+async fn book_from_native_account(shell: u128, exists: bool) -> (Vec<(String, u128)>, bool) {
     let node = Arc::new(BookNode {
-        funded: AtomicBool::new(funded),
+        shell: Mutex::new(shell),
         exists: AtomicBool::new(exists),
         deploys: Mutex::new(if exists { vec![] } else { vec![(true, true)] }.into()),
         ..BookNode::default()
@@ -1474,7 +1925,7 @@ async fn book_from_native_account(funded: bool, exists: bool) -> (Vec<(String, u
     let calls = std::mem::take(&mut *node.calls.lock().unwrap());
     assert!(calls.iter().all(|call| call.to == BOOK));
     let calls = calls.iter().map(|c| (c.method.clone(), c.value)).collect();
-    assert!(node.deploys.lock().unwrap().is_empty(), "{funded} {exists}");
+    assert!(node.deploys.lock().unwrap().is_empty(), "{shell} {exists}");
     assert!(node.reads.load(Ordering::SeqCst) > 0);
     let deployed = node.exists.load(Ordering::SeqCst);
     drop(runtime);
@@ -1483,19 +1934,74 @@ async fn book_from_native_account(funded: bool, exists: bool) -> (Vec<(String, u
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn p7_an_absent_book_is_funded_once_and_deployed() {
-    let (calls, deployed) = book_from_native_account(false, false).await;
+    let (calls, deployed) = book_from_native_account(0, false).await;
     assert_eq!(calls, [("receive".to_owned(), BOOK_INIT_FUNDING)]);
     assert!(deployed);
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn p7_a_funded_undeployed_book_is_deployed_without_new_funding() {
-    let (calls, deployed) = book_from_native_account(true, false).await;
-    assert_eq!(calls, []);
-    assert!(deployed);
+    for shell in [BOOK_INIT_FUNDING, BOOK_INIT_FUNDING + 1] {
+        let (calls, deployed) = book_from_native_account(shell, false).await;
+        assert_eq!(calls, []);
+        assert!(deployed);
+    }
+}
+/// Anyone can send money to the address of a book before its first seller opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn p7_an_undeployed_book_gets_exactly_what_it_lacks_and_is_deployed() {
+    for shell in [1, BOOK_INIT_FUNDING - 1] {
+        let (calls, deployed) = book_from_native_account(shell, false).await;
+        assert_eq!(calls, [("receive".to_owned(), BOOK_INIT_FUNDING - shell)]);
+        assert!(deployed);
+    }
+}
+/// P7, P19: the payment of what a book lacks is not repeated while it is on its way, neither
+/// after another sender's transfer nor after a restart; the book is deployed once it arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn p7_the_payment_on_its_way_to_a_book_is_not_repeated() {
+    let node = Arc::new(BookNode {
+        shell: Mutex::new(1),
+        late: AtomicBool::new(true),
+        deploys: Mutex::new([(true, true)].into()),
+        ..BookNode::default()
+    });
+    let refresh = |runtime: Arc<Runtime>| async move {
+        for _ in 0..4 {
+            let _ = runtime.refresh().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let paid = || {
+        let calls = node.calls.lock().unwrap();
+        let paid = |c: &WalletCall| (c.to, c.method.clone(), c.value);
+        calls.iter().map(paid).collect::<Vec<_>>()
+    };
+    let once = [(BOOK, "receive".to_owned(), BOOK_INIT_FUNDING - 1)];
+    let (h, runtime) = selling(&node, &[(MODEL, BOOK)], vec![]).await;
+    refresh(runtime.clone()).await;
+    assert_eq!(paid(), once);
+    *node.shell.lock().unwrap() += BOOK_INIT_FUNDING / 2;
+    refresh(runtime.clone()).await;
+    assert_eq!(paid(), once, "after another sender's transfer");
+    drop(runtime);
+    h.task.abort();
+
+    let sent = json!({"nonce":1,"to":hex::encode(BOOK),"value":once[0].2.to_string()});
+    let history = vec![(SELLER_WALLET, "tee.wallet.sent", sent)];
+    let (h, runtime) = selling(&node, &[(MODEL, BOOK)], history).await;
+    refresh(runtime.clone()).await;
+    assert_eq!(paid(), once, "after a restart");
+    assert!(!node.exists.load(Ordering::SeqCst));
+    *node.shell.lock().unwrap() += once[0].2;
+    refresh(runtime.clone()).await;
+    assert_eq!(paid(), once);
+    assert!(node.exists.load(Ordering::SeqCst));
+    drop(runtime);
+    h.task.abort();
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn p7_a_book_with_code_is_neither_funded_nor_deployed() {
-    let (calls, deployed) = book_from_native_account(false, true).await;
+    let (calls, deployed) = book_from_native_account(0, true).await;
     assert_eq!(calls, []);
     assert!(deployed);
 }
@@ -1506,7 +2012,7 @@ async fn p7_a_book_with_code_is_neither_funded_nor_deployed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn p17_a_restart_sends_the_previous_critical_at_until_the_deal_has_ended() {
     let h = harness(Miner::default());
-    let time = now_ms() / 1000 - 100;
+    let time = policy_time() - 100;
     let node = Arc::new(Node::default());
     node.batches
         .lock()
@@ -1530,14 +2036,19 @@ async fn p17_a_restart_sends_the_previous_critical_at_until_the_deal_has_ended()
         restored: AtomicBool::new(true),
         ..Miner::default()
     });
-    let policy =
-        |effective_at: u64| json!({"scope":"tdx:*:*","effective_at":effective_at,"critical":1});
+    let policy = |at| selected(at, true).1;
     let (book, name, data) = created(MODEL, BOOK);
     node.batches.lock().unwrap().push_back(vec![
         market_event(time),
         // P3, P17: the book is known by its created event, with no `config`.
         event("created", book, name, data, time - 30),
-        event("first", VERIFIER, "tee.policy", policy(time - 9), time - 9),
+        event(
+            "first",
+            VERIFIER,
+            "tee.code.selected",
+            policy(time - 9),
+            time - 9,
+        ),
         // A deal of earlier keys that has ended holds nothing.
         event(
             "ended deal",
@@ -1557,11 +2068,12 @@ async fn p17_a_restart_sends_the_previous_critical_at_until_the_deal_has_ended()
         event(
             "registration",
             SELLER_WALLET,
-            "tee.registration",
+            "tee.registration_v2",
             registration(time, time + 86_400),
             time,
         ),
         event("deal", BOOK, "tee.stream.deployed", pack(&deal), time),
+        event("rates", BOOK, "tee.stream.rates", rates(&deal), time),
         event(
             "funded",
             STREAM,
@@ -1569,7 +2081,13 @@ async fn p17_a_restart_sends_the_previous_critical_at_until_the_deal_has_ended()
             json!({"amount":1000}),
             time,
         ),
-        event("second", VERIFIER, "tee.policy", policy(time + 9), time),
+        event(
+            "second",
+            VERIFIER,
+            "tee.code.selected",
+            policy(time + 9),
+            time,
+        ),
     ]);
     let runtime = start(&h, node.clone()).await.unwrap();
     // P1: the restored `wallet` is read before the first body, which the
@@ -1616,24 +2134,47 @@ async fn p17_a_restart_withdraws_a_standing_offer_before_the_new_critical_at() {
             config: Some(serde_json::to_vec(&config()).unwrap()),
             ..Miner::default()
         });
-        let time = now_ms() / 1000 - 100;
+        let time = policy_time() - 100;
         let node = Arc::new(BookNode::default());
-        let policy =
-            |effective_at: u64| json!({"scope":"tdx:*:*","effective_at":effective_at,"critical":1});
+        *node.shell.lock().unwrap() = tee_market_api::ACCOUNT_MINIMUM;
+        let policy = |at| selected(at, true).1;
         let mut keys = registration(time + age, time + 86_400);
         keys["miner_pubkey"] = json!(hex::encode(key));
         let stored = json!({"seller_wallet":hex::encode(SELLER_WALLET),"provider":hex::encode(endpoint_digest(PROVIDER)),
             "miner_pubkey":hex::encode(key),"signed_at":time});
         let (book, name, data) = created(MODEL, BOOK);
-        node.node.batches.lock().unwrap().push_back(vec![
+        let mut history = vec![
             market_event(time),
             // P3, P17: the book is known by its created event before the `config`.
             event("created", book, name, data, time - 30),
-            event("first", VERIFIER, "tee.policy", policy(time - 9), time - 9),
-            event("keys", SELLER_WALLET, "tee.registration", keys, time),
+            event(
+                "first",
+                VERIFIER,
+                "tee.code.selected",
+                policy(time - 9),
+                time - 9,
+            ),
+            event("keys", SELLER_WALLET, "tee.registration_v2", keys, time),
             event("stored", BOOK, "tee.offer.stored", stored, time),
-            event("second", VERIFIER, "tee.policy", policy(time + 9), time),
-        ]);
+            event(
+                "second",
+                VERIFIER,
+                "tee.code.selected",
+                policy(time + 9),
+                time,
+            ),
+        ];
+        if key != miner_key() {
+            // R2: the predecessor's offer is ours to withdraw only once this key is current.
+            history.push(event(
+                "successor",
+                SELLER_WALLET,
+                "tee.registration_v2",
+                registration(time, time + 86_400),
+                time,
+            ));
+        }
+        node.node.batches.lock().unwrap().push_back(history);
         let clock = Arc::new(FakeClock::default());
         let runtime = tokio::time::timeout(
             Duration::from_secs(20),
@@ -1677,7 +2218,7 @@ async fn p17_a_restart_withdraws_a_standing_offer_before_the_new_critical_at() {
 /// is not handed over, and the new `critical_at` goes out once both ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn p17_a_restart_holds_the_previous_critical_at_for_a_removed_model() {
-    let time = now_ms() / 1000 - 100;
+    let time = policy_time() - 100;
     // A first start keeps the TLS key in the seller program's state.
     let first = harness(Miner::default());
     let node = Arc::new(Node::default());
@@ -1698,6 +2239,7 @@ async fn p17_a_restart_holds_the_previous_critical_at_for_a_removed_model() {
         ..Miner::default()
     });
     let node = Arc::new(BookNode::default());
+    *node.shell.lock().unwrap() = tee_market_api::ACCOUNT_MINIMUM;
     let stream = stream_address(SECOND_BOOK, 0x2c);
     let mut deal = deal_fields(stream);
     deal["tls_spki_sha256"] = json!(hex::encode(tls.spki_sha256()));
@@ -1708,15 +2250,20 @@ async fn p17_a_restart_holds_the_previous_critical_at_for_a_removed_model() {
         .lock()
         .unwrap()
         .insert(SECOND_BOOK, stored.clone());
-    let policy =
-        |effective_at: u64| json!({"scope":"tdx:*:*","effective_at":effective_at,"critical":1});
+    let policy = |at| selected(at, true).1;
     let (book, name, data) = created(SECOND, SECOND_BOOK);
     let keys = registration(time, time + 86_400);
     node.node.batches.lock().unwrap().push_back(vec![
         market_event(time),
         event("created", book, name, data, time - 30),
-        event("first", VERIFIER, "tee.policy", policy(time - 9), time - 9),
-        event("keys", SELLER_WALLET, "tee.registration", keys, time),
+        event(
+            "first",
+            VERIFIER,
+            "tee.code.selected",
+            policy(time - 9),
+            time - 9,
+        ),
+        event("keys", SELLER_WALLET, "tee.registration_v2", keys, time),
         event("stored", SECOND_BOOK, "tee.offer.stored", stored, time),
         event(
             "deal",
@@ -1725,6 +2272,7 @@ async fn p17_a_restart_holds_the_previous_critical_at_for_a_removed_model() {
             pack(&deal),
             time,
         ),
+        event("rates", SECOND_BOOK, "tee.stream.rates", rates(&deal), time),
         event(
             "funded",
             stream,
@@ -1732,7 +2280,13 @@ async fn p17_a_restart_holds_the_previous_critical_at_for_a_removed_model() {
             json!({"amount":1000}),
             time,
         ),
-        event("second", VERIFIER, "tee.policy", policy(time + 9), time),
+        event(
+            "second",
+            VERIFIER,
+            "tee.code.selected",
+            policy(time + 9),
+            time,
+        ),
     ]);
     // M K1: the book of `SECOND` is its K1 book although no `config` selects it.
     let seller = |tls_spki_sha256, wallet, miner| {
@@ -1841,6 +2395,15 @@ struct SlowerLater {
 }
 #[async_trait]
 impl Chain for SlowerLater {
+    async fn earlier_code(&self, selected: code::Selected) -> Option<Arc<[u8]>> {
+        verifier_code(selected)
+    }
+    async fn selected_code(&self, _: [u8; 64], selected: code::Selected) -> Option<Arc<[u8]>> {
+        verifier_code(selected)
+    }
+    async fn wallet_binding(&self, _: [u8; 64]) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        Ok((WALLET, Some(WALLET)))
+    }
     fn wallet_public_key(&self, _: &[u8]) -> Result<[u8; 32], String> {
         Ok(WALLET)
     }
@@ -1853,9 +2416,6 @@ impl Chain for SlowerLater {
             events,
             block_time_ms,
         })
-    }
-    async fn lookup_deal(&self, _: [u8; 64]) -> Result<ChainUpdate, String> {
-        Err("not used".into())
     }
     async fn wallet_send(
         &self,
@@ -1899,8 +2459,8 @@ async fn p17_after_the_start_the_admitted_body_follows_each_observation() {
     node.batches.lock().unwrap().push_back(vec![event(
         "policy",
         VERIFIER,
-        "tee.policy",
-        json!({"scope":"tdx:*:*","effective_at":now_ms() / 1000 + 3600,"critical":0}),
+        "tee.code.selected",
+        selected(0, false).1,
         now_ms() / 1000 - 1,
     )]);
     let _ = runtime.refresh().await;
@@ -1918,6 +2478,15 @@ struct QueuedBlocks {
 }
 #[async_trait]
 impl Chain for QueuedBlocks {
+    async fn earlier_code(&self, selected: code::Selected) -> Option<Arc<[u8]>> {
+        verifier_code(selected)
+    }
+    async fn selected_code(&self, _: [u8; 64], selected: code::Selected) -> Option<Arc<[u8]>> {
+        verifier_code(selected)
+    }
+    async fn wallet_binding(&self, _: [u8; 64]) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        Ok((WALLET, Some(WALLET)))
+    }
     fn wallet_public_key(&self, _: &[u8]) -> Result<[u8; 32], String> {
         Ok(WALLET)
     }
@@ -1936,9 +2505,6 @@ impl Chain for QueuedBlocks {
             events,
             block_time_ms,
         })
-    }
-    async fn lookup_deal(&self, _: [u8; 64]) -> Result<ChainUpdate, String> {
-        Err("not used".into())
     }
     async fn wallet_send(
         &self,
@@ -1961,7 +2527,7 @@ async fn p17_after_a_start_on_a_lagging_node_no_body_goes_below_the_delivered_on
         refuse_admitted: AtomicU64::new(1),
         ..Miner::default()
     });
-    let now = now_ms() / 1000;
+    let now = policy_time();
     let node = Arc::new(QueuedBlocks::default());
     *node.blocks.lock().unwrap() = VecDeque::from([(now + 10) * 1000, (now + 1) * 1000]);
     node.batches.lock().unwrap().push_back(vec![
@@ -1969,8 +2535,8 @@ async fn p17_after_a_start_on_a_lagging_node_no_body_goes_below_the_delivered_on
         event(
             "critical",
             VERIFIER,
-            "tee.policy",
-            json!({"scope":"tdx:*:*","effective_at":now + 5,"critical":1}),
+            "tee.code.selected",
+            selected(policy_time() + 5, true).1,
             now,
         ),
     ]);
@@ -2022,7 +2588,7 @@ async fn p1_the_wallet_and_miner_keys_come_after_the_body_from_the_miner() {
         },
         Arc::new(FakeClock::default()),
     ));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    waits_after_the_tls_key(&h.miner, 0).await;
     assert!(!start.is_finished(), "the start waits for the wallet");
     let calls: Vec<String> = h
         .miner
@@ -2052,6 +2618,24 @@ async fn p1_the_wallet_and_miner_keys_come_after_the_body_from_the_miner() {
     assert_eq!(keys.lock().unwrap()[1], (WALLET, miner_key()));
 }
 
+/// Waits until a start, whose miner calls begin at `from`, published its TLS key and then read
+/// `wallet` again: the state in which it waits for the wallet.
+async fn waits_after_the_tls_key(miner: &Miner, from: usize) {
+    let waits = || {
+        let calls = miner.calls.lock().unwrap();
+        let mut calls = calls[from..].iter();
+        calls.any(|c| c.0 == "PUT /v1/tool/keys/tls_spki_sha256")
+            && calls.any(|c| c.0 == "GET /v1/tool/data/wallet")
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !waits() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the start publishes the TLS key and waits for the wallet");
+}
+
 /// The wallet and miner keys each seller of a start was made with.
 type Keys = Arc<Mutex<Vec<([u8; 32], [u8; 32])>>>;
 
@@ -2063,7 +2647,7 @@ type Keys = Arc<Mutex<Vec<([u8; 32], [u8; 32])>>>;
 async fn p17_after_a_fresh_miner_start_the_seller_program_starts_again() {
     let h = harness(Miner::default());
     let node = Arc::new(Node::default());
-    let time = now_ms() / 1000;
+    let time = policy_time();
     node.batches
         .lock()
         .unwrap()
@@ -2094,8 +2678,8 @@ async fn p17_after_a_fresh_miner_start_the_seller_program_starts_again() {
     let critical = event(
         "critical",
         VERIFIER,
-        "tee.policy",
-        json!({"scope":"tdx:*:*","effective_at":time - 5,"critical":1}),
+        "tee.code.selected",
+        selected(policy_time() - 5, true).1,
         time - 1,
     );
     node.batches
@@ -2103,13 +2687,15 @@ async fn p17_after_a_fresh_miner_start_the_seller_program_starts_again() {
         .unwrap()
         .push_back(vec![critical.clone()]);
     let _ = runtime.refresh().await;
-    let listener = tokio::time::timeout(Duration::from_secs(20), serving)
+    tokio::time::timeout(Duration::from_secs(20), serving)
         .await
         .expect("serving ends at the fresh start")
         .unwrap()
         .unwrap();
     drop(runtime);
-    // A new start reads the chain's events again.
+    // A new start reads the chain's events again, from its own connection: a read of the former
+    // start that is still under way takes none of them.
+    let node = Arc::new(Node::default());
     node.batches
         .lock()
         .unwrap()
@@ -2121,7 +2707,7 @@ async fn p17_after_a_fresh_miner_start_the_seller_program_starts_again() {
         keep(keys.clone()),
         clock,
     ));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    waits_after_the_tls_key(&h.miner, before).await;
     assert!(
         !restart.is_finished(),
         "the start waits for the wallet again"
@@ -2153,7 +2739,6 @@ async fn p17_after_a_fresh_miner_start_the_seller_program_starts_again() {
         .unwrap()
         .unwrap();
     assert_eq!(*keys.lock().unwrap().last().unwrap(), (WALLET, FRESH_SIGN));
-    drop(listener);
     h.task.abort();
 }
 
@@ -2196,7 +2781,7 @@ async fn fresh_start_during_the_wallet_wait(withhold_status: bool) {
         },
         Arc::new(FakeClock::default()),
     ));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    waits_after_the_tls_key(&h.miner, 0).await;
     assert!(!start.is_finished(), "the start waits for the wallet");
     let published = |m: &Miner| {
         m.calls
@@ -2215,8 +2800,8 @@ async fn fresh_start_during_the_wallet_wait(withhold_status: bool) {
     node.batches.lock().unwrap().push_back(vec![event(
         "critical",
         VERIFIER,
-        "tee.policy",
-        json!({"scope":"tdx:*:*","effective_at":time - 5,"critical":1}),
+        "tee.code.selected",
+        selected(policy_time() - 5, true).1,
         time - 1,
     )]);
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -2263,10 +2848,7 @@ async fn fresh_start_during_the_wallet_wait(withhold_status: bool) {
 }
 
 /// Starts a seller program on `h` and serves it until the test ends.
-async fn serving(
-    h: &Harness,
-    node: Arc<Node>,
-) -> tokio::task::JoinHandle<Result<tokio::net::TcpListener, String>> {
+async fn serving(h: &Harness, node: Arc<Node>) -> tokio::task::JoinHandle<Result<(), String>> {
     let time = now_ms() / 1000;
     node.batches
         .lock()
@@ -2294,6 +2876,132 @@ fn configured() -> Miner {
         config: Some(serde_json::to_vec(&config()).unwrap()),
         ..Miner::default()
     }
+}
+
+/// P2: the program listens for its buyers on the port of `config.address`. A `config` with
+/// another port moves the listener, and the connections of the earlier port stay open.
+#[tokio::test(flavor = "multi_thread")]
+async fn p2_the_program_listens_on_the_port_of_its_config() {
+    use tokio::io::AsyncReadExt as _;
+    let ports = [0; 2].map(|_| std::net::TcpListener::bind("0.0.0.0:0").unwrap());
+    let [first, second] = ports.map(|port| port.local_addr().unwrap().port());
+    let at = |port: u16| {
+        let mut config = config();
+        config["address"] = json!(format!("seller.invalid:{port}"));
+        serde_json::to_vec(&config).unwrap()
+    };
+    let h = harness(Miner {
+        config: Some(at(first)),
+        ..configured()
+    });
+    let node = Arc::new(Node::default());
+    let runtime = start(&h, node).await.unwrap();
+    let serve = tokio::spawn(runtime.serve(None));
+    let connected = |port: u16| async move {
+        let connect = async {
+            loop {
+                match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        };
+        let connect = tokio::time::timeout(Duration::from_secs(10), connect).await;
+        connect.expect("the port opens")
+    };
+    let mut earlier = connected(first).await;
+    *h.miner.config_update.lock().unwrap() = Some(at(second));
+    h.miner.config_changed.notify_waiters();
+    connected(second).await;
+    let refused = tokio::net::TcpStream::connect(("127.0.0.1", first)).await;
+    assert!(refused.is_err());
+    let read = tokio::time::timeout(Duration::from_millis(200), earlier.read(&mut [0; 1])).await;
+    assert!(read.is_err(), "the earlier connection stays open");
+    serve.abort();
+    h.task.abort();
+}
+
+/// P1, P3, P9: a restarted program listens only once it has read its open deals, so the first
+/// connection that it takes from the buyer of one gets an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn p9_a_restart_listens_once_it_knows_its_open_deals() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let free = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let mut config = config();
+    config["address"] = json!(format!("seller.invalid:{port}"));
+    let config = serde_json::to_vec(&config).unwrap();
+    let time = now_ms() / 1000 - 100;
+    let node = Arc::new(Node::default());
+    let first = vec![market_event(time)];
+    node.batches.lock().unwrap().push_back(first);
+    let h = harness(configured());
+    drop(start(&h, node.clone()).await.unwrap());
+    let tls = TlsIdentity::load(h.socket.clone()).await.unwrap().0;
+    let state = Mutex::new(h.miner.state.lock().unwrap().clone());
+    h.task.abort();
+    let h = harness(Miner {
+        state,
+        restored: AtomicBool::new(true),
+        config: Some(config),
+        ..configured()
+    });
+    let mut deal = deal_fields(STREAM);
+    deal["tls_spki_sha256"] = json!(hex::encode(tls.spki_sha256()));
+    let (book, name, data) = created(MODEL, BOOK);
+    let funded = json!({"amount":1000});
+    let registered = registration(time, time + 86_400);
+    node.batches.lock().unwrap().push_back(vec![
+        market_event(time),
+        event("created", book, name, data, time),
+        event(
+            "registration",
+            SELLER_WALLET,
+            "tee.registration_v2",
+            registered,
+            time,
+        ),
+        event("deal", BOOK, "tee.stream.deployed", pack(&deal), time),
+        event("rates", BOOK, "tee.stream.rates", rates(&deal), time),
+        event("funded", STREAM, "tee.stream.funded", funded, time),
+    ]);
+    // The chain gives nothing yet.
+    let blocks = Arc::new(tokio::sync::Semaphore::new(0));
+    *node.gate.lock().unwrap() = Some(blocks.clone());
+    let socket = h.socket.clone();
+    let clock = Arc::new(FakeClock::default());
+    let serve = tokio::spawn(async move {
+        let runtime = Runtime::start(socket, node, seller, clock).await?;
+        runtime.serve(None).await
+    });
+    let calls = || h.miner.calls.lock().unwrap().len();
+    observed("the start reads the wallet", || calls() > 0).await;
+    let connect = || tokio::net::TcpStream::connect(("127.0.0.1", port));
+    assert!(connect().await.is_err());
+    blocks.add_permits(1000);
+    let tcp = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match connect().await {
+                Ok(tcp) => break tcp,
+                Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+            }
+        }
+    });
+    let tcp = tcp.await.expect("the port opens");
+    let tls = support::buyer_tls(&tls.certificate_der());
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let mut tls = tls
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+    tls.write_all(request).await.unwrap();
+    let mut answer = [0; 12];
+    tls.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 400");
+    serve.abort();
+    h.task.abort();
 }
 
 /// T §10.4: a new `config` reaches the seller program through its waiting
@@ -2364,7 +3072,7 @@ async fn t10_4_a_rejected_config_keeps_the_applied_sequence() {
     };
     observed("the read waits from sequence 2", || reads_from(2) > 0).await;
     let mut rejected = config();
-    rejected["address"] = json!("seller.invalid:8700");
+    rejected["address"] = json!("seller.invalid:1023");
     *h.miner.config_update.lock().unwrap() = Some(serde_json::to_vec(&rejected).unwrap());
     h.miner.config_changed.notify_waiters();
     // The test's observation window; the seller program has no timer here.
@@ -2590,9 +3298,9 @@ async fn let_reads(node: &Node, gate: &tokio::sync::Semaphore, reads: usize, fai
 /// the pauses in seconds. The first pause after a successful read is 1 s;
 /// each further failed read in a row makes it 1 s longer while the view's
 /// lag (P10), from the last successful read, is within the P8 bound, here
-/// `closing_s` 1200 of `market()` less 600 and 300 s; then it keeps its length.
+/// the seller's longest silence (S5), 1200 s, less 300 s; then it keeps its length.
 fn failed_read_pauses(node: &Node) -> Vec<u64> {
-    let bound = Duration::from_secs(1200 - 600 - 300);
+    let bound = Duration::from_secs(1200 - 300);
     let attempts = node.attempts.lock().unwrap().clone();
     let (mut fresh, mut pause, mut pauses) = (None, 0, Vec::new());
     for pair in attempts.windows(2) {
@@ -2635,16 +3343,16 @@ async fn m5_8_failed_reads_at_the_start_pause_one_second_longer_each_time() {
         PausedClock::new(),
     ));
     let_reads(&node, &gate, 1, 0).await;
-    let_reads(&node, &gate, 29, 28).await;
+    let_reads(&node, &gate, 47, 46).await;
     let_reads(&node, &gate, 3, 2).await;
     let pauses = failed_read_pauses(&node);
-    assert_eq!(pauses.len(), 30, "{pauses:?}");
+    assert_eq!(pauses.len(), 48, "{pauses:?}");
     assert_eq!(pauses[..3], [1, 2, 3], "{pauses:?}");
     assert!(
-        pauses[25] >= 20 && pauses[25..28] == [pauses[25]; 3],
+        pauses[43] >= 40 && pauses[43..46] == [pauses[43]; 3],
         "{pauses:?}"
     );
-    assert_eq!(pauses[28..], [1, 2], "{pauses:?}");
+    assert_eq!(pauses[46..], [1, 2], "{pauses:?}");
     starting.abort();
     h.task.abort();
 }
@@ -2679,12 +3387,12 @@ async fn m5_8_failed_reads_of_the_event_view_pause_one_second_longer_each_time()
     let runtime = starting.await.unwrap().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let serving = tokio::spawn(runtime.clone().serve(listener));
-    let_reads(&node, &gate, 29, 28).await;
+    let_reads(&node, &gate, 47, 46).await;
     let pauses = failed_read_pauses(&node);
-    assert_eq!(pauses.len(), 28, "{pauses:?}");
+    assert_eq!(pauses.len(), 46, "{pauses:?}");
     assert_eq!(pauses[..3], [1, 2, 3], "{pauses:?}");
     assert!(
-        pauses[25] >= 20 && pauses[25..] == [pauses[25]; 3],
+        pauses[43] >= 40 && pauses[43..] == [pauses[43]; 3],
         "{pauses:?}"
     );
     serving.abort();
@@ -2803,15 +3511,17 @@ async fn k4_the_seller_policy_resend_opens_the_selection_only_with_its_code_hash
                     "measurements_sha256":hex::encode([0x81u8;32])}),
                 time - 1,
             ),
-            event(
-                "selected",
-                VERIFIER,
-                "tee.code.selected",
-                json!({"selected_code_id":hex::encode([7u8;32]),
-                    "code_hash":hex::encode(code_hash)}),
-                time - 1,
-            ),
         ]);
+        // The release opening is packaged at startup. The next selection
+        // needs its own opening from the operator.
+        node.batches.lock().unwrap().push_back(vec![event(
+            "selected",
+            VERIFIER,
+            "tee.code.selected",
+            json!({"selected_code_id":hex::encode([7u8;32]),
+                    "code_hash":hex::encode(code_hash)}),
+            time - 1,
+        )]);
         let runtime = start(&h, node.clone()).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let serve = tokio::spawn(runtime.serve(listener));
@@ -2844,20 +3554,590 @@ async fn k4_the_seller_policy_resend_opens_the_selection_only_with_its_code_hash
     }
 }
 
+/// K4: the very first body carries the opened selection and its passed cutoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn k4_start_requires_the_selected_opening() {
+    let data = selected(1, true).1;
+    for name in ["tee.code.selected", "avm.account.init"] {
+        let h = harness(Miner {
+            accept_keys: AtomicBool::new(true),
+            ..Miner::default()
+        });
+        let node = Arc::new(Node::default());
+        let time = now_ms() / 1000;
+        node.batches.lock().unwrap().push_back(vec![
+            market_event(time - 1),
+            event("selected", VERIFIER, name, data.clone(), time - 1),
+        ]);
+        let runtime = Runtime::start(
+            h.socket.clone(),
+            node,
+            seller,
+            Arc::new(FakeClock::default()),
+        )
+        .await
+        .unwrap();
+        let body = &admitted_puts(&h.miner)[0].0;
+        assert_eq!(body["policy_selection"], hex::encode([1u8; 32]));
+        assert_eq!(body["critical_at"], 1);
+        assert_eq!(body["transfer_critical_at"], 1);
+        drop(runtime);
+        h.task.abort();
+    }
+}
+
+/// T §10.5: `wallet_ed25519` is the public key of the seller program's wallet and
+/// `tls_spki_sha256` the SHA-256 of the DER SubjectPublicKeyInfo of the certificate that its
+/// buyer endpoint serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_declared_keys_are_the_wallet_key_and_the_key_of_the_served_certificate() {
+    let h = harness(configured());
+    let node = Arc::new(Node::default());
+    node.batches
+        .lock()
+        .unwrap()
+        .push_back(vec![market_event(now_ms() / 1000 - 1)]);
+    let runtime = start(&h, node.clone()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(runtime.serve(listener));
+    let declared = |purpose: &str| {
+        let call = format!("PUT /v1/tool/keys/{purpose}");
+        let calls = h.miner.calls.lock().unwrap();
+        calls
+            .iter()
+            .filter(|(c, _, _)| *c == call)
+            .map(|(_, body, _)| body.clone())
+            .collect::<Vec<_>>()
+    };
+    observed("the wallet key", || !declared("wallet_ed25519").is_empty()).await;
+    observed("the TLS key", || !declared("tls_spki_sha256").is_empty()).await;
+    // P9: only the buyer of a deal gets an answer.
+    let mut deal = deal_fields(STREAM);
+    deal["tls_spki_sha256"] = declared("tls_spki_sha256")[0]["value"].clone();
+    let (at, funded) = (now_ms() / 1000, json!({"amount":1000}));
+    node.batches.lock().unwrap().push_back(vec![
+        event("deal", BOOK, "tee.stream.deployed", pack(&deal), at),
+        event("rates", BOOK, "tee.stream.rates", rates(&deal), at),
+        event("funded", STREAM, "tee.stream.funded", funded, at),
+    ]);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .tls_info(true)
+        .identity(buyer_identity())
+        .build()
+        .unwrap();
+    // T §10.6: no buyer connection is held before the first accepted status.
+    let served = async {
+        loop {
+            match client.get(format!("https://{address}/")).send().await {
+                Ok(response) => return response,
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    };
+    let response = tokio::time::timeout(Duration::from_secs(10), served)
+        .await
+        .unwrap();
+    let info = response
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()
+        .unwrap();
+    let (_, leaf) = x509_parser::parse_x509_certificate(info.peer_certificate().unwrap()).unwrap();
+    let spki = hex::encode(Sha256::digest(leaf.public_key().raw));
+    for body in declared("tls_spki_sha256") {
+        assert_eq!(body, json!({ "value": spki }));
+    }
+    for body in declared("wallet_ed25519") {
+        assert_eq!(body, json!({ "value": hex::encode(WALLET) }));
+    }
+    task.abort();
+    h.task.abort();
+}
+
+/// GOSH Sandbox §3, T §10.12: a start with the key of an open rental in its state declares that key to
+/// the miner again, and the current Wallet key after it, which stays the declared one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_declares_the_keys_of_the_open_rentals_before_the_current_one() {
+    let old = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
+    let row = [hex::encode([0x44; 64]), hex::encode(old.to_bytes())];
+    let h = harness(configured());
+    *h.miner.state.lock().unwrap() =
+        Some(json!({"tls":hex::encode([7u8; 32]),"unsent":[],"order_keys":[row]}));
+    let serve = serving(&h, Arc::new(Node::default())).await;
+    let declared = || {
+        let calls = h.miner.calls.lock().unwrap();
+        let wallet = calls
+            .iter()
+            .filter(|(call, _, _)| call == "PUT /v1/tool/keys/wallet_ed25519");
+        let value = wallet.map(|(_, body, _)| body["value"].as_str().unwrap().to_owned());
+        value.collect::<Vec<_>>()
+    };
+    let wanted = [
+        hex::encode(old.verifying_key().to_bytes()),
+        hex::encode(WALLET),
+    ];
+    observed("both keys", || declared().len() >= 2).await;
+    assert_eq!(declared(), wanted);
+    serve.abort();
+    h.task.abort();
+}
+
+/// T §10.4, §10.13: a `config` that cannot be applied is not reported as applied: every sale
+/// capacity keeps sequence 2 after sequence 3 was read; the same data is read again from
+/// sequence 2, and once it is valid it is applied and reported as 3.
+#[tokio::test(flavor = "multi_thread")]
+async fn t10_4_a_config_that_cannot_be_applied_is_not_reported_until_it_is() {
+    let h = harness(configured());
+    let serve = serving(&h, Arc::new(Node::default())).await;
+    let reads_from_2 = || {
+        let reads = h.miner.tool_reads.lock().unwrap();
+        let config = |(path, seen): &&(String, Option<u64>)| {
+            path == "/v1/tool/data/config" && *seen == Some(2)
+        };
+        reads.iter().filter(config).count()
+    };
+    let reported = || -> Vec<u64> {
+        let calls = h.miner.calls.lock().unwrap();
+        let sequence = |(call, body, _): &(String, Value, u64)| {
+            (call == "PUT /v1/tool/admitted")
+                .then(|| body["sale_capacity"]["config_seq"].as_u64())
+                .flatten()
+        };
+        calls.iter().filter_map(sequence).collect()
+    };
+    observed("the read waits from sequence 2", || reads_from_2() > 0).await;
+    let update = |address: &str| {
+        let mut config = config();
+        config["address"] = json!(address);
+        *h.miner.config_update.lock().unwrap() = Some(serde_json::to_vec(&config).unwrap());
+        h.miner.config_changed.notify_waiters();
+    };
+    let before = reads_from_2();
+    update("seller.invalid:1023");
+    observed("the rejected data is read again", || {
+        reads_from_2() >= before + 3
+    })
+    .await;
+    let sequences = reported();
+    assert!(!sequences.is_empty());
+    assert!(sequences.iter().all(|seq| *seq == 2), "{sequences:?}");
+    update("seller.invalid:8701");
+    observed("sequence 3 is reported once applied", || {
+        reported().last() == Some(&3)
+    })
+    .await;
+    serve.abort();
+    h.task.abort();
+}
+
 /// M §5.8: recovering the sealed Wallet history is part of startup.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_wallet_recovery_waits_one_second_and_resumes_startup() {
+async fn wallet_recovery_waits_one_then_two_seconds_and_resumes_startup() {
     let h = harness(Miner::default());
     let node = Arc::new(Node::default());
     node.batches
         .lock()
         .unwrap()
         .push_back(vec![market_event(now_ms() / 1000 - 1)]);
-    node.fail_recovery.store(true, Ordering::SeqCst);
+    node.recovery_failures.store(2, Ordering::SeqCst);
     let runtime = start(&h, node.clone()).await.unwrap();
     let attempts = node.recovery.lock().unwrap();
-    assert_eq!(attempts.len(), 2);
-    assert!(attempts[1] - attempts[0] >= Duration::from_secs(1));
+    assert_eq!(attempts.len(), 3);
+    assert!(attempts[1].0 - attempts[0].0 >= Duration::from_secs(1));
+    assert!(attempts[2].0 - attempts[1].0 >= Duration::from_secs(2));
+    drop(runtime);
+    h.task.abort();
+}
+
+/// P1, P19: the first body unlocks the imported wallet. Its book must
+/// supply the deal before recovery, and that batch must survive startup.
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_keeps_the_deal_before_invoice_recovery() {
+    let time = policy_time() - 100;
+    let first = harness(Miner::default());
+    let node = Arc::new(Node::default());
+    node.batches
+        .lock()
+        .unwrap()
+        .push_back(vec![market_event(time)]);
+    drop(start(&first, node).await.unwrap());
+    let mut state = first.miner.states.lock().unwrap()[0].clone();
+    let (tls, _) = TlsIdentity::load(first.socket.clone()).await.unwrap();
+    first.task.abort();
+    // Two originals share one signed attempt and one Wallet outcome.
+    state["unsent"] = (1..=2u64).map(|n| json!({
+        "stream":hex::encode(STREAM),"n":n,"method":"invoice",
+        "cert":certificate(STREAM, n, 1),"cost":"1","nonce":17,"signed":hex::encode([0x37;64]),"sequence":n,"completed_ms":time*1000,"due":true,"settled":false
+    })).collect();
+    let h = harness(Miner {
+        state: Mutex::new(Some(state)),
+        ..Miner::default()
+    });
+    let node = Arc::new(Node::default());
+    let mut deal = deal_fields(STREAM);
+    deal["tls_spki_sha256"] = json!(hex::encode(tls.spki_sha256()));
+    let (book, name, data) = created(MODEL, BOOK);
+    node.batches.lock().unwrap().extend([
+        vec![market_event(time)],
+        vec![
+            event("created", book, name, data, time - 30),
+            event("deal", BOOK, "tee.stream.deployed", pack(&deal), time),
+            event("rates", BOOK, "tee.stream.rates", rates(&deal), time),
+            event(
+                "funded",
+                STREAM,
+                "tee.stream.funded",
+                json!({"amount":1000}),
+                time,
+            ),
+            event(
+                "second",
+                VERIFIER,
+                "tee.code.selected",
+                selected(time + 9, true).1,
+                time,
+            ),
+        ],
+    ]);
+    *node.outcomes.lock().unwrap() = vec![
+        event(
+            "sent",
+            SELLER_WALLET,
+            "tee.wallet.sent",
+            json!({"nonce":17,"to":hex::encode(STREAM),"value":"0"}),
+            time + 1,
+        ),
+        event(
+            "failed",
+            SELLER_WALLET,
+            "tee.call.failed",
+            json!({"nonce":17,"to":hex::encode(STREAM),"status":1007}),
+            time + 2,
+        ),
+    ];
+    let runtime = start(&h, node.clone()).await.unwrap();
+    assert_eq!(node.recovery.lock().unwrap()[0].1, 2);
+    assert_eq!(node.reads.load(Ordering::SeqCst), 2);
+    // P17: the open deal holds the first body's mark until it ends.
+    let marks = || {
+        admitted_puts(&h.miner)
+            .into_iter()
+            .map(|(body, _)| body["critical_at"].clone())
+            .collect::<Vec<_>>()
+    };
+    let _ = runtime.refresh().await;
+    assert_eq!(marks(), [json!(0), json!(0)]);
+    assert_eq!(node.invoices.load(Ordering::SeqCst), 0);
+    node.batches.lock().unwrap().push_back(vec![event(
+        "ended", BOOK, "tee.stream.ended",
+        json!({"stream":hex::encode(STREAM),"seller_wallet":hex::encode(SELLER_WALLET),"handover":true}),
+        time + 20,
+    )]);
+    let _ = runtime.refresh().await;
+    assert_eq!(marks().last(), Some(&json!(time + 9)));
+    h.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paid_import() {
+    recover_at(1).await;
+}
+
+#[tokio::test]
+async fn paid_import_same_second() {
+    recover_at(0).await;
+}
+
+async fn recover_at(delay: u64) {
+    let time = policy_time() - 100;
+    let first = harness(Miner::default());
+    let node = Arc::new(Node::default());
+    node.batches
+        .lock()
+        .unwrap()
+        .push_back(vec![market_event(time)]);
+    drop(start(&first, node).await.unwrap());
+    let mut state = first.miner.states.lock().unwrap()[0].clone();
+    let (tls, _) = TlsIdentity::load(first.socket.clone()).await.unwrap();
+    first.task.abort();
+    state["unsent"] = json!([{
+        "stream":hex::encode(STREAM),"n":1,"method":"invoice",
+        "cert":certificate(STREAM, 1, 1),"cost":"1","nonce":17,"signed":hex::encode([0x37;64]),"sequence":1,"completed_ms":time*1000,"due":true,"settled":false
+    }]);
+    // A second row was never submitted. A positive control proves
+    // that the imported certificates can reach the signer.
+    let mut unsigned = state["unsent"][0].clone();
+    unsigned["n"] = json!(2);
+    unsigned["sequence"] = json!(2);
+    unsigned["cert"] = certificate(STREAM, 2, 1);
+    unsigned["nonce"] = Value::Null;
+    unsigned["signed"] = Value::Null;
+    state["unsent"].as_array_mut().unwrap().push(unsigned);
+    let h = harness(Miner {
+        state: Mutex::new(Some(state)),
+        config: Some(serde_json::to_vec(&config()).unwrap()),
+        ..Miner::default()
+    });
+    let node = Arc::new(Node::default());
+    let mut deal = deal_fields(STREAM);
+    deal["tls_spki_sha256"] = json!(hex::encode(tls.spki_sha256()));
+    let (book, name, data) = created(MODEL, BOOK);
+    node.outcomes.lock().unwrap().extend([
+        event(
+            "sent",
+            SELLER_WALLET,
+            "tee.wallet.sent",
+            json!({"nonce":17,"to":hex::encode(STREAM),"value":"0"}),
+            time + delay,
+        ),
+        event(
+            "failed",
+            SELLER_WALLET,
+            "tee.call.failed",
+            json!({"nonce":17,"to":hex::encode(STREAM),"status":1007}),
+            time + 2 * delay,
+        ),
+    ]);
+    node.batches.lock().unwrap().extend([
+        vec![market_event(time)],
+        vec![
+            event("created", book, name, data, time - 30),
+            event("deal", BOOK, "tee.stream.deployed", pack(&deal), time),
+            event("rates", BOOK, "tee.stream.rates", rates(&deal), time),
+            event(
+                "funded",
+                STREAM,
+                "tee.stream.funded",
+                json!({"amount":1000}),
+                time,
+            ),
+            event(
+                "registered",
+                SELLER_WALLET,
+                "tee.registration_v2",
+                registration(time, time + 86400),
+                time,
+            ),
+            event(
+                "second",
+                VERIFIER,
+                "tee.code.selected",
+                selected(time + 9, true).1,
+                time,
+            ),
+        ],
+    ]);
+    let runtime = start(&h, node.clone()).await.unwrap();
+
+    for i in 1..=3 {
+        if i == 2 {
+            node.batches.lock().unwrap().push_back(vec![event(
+                "later",
+                SELLER_WALLET,
+                "tee.wallet.sent",
+                json!({"nonce":19,"to":hex::encode(BOOK),"value":"0"}),
+                time + 3,
+            )]);
+        }
+        let _ = runtime.refresh().await;
+    }
+    let requests = h.miner.signing.lock().unwrap().clone();
+    assert!(requests.contains(&2), "paid.awake {requests:?}");
+    assert!(!requests.contains(&1), "paid.import {requests:?}");
+    assert_eq!(node.recovery.lock().unwrap()[0].1, 2, "paid.order");
+    h.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_existing_prefund_at_the_boundary_moves_only_the_deploy() {
+    let node = Arc::new(BookNode {
+        shell: Mutex::new(BOOK_INIT_FUNDING),
+        deploys: Mutex::new([(true, true)].into()),
+        ..BookNode::default()
+    });
+    let old = json!({"nonce":71,"to":hex::encode(BOOK),"value":"7"});
+    let history = vec![(SELLER_WALLET, "tee.wallet.sent", old)];
+    let (h, runtime) = selling(&node, &[(MODEL, BOOK)], history).await;
+    for _ in 0..8 {
+        let _ = runtime.refresh().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(node.calls.lock().unwrap().is_empty());
+    assert!(node.exists.load(Ordering::SeqCst));
+    assert!(node.deploys.lock().unwrap().is_empty());
+    drop(runtime);
+    h.task.abort();
+}
+
+/// G8: a read of the Boosts account without an answer at the start is made again with the next
+/// view, and the account is also looked at later and then gets its money once.
+#[tokio::test(flavor = "multi_thread")]
+async fn g8_the_boosts_account_is_read_again_after_a_read_without_an_answer() {
+    let node = Arc::new(BookNode {
+        boosts_reads: Some(AtomicUsize::new(0)),
+        ..BookNode::default()
+    });
+    let (h, runtime) = offering(&node, &[(MODEL, BOOK)]).await;
+    let reads = || node.boosts_reads.as_ref().unwrap().load(Ordering::SeqCst);
+    let wallet = tee_market_api::Address(SELLER_WALLET);
+    let boosts = tee_market_api::k1::boosts(&common::testing::shared(), &wallet).0;
+    let funded = || {
+        let calls = node.calls.lock().unwrap();
+        calls.iter().filter(|call| call.to == boosts).count()
+    };
+    let _ = runtime.refresh().await;
+    assert_eq!((reads(), funded()), (2, 0));
+    for _ in 0..3 {
+        node.node.ahead_ms.fetch_add(600_000, Ordering::SeqCst);
+        for _ in 0..3 {
+            let _ = runtime.refresh().await;
+        }
+    }
+    assert!(reads() > 2);
+    assert_eq!(funded(), 1);
+    drop(runtime);
+    h.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_blocks_do_not_poll_a_quiet_book() {
+    let node = Arc::new(BookNode::default());
+    let (h, runtime) = offering(&node, &[(MODEL, BOOK)]).await;
+    for _ in 0..3 {
+        let _ = runtime.refresh().await;
+    }
+    let before = node.funds_reads.load(Ordering::SeqCst);
+    assert!(before > 0);
+    for _ in 0..5 {
+        let _ = runtime.refresh().await;
+    }
+    assert_eq!(node.funds_reads.load(Ordering::SeqCst), before);
+    drop(runtime);
+    h.task.abort();
+}
+
+/// K4, P17, T 6.1, 10.13: the code of the verifier comes only from the network, and not with the
+/// first read. A new miner has no keys after the cleared view, so the start goes on to the view that
+/// makes them. The registered miner then gets its local opening too.
+#[tokio::test(flavor = "multi_thread")]
+async fn k4_a_new_miner_gets_its_release_view_once_the_network_gives_the_code() {
+    let mut config = config();
+    config["collateral"] = json!({"kind":"snp","data":{"ark_der":"AA==",
+        "intermediate_der":"AA==","vek_der":"AA==","crls_der":[]}});
+    let h = harness(Miner {
+        config: Some(serde_json::to_vec(&config).unwrap()),
+        ..configured()
+    });
+    let node = Arc::new(Node {
+        code_unread: AtomicU64::new(1),
+        ..Node::default()
+    });
+    let time = now_ms() / 1000 - 1;
+    let release = hex::encode([9; 32]);
+    let measurements = r#"{"os_images":[],"uki":[]}"#;
+    let digest = hex::encode(Sha256::digest(measurements));
+    let body = format!(
+        r#"{{"csp_ids":[],"measurements":{measurements},"module":false,"release_id":"{release}"}}"#
+    );
+    let admitted = json!({"release_id":release,"platform":"tdx","measurements_sha256":digest,
+        "body":hex::encode(body)});
+    let deploy = selected(0, false).1;
+    node.batches.lock().unwrap().push_back(vec![
+        market_event(time),
+        event("release", RELEASES, "tee.release.admitted", admitted, time),
+        event("deploy", VERIFIER, "avm.account.init", deploy, time),
+    ]);
+    let runtime = start(&h, node.clone()).await.expect("the start completes");
+    let puts = admitted_puts(&h.miner);
+    assert_eq!(puts[0].0, json!({"release_view":null}));
+    let view = &puts[1].0;
+    assert_eq!(view["policy_selection"], hex::encode([1; 32]));
+    assert_eq!(
+        view["releases"],
+        json!([{"release_id":release,"measurements_sha256":digest,"retire_at":null}])
+    );
+
+    let mut registered = registration(time, time + 86_400);
+    registered["tls_spki_sha256"] = {
+        let calls = h.miner.calls.lock().unwrap();
+        let key = |call: &&(String, Value, u64)| call.0 == "PUT /v1/tool/keys/tls_spki_sha256";
+        calls.iter().find(key).unwrap().1["value"].clone()
+    };
+    node.batches.lock().unwrap().push_back(vec![event(
+        "registration",
+        SELLER_WALLET,
+        "tee.registration_v2",
+        registered,
+        time,
+    )]);
+    let _ = runtime.refresh().await;
+    let puts = admitted_puts(&h.miner);
+    let opening = puts
+        .iter()
+        .position(|(body, _)| body["local_release"] == release);
+    let opening = opening.expect("the local opening");
+    assert_eq!(
+        puts[opening - 1].0["policy_selection"],
+        hex::encode([1; 32])
+    );
+    let cleared = |(body, _): &&(Value, u64)| *body == json!({"release_view":null});
+    assert_eq!(puts.iter().filter(cleared).count(), 1, "{puts:?}");
+    drop(runtime);
+    h.task.abort();
+}
+
+/// T 6.1, 10.13: a restored miner has its keys, so its start does not wait for the code of the
+/// verifier. The release view goes out once the network gives that code.
+#[tokio::test(flavor = "multi_thread")]
+async fn k4_a_restored_miner_starts_before_the_network_gives_the_code() {
+    let h = harness(Miner {
+        restored: AtomicBool::new(true),
+        ..configured()
+    });
+    let node = Arc::new(Node {
+        code_unread: AtomicU64::new(u64::MAX),
+        ..Node::default()
+    });
+    let market = market_event(now_ms() / 1000 - 1);
+    node.batches.lock().unwrap().push_back(vec![market]);
+    let runtime = start(&h, node.clone()).await.expect("the start completes");
+    let views = || -> Vec<_> { admitted_puts(&h.miner).into_iter().map(|p| p.0).collect() };
+    assert_eq!(views(), [json!({"release_view":null})]);
+    node.code_unread.store(0, Ordering::SeqCst);
+    let _ = runtime.refresh().await;
+    let opened = |body: &Value| body["policy_selection"] == hex::encode([1; 32]);
+    assert!(views().iter().any(opened), "{:?}", views());
+    drop(runtime);
+    h.task.abort();
+}
+
+/// K4, P17: a critical change counts also when a later selection replaced it, so no release view goes
+/// out before its code is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn k4_the_release_view_waits_for_the_code_of_an_earlier_selection() {
+    let h = harness(configured());
+    let node = Arc::new(Node {
+        earlier_unread: AtomicU64::new(3),
+        ..Node::default()
+    });
+    let (critical, time) = (policy_time() - 109, policy_time() - 100);
+    let selection = |id: &str, at: u64, data: Value| {
+        let mut event = event(id, VERIFIER, "tee.code.selected", data, at);
+        event.chain_order = id.into();
+        event
+    };
+    node.batches.lock().unwrap().push_back(vec![
+        market_event(time),
+        selection("04", time, selected(critical, true).1),
+        selection("05", time + 1, selected(1, true).1),
+    ]);
+    let runtime = start(&h, node).await.expect("the start completes");
+    let puts = admitted_puts(&h.miner);
+    assert_eq!(puts[0].0, json!({"release_view":null}));
+    assert_eq!(puts[1].0["critical_at"], critical, "{puts:?}");
+    assert_eq!(puts[1].0["transfer_critical_at"], critical);
     drop(runtime);
     h.task.abort();
 }

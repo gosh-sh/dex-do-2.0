@@ -40,7 +40,8 @@ fn v2_only_the_k1_code_store_admits() {
 
 #[test]
 fn k1_catalog_id_participates_in_the_code_store_address() {
-    let init = [package_ids().as_slice(), &[0x51; 32]].concat();
+    let mut init = package_ids();
+    init[320..352].fill(0x51);
     let salt = b"code_store";
     let account = blake3::hash(
         &[
@@ -68,7 +69,8 @@ fn k1_catalog_id_participates_in_the_code_store_address() {
     assert_eq!(f.call(extended_store, "tee.admit", &body).status_code, 0);
     assert_eq!(&f.state[36..40], b"TVS3");
     f.challenge(WALLET, 0);
-    let missing_catalog = [package_ids().as_slice(), &[0; 32]].concat();
+    let mut missing_catalog = package_ids();
+    missing_catalog[320..352].fill(0);
     refused(&invoke(&deployment(&missing_catalog), true), 1002);
 }
 
@@ -92,8 +94,9 @@ fn g9_owner_methods_refuse_other_dapps_other_accounts_and_external_keys() {
             OWNER,
             json!({"challenge_s":7,"registration_s":11}),
         ),
+        ("lock_code", OWNER, json!({})),
     ] {
-        let body = abi(&serde_json::to_vec(&body).unwrap());
+        let body = abi(&json_bytes(&body).unwrap());
         let accepted = invoke(&frame(&f.state, authorized, name, &body, NOW, false), false);
         assert_eq!(accepted.status_code, 0, "{name}");
         for sender in [
@@ -167,6 +170,16 @@ fn v11_only_deploy_owner_sets_nonzero_u32_times() {
             ("registration_s", EventValue::U64(11)),
         ],
     );
+    // Each of them is at least 1.
+    let least = json!({"challenge_s":1,"registration_s":1});
+    event(
+        &f.call(OWNER, "tee.set_times", &least),
+        "tee.verifier.times",
+        vec![
+            ("challenge_s", EventValue::U64(1)),
+            ("registration_s", EventValue::U64(1)),
+        ],
+    );
     for bad in [
         json!(0),
         json!(-1),
@@ -237,7 +250,7 @@ fn v10_exact_json_and_abi_reject_missing_duplicate_unknown_or_trailing_data() {
     for raw in [
         br#"{}"#.as_slice(),
         br#"{"challenge_s":1}"#,
-        br#"{"challenge_s":1,"registration_s":2,"extra":0}"#,
+        br#"{"challenge_s":1,"extra":0,"registration_s":2}"#,
         br#"{"challenge_s":1,"challenge_s":2,"registration_s":2}"#,
     ] {
         refused(&f.raw(OWNER, "tee.set_times", &abi(raw)), 1002);
@@ -248,7 +261,13 @@ fn v10_exact_json_and_abi_reject_missing_duplicate_unknown_or_trailing_data() {
 fn v1_policy_cannot_be_supplied_by_init_or_a_setter() {
     // K1: the init data is the package ids alone.
     let mut init = package_ids().to_vec();
-    refused(&invoke(&deployment(&init[..319]), true), 1002);
+    for len in [319, 320, 351] {
+        refused(&invoke(&deployment(&init[..len]), true), 1002);
+    }
+    let mut explicit_root = init.clone();
+    explicit_root.extend_from_slice(b"ROOT");
+    explicit_root.extend_from_slice(&[0; 32]);
+    refused(&invoke(&deployment(&explicit_root), true), 1002);
     init.push(0);
     refused(&invoke(&deployment(&init), true), 1002);
     refused(&invoke(&deployment(&abi(&package_ids())), true), 1002);
@@ -280,6 +299,18 @@ fn v5_no_challenge_and_v10_input_cannot_supply_authority() {
         changed[field] = json!(true);
         refused(&f.call(WALLET, "tee.verify", &changed), 1002);
     }
+    // T section 20.1: nor does the sender declare a TCB level, in the call or in its evidence.
+    for pointer in ["", "/evidence", "/collateral"] {
+        for (field, claim) in [
+            ("tcb_status", json!("UpToDate")),
+            ("tcb", json!({"tcb_status":"UpToDate","snp":255})),
+        ] {
+            let mut changed = body.clone();
+            changed.pointer_mut(pointer).unwrap()[field] = claim;
+            refused(&f.call(WALLET, "tee.verify", &changed), 1002);
+        }
+    }
+    assert_eq!(f.call(WALLET, "tee.verify", &body).status_code, 0);
 }
 
 #[cfg(not(feature = "nitro"))]
@@ -376,6 +407,15 @@ fn v2_v10_release_measurements_csp_and_hex_are_strict() {
     let mut bad = good.clone();
     bad["measurements"]["uki"][0]["release_id"] = json!("cd".repeat(32));
     refused(&f.call(store(), "tee.admit", &bad), 1002);
+    // V10: each entry carries the release of the call, the second one too.
+    let mut two = good.clone();
+    let mut second = good["measurements"]["uki"][0].clone();
+    second["measurement"] = json!("43".repeat(48));
+    two["measurements"]["uki"] = json!([good["measurements"]["uki"][0], second]);
+    let mut bad = two.clone();
+    bad["measurements"]["uki"][1]["release_id"] = json!("cd".repeat(32));
+    refused(&f.call(store(), "tee.admit", &bad), 1002);
+    assert_eq!(f.call(store(), "tee.admit", &two).status_code, 0);
     for measurements in [
         json!({"pcr0":["55".repeat(48)]}),
         json!([]),
@@ -668,7 +708,7 @@ fn v4_new_cache_entry_refuses_one_unit_below_prepare_value() {
     // At the last valid second, the former byte-second charge was below 100 SHELL.
     f.now = u32::try_from(prepared.collateral_expires_at - 1).unwrap();
     let call = json!({"evidence":body["evidence"],"collateral":body["collateral"]});
-    let raw = abi(&serde_json::to_vec(&call).unwrap());
+    let raw = abi(&json_bytes(&call).unwrap());
     let previous = f.state.clone();
     refused(
         &f.raw_paying(
@@ -706,7 +746,7 @@ fn prepare_and_check_collateral_events(
         assert!(aggregate_bytes(emitted) <= 500);
     };
     let name = "tee.prepare_collateral";
-    let raw = abi(&serde_json::to_vec(body).unwrap());
+    let raw = abi(&json_bytes(body).unwrap());
     let previous = f.state.clone();
     // A new entry costs more than the call's fee alone.
     refused(
@@ -726,6 +766,11 @@ fn prepare_and_check_collateral_events(
     );
     check(
         &f.raw_paying(WALLET, name, &raw, tee_verifier_contract::CALL_FEE),
+        address_bytes(WALLET),
+    );
+    // G6: the verifier keeps the surplus of the fixed payment: `check` finds no message that returns it.
+    check(
+        &f.raw_paying(WALLET, name, &raw, tee_market_api::VERIFIER_PREPARE_VALUE),
         address_bytes(WALLET),
     );
     assert_eq!(f.state, stored, "same collateral stores nothing new");
@@ -991,30 +1036,59 @@ fn v5_v8_a_module_registration_with_another_pcr0_or_an_expired_chain_is_refused(
     }
 }
 
+/// V5, Canon Changes C10.2: the release id of a Nitro image is SHA-256 of its PCR0. An admission that puts
+/// the PCR0 of the document under another release id admits nothing for it.
+#[cfg(feature = "nitro")]
+#[test]
+fn an_admission_cannot_give_the_pcr0_of_a_document_another_release_id() {
+    use sha2::{Digest, Sha256};
+    for (foreign, code) in [(false, 0), (true, 1210)] {
+        let mut f = Fixture::new();
+        let nonce = f.challenge(module_address(), 0);
+        let mut sample = module_request(nonce, f.now);
+        let pcr0 = sample["admit"]["measurements"]["pcr0"][0].clone();
+        let id = hex::encode(Sha256::digest(hex::decode(pcr0.as_str().unwrap()).unwrap()));
+        assert_eq!(sample["admit"]["release_id"], json!(id));
+        if foreign {
+            sample["admit"]["release_id"] = json!(hex::encode(Sha256::digest([0xab; 48])));
+        }
+        assert_eq!(
+            f.call(store(), "tee.admit", &sample["admit"]).status_code,
+            0
+        );
+        let output = owner::verify(
+            &mut f,
+            &owner::Module::new(),
+            0x11,
+            nonce,
+            &sample["verify"],
+        );
+        result(&output, module_address(), code);
+        assert_eq!(output.outbound_intents.is_empty(), foreign);
+    }
+}
+
 #[cfg(feature = "nitro")]
 #[test]
 fn v5_v8_nitro_registration_of_a_module_release_and_its_events() {
     let mut f = Fixture::new();
-    let nonce = f.challenge(OWNER, 0);
-    let sample = nitro_fixture(nonce, OWNER);
+    let nonce = f.challenge(module_address(), 0);
+    let sample = module_request(nonce, f.now);
     let output = f.call(store(), "tee.admit", &sample["admit"]);
     assert_eq!(output.status_code, 0);
-    let output = f.call(OWNER, "tee.verify", &sample["verify"]);
-    result(&output, OWNER, 0);
-    // V6: the registration goes to the wallet of the module's key, with the caller and the binding.
-    let wallet = wallet_address(
-        &hex::decode(
-            sample["verify"]["binding"]["miner_pubkey"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap(),
+    let output = owner::verify(
+        &mut f,
+        &owner::Module::new(),
+        0x11,
+        nonce,
+        &sample["verify"],
     );
+    result(&output, module_address(), 0);
+    // V6: the registration goes to the submitting module Wallet with the authenticated identity and binding.
+    let wallet = module_address();
     let sent = routed(&output, "tee.verified", wallet);
     assert_eq!(sent["evidence"], "module");
-    assert_eq!(sent["submitter"], address(OWNER));
+    assert_eq!(sent["submitter"], address(module_address()));
     assert_eq!(sent["binding"], sample["verify"]["binding"]);
     let mut expected_policy = policy();
     expected_policy.nitro.as_mut().unwrap().pcr0 =
@@ -1034,14 +1108,23 @@ fn v5_v8_nitro_registration_of_a_module_release_and_its_events() {
         },
     )
     .unwrap();
-    verified_event(&output, wallet, &expected, NOW as u64 + 86400);
+    verified_event_by(
+        &output,
+        wallet,
+        &expected,
+        NOW as u64 + 86400,
+        Some(OPERATOR),
+    );
     assert_eq!(sent["tee"], serde_json::to_value(expected).unwrap());
     assert_eq!(sent["tee"]["platform"], "nitro");
     assert_eq!(sent["tee"]["hw_identity"], json!({"kind":"nitro"}));
     assert_eq!(sent["expires_at"], NOW as u64 + 86400);
     assert_eq!(sent["nitro_epoch"], 0);
     assert_eq!(output.event_intents.len(), 2, "V8: no event of its own");
-    refused(&f.call(OWNER, "tee.verify", &sample["verify"]), 1101);
+    refused(
+        &f.call(module_address(), "tee.verify", &sample["verify"]),
+        1101,
+    );
 }
 
 /// The frame with this verifier's address replaced by `destination`.
@@ -1069,11 +1152,11 @@ fn at(frame: Vec<u8>, destination: avm_contract_sdk::AccountAddress) -> Vec<u8> 
 fn k1_the_code_store_and_a_wallet_have_the_fixed_addresses() {
     assert_eq!(
         hex::encode(support::store().account_id),
-        "58aa6d860136cc43f463e99b8612dd1880d47fa75cd5ce9e762fd852a9940393"
+        "ad0ba1794f9be6c78364eea48250a140633e4f496cb2b44179d3f36e8ccf746a"
     );
     assert_eq!(
         hex::encode(support::wallet_address(&[0x22; 32]).account_id),
-        "5da06ca7d68c7364c7c6b5db02637c6bb28908123522bfefbffb9cee73bea484"
+        "396d66b15252f8ac5a6462908c3ccd9fb2a00e8bf6bc0f8092e32280fc615d5c"
     );
 }
 
@@ -1102,10 +1185,37 @@ fn k1_owner_is_the_multisig_whole_address_owner_id_owner_id() {
         dapp_id: elsewhere.dapp_id,
         account_id: OWNER.account_id,
     };
-    let body = abi(&serde_json::to_vec(&times).unwrap());
+    let body = abi(&json_bytes(&times).unwrap());
     for sender in [impostor, OWNER] {
         let call = frame(&state, sender, "tee.set_times", &body, NOW, false);
         assert_ne!(invoke(&at(call, elsewhere), false).status_code, 0);
+    }
+}
+
+/// K1, K2: `init` takes the GOSH multisig from the deploy's owner id, so an account that deploys the
+/// contract and is not the multisig has no right in it.
+#[test]
+fn k1_a_deployer_that_is_not_the_multisig_gets_no_right() {
+    let times = json!({"challenge_s":1,"registration_s":2});
+    let admission = json!({"release_id":hex::encode(RELEASE),"measurements":measurements(),
+        "csp_ids":[],"module":false});
+    let ours = address_bytes(WALLET);
+    for deployer in [WALLET, OTHER] {
+        // The sender of the deploy stands in the context and in the message.
+        let mut deploy = deployment(&package_ids());
+        let places: Vec<_> = (0..deploy.len() - ours.len())
+            .filter(|at| deploy[*at..].starts_with(&ours))
+            .collect();
+        assert_eq!(places.len(), 2);
+        for at in places {
+            deploy[at..at + ours.len()].copy_from_slice(&address_bytes(deployer));
+        }
+        let mut f = Fixture::new();
+        f.state = state(&invoke(&deploy, true));
+        refused(&f.call(deployer, "tee.set_times", &times), 1001);
+        refused(&f.call(deployer, "tee.admit", &admission), 1001);
+        assert_eq!(f.call(OWNER, "tee.set_times", &times).status_code, 0);
+        assert_eq!(f.admit(RELEASE, measurements(), vec![]).status_code, 0);
     }
 }
 

@@ -30,9 +30,8 @@ use separate directories; `latest-demo.json` points to the newest successful rec
 `build.py` is the separate build command, analogous to
 `.github/market-contracts.sh build`; that existing command is unchanged. It
 uses the existing `tests/runtime/prepare.py` projection, selecting exactly one
-platform plus `test-policy`, and the pinned SDK 0.7.2 commit
-`5f7d218ca7d947fb60c00ca772c006674ea427f7` / runtime
-`8fd9a745b2cd7c3b817c2f16842c915bcbd259c9`. The committed policy's SHA-256 is
+platform plus `test-policy`, and the SDK bundle pinned in
+`contracts/avm-sdk.json`. The committed policy's SHA-256 is
 checked by the unchanged `build.rs`. **All artifacts use `--for-testing`.** No
 production policy is supplied or synthesized. Build receipts retain commands,
 source hashes and artifact hashes; this is a transaction demonstration, not a
@@ -141,7 +140,7 @@ K1 changes alone do not resolve it. No market file is changed here.
    GOSH module registration uses `{}` and the GOSH multisig as actual caller,
    rather than the current `buyer` shortcut. Read the nonce from the emitted
    `tee.challenge` event or `ev.challenge_from_state(raw_state, caller)`; the
-   old stub-state decoder does not decode TVS1. Network code must wait for the
+   old stub-state decoder does not decode TVS3. Network code must wait for the
    issued challenge before generating evidence.
 4. Replace `tee_result(...)`, `stub_evidence(...)`, `m.verify_args(...)` in
    both local `verify()` helpers with `ev.generate(...)` and

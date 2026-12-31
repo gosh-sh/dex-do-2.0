@@ -3,7 +3,8 @@
 
 use avm_contract_sdk::{
     encode_event_fields, AccountAddress, Caller, Contract, CurrencyAmount, EventField, EventIntent,
-    EventKind, EventValue, MessageInput, MessageOutput, OutboundIntent, StateUpdate,
+    EventKind, EventReadEntry, EventValue, InternalEventReadRequest, MessageInput, MessageOutput,
+    OutboundIntent, StateUpdate,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -12,6 +13,9 @@ struct Receiver;
 
 /// Passive receipts keep larger bodies only as their length and SHA-256.
 const LARGE_BODY_BYTES: usize = 16_384;
+/// The signed bytes in one `deploy.answer`: with its other fields the event stays
+/// below `MAX_EVENT_BYTES` of the market contracts.
+const ANSWER_PART_BYTES: usize = 256;
 
 fn selector(name: &str) -> u64 {
     u64::from_le_bytes(
@@ -41,6 +45,10 @@ fn unhex(value: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn data(value: &Value, key: &str) -> Option<Vec<u8>> {
     unhex(value.get(key)?.as_str()?)
 }
@@ -57,21 +65,28 @@ fn bytes(value: &[u8]) -> Vec<u8> {
     [(value.len() as u32).to_le_bytes().as_slice(), value].concat()
 }
 
-/// W3, W4: what a module's wallet writes over the first 72 bytes of its `deploy_answer`: the operator, the
+/// W3, W4: what a module's wallet writes over the first 112 bytes of its `deploy_answer_v2`: the operator, the
 /// release and the `nitro_epoch` of its last `verified` with evidence `module`, which the verifier contract
-/// that gets the answer sent for the owner of the binding.
-fn registration(state: &[u8], verifier: &Value) -> Option<Vec<u8>> {
+/// that gets the answer sent for a call of this wallet, then the wallet id and the key generation of that call.
+fn registration(state: &[u8], own: &str, verifier: &Value) -> Option<Vec<u8>> {
     let receipts: Vec<Value> = serde_json::from_slice(state.get(32..)?).ok()?;
     let verified = receipts.iter().rfind(|receipt| {
         receipt["evidence"] == "module"
             && receipt["_sender"] == *verifier
-            && receipt["submitter"] == receipt["binding"]["owner_contract"]
+            && receipt["submitter"]["account_id"]
+                .as_str()
+                .is_some_and(|account| own.ends_with(account))
     })?;
     Some(
         [
-            data(&verified["submitter"], "account_id")?,
+            data(&verified["binding"]["owner_contract"], "account_id")?,
             data(&verified["tee"], "release_id")?,
             verified["nitro_epoch"].as_u64()?.to_le_bytes().to_vec(),
+            data(&verified["module_wallet"], "wallet_id")?,
+            verified["module_wallet"]["generation"]
+                .as_u64()?
+                .to_le_bytes()
+                .to_vec(),
         ]
         .concat(),
     )
@@ -149,14 +164,27 @@ fn process(input: MessageInput<'_>) -> Option<MessageOutput> {
             Value::Object(_) => serde_json::to_vec(&value["body"]).ok()?,
             _ => data(&value, "body")?,
         };
-        if value["method"] == "tee.deploy_answer" {
-            // W4: the body is whole, with the 72 bytes that the caller put in front.
-            let Some(registration) = registration(input.state, &value["destination"]) else {
+        if value["method"] == "tee.deploy_answer_v2" {
+            // W4: the body is whole, with the 112 bytes that the caller put in front.
+            let own = hex(&input.destination.account_id);
+            let Some(registration) = registration(input.state, &own, &value["destination"]) else {
                 return Some(MessageOutput::failure(1003));
             };
-            body.get_mut(..72)?.copy_from_slice(&registration);
+            body.get_mut(..112)?.copy_from_slice(&registration);
         } else {
             body = bytes(&body);
+        }
+        // W1: the module's wallet has the verifier contract read the wallet's own key event.
+        let registers = value["method"] == "tee.verify"
+            && serde_json::from_slice::<Value>(&body[4..]).ok()?["module_wallet"].is_object();
+        if registers || value["method"] == "tee.deploy_answer_v2" {
+            output.outbound_event_reads.push(EventReadEntry {
+                outbound_index: 0,
+                reads: vec![InternalEventReadRequest {
+                    source: input.destination,
+                    event_class: selector("tee.wallet.operational_key"),
+                }],
+            });
         }
         output.outbound_intents.push(OutboundIntent {
             input_index: 0,
@@ -192,7 +220,7 @@ fn process(input: MessageInput<'_>) -> Option<MessageOutput> {
     if input.message.method_id() == selector("stand.event") {
         return stand_event(&input, &value);
     }
-    if input.message.method_id() != selector("tee.deploy_answer") {
+    if input.message.method_id() != selector("tee.deploy_answer_v2") {
         return None;
     }
     // V12: the input is exactly the signed answer and its signature; the order, the wallet and
@@ -228,19 +256,9 @@ fn process(input: MessageInput<'_>) -> Option<MessageOutput> {
     let mut success = None;
     let (step, code, machine, image) = match kind {
         0 => {
-            let certificate = answer.get(cursor..cursor + 220)?;
             cursor += 156 + 64;
             let machine = take_string(&answer, &mut cursor)?;
-            let endpoint = take_string(&answer, &mut cursor)?;
-            if endpoint.len() > 45
-                || std::str::from_utf8(endpoint)
-                    .ok()?
-                    .parse::<std::net::IpAddr>()
-                    .is_err()
-            {
-                return None;
-            }
-            success = Some((certificate, endpoint));
+            success = Some(take_string(&answer, &mut cursor)?);
             let image = take_string(&answer, &mut cursor)?;
             (4, vec![0; 32], machine, image)
         }
@@ -333,7 +351,37 @@ fn process(input: MessageInput<'_>) -> Option<MessageOutput> {
             encode_event_fields(&fields).ok()?
         },
     });
-    if let Some((certificate, endpoint)) = success {
+    // V12: the signed answer with its signature, in numbered parts within the SDK's event size.
+    let signed = [answer.as_slice(), &data(&value, "answer_sig")?].concat();
+    let parts = signed.chunks(ANSWER_PART_BYTES);
+    let count = parts.len() as u64;
+    for (index, part) in parts.enumerate() {
+        let fields = [
+            ("data", EventValue::Data(part.to_vec())),
+            (
+                "module_release_id",
+                EventValue::Data(answer.get(36..68)?.to_vec()),
+            ),
+            // The double holds no registration, so it has no epoch.
+            ("nitro_epoch", EventValue::U64(0)),
+            ("operator", EventValue::Data(operator.to_vec())),
+            ("part", EventValue::U64(index as u64 + 1)),
+            ("parts", EventValue::U64(count)),
+        ]
+        .map(|(name, value)| EventField {
+            name: name.into(),
+            value,
+        });
+        output.event_intents.push(EventIntent {
+            input_index: 0,
+            kind: EventKind::External,
+            event_class: selector("deploy.answer"),
+            event_name: "deploy.answer".into(),
+            topics: vec![[input.destination.dapp_id, input.destination.account_id].concat()],
+            fields_binary: encode_event_fields(&fields).ok()?,
+        });
+    }
+    if let Some(address) = success {
         output.event_intents.push(EventIntent {
             input_index: 0,
             kind: EventKind::External,
@@ -343,11 +391,7 @@ fn process(input: MessageInput<'_>) -> Option<MessageOutput> {
             fields_binary: encode_event_fields(&[
                 EventField {
                     name: "address".into(),
-                    value: EventValue::Data(endpoint.to_vec()),
-                },
-                EventField {
-                    name: "deploy_cert".into(),
-                    value: EventValue::Data(certificate.to_vec()),
+                    value: EventValue::Data(address.to_vec()),
                 },
                 EventField {
                     name: "operator".into(),
@@ -379,7 +423,9 @@ fn process(input: MessageInput<'_>) -> Option<MessageOutput> {
 /// contract: the 32-byte values and the ASCII texts as bytes, `effective_at`
 /// u64, `critical` one byte, 0 or 1, and `challenge_s` and `registration_s`
 /// u64 within V11's u32 range and at least 1; `market` is the bytes of its
-/// JSON object (N5).
+/// JSON object (N5). `tee.wallet.operational_key` is the key event of a canonical Wallet
+/// (`TEE_Market.md` W1), with which this double stands at a Wallet's address: the verifier
+/// contract reads its internal copy, and the module its external one.
 fn stand_event(input: &MessageInput<'_>, value: &Value) -> Option<MessageOutput> {
     let name = value["name"].as_str()?;
     let hash = |key: &str| {
@@ -426,6 +472,18 @@ fn stand_event(input: &MessageInput<'_>, value: &Value) -> Option<MessageOutput>
                 ("registration_s", lifetime("registration_s")?),
             ]
         }
+        "tee.wallet.operational_key" => vec![
+            ("deployment_nonce", hash("deployment_nonce")?),
+            ("generation", EventValue::U64(value["generation"].as_u64()?)),
+            ("migrate_boosts", EventValue::U64(0)),
+            ("operational_key", hash("operational_key")?),
+            (
+                "owner",
+                EventValue::Address(address(value["owner"].as_str()?)?),
+            ),
+            ("version", EventValue::U64(1)),
+            ("wallet_id", hash("wallet_id")?),
+        ],
         "tee.params.market" => vec![(
             "market",
             EventValue::Data(serde_json::to_vec(value["market"].as_object()?).ok()?),
@@ -452,6 +510,11 @@ fn stand_event(input: &MessageInput<'_>, value: &Value) -> Option<MessageOutput>
         .concat()],
         fields_binary: encode_event_fields(&fields).ok()?,
     });
+    if name == "tee.wallet.operational_key" {
+        let mut internal = output.event_intents[0].clone();
+        internal.kind = EventKind::Internal;
+        output.event_intents.push(internal);
+    }
     Some(output)
 }
 
@@ -489,7 +552,7 @@ mod tests {
                 "stand.relay",
                 "stand.deploy",
                 "stand.event",
-                "tee.deploy_answer"
+                "tee.deploy_answer_v2"
             ]
         );
         for method in taken {
@@ -500,7 +563,7 @@ mod tests {
         }
     }
 
-    fn success_input(address: &str) -> Vec<u8> {
+    fn success_input(address: &[u8]) -> Vec<u8> {
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let mut answer = vec![0; 144];
         answer[..4].copy_from_slice(b"TDA1");
@@ -511,12 +574,12 @@ mod tests {
         answer[140..144].copy_from_slice(&1u32.to_be_bytes());
         answer.extend_from_slice(&[0, 0]);
         answer.extend_from_slice(&[0x55; 220]);
-        for value in ["provider-resource-id", address, "image-id"] {
+        for value in [&b"provider-resource-id"[..], address, b"image-id"] {
             answer.push(value.len() as u8);
-            answer.extend_from_slice(value.as_bytes());
+            answer.extend_from_slice(value);
         }
         let value = serde_json::json!({"answer": hex(&answer), "answer_sig": hex(&[0x44; 64])});
-        input_frame("tee.deploy_answer", &value)
+        input_frame("tee.deploy_answer_v2", &value)
     }
 
     fn input_frame(method: &str, value: &Value) -> Vec<u8> {
@@ -548,23 +611,19 @@ mod tests {
     }
 
     #[test]
-    fn success_event_delivers_exact_certificate_and_endpoint_without_wallet_state() {
-        let frame = success_input("2606:4700:4700::1111");
+    fn success_event_delivers_the_exact_address_without_wallet_state() {
+        let frame = success_input(&[0x62; 66]);
         let input = avm_contract_sdk::decode_message_input(&frame).unwrap();
         let output = process(input).unwrap();
         let event = output
             .event_intents
             .iter()
             .find(|event| event.event_name == "deploy.success")
-            .expect("seller obtains its certificate from the verifier success event");
+            .expect("the seller obtains its address from the verifier success event");
         let fields = [
             EventField {
                 name: "address".into(),
-                value: EventValue::Data(b"2606:4700:4700::1111".to_vec()),
-            },
-            EventField {
-                name: "deploy_cert".into(),
-                value: EventValue::Data(vec![0x55; 220]),
+                value: EventValue::Data(vec![0x62; 66]),
             },
             EventField {
                 name: "operator".into(),
@@ -594,7 +653,10 @@ mod tests {
                     }
             })
             .sum();
-        assert!(event.topics[0].len() + event.event_name.len() + field_bytes <= 484);
+        assert_eq!(
+            event.topics[0].len() + event.event_name.len() + field_bytes,
+            274
+        );
         assert!(
             output.outbound_intents.is_empty(),
             "fixture adds no wallet forwarding mechanism"
@@ -602,8 +664,49 @@ mod tests {
     }
 
     #[test]
+    fn every_result_has_the_signed_answer_in_its_parts() {
+        let frame = success_input(&[0x62; 66]);
+        let input = avm_contract_sdk::decode_message_input(&frame).unwrap();
+        let sent: Value = serde_json::from_slice(&input.message.body()[4..]).unwrap();
+        let signed = [
+            data(&sent, "answer").unwrap(),
+            data(&sent, "answer_sig").unwrap(),
+        ]
+        .concat();
+        let output = process(input).unwrap();
+        let parts: Vec<_> = output
+            .event_intents
+            .iter()
+            .filter(|event| event.event_name == "deploy.answer")
+            .collect();
+        assert_eq!(parts.len(), signed.len().div_ceil(ANSWER_PART_BYTES));
+        for (index, (part, bytes)) in parts
+            .iter()
+            .zip(signed.chunks(ANSWER_PART_BYTES))
+            .enumerate()
+        {
+            let fields = [
+                ("data", EventValue::Data(bytes.to_vec())),
+                (
+                    "module_release_id",
+                    EventValue::Data(signed[36..68].to_vec()),
+                ),
+                ("nitro_epoch", EventValue::U64(0)),
+                ("operator", EventValue::Data(vec![0x22; 32])),
+                ("part", EventValue::U64(index as u64 + 1)),
+                ("parts", EventValue::U64(parts.len() as u64)),
+            ]
+            .map(|(name, value)| EventField {
+                name: name.into(),
+                value,
+            });
+            assert_eq!(part.fields_binary, encode_event_fields(&fields).unwrap());
+        }
+    }
+
+    #[test]
     fn deploy_answer_takes_only_the_signed_answer_and_keeps_its_signed_fields() {
-        let frame = success_input("1.1.1.1");
+        let frame = success_input(&[0x62; 66]);
         let input = avm_contract_sdk::decode_message_input(&frame).unwrap();
         let sent: Value = serde_json::from_slice(&input.message.body()[4..]).unwrap();
         let Some(StateUpdate::FullReplace(state)) = process(input).unwrap().state_update else {
@@ -622,7 +725,7 @@ mod tests {
         unsigned.as_object_mut().unwrap().remove("answer_sig");
         // The historical five-field input repeats the signed fields outside the signature.
         for value in [expected, short_sig, unsigned] {
-            let frame = input_frame("tee.deploy_answer", &value);
+            let frame = input_frame("tee.deploy_answer_v2", &value);
             assert!(process(avm_contract_sdk::decode_message_input(&frame).unwrap()).is_none());
         }
     }
@@ -649,17 +752,19 @@ mod tests {
     }
 
     #[test]
-    fn a_module_wallet_writes_its_registration_over_the_first_72_bytes_of_its_answer() {
+    fn a_module_wallet_writes_its_registration_over_the_first_112_bytes_of_its_answer() {
         let nitro = format!("{}:{}", "11".repeat(32), "55".repeat(32));
+        // The double's own address in `input_frame`.
+        let own = serde_json::json!({"dapp_id": hex_string(&[0x11; 32]), "account_id": hex_string(&[0x44; 32])});
         let verified = |sender: &str, evidence: &str, operator: u8, epoch: u64| {
             let id = hex_string(&[operator; 32]);
-            let owner = serde_json::json!({"dapp_id": id, "account_id": id});
             serde_json::json!({"_sender": sender, "evidence": evidence, "nitro_epoch": epoch,
-                "submitter": owner, "binding": {"owner_contract": owner},
-                "tee": {"release_id": hex_string(&[0x77; 32])}})
+                "submitter": own, "binding": {"owner_contract": {"dapp_id": id, "account_id": id}},
+                "tee": {"release_id": hex_string(&[0x77; 32])},
+                "module_wallet": {"wallet_id": hex_string(&[0x88; 32]), "generation": 0x0304}})
         };
         let relayed = |receipts: &[Value], body: &[u8]| {
-            let value = serde_json::json!({"destination": nitro, "method": "tee.deploy_answer",
+            let value = serde_json::json!({"destination": nitro, "method": "tee.deploy_answer_v2",
                 "body": hex_string(body), "shells": 0});
             let frame = input_frame("stand.relay", &value);
             let state = [[0; 32].as_slice(), &serde_json::to_vec(receipts).unwrap()].concat();
@@ -667,7 +772,7 @@ mod tests {
             input.state = &state;
             process(input)
         };
-        let answer = [[0xff; 72].as_slice(), b"answer"].concat();
+        let answer = [[0xff; 112].as_slice(), b"answer"].concat();
         let mut submitted = verified(&nitro, "module", 1, 2);
         submitted["submitter"]["account_id"] = hex_string(&[9; 32]).into();
         for receipts in [
@@ -685,7 +790,7 @@ mod tests {
             verified(&nitro, "module", 3, 0x0102),
             verified(&nitro, "none", 4, 5),
         ];
-        assert!(relayed(&receipts, &answer[..71]).is_none());
+        assert!(relayed(&receipts, &answer[..111]).is_none());
         let output = relayed(&receipts, &answer).unwrap();
         assert_eq!(
             output.outbound_intents[0].body,
@@ -693,6 +798,8 @@ mod tests {
                 [3; 32].as_slice(),
                 &[0x77; 32],
                 &[2, 1, 0, 0, 0, 0, 0, 0],
+                &[0x88; 32],
+                &[4, 3, 0, 0, 0, 0, 0, 0],
                 b"answer"
             ]
             .concat()
@@ -704,26 +811,14 @@ mod tests {
     }
 
     #[test]
-    fn success_event_refuses_non_ip_and_unbounded_endpoints() {
-        for address in ["https://example.test", &"a".repeat(46)] {
-            let frame = success_input(address);
-            let input = avm_contract_sdk::decode_message_input(&frame).unwrap();
-            assert!(
-                process(input).is_none(),
-                "invalid endpoint must not produce success"
-            );
-        }
-    }
-
-    #[test]
     fn passive_receipts_preserve_body_and_actual_sender_without_events() {
         for method in [
             "tee.verified",
             "deploy.order.success",
             "deploy.order.failure",
         ] {
-            let mut frame = success_input("1.1.1.1");
-            let original_selector = selector("tee.deploy_answer").to_le_bytes();
+            let mut frame = success_input(&[0x62; 66]);
+            let original_selector = selector("tee.deploy_answer_v2").to_le_bytes();
             let position = frame
                 .windows(8)
                 .position(|bytes| bytes == original_selector)
@@ -747,7 +842,7 @@ mod tests {
     #[test]
     fn stand_event_emits_the_event_fields_of_market_3_1() {
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let market = serde_json::json!({"offer_lifetime_s":300,"closing_s":1200,"stream_idle_s":3600,
+        let market = serde_json::json!({"offer_lifetime_s":300,
             "book_keep":0,"top_up":0,"commission_bp":50});
         let cases = [
             (

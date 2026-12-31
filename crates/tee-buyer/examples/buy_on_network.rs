@@ -4,6 +4,8 @@
 //! cargo run --release -p tee-buyer --example buy_on_network -- CONFIG offers MODEL
 //! cargo run --release -p tee-buyer --example buy_on_network -- CONFIG chat MODEL MAX_TOKENS [TEXT]
 //! cargo run --release -p tee-buyer --example buy_on_network -- CONFIG close MODEL
+//! cargo run --release -p tee-buyer --example buy_on_network -- CONFIG bill MODEL STREAM
+//! cargo run --release -p tee-buyer --example buy_on_network -- CONFIG update CONTRACTS
 //! ```
 //!
 //! `offers` spends nothing. `chat` answers each line of the standard input, or only `TEXT`: the
@@ -11,11 +13,14 @@
 //! prompts, also those of later starts with the same `state`, use one open deal. The SDK chooses the
 //! seller, buys the deal at the first prompt, tops it up while the program runs and moves to another
 //! seller when it has to; the program tells each payment into a deal and what comes back. The end of
-//! the input or Ctrl-C leaves the deal open; an unused deal closes by itself after its idle time. A
-//! stop while the program buys a deal can leave an order behind, whose deal the next start closes.
+//! the input, which waits for a top-up that the deal needs, or Ctrl-C leaves the deal open; an unused
+//! deal closes by itself after 20 minutes. A stop while the program buys a deal can leave an order behind, whose deal the next start closes.
 //! `close` closes the deal at once, tells until when it waits, and waits until it and such an order
-//! have ended and the money of a deal that did not start is back. Then it prints what went in, what
-//! came back, and what each request, the deal itself and the wallet's messages cost.
+//! have ended and the money of a deal that did not start is back. Then it prints what was paid, what
+//! came back, and what the answers, the network and the wallet's messages cost. `bill` prints the same
+//! for one deal that has ended, also long ago; `STREAM` is its whole address. `update` moves
+//! the wallet and its Boosts to the version that the market uses now, which the contracts file
+//! `CONTRACTS` of that release lists.
 //!
 //! A start remembers its own conversation. Each byte of the messages counts as one token, and the
 //! oldest prompts with their answers are dropped while the messages and `MAX_TOKENS` exceed the
@@ -32,14 +37,21 @@ use std::{
 use serde_json::{json, Value};
 use tee_buyer::{
     events, opened_terms,
-    sdk::{shell, short, Answer, Client, Config, Error, Offers, Opened, Stream},
+    sdk::{
+        funding, funding_cost, shell, short, Answer, Client, Config, Error, Offers, Opened, Stream,
+        UPDATE,
+    },
     View,
 };
-use tee_market_api::BOOK_FEE;
-use tee_seller::{k1, network::NetworkChain, Event};
+use tee_miner_provider_api::prices::{kind, PriceList as _};
+use tee_seller::{
+    k1,
+    network::{NetworkChain, Start, INCOMPLETE},
+    Event,
+};
 
-const USAGE: &str =
-    "usage: buy_on_network CONFIG offers MODEL | chat MODEL MAX_TOKENS [TEXT] | close MODEL | bill MODEL STREAM";
+const USAGE: &str = "usage: buy_on_network CONFIG offers MODEL | \
+    chat MODEL MAX_TOKENS [TEXT] | close MODEL | bill MODEL STREAM | update CONTRACTS";
 
 /// W1: a message can run until 300 s after its nonce.
 const UNCONFIRMED: &str =
@@ -78,6 +90,17 @@ async fn pause(seconds: &mut u64, reason: Option<String>) {
     eprintln!("a read failed: {}", reason.as_deref().unwrap_or("no view"));
     *seconds += 1;
     tokio::time::sleep(Duration::from_secs(*seconds)).await;
+}
+
+/// The wallet and its balance, read again after a failed read: an open deal shows that it exists.
+async fn wallet(client: &Client, chain: &NetworkChain) -> ([u8; 64], u128) {
+    let mut failed = 0;
+    loop {
+        if let (wallet, Some(balance)) = client.wallet().await {
+            return (wallet, balance);
+        }
+        pause(&mut failed, chain.view_error()).await;
+    }
 }
 
 /// The offers of `model`, again after a failed read.
@@ -151,6 +174,7 @@ impl Chat {
                 short(&hex::encode(request.stream)),
                 request.n
             ),
+            Error::Outdated => UPDATE.into(),
             error => format!("no answer: {error:?}"),
         })?;
         let name = format!(
@@ -201,8 +225,9 @@ async fn write_answer(
                 return Err(event.to_string());
             }
             let choice = &event["choices"][0];
-            if let Some(text) = choice["delta"]["content"].as_str() {
-                answer += text;
+            let text = tee_buyer::text(&choice["delta"]);
+            if !text.is_empty() {
+                answer += &text;
                 out.write_all(text.as_bytes())
                     .and_then(|()| out.flush())
                     .map_err(|error| error.to_string())?;
@@ -263,7 +288,7 @@ pub fn open_deals(
 }
 
 /// What `close` waits for: the outcome of an order without a `stream` yet, the money of a deal that
-/// did not start, or the end of a deal, S5: its closing time, and then the execution that ends it.
+/// did not start, or the end of a deal, S5: its seller's last bill.
 pub fn waiting(view: &View, stream: Option<&str>, claim: bool) -> String {
     let Some(stream) = stream else {
         return format!("waiting for the outcome of an order; {UNCONFIRMED}");
@@ -274,17 +299,10 @@ pub fn waiting(view: &View, stream: Option<&str>, claim: bool) -> String {
     }
     let of = |event: &&Event| hex::encode(event.source) == stream;
     let mut events = view.events.iter().filter(of);
-    let closing = events.find(|event| event.name == "tee.stream.closing");
-    match closing.and_then(|event| event.data["ends_at"].as_u64()) {
-        None => format!("closing deal {deal}"),
-        Some(end) if view.now > end => {
-            format!("deal {deal}: its closing time has passed, waiting for its end")
-        }
-        Some(end) => format!(
-            "deal {deal} closes at {}; until then its seller can send its last bills, minutes left: {}",
-            clock(end),
-            (end - view.now).div_ceil(60)
-        ),
+    if events.any(|event| event.name == "tee.stream.closing") {
+        format!("deal {deal}: waiting for the last bill of its seller")
+    } else {
+        format!("closing deal {deal}")
     }
 }
 
@@ -368,12 +386,26 @@ fn prompts(text: Option<String>) -> tokio::sync::mpsc::UnboundedReceiver<String>
 
 fn show(listed: &Offers) {
     for offer in &listed.offers {
-        let [input, cached, output] = offer.prices.map(|price| shell(price.into()));
         println!(
-            "{}\n  prices of 1000000 tokens: input {input}, cached input {cached}, output {output}\n  \
-             context {} tokens, free deals {}, valid until {}, seller {}",
-            offer.provider,
-            offer.context_length,
+            "{}
+  prices of 1000000 units:",
+            offer.provider
+        );
+        for line in &offer.rates.lines {
+            let name = kind::NAMES[usize::from(line.kind)];
+            let (size, variant) = (line.size, line.variant);
+            print!("    {name}: {}", shell(line.price.into()));
+            if (size, variant) != (0, 0) {
+                print!(", size {size}, variant {variant}");
+            }
+            match line.up_to {
+                u32::MAX => println!(),
+                up_to => println!(", up to {up_to} input tokens"),
+            }
+        }
+        println!(
+            "  context {} tokens, free deals {}, valid until {}, seller {}",
+            offer.rates.context_length(),
             offer.slots,
             clock(offer.expires_at),
             hex::encode(&offer.seller_wallet[32..])
@@ -407,8 +439,34 @@ pub fn message_fees(view: &View, since: u64, [before, after]: [u128; 2]) -> Opti
     (new("tee.stream.funded").next().is_none() && fees < *back.iter().min()?).then_some(fees)
 }
 
-/// What an ended deal cost: each request, the money that went in, came back and was spent, and what
-/// it was spent for.
+/// The lines of what an ended deal cost: the buyer paid `paid`, of it `book` for the calls of the Book, `back` came
+/// back and the bills name `answers`. A call leaves the rest of its fees in the deal, also a call of the seller, and the
+/// end of the deal gives it to the buyer, so what the network cost him can be below zero.
+pub fn totals(paid: u128, book: u128, back: u128, answers: u128) -> String {
+    let less = |from: u128, part: u128| match from.checked_sub(part) {
+        Some(rest) => shell(rest),
+        None => format!("-{}", shell(part - from).replace('(', "(-")),
+    };
+    [
+        ("paid in all", shell(paid)),
+        (
+            "  of it to the Book for the order and the top-ups",
+            shell(book),
+        ),
+        ("came back", shell(back)),
+        ("spent", less(paid, back)),
+        ("  for the answers with their commission", shell(answers)),
+        (
+            "  for the network, less the unused fees that came back",
+            less(paid, back + answers),
+        ),
+    ]
+    .map(|(name, amount)| format!("\n  {name}: {amount}"))
+    .concat()
+}
+
+/// What an ended deal cost: each request, what the buyer paid, what came back, and what the rest was
+/// spent for.
 pub async fn paid(
     client: &Client,
     (wallet, book): ([u8; 64], [u8; 64]),
@@ -420,13 +478,33 @@ pub async fn paid(
         return format!("deal {stream}: an invalid record");
     }
     let deal = short(stream);
+    let incomplete = || {
+        format!(
+            "deal {deal}: settlement history incomplete, so its costs are not known; \
+             ask again later: bill MODEL {stream}"
+        )
+    };
     let mut told = false;
-    let (view, back) = loop {
+    let (view, back, money) = loop {
         let view = client.view();
         // S5: the execution that ends the deal also reports to the wallet what it sent back.
         let ended = view.newest(wallet, "tee.deal.ended", |data| data["stream"] == stream);
-        if let Some(back) = ended.map(|ended| field(&ended.data, "refunded")) {
-            break (view, back.parse().unwrap_or(0));
+        let money = view.of_deal(book, account).try_fold(0, |sum, event| {
+            Some(match event.name.as_str() {
+                "tee.stream.funded" => sum + funding(&view, event)?,
+                _ => sum,
+            })
+        });
+        let back = ended.map(|ended| field(&ended.data, "refunded"));
+        // B6: the Book has told every bill of the deal before its end.
+        let closed = view.newest(book, "tee.stream.ended", |data| data["stream"] == stream);
+        if closed.is_some_and(|closed| closed.data[INCOMPLETE] == true) {
+            return incomplete();
+        }
+        let back = back.filter(|_| closed.is_some());
+        if let Some((back, money)) = back.zip(money) {
+            let back = back.parse().unwrap_or(0);
+            break (view, back, money);
         }
         let mut events = view.of_deal(book, account);
         if events.any(|event| event.name == "tee.stream.reclaimed") {
@@ -443,16 +521,23 @@ pub async fn paid(
         }
         tokio::time::sleep(block).await;
     };
-    let (mut told, mut money, mut fees, mut requests) = (String::new(), 0u128, 0, 0u128);
+    let (mut told, mut fees, mut requests) = (String::new(), 0, 0u128);
     for event in view.of_deal(book, account) {
         let number = |name: &str| field(&event.data, name).parse::<u128>().unwrap_or(0);
         if event.name == "tee.stream.funded" {
-            money += number("amount");
-            fees += BOOK_FEE;
+            fees += funding_cost(&view, event);
         }
         if event.name == "tee.request.closed" {
+            if !event.data["n"].is_u64() {
+                return incomplete();
+            }
             let (amount, commission) = (number("amount"), number("commission"));
             requests += amount + commission;
+            // Keep the verified signed order for reconciliation against the
+            // single publication, including requests that earned zero.
+            if event.data["report_hash"].is_string() {
+                told += &format!("settlement {}\n", event.data);
+            }
             told += &format!(
                 "request {}: {} (HTTP {}), {}, cost {} and {} commission\n",
                 number("n"),
@@ -464,30 +549,38 @@ pub async fn paid(
             );
         }
     }
-    let spent = money.saturating_sub(back);
-    let rows = [
-        ("went into the deal", money),
-        ("came back", back),
-        ("spent", spent),
-        ("  for the requests with their commission", requests),
-        (
-            "  for the deal's own costs on the network",
-            spent.saturating_sub(requests),
-        ),
-        ("paid to the Book besides", fees),
-    ];
     told += &format!("deal {deal} has ended");
-    for (name, units) in rows {
-        told += &format!("\n  {name}: {}", shell(units));
+    told + &totals(money + fees, fees, back, requests)
+}
+
+/// The command `bill`: what the ended deal `stream` of `model` cost. The first read of the Book has to
+/// know the deal, else it has only the results of the last `RANK_WINDOW` (M 3.1).
+pub async fn bill(config: &Config, model: &String, stream: [u8; 64]) -> Result<String, String> {
+    let network = Start::client(&config.network_dir)?.settings;
+    let book = k1::book(&network.packages, &network.gosh, model, 0);
+    if stream[..32] != book[..32] {
+        return Err("the stream belongs to another Book".into());
     }
-    told
+    let models = std::slice::from_ref(model);
+    let opened = Client::open_with_deals(config, models, false, &[stream]).await?;
+    let (client, chain) = (opened.client, opened.chain);
+    let wallet = client.wallet().await.0;
+    let mut seconds = 0;
+    while !client
+        .view()
+        .of_deal(book, stream)
+        .any(|event| event.name == "tee.stream.funded")
+    {
+        pause(&mut seconds, chain.view_error()).await;
+    }
+    let address = hex::encode(stream);
+    Ok(paid(&client, (wallet, book), &address, opened.block).await)
 }
 
 enum Command {
     Offers,
     Chat(u32, Option<String>),
     Close,
-    Bill([u8; 64]),
 }
 
 #[tokio::main]
@@ -496,13 +589,27 @@ async fn main() -> Result<(), String> {
     let [config, command, model, rest @ ..] = args.as_slice() else {
         return Err(USAGE.into());
     };
+    if let ("update", contracts, []) = (command.as_str(), model, rest) {
+        let config = Config::read(Path::new(config))?;
+        let update = tee_seller::update::run(
+            &config.network_dir,
+            &config.wallet_address,
+            &config.wallet_key,
+            contracts,
+        );
+        println!("{}", update.await?);
+        return Ok(());
+    }
+    // S5: a replacement can finish the previous deal before close reads its record.
+    if let ("bill", [stream]) = (command.as_str(), rest) {
+        let mut address = [0; 64];
+        hex::decode_to_slice(stream, &mut address).map_err(|_| USAGE)?;
+        let config = Config::read(Path::new(config))?;
+        println!("{}", bill(&config, model, address).await?);
+        return Ok(());
+    }
     let command = match (command.as_str(), rest) {
         ("offers", []) => Command::Offers,
-        ("bill", [stream]) => {
-            let mut address = [0; 64];
-            hex::decode_to_slice(stream, &mut address).map_err(|_| USAGE)?;
-            Command::Bill(address)
-        }
         ("close", []) => Command::Close,
         ("chat", [max_tokens, text @ ..]) if text.len() < 2 => {
             let max_tokens = max_tokens.parse().map_err(|_| "invalid MAX_TOKENS")?;
@@ -511,8 +618,8 @@ async fn main() -> Result<(), String> {
         _ => return Err(USAGE.into()),
     };
     let config = Config::read(Path::new(config))?;
-    let network = config.network()?.settings;
-    let book = k1::book(&network.packages, &network.gosh, model);
+    let network = Start::client(&config.network_dir)?.settings;
+    let book = k1::book(&network.packages, &network.gosh, model, 0);
     // What `close` waits for, before the client drops the deals that have ended meanwhile.
     let mut open = deals(&config.state, model, &book)?;
     let spends = matches!(command, Command::Close | Command::Chat(..));
@@ -535,29 +642,16 @@ async fn main() -> Result<(), String> {
     let trouble = || chain.send_error().or_else(|| chain.view_error());
     let news = client.news(trouble, block, |line| eprintln!("{line}"));
     let since = client.view().now;
-    // S5: a replacement can finish the previous deal before close reads its record.
-    if let Command::Bill(stream) = command {
-        if stream[..32] != book[..32] {
-            return Err("the stream belongs to another Book".into());
-        }
-        chain.follow(stream);
-        let wallet = client.wallet().await.0;
-        let address = hex::encode(stream);
-        while !client
-            .view()
-            .of_deal(book, stream)
-            .any(|event| event.name == "tee.stream.funded")
-        {
-            pause(&mut seconds, chain.view_error()).await;
-        }
-        println!("{}", paid(&client, (wallet, book), &address, block).await);
-        return Ok(());
-    }
-    let (wallet, before) = client.wallet().await;
+    let (address, before) = if matches!(command, Command::Close) {
+        let (address, balance) = wallet(&client, &chain).await;
+        (address, Some(balance))
+    } else {
+        client.wallet().await
+    };
     eprintln!(
         "wallet {}:{}, balance {}",
-        hex::encode(&wallet[..32]),
-        hex::encode(&wallet[32..]),
+        hex::encode(&address[..32]),
+        hex::encode(&address[32..]),
         balance(before)
     );
     if matches!(command, Command::Close) {
@@ -567,9 +661,9 @@ async fn main() -> Result<(), String> {
                 println!("the order opened no deal");
             }
             for stream in closed {
-                println!("{}", paid(&client, (wallet, book), &stream, block).await);
+                println!("{}", paid(&client, (address, book), &stream, block).await);
             }
-            let after = client.wallet().await.1;
+            let after = Some(wallet(&client, &chain).await.1);
             println!("wallet balance before the close: {}", balance(before));
             println!("wallet balance after it: {}", balance(after));
             let balances = before.zip(after).map(|(before, after)| [before, after]);
@@ -599,7 +693,8 @@ async fn main() -> Result<(), String> {
         return Ok(());
     };
 
-    let contexts = listed.offers.iter().map(|offer| offer.context_length);
+    let contexts = listed.offers.iter();
+    let contexts = contexts.map(|offer| offer.rates.context_length());
     let mut chat = Chat {
         model: model.clone(),
         max_tokens,
@@ -626,11 +721,17 @@ async fn main() -> Result<(), String> {
         }
         Ok(())
     };
-    let ended = tokio::select! {
-        ended = talk => ended,
-        () = news => Ok(()),
-        _ = tokio::signal::ctrl_c() => Ok(()),
+    let mut ended = Ok(());
+    let talk = async {
+        ended = talk.await;
+        // C10: the next start needs the money in the deal.
+        client.settle().await;
     };
+    tokio::select! {
+        () = talk => {}
+        () = news => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
     client.shutdown();
     ended
 }

@@ -10,7 +10,19 @@ use std::{
     fmt,
 };
 
+#[path = "../../common/src/json_order.rs"]
+mod json_order;
+
+/// Message readers validate the original names before a map can sort them.
+#[allow(dead_code)] // The build script shares this module but only reads policy files.
+pub fn parse_ordered(bytes: &[u8]) -> Result<Value, ()> {
+    json_order::validate(bytes).map_err(|_| ())?;
+    let raw: &RawValue = serde_json::from_slice(bytes).map_err(|_| ())?;
+    raw_value(raw)
+}
+
 /// Check the original stream before `Value` can discard duplicate names.
+#[allow(dead_code)] // Policy-only reader in the build script sharing this module.
 pub fn parse(bytes: &[u8]) -> Result<Value, ()> {
     serde_json::from_slice::<UniqueJson>(bytes).map_err(|_| ())?;
     let raw: &RawValue = serde_json::from_slice(bytes).map_err(|_| ())?;
@@ -43,6 +55,7 @@ fn raw_value(raw: &RawValue) -> Result<Value, ()> {
     }
 }
 
+#[allow(dead_code)] // Policy-only visitor; message readers use json_order.
 struct UniqueJson;
 
 impl<'de> Deserialize<'de> for UniqueJson {
@@ -51,6 +64,7 @@ impl<'de> Deserialize<'de> for UniqueJson {
     }
 }
 
+#[allow(dead_code)] // Policy-only visitor; message readers use json_order.
 struct UniqueVisitor;
 
 impl<'de> Visitor<'de> for UniqueVisitor {

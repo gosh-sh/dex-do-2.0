@@ -164,11 +164,60 @@ fn the_network_release_names_the_published_code() {
     assert_eq!(NetworkRelease::from_canonical(&canonical), Ok(release));
 
     let facts = json!({"gosh": "11".repeat(32), "packages": "22".repeat(352)});
+    let anchored = format!(
+        "{}524f4f54{}",
+        facts["packages"].as_str().unwrap(),
+        "45".repeat(32)
+    );
+    let retained = json!({"gosh": facts["gosh"], "packages": anchored});
+    let kept = release::network(
+        &retained,
+        &files.0.join("order"),
+        &files.0.join("service"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(hex(&kept.market_package_vector), anchored);
+    assert_eq!(
+        NetworkRelease::from_canonical(&kept.to_canonical()),
+        Ok(kept)
+    );
+    assert_ne!(
+        kept.seller_wallet(&[1; 32]),
+        release.seller_wallet(&[1; 32])
+    );
+    for suffix in [
+        "524f4f54".to_string() + &"00".repeat(32),
+        "524f4f55".to_string() + &"45".repeat(32),
+        "524f4f54".to_string() + &"45".repeat(31),
+    ] {
+        let invalid = json!({"gosh":facts["gosh"], "packages": "22".repeat(352) + &suffix});
+        assert!(release::network(
+            &invalid,
+            &files.0.join("order"),
+            &files.0.join("service"),
+            None
+        )
+        .is_err());
+    }
     let published = json!({"contracts": [{"name": "sandbox-order",
         "package_id": "33".repeat(32), "selected_code_id": "44".repeat(32)}]});
     let (order, service) = (files.0.join("order"), files.0.join("service"));
     let error = release::network(&facts, &order, &service, Some(&published)).unwrap_err();
     assert!(error.contains("not the published code"), "{error}");
+    let selection = |id: u8, wasm: &[u8]| {
+        let selected =
+            tee_market_api::k1::selected_code(&[id; 32], &blake3(wasm), &blake3(b"descriptor"));
+        hex(&selected.selected_code_id)
+    };
+    let upgraded = json!({"contracts": [
+        {"name":"sandbox-order","package_id":"33".repeat(32),"selected_code_id":selection(0x33,b"order")},
+        {"name":"sandbox-service","package_id":"55".repeat(32),"selected_code_id":selection(0x55,b"service")}
+    ]});
+    let upgraded = release::network(&facts, &order, &service, Some(&upgraded)).unwrap();
+    assert_eq!(upgraded.order_package, [0x33; 32]);
+    assert_eq!(upgraded.service_package, [0x55; 32]);
+    assert_eq!(upgraded.order_code_hash, release.order_code_hash);
     files.put("order/NOT-FOR-DEPLOYMENT", b"");
     let error = release::network(&facts, &order, &service, None).unwrap_err();
     assert!(error.contains("test build"), "{error}");

@@ -3,8 +3,10 @@
 #![cfg(not(feature = "test-certificates"))]
 
 use async_trait::async_trait;
+use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use tee_deploy::{Deployment, DeploymentInputs, MinerAttestation, MinerTransport, Release};
 use tee_miner::Attestor;
 use tee_miner_provider_api::Origins;
@@ -20,10 +22,15 @@ impl Attestor for NotReached {
 
 #[async_trait]
 impl MinerTransport for NotReached {
-    async fn attest(&self, _: &str, _: [u8; 32]) -> Result<MinerAttestation, String> {
+    async fn attest(&self, _: SocketAddr, _: [u8; 32]) -> Result<MinerAttestation, String> {
         unreachable!("the module called a miner")
     }
-    async fn daughter_boot(&self, _: &str, _: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    async fn daughter_boot(
+        &self,
+        _: SocketAddr,
+        _: [u8; 32],
+        _: &SigningKey,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
         unreachable!("the module called a daughter")
     }
 }

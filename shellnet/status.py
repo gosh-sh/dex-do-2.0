@@ -4,22 +4,24 @@
     python3 -I shellnet/status.py            # print the live status
     python3 -I shellnet/status.py --json     # the same as JSON
     python3 -I shellnet/status.py --write    # update the status block of shellnet/README.md
-    python3 -I shellnet/status.py --refresh  # the same, only for a change or after six hours
+    python3 -I shellnet/status.py --refresh  # the same, only for a change
 
 The addresses come from contracts.json. The state, the code and the SHELL
 balance of each account come from Shellnet's `GET /v2/account` and the state of
 each node from `GET /v2/avm/messages/<hash>`, all read at the moment of the run.
 The exit code is 1 when an account is not active or no node answers. Standard
-library only. The Action supplies the seller's latest Book proof result.
+library only.
 """
 
 import argparse
 import base64
-import calendar
+import http.client
 import json
 import re
 import sys
 import time
+from decimal import Decimal
+from threading import TIMEOUT_MAX
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -31,29 +33,36 @@ BEGIN, END = "<!-- status:begin -->", "<!-- status:end -->"
 # Shellnet's front refuses Python's default user agent.
 HEADERS = {"Accept": "application/json", "User-Agent": "dex-do-shellnet-status/1"}
 SHELL = 2
-ATTEMPTS = 3
 TIME = "%Y-%m-%d %H:%M UTC"
 CHECKED = re.compile(r"^\*\*Checked at ([^*]*):\*\*.*$", re.M)
-KEEP_S = 6 * 3600
 
 
-def fetch(url):
-    """(status, body). A network failure is retried, then reported as status 0."""
-    status, body = 0, b""
-    for attempt in range(ATTEMPTS):
+def limit_pause(retry_after, attempt):
+    """The peer may lengthen the growing pause. Split delays too large for the system clock."""
+    text = str(retry_after or "").strip()
+    seconds = max(attempt, int(Decimal(text))) if text.isascii() and text.isdecimal() else attempt
+    while seconds > TIMEOUT_MAX:
+        time.sleep(TIMEOUT_MAX)
+        seconds -= int(TIMEOUT_MAX)
+    time.sleep(seconds)
+
+
+def fetch(url, limit_answers=False):
+    """The status and the body; status 0 is no answer, which is itself what the page shows.
+    Only a read above the peer's rate limit is repeated."""
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             request = urllib.request.Request(url, headers=HEADERS)
-            with urllib.request.urlopen(request, timeout=20) as answer:
+            with urllib.request.urlopen(request) as answer:
                 return answer.status, answer.read()
         except urllib.error.HTTPError as error:
-            status, body = error.code, error.read()
-            if status < 500:
-                break
-        except OSError as error:
-            status, body = 0, str(error).encode()
-        if attempt + 1 < ATTEMPTS:
-            time.sleep(2)
-    return status, body
+            if error.code != 429 or limit_answers:
+                return error.code, error.read()
+            limit_pause(error.headers.get("retry-after"), attempt)
+        except (OSError, http.client.HTTPException):
+            return 0, b""
 
 
 def decode_account(payload):
@@ -107,9 +116,18 @@ def read_account(api, address):
     return read
 
 
+def read_first(servers, address, account):
+    """The account at the first Block Manager that gives it."""
+    for server in servers:
+        read = account(server, address)
+        if not read["state"].startswith("not read"):
+            break
+    return read
+
+
 def read_node(url):
     """A live node answers 404 with a JSON error for a message it has not seen, or 429 to too many requests."""
-    status, body = fetch(f"{url}/v2/avm/messages/{'0' * 64}")
+    status, body = fetch(f"{url}/v2/avm/messages/{'0' * 64}", limit_answers=True)
     if status == 429:
         return "up"
     try:
@@ -128,7 +146,8 @@ def collect(listed, account=read_account, node=read_node):
     entries = [(group, entry) for group in ("system", "market", "contracts") for entry in listed.get(group, [])]
     with ThreadPoolExecutor(8) as pool:
         nodes = pool.map(node, listed["nodes"])
-        accounts = pool.map(lambda item: account(listed["api"], address(item[1])), entries)
+        # The Block Managers are asked for one account after another; each node is another server.
+        accounts = [read_first(listed["block_managers"], address(entry), account) for _, entry in entries]
         status = dict(checked_at=time.strftime(TIME, time.gmtime()),
                       nodes=[dict(url=url, state=state) for url, state in zip(listed["nodes"], nodes)])
         for group in ("system", "market", "contracts"):
@@ -140,8 +159,7 @@ def collect(listed, account=read_account, node=read_node):
 
 def healthy(status):
     accounts = [entry for group in ("system", "market", "contracts") for entry in status[group]]
-    return (status.get("book", True) and all(entry["state"] == "active" for entry in accounts)
-            and any(n["state"] == "up" for n in status["nodes"]))
+    return all(entry["state"] == "active" for entry in accounts) and any(n["state"] == "up" for n in status["nodes"])
 
 
 def shown(entry):
@@ -160,8 +178,6 @@ def render(status):
              *(f"| `{node['url']}` | {node['state']} |" for node in status["nodes"]), "",
              "### System contracts", "", "| Contract | Account | State | Use |", "|---|---|---|---|",
              *(f"| {e['name']} | `{shown(e)}` | {e['state']} | {e['use']} |" for e in status["system"]), ""]
-    if "book" in status:
-        lines[0] += " Book proof verified." if status["book"] else " **Book proof failed.**"
     if status["market"]:
         lines += ["### The test market", "", "| Contract | Address | State | Use |", "|---|---|---|---|",
                   *(f"| {e['name']} | `{shown(e)}` | {e['state']} | {e['use']} |" for e in status["market"]), ""]
@@ -182,13 +198,10 @@ def replace_block(page, block):
 
 
 def current(page, block):
-    """Whether the saved block says the same and its check is recent."""
+    """Whether the saved block says the same."""
     saved = page[page.index(BEGIN) + len(BEGIN):page.index(END)].strip()
     old, new = CHECKED.search(saved), CHECKED.search(block)
-    if not old or CHECKED.sub("", saved) != CHECKED.sub("", block):
-        return False
-    old, new = (calendar.timegm(time.strptime(found[1], TIME)) for found in (old, new))
-    return 0 <= new - old < KEEP_S
+    return bool(old and new and CHECKED.sub("", saved) == CHECKED.sub("", block))
 
 
 def main():
@@ -196,10 +209,9 @@ def main():
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="print JSON")
     output.add_argument("--write", action="store_true", help="update the status block of the page")
-    output.add_argument("--refresh", action="store_true", help="update the block for a change or after six hours")
+    output.add_argument("--refresh", action="store_true", help="update the block for a change")
     output.add_argument("--miner-status", type=argparse.FileType("r"),
                         help="print sale blockers from a miner status JSON file or stdin (-)")
-    parser.add_argument("--book", choices=("success", "failure"), help="seller proof check outcome")
     args = parser.parse_args()
     if args.miner_status:
         blocked = json.load(args.miner_status).get("sale_blocked")
@@ -208,8 +220,6 @@ def main():
         print(json.dumps(blocked, ensure_ascii=True, sort_keys=True))
         return 0
     status = collect(json.loads((HERE / "contracts.json").read_text()))
-    if args.book:
-        status["book"] = args.book == "success"
     if args.write or args.refresh:
         page, block = PAGE.read_text(), render(status)
         updated = replace_block(page, block)

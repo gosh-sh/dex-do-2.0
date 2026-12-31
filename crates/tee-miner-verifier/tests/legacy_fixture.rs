@@ -84,8 +84,8 @@ fn original_quote_and_config_survive_the_pinned_producer_normalization() {
 
 #[test]
 #[cfg(feature = "tdx")]
-fn ordinary_current_core_authenticates_historical_legacy_before_rejecting_miner_binding() {
-    assert_eq!(code(CARRIER), VerifyError::InvalidBinding as u16);
+fn ordinary_current_core_authenticates_historical_legacy_before_refusing_v1_manifest() {
+    assert_eq!(code(CARRIER), VerifyError::InvalidManifest as u16);
 }
 
 #[test]

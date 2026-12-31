@@ -54,14 +54,14 @@ def validate(raw):
     miner = services["miner"]
     require(isinstance(miner, dict) and set(miner) == {"image", "command", "ports", "volumes", "restart"}, "invalid miner service fields")
     command = miner["command"]
-    require(isinstance(command, list) and 2 <= len(command) <= 16 and len(command) % 2 == 0, "invalid tool command")
+    require(isinstance(command, list) and command and len(command) % 2 == 0, "invalid tool command")
     ids = command[1::2]
     require(command[::2] == ["--tool"] * len(ids), "only --tool arguments are supported")
     require(all(isinstance(tool, str) and TOOL.fullmatch(tool) for tool in ids), "invalid tool id")
     # T section 3.4: the tool id `miner` would name the miner's own service.
     require("miner" not in ids, "the tool id miner is reserved")
     require(len(set(ids)) == len(ids), "duplicate tool id")
-    require(miner["ports"] == ["80:80", "8700:8700"], "invalid miner ports")
+    require(miner["ports"] == ["8700:8700"], "invalid miner ports")
     require(miner["volumes"] == [SOCKET] + [f"tool-{tool}:/run/miner/{tool}" for tool in ids], "invalid miner mounts")
     require(set(services) == {"miner"} | set(ids), "unexpected services")
     require(volumes == {f"tool-{tool}": {} for tool in ids}, "unexpected shared volumes")
@@ -81,7 +81,7 @@ def validate(raw):
 
 
 def create(miner_image, tools):
-    require(1 <= len(tools) <= 8, "one to eight tools required")
+    require(tools, "at least one tool required")
     require("miner" not in tools, "the tool id miner is reserved")
     ids = sorted(tools)
     compose = {
@@ -89,7 +89,7 @@ def create(miner_image, tools):
             "miner": {
                 "image": miner_image,
                 "command": [part for tool in ids for part in ("--tool", tool)],
-                "ports": ["80:80", "8700:8700"],
+                "ports": ["8700:8700"],
                 "volumes": [SOCKET] + [f"tool-{tool}:/run/miner/{tool}" for tool in ids],
                 "restart": "no",
             },

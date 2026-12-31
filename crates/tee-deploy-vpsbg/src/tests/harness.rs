@@ -122,6 +122,10 @@ pub(super) enum Reply {
         malformed: u8,
     },
     Disconnect,
+    /// The connection stays open without an answer.
+    Hang,
+    /// The connection breaks a minute later without an answer.
+    LateDisconnect,
     InvalidHttp(Vec<u8>),
 }
 
@@ -164,16 +168,24 @@ pub(super) fn mutation_failures(redirect: &str) -> Vec<Reply> {
     ]
 }
 
+type Handler = Box<dyn FnMut(&Captured) -> Reply + Send>;
+
 pub(super) struct Dummy {
     address: SocketAddr,
     certificate: Vec<u8>,
     captured: Arc<Mutex<Vec<Captured>>>,
+    #[cfg(feature = "test-existing-machine")]
     request_seen: Arc<Notify>,
     connections: Arc<AtomicUsize>,
     remaining: Arc<Mutex<VecDeque<Reply>>>,
-    /// The answer to every `GET /v1/user`, which activation reads; such a request and its
-    /// connection are kept apart from the scripted ones.
+    /// Answers in place of the scripted replies.
+    handler: Arc<Mutex<Option<Handler>>>,
+    /// The answer to every `GET /v1/user`, which activation reads, and the status of the two empty
+    /// listings that it reads next; these requests and their connections are kept apart from the
+    /// scripted ones.
     pub account: Arc<Mutex<(u16, Value)>>,
+    /// The answers of the server and of the image listing.
+    pub account_listing: Arc<Mutex<[u16; 2]>>,
     pub account_requests: Arc<Mutex<Vec<Captured>>>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     accept_task: JoinHandle<()>,
@@ -182,6 +194,12 @@ pub(super) struct Dummy {
 impl Dummy {
     pub async fn start(replies: Vec<Reply>) -> Self {
         Self::start_with_keepalive(replies, false).await
+    }
+
+    pub async fn serving(handler: impl FnMut(&Captured) -> Reply + Send + 'static) -> Self {
+        let dummy = Self::start(vec![]).await;
+        *dummy.handler.lock().unwrap() = Some(Box::new(handler));
+        dummy
     }
 
     #[cfg(feature = "test-purchase-guard")]
@@ -210,19 +228,24 @@ impl Dummy {
         let request_seen = Arc::new(Notify::new());
         let connections = Arc::new(AtomicUsize::new(0));
         let remaining = Arc::new(Mutex::new(VecDeque::from(replies)));
+        let handler = Arc::new(Mutex::new(None::<Handler>));
         let account = Arc::new(Mutex::new((
             200,
             json!({"id":ACCOUNT_ID,"name":"synthetic"}),
         )));
+        let account_listing = Arc::new(Mutex::new([200; 2]));
         let account_requests = Arc::new(Mutex::new(Vec::new()));
         let tasks = Arc::new(Mutex::new(Vec::new()));
         let accept_task = {
             let account = Arc::clone(&account);
+            let account_listing = Arc::clone(&account_listing);
+            let listings_due = Arc::new(AtomicUsize::new(0));
             let account_requests = Arc::clone(&account_requests);
             let captured = Arc::clone(&captured);
             let request_seen = Arc::clone(&request_seen);
             let connections = Arc::clone(&connections);
             let remaining = Arc::clone(&remaining);
+            let handler = Arc::clone(&handler);
             let tasks = Arc::clone(&tasks);
             tokio::spawn(async move {
                 while let Ok((socket, _)) = listener.accept().await {
@@ -231,7 +254,10 @@ impl Dummy {
                     let captured = Arc::clone(&captured);
                     let request_seen = Arc::clone(&request_seen);
                     let remaining = Arc::clone(&remaining);
+                    let handler = Arc::clone(&handler);
                     let account = Arc::clone(&account);
+                    let account_listing = Arc::clone(&account_listing);
+                    let listings_due = Arc::clone(&listings_due);
                     let account_requests = Arc::clone(&account_requests);
                     let connections = Arc::clone(&connections);
                     let task = tokio::spawn(async move {
@@ -247,21 +273,37 @@ impl Dummy {
                             let request_password = serde_json::from_slice::<Value>(&request.body)
                                 .ok()
                                 .and_then(|value| value["password"].as_str().map(str::to_owned));
-                            let reply = if request.target == "/v1/user" {
+                            let user = request.target == "/v1/user";
+                            let images = usize::from(request.target.starts_with("/v1/measured"));
+                            let listing = !user && listings_due.load(Ordering::SeqCst) > 0;
+                            if user {
+                                listings_due.store(2, Ordering::SeqCst);
+                            } else if listing {
+                                listings_due.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            let reply = if user || listing {
                                 account_requests.lock().unwrap().push(request);
-                                connections.fetch_sub(1, Ordering::SeqCst);
-                                uncounted = true;
-                                let (status, body) = account.lock().unwrap().clone();
+                                if !std::mem::replace(&mut uncounted, true) {
+                                    connections.fetch_sub(1, Ordering::SeqCst);
+                                }
+                                let (status, body) = if user {
+                                    account.lock().unwrap().clone()
+                                } else {
+                                    (account_listing.lock().unwrap()[images], json!([]))
+                                };
                                 Reply::status(status, body)
                             } else {
                                 if std::mem::take(&mut uncounted) {
                                     connections.fetch_add(1, Ordering::SeqCst);
                                 }
+                                let answer = handler.lock().unwrap().as_mut().map(|h| h(&request));
                                 captured.lock().unwrap().push(request);
                                 request_seen.notify_one();
-                                remaining.lock().unwrap().pop_front().unwrap_or_else(|| {
-                                    Reply::status(599, json!({"error":"unexpected request"}))
-                                })
+                                answer
+                                    .or_else(|| remaining.lock().unwrap().pop_front())
+                                    .unwrap_or_else(|| {
+                                        Reply::status(400, json!({"error":"unexpected request"}))
+                                    })
                             };
                             let reply = match reply {
                                 Reply::EchoBootstrap { status, malformed } => {
@@ -282,6 +324,10 @@ impl Dummy {
                             };
                             match reply {
                                 Reply::Disconnect => {}
+                                Reply::Hang => std::future::pending().await,
+                                Reply::LateDisconnect => {
+                                    tokio::time::sleep(std::time::Duration::from_secs(60)).await
+                                }
                                 Reply::InvalidHttp(bytes) => {
                                     let _ = tls.write_all(&bytes).await;
                                 }
@@ -322,10 +368,13 @@ impl Dummy {
             address,
             certificate: certificate.to_vec(),
             captured,
+            #[cfg(feature = "test-existing-machine")]
             request_seen,
             connections,
             remaining,
+            handler,
             account,
+            account_listing,
             account_requests,
             tasks,
             accept_task,
@@ -406,6 +455,7 @@ impl Dummy {
         self.captured.lock().unwrap().len()
     }
 
+    #[cfg(feature = "test-existing-machine")]
     pub async fn wait_for_requests(&self, count: usize) {
         loop {
             let seen = self.request_seen.notified();
@@ -594,6 +644,6 @@ pub(super) fn assert_image_multipart(request: &Captured, expected_basename: Opti
 
 pub(super) async fn select(console: &Console<'_>) -> Result<Value, PluginError> {
     console
-        .select(SERVER_ID, IMAGE_ID, IP, crate::Inspections::NOW)
+        .select(SERVER_ID, IMAGE_ID, IP, crate::Inspections::ZERO)
         .await
 }

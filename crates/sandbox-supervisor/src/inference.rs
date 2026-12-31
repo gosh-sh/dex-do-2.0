@@ -3,23 +3,34 @@
 //! order or a dispatch, and the cap on its cumulative authorized commercial purchases.
 
 use sandbox_records::InferencePolicy;
-use tee_market_api::{economics, Prices};
+use tee_market_api::Rates;
+use tee_miner_provider_api::prices::{kind, PriceList as _};
 
 /// An offer the buyer may order: its exact model and canonical provider URL are in the policy's
-/// allowlists, none of its native rates `[input, cached, output]` exceeds the policy's maximum,
-/// and it is a protected offer if the policy requires secure inference.
+/// allowlists, no price of any line of its `rates` exceeds the policy's maximum, which for the
+/// input price holds for both write prices too, every line is one of tokens, because the policy
+/// limits no other price, and it is a protected offer if the policy requires secure
+/// inference.
 pub fn offer_allowed(
     policy: &InferencePolicy,
     model: &str,
     provider: &str,
-    prices: [u64; 3],
+    rates: &Rates,
     protected: bool,
 ) -> bool {
     policy.models.iter().any(|m| m == model)
         && policy.providers.iter().any(|p| p == provider)
-        && prices[0] <= policy.max_input_price
-        && prices[1] <= policy.max_cached_price
-        && prices[2] <= policy.max_output_price
+        && rates.lines.iter().all(|line| {
+            let most = match line.kind {
+                kind::CACHED | kind::CACHED_PICTURE | kind::CACHED_SOUND | kind::CACHED_FILM => {
+                    policy.max_cached_price
+                }
+                _ if !line.key().is_token() => return false,
+                _ if line.key().is_input() => policy.max_input_price,
+                _ => policy.max_output_price,
+            };
+            line.price <= most
+        })
         && (protected || !policy.secure_required)
 }
 
@@ -28,11 +39,11 @@ pub fn offer_allowed(
 /// supplies none; enforce the selected offer's context limit and reserve the full possible
 /// input/output cost). The limit `m` is positive, within the policy and within the deal's
 /// `context_length` (`TEE_Market.md` 4.4: else `413`), and the buyer sends it as the request's
-/// `max_tokens`; the reserve is G3 with `L = context_length` and `max_tokens = m`. `None` refuses.
+/// `max_tokens`; the reserve is G3 at the deal's `rates`, whose last row ends at that length, with
+/// `max_tokens = m`. `None` refuses.
 pub fn request_reserve(
     policy: &InferencePolicy,
-    prices: &Prices,
-    context_length: u32,
+    rates: &Rates,
     max_tokens: Option<u64>,
 ) -> Option<(u32, u128)> {
     let m = max_tokens.unwrap_or(policy.max_tokens_per_request);
@@ -40,7 +51,7 @@ pub fn request_reserve(
         return None;
     }
     let m = u32::try_from(m).ok()?;
-    Some((m, economics::reserve(prices, context_length, Some(m))?))
+    Some((m, rates.highest(rates.context_length(), Some(m))?))
 }
 
 /// Why a new debit is refused.

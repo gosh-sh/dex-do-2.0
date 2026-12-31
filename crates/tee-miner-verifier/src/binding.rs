@@ -23,8 +23,7 @@ struct KeyManifest {
     kem: String,
     operator: Option<String>,
     sign: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tls_spki_sha256: Option<String>,
+    tls_spki_sha256: String,
     tools: BTreeMap<String, BTreeMap<String, String>>,
     v: u8,
 }
@@ -58,16 +57,10 @@ pub(crate) fn verify_manifest(
     }
     let manifest: KeyManifest =
         serde_json::from_slice(&evidence.key_manifest).map_err(|_| VerifyError::InvalidManifest)?;
-    if manifest.tools.len() > 8 {
+    if manifest.v != 2 {
         return Err(VerifyError::InvalidManifest);
     }
-    match (manifest.v, manifest.tls_spki_sha256.as_deref()) {
-        (1, None) => {}
-        (2, Some(hash)) => {
-            parse_hex::<32>(hash).map_err(|_| VerifyError::InvalidManifest)?;
-        }
-        _ => return Err(VerifyError::InvalidManifest),
-    }
+    parse_hex::<32>(&manifest.tls_spki_sha256).map_err(|_| VerifyError::InvalidManifest)?;
     let kem = parse_hex::<32>(&manifest.kem).map_err(|_| VerifyError::InvalidManifest)?;
     let miner_pubkey = parse_hex::<32>(&manifest.sign).map_err(|_| VerifyError::InvalidManifest)?;
     VerifyingKey::from_bytes(&miner_pubkey).map_err(|_| VerifyError::InvalidManifest)?;
@@ -77,7 +70,7 @@ pub(crate) fn verify_manifest(
     }
     let mut tool_keys = BTreeMap::new();
     for (tool, keys) in &manifest.tools {
-        if !tool_id(tool) || keys.len() > 8 {
+        if !tool_id(tool) {
             return Err(VerifyError::InvalidManifest);
         }
         let mut decoded = BTreeMap::new();

@@ -306,7 +306,7 @@ fn snp_tcb_status_follows_the_minimum_and_the_floor_including_fmc() {
 
 fn envelope(attestation: &[u8]) -> (EvidenceEnvelope, VerificationContext) {
     let vectors: Value = serde_json::from_str(include_str!(
-        "../../../../tests/tee-verifier/fixtures/binding_vectors.json"
+        "../../../../tests/tee-verifier/fixtures/synthetic-https-v2/manifest_v2_vectors.json"
     ))
     .unwrap();
     let vector = &vectors["cases"][0];

@@ -8,7 +8,7 @@ use crate::{
     Attestor, Identity,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -16,10 +16,9 @@ use std::{
     collections::BTreeMap,
     future::Future,
     sync::{Arc, RwLock},
-    time::Duration,
 };
 use tee_miner_provider_api::{PluginError, Session};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 use zeroize::Zeroizing;
 
 pub use crate::owner_binding::{OwnerBindingRequest, OwnerContract};
@@ -30,10 +29,11 @@ pub struct Core {
     keys: Keys,
     started_at: u64,
     identity: RwLock<Identity>,
-    secret_transaction: Mutex<()>,
+    secret_transaction: Arc<Mutex<()>>,
+    activations: Activations,
     attestation_lock: Mutex<()>,
     attestor: Arc<dyn Attestor>,
-    tls: Option<Arc<TlsIdentity>>,
+    tls: Arc<TlsIdentity>,
 }
 
 pub struct CredentialTarget<'a> {
@@ -42,21 +42,17 @@ pub struct CredentialTarget<'a> {
 }
 
 impl Core {
-    pub fn new(attestor: Arc<dyn Attestor>) -> Self {
-        Self::build(attestor, None)
-    }
+    /// Whether this build has the feature of `set_test_signing_key`. No release has it.
+    pub const TAKES_A_TEST_SIGNING_KEY: bool = cfg!(feature = "test-signing-key");
 
     /// A core whose manifest v2 attests a TLS key generated here, before any
     /// API opens; `serve_tls` serves with that key (technical section 22.5).
     pub fn with_tls(attestor: Arc<dyn Attestor>) -> Result<Self, String> {
-        Ok(Self::build(attestor, Some(TlsIdentity::new()?)))
-    }
-
-    fn build(attestor: Arc<dyn Attestor>, tls: Option<Arc<TlsIdentity>>) -> Self {
+        let tls = TlsIdentity::new()?;
         let keys = Keys::new();
         let mut bootstrap_nonce = [0; 32];
         OsRng.fill_bytes(&mut bootstrap_nonce);
-        Self {
+        Ok(Self {
             keys,
             started_at: now(),
             identity: RwLock::new(Identity {
@@ -69,11 +65,12 @@ impl Core {
                 tool_data: BTreeMap::new(),
                 tool_state: BTreeMap::new(),
             }),
-            secret_transaction: Mutex::new(()),
+            secret_transaction: Arc::default(),
+            activations: Activations::default(),
             attestation_lock: Mutex::new(()),
             attestor,
             tls,
-        }
+        })
     }
 
     /// The signing key of `seed`, for the local stand, which signs a module wallet's calls with it.
@@ -83,12 +80,18 @@ impl Core {
         self.keys = Keys::from_bytes(seed, kem).expect("a KEM key");
     }
 
-    fn tls_hash(&self) -> Option<[u8; 32]> {
-        self.tls.as_ref().map(|identity| identity.spki_sha256())
+    fn tls_hash(&self) -> [u8; 32] {
+        self.tls.spki_sha256()
     }
 
     pub fn signing_pubkey(&self) -> [u8; 32] {
         self.keys.sign_public
+    }
+
+    /// GOSH Sandbox Interfaces §4: the `sign` key, with which the module opens its connections to a
+    /// daughter.
+    pub fn sign_key(&self) -> SigningKey {
+        self.keys.sign_key()
     }
 
     pub fn identity_status(&self) -> Value {
@@ -97,7 +100,9 @@ impl Core {
     }
 
     pub fn bind_owner(&self, input: OwnerBindingRequest) -> Result<Value, ApiError> {
-        let (binding, key) = owner_binding(&self.keys, &self.identity, input)?;
+        let (binding, key) = owner_binding(&self.keys, &self.identity, input, |digest| {
+            Ok(self.keys.sign_digest(digest))
+        })?;
         install_owner(
             &mut self.identity.write().unwrap_or_else(|e| e.into_inner()),
             binding,
@@ -124,7 +129,6 @@ impl Core {
             &self.attestation_lock,
             self.attestor.as_ref(),
             nonce,
-            Duration::from_secs(30),
             self.tls_hash(),
         )
         .await
@@ -139,25 +143,28 @@ impl Core {
         listener: L,
         router: axum::Router,
     ) -> Result<(), String> {
-        let identity = self.tls.as_ref().ok_or("core has no TLS key")?;
+        let identity = &self.tls;
         let certificate = rustls::sign::SingleCertAndKey::from(identity.self_signed()?);
         let (_serving, stop) = tokio::sync::watch::channel(false);
         crate::tls::serve(listener, router, Arc::new(certificate), stop).await
     }
 
-    pub async fn accept_provider_credential<F, Fut>(
+    /// `installed` gets the installed session with what `activate` returned beside it.
+    pub async fn accept_provider_credential<F, Fut, T>(
         &self,
         input: SecretInput,
         target: Option<CredentialTarget<'_>>,
         activate: F,
+        installed: impl FnOnce(&Arc<Session>, T) + Send,
     ) -> Result<Value, ApiError>
     where
         F: FnOnce(Zeroizing<Vec<u8>>) -> Fut + Send,
-        Fut: Future<Output = Result<Session, PluginError>> + Send,
+        Fut: Future<Output = Result<(Session, T), PluginError>> + Send,
+        T: Send,
     {
-        let _transaction = self.secret_transaction.lock().await;
         let operator = operator(&self.identity)?;
         check_secret_fields(&input)?;
+        let transaction = self.secret_transaction.clone().lock_owned().await;
         if input.kind == "handoff" {
             return Err(refuse_handoff(
                 &self.keys,
@@ -173,14 +180,25 @@ impl Core {
             .filter(|target| target.id == input.target)
             .ok_or_else(ApiError::not_found)?;
         let plaintext = open_secret(&self.keys, &self.identity, &operator, &input)?;
-        activate_provider(target.session, input.seq, plaintext, activate, || async {
-            self.identity
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .last_seq = input.seq;
+        let ((session, beside), _transaction) = self
+            .activations
+            .activate(
+                &self.secret_transaction,
+                transaction,
+                target.id,
+                input.seq,
+                activate(plaintext),
+            )
+            .await?;
+        let (response, session) = install_session(target.session, input.seq, session, || async {
+            let mut identity = self.identity.write().unwrap_or_else(|e| e.into_inner());
+            identity.last_seq = identity.last_seq.max(input.seq);
             Ok(())
         })
-        .await
+        .await?;
+        self.activations.supersede(target.id, input.seq);
+        installed(&session, beside);
+        Ok(response)
     }
 
     /// Trusted in-process issuance; this capability is never an HTTP operation.
@@ -189,20 +207,15 @@ impl Core {
     }
 }
 
-pub(super) fn manifest(keys: &Keys, identity: &Identity, tls: Option<[u8; 32]>) -> Value {
-    if let Some(hash) = tls {
-        json!({"kem":hex::encode(keys.kem_public),"operator":identity.operator.as_ref().map(|key| hex::encode(key.to_bytes())),
-            "sign":hex::encode(keys.sign_public),"tls_spki_sha256":hex::encode(hash),"tools":identity.tool_keys,"v":2})
-    } else {
-        json!({"kem":hex::encode(keys.kem_public),"operator":identity.operator.as_ref().map(|key| hex::encode(key.to_bytes())),
-            "sign":hex::encode(keys.sign_public),"tools":identity.tool_keys,"v":1})
-    }
+pub(super) fn manifest(keys: &Keys, identity: &Identity, tls: [u8; 32]) -> Value {
+    json!({"kem":hex::encode(keys.kem_public),"operator":identity.operator.as_ref().map(|key| hex::encode(key.to_bytes())),
+            "sign":hex::encode(keys.sign_public),"tls_spki_sha256":hex::encode(tls),"tools":identity.tool_keys,"v":2})
 }
 
 pub(super) fn manifest_snapshot(
     keys: &Keys,
     identity: &RwLock<Identity>,
-    tls: Option<[u8; 32]>,
+    tls: [u8; 32],
 ) -> (Value, Vec<u8>, [u8; 32]) {
     let identity = identity.read().unwrap_or_else(|e| e.into_inner());
     let manifest = manifest(keys, &identity, tls);
@@ -215,7 +228,7 @@ pub(super) fn identity_status(
     keys: &Keys,
     started_at: u64,
     identity: &Identity,
-    tls: Option<[u8; 32]>,
+    tls: [u8; 32],
 ) -> Value {
     let manifest = manifest(keys, identity, tls);
     let hash = Sha256::digest(serde_json::to_vec(&manifest).expect("manifest JSON"));
@@ -229,6 +242,7 @@ pub(super) fn owner_binding(
     keys: &Keys,
     identity: &RwLock<Identity>,
     input: OwnerBindingRequest,
+    sign: impl FnOnce(&[u8]) -> Result<String, ApiError>,
 ) -> Result<(OwnerBindingProof, VerifyingKey), ApiError> {
     if input.v != 1
         || input.network == [0; 32]
@@ -258,7 +272,7 @@ pub(super) fn owner_binding(
     }
     key.verify_strict(&digest, &Signature::from_bytes(&signature))
         .map_err(|_| ApiError::new(http::StatusCode::UNAUTHORIZED, "bad_signature"))?;
-    let signed = keys.sign_digest(&digest);
+    let signed = sign(&digest)?;
     Ok((OwnerBindingProof::new(input, digest, signed), key))
 }
 
@@ -280,11 +294,7 @@ pub(super) fn install_owner(
 }
 
 /// The answer of a binding that is made.
-pub(super) fn bound_owner(
-    keys: &Keys,
-    identity: &RwLock<Identity>,
-    tls: Option<[u8; 32]>,
-) -> Value {
+pub(super) fn bound_owner(keys: &Keys, identity: &RwLock<Identity>, tls: [u8; 32]) -> Value {
     let (_, _, hash) = manifest_snapshot(keys, identity, tls);
     let binding = identity
         .read()
@@ -311,17 +321,12 @@ pub(super) fn check_secret_fields(input: &SecretInput) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// T §9.4, `handoff`, step 2: a handoff target is `<host>:8700`.
+/// T §9.4, `handoff`, step 2: a handoff target is `<host>:<port>`.
 pub(super) fn handoff_target(input: &SecretInput) -> Result<(), ApiError> {
-    if input
-        .target
-        .strip_suffix(":8700")
-        .unwrap_or_default()
-        .is_empty()
-    {
-        return Err(ApiError::malformed());
+    match tee_miner_provider_api::endpoint::host_port(&input.target) {
+        Some((host, _)) if !host.is_empty() => Ok(()),
+        _ => Err(ApiError::malformed()),
     }
-    Ok(())
 }
 
 /// T §9.4, `handoff`: steps 2-5 check the target, `seq`, the signature and the HPKE secret, and
@@ -357,7 +362,7 @@ pub(super) fn open_secret(
         return Err(ApiError::malformed());
     }
     if input.seq <= identity.read().unwrap_or_else(|e| e.into_inner()).last_seq {
-        return Err(ApiError::new(http::StatusCode::CONFLICT, "stale_seq"));
+        return Err(stale());
     }
     operator
         .verify_strict(
@@ -376,26 +381,79 @@ pub(super) fn open_secret(
         .map_err(|_| ApiError::bad_secret())
 }
 
+/// T section 9.4: the accepted credentials whose provider is being asked, each with its target and `seq`.
+/// The provider may stay silent, so the secret transaction is not held meanwhile.
+#[derive(Default)]
+pub(super) struct Activations(watch::Sender<Vec<Arc<(String, u64)>>>);
+
+struct Activation<'a>(&'a Activations, Arc<(String, u64)>);
+
+impl Drop for Activation<'_> {
+    fn drop(&mut self) {
+        self.0
+             .0
+            .send_modify(|all| all.retain(|one| !Arc::ptr_eq(one, &self.1)));
+    }
+}
+
+impl Activations {
+    /// Gives `transaction` back while the provider is asked and returns the session with a new
+    /// one; `409 stale_seq` once `supersede` ended this activation.
+    pub(super) async fn activate<T>(
+        &self,
+        lock: &Arc<Mutex<()>>,
+        transaction: OwnedMutexGuard<()>,
+        target: &str,
+        seq: u64,
+        activate: impl Future<Output = Result<T, PluginError>>,
+    ) -> Result<(T, OwnedMutexGuard<()>), ApiError> {
+        let own = Arc::new((target.to_owned(), seq));
+        self.0.send_modify(|all| all.push(own.clone()));
+        let _activation = Activation(self, own.clone());
+        drop(transaction);
+        let superseded =
+            |all: &Vec<Arc<(String, u64)>>| !all.iter().any(|one| Arc::ptr_eq(one, &own));
+        let mut changed = self.0.subscribe();
+        let session = tokio::select! {
+            _ = changed.wait_for(superseded) => return Err(stale()),
+            session = activate => session.map_err(ApiError::plugin)?,
+        };
+        let transaction = lock.clone().lock_owned().await;
+        if superseded(&self.0.borrow()) {
+            return Err(stale());
+        }
+        Ok((session, transaction))
+    }
+
+    /// The secret `seq` of `target` was accepted: the earlier activations of the target end, and
+    /// so does every other one with the same `seq`, which is now taken.
+    pub(super) fn supersede(&self, target: &str, seq: u64) {
+        self.0
+            .send_modify(|all| all.retain(|one| one.1 != seq && (one.0 != target || one.1 > seq)));
+    }
+}
+
+fn stale() -> ApiError {
+    ApiError::new(http::StatusCode::CONFLICT, "stale_seq")
+}
+
 // Both callers hold their secret transaction mutex through this commit.
-pub(super) async fn activate_provider<F, Fut, C, Commit>(
+pub(super) async fn install_session<C, Commit>(
     slot: &RwLock<Option<Arc<Session>>>,
     seq: u64,
-    plaintext: Zeroizing<Vec<u8>>,
-    activate: F,
+    session: Session,
     commit: C,
-) -> Result<Value, ApiError>
+) -> Result<(Value, Arc<Session>), ApiError>
 where
-    F: FnOnce(Zeroizing<Vec<u8>>) -> Fut + Send,
-    Fut: Future<Output = Result<Session, PluginError>> + Send,
     C: FnOnce() -> Commit + Send,
     Commit: Future<Output = Result<(), ApiError>> + Send,
 {
-    let session = Arc::new(activate(plaintext).await.map_err(ApiError::plugin)?);
+    let session = Arc::new(session);
     let response =
         json!({"seq":seq,"key_origin":key_origin(&session.key_origin),"key_id":session.key_id});
     commit().await?;
-    *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(session);
-    Ok(response)
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
+    Ok((response, session))
 }
 
 pub(super) async fn attest(
@@ -404,17 +462,26 @@ pub(super) async fn attest(
     lock: &Mutex<()>,
     attestor: &dyn Attestor,
     nonce: [u8; 32],
-    duration: Duration,
-    tls: Option<[u8; 32]>,
+    tls: [u8; 32],
 ) -> Result<Value, ApiError> {
     let (_, bytes, hash) = manifest_snapshot(keys, identity, tls);
-    let attestation = tokio::time::timeout(duration, async {
-        let _guard = lock.lock().await;
-        attestor.attest_manifest(nonce, hash, keys.kem_public).await
-    })
-    .await
-    .map_err(|_| ApiError::attestation())?
-    .map_err(|_| ApiError::attestation())?;
+    attest_bytes(keys, lock, attestor, nonce, (&bytes, hash)).await
+}
+
+pub(super) async fn attest_bytes(
+    keys: &Keys,
+    lock: &Mutex<()>,
+    attestor: &dyn Attestor,
+    nonce: [u8; 32],
+    (bytes, hash): (&[u8], [u8; 32]),
+) -> Result<Value, ApiError> {
+    // Section 9.3: a request waits for its turn at the source.
+    let guard = lock.lock().await;
+    let attestation = attestor
+        .attest_manifest(nonce, hash, keys.kem_public)
+        .await
+        .map_err(|_| ApiError::attestation())?;
+    drop(guard);
     Ok(
         json!({"v":1,"nonce":hex::encode(nonce),"key_manifest":STANDARD.encode(bytes),"attestation":hex::encode(attestation)}),
     )

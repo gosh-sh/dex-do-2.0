@@ -19,11 +19,11 @@ use tee_seller::{
 
 const SECOND: &str = "second";
 const BOOK2: [u8; 64] = [0x28; 64];
-/// Buyer deals; one more spare deal per model follows them.
+/// Buyer deals; one more deal per model follows them.
 const DEALS: usize = 32;
 /// G8 with L = 100 and prices (1, 0.25, 2) SHELL: reserve 200, commission 1,
-/// request fee 5 (rent 2 + payout 3).
-const COST: u64 = 206;
+/// payout 3. No synthetic rent.
+const COST: u64 = 204;
 
 fn model(i: usize) -> &'static str {
     if i.is_multiple_of(2) {
@@ -60,6 +60,7 @@ fn covered(i: usize) -> u64 {
 fn event(s: &mut Seller, source: [u8; 64], name: &str, data: Value) {
     static ID: AtomicU64 = AtomicU64::new(1);
     s.observe(Event {
+        chain_order: String::new(),
         id: ID.fetch_add(1, Ordering::Relaxed).to_be_bytes().to_vec(),
         source,
         name: name.into(),
@@ -143,7 +144,7 @@ fn seed(s: &mut Seller, free: [u32; 2]) {
     event(
         s,
         SELLER_WALLET,
-        "tee.registration",
+        "tee.registration_v2",
         registration(NOW, NOW + 86400),
     );
     for m in [MODEL, SECOND] {
@@ -152,7 +153,7 @@ fn seed(s: &mut Seller, free: [u32; 2]) {
             s,
             book(m),
             "tee.book.created",
-            json!({"model_hash":hash,"flags":0}),
+            json!({"model_hash":hash,"flags":0,"model_name":m}),
         );
         withdrawn_for(s, book(m), profile(m));
     }
@@ -180,6 +181,7 @@ fn deal(s: &mut Seller, i: usize, funds: u64) {
     fields["provider"] = json!(profile(model(i)));
     fields["buyer_pubkey"] = json!(hex::encode(buyer_key(i).verifying_key().to_bytes()));
     event(s, book(model(i)), "tee.stream.deployed", pack(&fields));
+    event(s, book(model(i)), "tee.stream.rates", rates(&fields));
     event(s, stream(i), "tee.stream.funded", json!({"amount":funds}));
     s.stream_balance(stream(i), Some(keep() + u128::from(funds)));
     event(s, stream(i), "tee.stream.handover", handover());
@@ -194,11 +196,16 @@ fn request(i: usize, n: u64, model: &str) -> BuyerRequest {
         body: serde_json::to_vec(&json!({"model":model,"messages":[],"stream":true})).unwrap(),
     }
 }
-/// The miner's TMU3 certificate of request `n` of deal `i` for its model.
+/// The miner's TMU5 certificate of request `n` of deal `i` for its model.
 fn certificate_of(i: usize, n: u64) -> Value {
     let cert = certificate(stream(i), n, 1);
     let mut preimage = hex::decode(cert["preimage"].as_str().unwrap()).unwrap();
     preimage[68..100].copy_from_slice(&Sha256::digest(model(i).as_bytes()));
+    // G8: keep the exact saturation boundary under every interleaving.
+    // 98 input and 51 output at the fixture rates owe 200 plus 1 commission.
+    // The certificate ends with the lines 0, input, and 4, output, and their counts.
+    preimage[115..119].copy_from_slice(&98u32.to_be_bytes());
+    preimage[121..125].copy_from_slice(&51u32.to_be_bytes());
     let sig = SigningKey::from_bytes(&MINER_SEED).sign(&Sha256::digest(&preimage));
     json!({"preimage":hex::encode(preimage),"sig":hex::encode(sig.to_bytes())})
 }
@@ -221,19 +228,19 @@ fn p18_concurrent_deals_of_many_buyers_books_and_models_keep_exact_accounting() 
         s.flight_sent(sell, NOW * 1000 + m as u64);
         event(&mut s, *book, "tee.offer.stored", stored_offer(sell));
     }
-    // The buyer deals, then the spare deal of each model.
+    // The buyer deals, then one more deal of each model.
     for i in 0..DEALS + 2 {
         let funds = if i < DEALS { covered(i) * COST } else { COST };
         deal(&mut s, i, funds);
     }
     // P8: each order took one handover fee from its own offer's funds count.
     // Both pairs passed a probe after their signatures (T section 10.9).
-    clock(&mut s, NOW + 300);
+    clock(&mut s, NOW + 160);
     let mut probed = two_profile_status(slots);
-    probed["profiles"][PROVIDER]["probe"][MODEL]["at"] = json!((NOW + 300) * 1000);
-    probed["profiles"][SECOND_PROVIDER]["probe"][SECOND]["at"] = json!((NOW + 300) * 1000);
+    probed["profiles"][PROVIDER]["probe"][MODEL]["at"] = json!((NOW + 160) * 1000);
+    probed["profiles"][SECOND_PROVIDER]["probe"][SECOND]["at"] = json!((NOW + 160) * 1000);
     s.update_status(probed).unwrap();
-    let renewal = sells(&mut s, NOW + 300);
+    let renewal = sells(&mut s, NOW + 160);
     for book in [BOOK, BOOK2] {
         assert_eq!(
             renewal[&book].value,
@@ -334,10 +341,10 @@ fn p18_concurrent_deals_of_many_buyers_books_and_models_keep_exact_accounting() 
         );
     }
     // P8: exactly one slot of each profile is left, so no offer is withdrawn;
-    // the spare deal of each model takes it and its offer is withdrawn.
+    // one more deal of each model takes it and its offer is withdrawn.
     assert!(!wallets(s.tick()).iter().any(|c| c.method == "withdraw"));
-    for (spare, book) in [(DEALS, BOOK), (DEALS + 1, BOOK2)] {
-        s.admit(request(spare, 1, model(spare))).unwrap();
+    for (last, book) in [(DEALS, BOOK), (DEALS + 1, BOOK2)] {
+        s.admit(request(last, 1, model(last))).unwrap();
         let withdrawn: Vec<_> = wallets(s.tick())
             .into_iter()
             .filter(|c| c.method == "withdraw")

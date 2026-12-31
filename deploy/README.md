@@ -1,9 +1,8 @@
 # Building and preparing a release
 
 The `Dockerfile` builds `x86_64-unknown-linux-musl` with `--release --locked`.
-The final `FROM scratch` contains only `/tee-miner` and
-`/etc/tee-miner/profiles.json`. The OpenRouter profile is a snapshot of the example in §1 [OpenRouter_Plugin.md](../specs/plugins/OpenRouter_Plugin.md), which
-still has to be confirmed with live responses before a release. There are no dummy profiles here.
+The final `FROM scratch` contains only `/tee-miner`: a release holds no provider or model
+catalogue (technical sections 3.4 and 4). `profiles.json` is a fixture of test builds and enters no release.
 
 The repository pins the official `docker.io/library/rust:1.98.0-alpine` builder in
 [`builder.json`](builder.json). The selected digest is the `linux/amd64` manifest from
@@ -28,7 +27,7 @@ cmp "$SCRATCH/teeminer-build-1.tar.metadata.json" "$SCRATCH/teeminer-build-2.tar
 BuildKit uses `rewrite-timestamp=true`, without the provenance/SBOM that
 would change the digest themselves. The two builds run with `--no-cache`. The helper checks the contents
 of the image, the absence of a dynamic interpreter and of test markers, and saves
-the digest of the image, of the binary and of the profiles to the adjacent `.metadata.json`,
+the digest of the image and of the binary to the adjacent `.metadata.json`,
 along with the selected builder pin and its SHA-256. A match of two
 local builds is local evidence; an independent third-party rebuild
 remains a separate release check.
@@ -91,7 +90,7 @@ python3 deploy/release.py validate "$SCRATCH/teeminer-app-compose.json"
 `reference` is the reference test tool for hardware acceptance from
 [`tests/hardware/reference-tool/`](../tests/hardware/reference-tool/README.md).
 It integrates no seller program.
-Up to eight `--tool ID=IMAGE` can be passed. The helper prints the SHA-256 of the exact
+One or more `--tool ID=IMAGE` can be passed. The helper prints the SHA-256 of the exact
 bytes of the file as `compose_hash`. The inner `docker_compose_file` uses
 canonical JSON, a valid subset of YAML for Docker Compose.
 The validation intentionally accepts only this minimal schema.

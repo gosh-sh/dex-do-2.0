@@ -1,0 +1,36 @@
+# Canonical provider admission event contract for the fresh market.
+[descriptor]
+execution_mode = "message_isolated"
+state_schema_id = "8b99093bfd2c7fc608977d10b1f94c22a1532b1826e0812350258835c365cb01"
+
+[abi]
+state_root_type_id = 1
+[[abi.types]]
+id = 1
+kind = "bytes"
+name = "provider_admission_prototype_state"
+[[abi.methods]]
+name = "provider.apply"
+input_type_id = 1
+[[abi.events]]
+name = "tee.provider.admission"
+[[abi.events.fields]]
+id = 1
+type_id = 1
+name = "admission"
+[[abi.errors]]
+status_code = 1001
+name = "unauthorized"
+message = "unauthorized Root or noncanonical identity"
+[[abi.errors]]
+status_code = 1002
+name = "malformed"
+message = "invalid observation or status update"
+[[abi.errors]]
+status_code = 1004
+name = "full"
+message = "native state capacity"
+[build]
+stack_bytes = 1048576
+arena_bytes = 5242880
+max_memory_bytes = 8388608

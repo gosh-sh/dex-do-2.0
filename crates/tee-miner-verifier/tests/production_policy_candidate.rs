@@ -13,6 +13,10 @@ fn candidate() -> VerificationPolicy {
 
 #[test]
 fn candidate_pins_vendor_roots_and_leaves_admissions_to_k3() {
+    assert_eq!(
+        hex::encode(Sha256::digest(CANDIDATE)),
+        "f1b31f68d3332bf9606535c9d1f78564164f6f3a3c730d4f00222f812e7969e4"
+    );
     assert_eq!(hex::encode(Sha256::digest(CANDIDATE)), SHA256.trim_end());
     let policy = candidate();
     assert!(matches!(policy.provider, ProviderPolicy::A));

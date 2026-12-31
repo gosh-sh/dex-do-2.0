@@ -9,7 +9,7 @@
 //! | code store, verifiers, parameters, mining root | GOSH | `gosh` | its name, `tee.verifier.<platform>` | `ids` |
 //! | mamaboard catalog | GOSH | `gosh` | `mamaboard_catalog` | `ids` |
 //! | order contract | GOSH | the module operator's account id | `miner.order` | `ids` |
-//! | book | its own | `gosh` | `market.book ‖ model_hash ‖ u64be(flags)` | `ids` |
+//! | book | its own | `gosh` | `market.book ‖ model_name ‖ u64be(flags)` | `ids` |
 //! | wallet | its own | `gosh` | the key | `ids` |
 //! | Boosts | its wallet's | the wallet's account id | `market.boosts` | the mining root and mamaboard catalog addresses, 128 bytes |
 //! | stream | its book's | the book's account id | `u64le(counter)` | the terms including the provider id |
@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 
 use crate::blake3;
 use crate::{
-    platform, Address, Encode, Hash, Ids, MiningVoteInit, PublicKey, Shared, StreamCode,
+    platform, Address, Encode, Hash, Ids, MiningVoteInit, ModelName, PublicKey, Shared, StreamCode,
     StreamTerms,
 };
 
@@ -35,7 +35,8 @@ pub const MINING_ROOT_SALT: &[u8] = b"mining_root";
 pub const CATALOG_SALT: &[u8] = b"mamaboard_catalog";
 pub const BOOSTS_SALT: &[u8] = b"market.boosts";
 pub const BOOK_SALT_PREFIX: &[u8] = b"market.book";
-pub const LEGACY_IDS_LEN: usize = 10 * 32;
+/// Local per-provider authority prototype; never part of the old Shared ID tuple.
+pub const PROVIDER_ELIGIBILITY_SALT_PREFIX: &[u8] = b"mining.provider";
 pub const IDS_LEN: usize = 11 * 32;
 pub const CONFIGURED_INIT_LEN: usize = IDS_LEN + 4 + 32;
 
@@ -60,8 +61,8 @@ pub fn boosts_salt() -> Vec<u8> {
     BOOSTS_SALT.to_vec()
 }
 
-/// The native deploy flag selects Init. Its signed method selects the Wallet
-/// and Boosts construction mode without changing either K1 address.
+/// Child Boosts constructor selector for the Wallet's immutable migration
+/// choice. Fresh operational Wallet Init itself uses WALLET_INIT_MULTISIG.
 pub fn wallet_deploy_method(migrate_boosts: bool) -> u64 {
     if migrate_boosts {
         crate::method::INIT_WITH_MIGRATION
@@ -77,19 +78,10 @@ pub fn wallet_deploy_method(migrate_boosts: bool) -> u64 {
 pub fn child_code(wasm_hash: &Hash, descriptor_hash: &Hash) -> StreamCode {
     let mut p = b"AVM_CODE_PACKAGE".to_vec();
     p.extend_from_slice(wasm_hash);
-    let package_id = blake3::hash(&p);
-    let mut s = b"AVM_CODE_SELECTION".to_vec();
-    s.extend_from_slice(&package_id);
-    s.extend_from_slice(wasm_hash);
-    s.extend_from_slice(descriptor_hash);
-    StreamCode {
-        selected_code_id: blake3::hash(&s),
-        package_id,
-        wasm_hash: *wasm_hash,
-        descriptor_hash: *descriptor_hash,
-        deploy_method: 0,
-    }
+    selected_code(&blake3::hash(&p), wasm_hash, descriptor_hash)
 }
+
+pub use child_code_in_package as selected_code;
 
 /// A 32-byte value from 64 hex digits at compile time: the child code
 /// literals of a parent's source.
@@ -157,14 +149,9 @@ pub fn deploy_envelope(
     e
 }
 
-/// Preserve the original deploy preimage when deriving addresses from decoded
-/// legacy state.
+/// The exact eleven-package constructor preimage.
 pub fn ids_bytes(ids: &Ids) -> Vec<u8> {
-    let mut raw = ids.to_bytes();
-    if ids.packages.mamaboard_catalog == [0; 32] {
-        raw.truncate(LEGACY_IDS_LEN);
-    }
-    raw
+    ids.to_bytes()
 }
 
 /// Decode the init data of a market with a mamaboard catalog.
@@ -175,21 +162,15 @@ pub fn ids_of(raw: &[u8]) -> Option<Ids> {
         .filter(|ids: &Ids| ids.packages.mamaboard_catalog != [0; 32])
 }
 
-/// Recover the package ids from state created before the catalog existed.
-pub fn legacy_ids_of(raw: &[u8]) -> Option<Ids> {
-    if raw.len() != LEGACY_IDS_LEN {
-        return None;
-    }
-    let mut padded = [0; IDS_LEN];
-    padded[..LEGACY_IDS_LEN].copy_from_slice(raw);
-    crate::Decode::from_bytes(&padded).ok()
+pub fn shared(gosh: &Hash, ids: &Ids) -> Shared {
+    shared_with_root(gosh, ids, &[0; 32])
 }
 
-pub fn shared(gosh: &Hash, ids: &Ids) -> Shared {
+pub fn shared_with_root(gosh: &Hash, ids: &Ids, root_account: &Hash) -> Shared {
     Shared {
-        root_account: [0; 32],
         gosh: *gosh,
         ids: *ids,
+        root_account: *root_account,
     }
 }
 
@@ -208,49 +189,114 @@ pub fn shared_init(s: &Shared) -> Vec<u8> {
     init
 }
 
-/// Read the full shared constructor preimage, including historical tuples.
+/// Read the exact shared constructor preimage; a zero suffix is noncanonical.
 pub fn shared_from_init(gosh: &Hash, init: &[u8]) -> Option<Shared> {
-    let (ids, root_account) = match init.len() {
-        LEGACY_IDS_LEN => (legacy_ids_of(init)?, [0; 32]),
-        IDS_LEN => (ids_of(init)?, [0; 32]),
+    match init.len() {
+        IDS_LEN => Some(shared(gosh, &ids_of(init)?)),
         CONFIGURED_INIT_LEN => {
             let root_account: Hash = init[IDS_LEN..].strip_prefix(b"ROOT")?.try_into().ok()?;
             if root_account == [0; 32] {
                 return None;
             }
-            (ids_of(&init[..IDS_LEN])?, root_account)
+            Some(shared_with_root(
+                gosh,
+                &ids_of(&init[..IDS_LEN])?,
+                &root_account,
+            ))
         }
-        _ => return None,
-    };
-    Some(Shared {
-        gosh: *gosh,
-        ids,
-        root_account,
-    })
+        _ => None,
+    }
 }
 
-/// Root's constructor parameters are in its native deploy preimage. Its own
-/// address is not included recursively; the resulting account is shared with
-/// consumers as explicit metadata.
-pub fn root_init(s: &Shared, params: Option<&crate::RootStart>) -> Vec<u8> {
-    let mut init = ids_bytes(&s.ids);
-    if let Some(params) = params {
-        init.extend_from_slice(b"REWD");
-        params.encode(&mut init);
-    }
-    init
+/// Checked K1 constructor bytes. Release signatures and address derivation cover the full slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageIds {
+    bytes: [u8; CONFIGURED_INIT_LEN],
 }
-pub fn root_shared(gosh: &Hash, ids: &Ids, params: Option<&crate::RootStart>) -> Shared {
-    let mut shared = shared(gosh, ids);
-    if params.is_some() {
-        shared.root_account = account_id(
-            &ids.packages.mining_root,
-            gosh,
-            MINING_ROOT_SALT,
-            &root_init(&shared, params),
-        );
+
+impl PackageIds {
+    /// Construct a fresh tuple from fixed package ids.
+    pub const fn fresh(ids: [u8; IDS_LEN]) -> Self {
+        let mut bytes = [0; CONFIGURED_INIT_LEN];
+        bytes.split_at_mut(IDS_LEN).0.copy_from_slice(&ids);
+        Self { bytes }
     }
-    shared
+
+    /// Validate the complete constructor before accepting any release bytes.
+    pub fn parse(init: &[u8]) -> Result<Self, crate::DecodeError> {
+        shared_from_init(&[0; 32], init).ok_or(crate::DecodeError::Invalid)?;
+        let mut bytes = [0; CONFIGURED_INIT_LEN];
+        bytes[..init.len()].copy_from_slice(init);
+        Ok(Self { bytes })
+    }
+
+    /// Read the lowercase network file field. The binary parser owns K1 validation.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let mut bytes = [0; CONFIGURED_INIT_LEN];
+        let digit = |b| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        let raw = bytes.get_mut(..pairs.len())?;
+        for (byte, pair) in raw.iter_mut().zip(pairs) {
+            *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+        }
+        Self::parse(raw).ok()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+impl From<[u8; IDS_LEN]> for PackageIds {
+    fn from(ids: [u8; IDS_LEN]) -> Self {
+        Self::fresh(ids)
+    }
+}
+
+impl TryFrom<&[u8]> for PackageIds {
+    type Error = crate::DecodeError;
+
+    fn try_from(init: &[u8]) -> Result<Self, Self::Error> {
+        Self::parse(init)
+    }
+}
+
+impl TryFrom<Vec<u8>> for PackageIds {
+    type Error = crate::DecodeError;
+
+    fn try_from(init: Vec<u8>) -> Result<Self, Self::Error> {
+        Self::parse(&init)
+    }
+}
+
+impl AsRef<[u8]> for PackageIds {
+    fn as_ref(&self) -> &[u8] {
+        if self.bytes[IDS_LEN] == 0 {
+            &self.bytes[..IDS_LEN]
+        } else {
+            &self.bytes
+        }
+    }
+}
+
+impl core::ops::Deref for PackageIds {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+/// Root's constructor takes only the package IDs; reward settings are installed later.
+pub fn root_init(s: &Shared) -> Vec<u8> {
+    ids_bytes(&s.ids)
 }
 
 /// An account in the GOSH DApp owned by `owner` with init `ids`.
@@ -273,6 +319,34 @@ pub fn mining_root(s: &Shared) -> Address {
     } else {
         gosh_account(s, &s.ids.packages.mining_root, &s.gosh, MINING_ROOT_SALT)
     }
+}
+
+/// Local prototype: the immutable authority identity depends on the network
+/// Root, configured authority package and exact provider hash, not a Book,
+/// model, vote ID or admission/removal epoch. Re-admission reuses the address.
+pub fn provider_eligibility_salt(provider: &Hash) -> Vec<u8> {
+    let mut salt = PROVIDER_ELIGIBILITY_SALT_PREFIX.to_vec();
+    salt.extend_from_slice(provider);
+    salt
+}
+
+/// Canonical immutable init, exactly Root full address then provider hash.
+pub fn provider_eligibility_init(root: &Address, provider: &Hash) -> Vec<u8> {
+    let mut init = root.0.to_vec();
+    init.extend_from_slice(provider);
+    init
+}
+
+pub fn provider_eligibility(root: &Address, package: &Hash, provider: &Hash) -> Address {
+    Address::new(
+        root.dapp_id(),
+        account_id(
+            package,
+            &root.account_id(),
+            &provider_eligibility_salt(provider),
+            &provider_eligibility_init(root, provider),
+        ),
+    )
 }
 
 /// An immutable proposal at the full address of its native internal deploy.
@@ -313,67 +387,62 @@ pub fn verifier(s: &Shared, p: u8) -> Option<Address> {
     Some(gosh_account(s, package, &s.gosh, &verifier_salt(p)?))
 }
 
-/// A wallet: its own DApp, owner `gosh`, salt the key, init `ids`.
+/// A wallet: its own DApp, owner `gosh`, salt the stable Wallet identity,
+/// init `ids`. The historical role4 identity was its public key.
 pub fn wallet(s: &Shared, key: &PublicKey) -> Address {
     let account = account_id(&s.ids.packages.wallet, &s.gosh, key, &shared_init(s));
     Address::new(account, account)
 }
 
-pub fn book_salt(model_hash: &Hash, flags: u64) -> Vec<u8> {
-    let mut salt = Vec::with_capacity(BOOK_SALT_PREFIX.len() + model_hash.len() + 8);
+pub fn book_salt(model: &ModelName, flags: u64) -> Vec<u8> {
+    let mut salt = Vec::with_capacity(BOOK_SALT_PREFIX.len() + model.as_bytes().len() + 8);
     salt.extend_from_slice(BOOK_SALT_PREFIX);
-    salt.extend_from_slice(model_hash);
+    salt.extend_from_slice(model.as_bytes());
     salt.extend_from_slice(&flags.to_be_bytes());
     salt
 }
 
-/// `model_hash` and `flags` of a book's salt.
-pub fn book_of_salt(salt: &[u8]) -> Option<(Hash, u64)> {
+/// The exact model name and flags of a Book salt. No alternate encodings.
+pub fn book_of_salt(salt: &[u8]) -> Option<(ModelName, u64)> {
     let rest = salt.strip_prefix(BOOK_SALT_PREFIX)?;
-    if rest.len() != 40 {
-        return None;
-    }
+    let name_len = rest.len().checked_sub(8)?;
     Some((
-        rest[..32].try_into().ok()?,
-        u64::from_be_bytes(rest[32..].try_into().ok()?),
+        ModelName::new(&rest[..name_len])?,
+        u64::from_be_bytes(rest[name_len..].try_into().ok()?),
     ))
 }
 
 /// A book: its own DApp, owner `gosh`, init `ids`.
-pub fn book(s: &Shared, model_hash: &Hash, flags: u64) -> Address {
+pub fn book(s: &Shared, model: &ModelName, flags: u64) -> Address {
     let account = account_id(
         &s.ids.packages.book,
         &s.gosh,
-        &book_salt(model_hash, flags),
+        &book_salt(model, flags),
         &shared_init(s),
     );
     Address::new(account, account)
 }
 
-/// The address and external deploy envelope of a book. `book_code` is the
-/// published book code the seller program deploys.
+/// The canonical Book address and external deploy envelope.
 pub fn book_deploy(
     s: &Shared,
     book_code: &StreamCode,
-    model_hash: &Hash,
+    model: &ModelName,
     flags: u64,
 ) -> (Address, Vec<u8>) {
     let envelope = deploy_envelope(
         book_code,
         &s.gosh,
-        &book_salt(model_hash, flags),
+        &book_salt(model, flags),
         &shared_init(s),
     );
-    (book(s, model_hash, flags), envelope)
+    (book(s, model, flags), envelope)
 }
 
 /// The Boosts' init data is the root address followed by the catalog address.
-/// Legacy wallets derive their Boosts from the root address alone.
 pub fn boosts_init(s: &Shared) -> Vec<u8> {
     let mut data = mining_root(s).0.to_vec();
-    if s.ids.packages.mamaboard_catalog != [0; 32] {
-        data.extend_from_slice(&mamaboard_catalog(s).0);
-    }
+    data.extend_from_slice(&mamaboard_catalog(s).0);
     data
 }
 
@@ -452,4 +521,26 @@ pub fn shared_contracts(s: &Shared) -> [Address; 6] {
         mining_root(s),
         parameters(s),
     ]
+}
+
+/// Select pinned child code within an existing immutable package. K1 keeps
+/// the package (and its addresses) while a later code version changes the
+/// selected id. The runtime verifies that the exact selection is published
+/// in that package; callers must use their authenticated configured package.
+pub fn child_code_in_package(
+    package_id: &Hash,
+    wasm_hash: &Hash,
+    descriptor_hash: &Hash,
+) -> StreamCode {
+    let mut s = b"AVM_CODE_SELECTION".to_vec();
+    s.extend_from_slice(package_id);
+    s.extend_from_slice(wasm_hash);
+    s.extend_from_slice(descriptor_hash);
+    StreamCode {
+        selected_code_id: blake3::hash(&s),
+        package_id: *package_id,
+        wasm_hash: *wasm_hash,
+        descriptor_hash: *descriptor_hash,
+        deploy_method: 0,
+    }
 }

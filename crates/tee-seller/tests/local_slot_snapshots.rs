@@ -31,6 +31,7 @@ fn fresh() -> Seller {
 }
 fn event(s: &mut Seller, source: [u8; 64], name: &str, data: Value) {
     s.observe(Event {
+        chain_order: String::new(),
         id: event_id(),
         source,
         name: name.into(),
@@ -68,14 +69,14 @@ fn seed(s: &mut Seller) {
     event(
         s,
         SELLER_WALLET,
-        "tee.registration",
+        "tee.registration_v2",
         registration(NOW, NOW + 86400),
     );
     event(
         s,
         BOOK,
         "tee.book.created",
-        json!({"model_hash":hex::encode(sha2::Sha256::digest(MODEL.as_bytes())),"flags":0}),
+        json!({"model_hash":hex::encode(sha2::Sha256::digest(MODEL.as_bytes())),"flags":0,"model_name":MODEL}),
     );
     withdrawn(s, BOOK);
 }
@@ -83,6 +84,12 @@ fn ready(amount: u64) -> Seller {
     let mut s = fresh();
     seed(&mut s);
     event(&mut s, BOOK, "tee.stream.deployed", deployed(STREAM));
+    event(
+        &mut s,
+        BOOK,
+        "tee.stream.rates",
+        rates(&deal_fields(STREAM)),
+    );
     event(
         &mut s,
         STREAM,

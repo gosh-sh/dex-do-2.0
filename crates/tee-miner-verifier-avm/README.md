@@ -1,8 +1,8 @@
 
 This library calls the shared TEE verifier from a native AVM contract. It uses
 `avm-contract-sdk` from SDK 0.7.2 at revision
-`5f7d218ca7d947fb60c00ca772c006674ea427f7`. The matching runtime revision is
-`8fd9a745b2cd7c3b817c2f16842c915bcbd259c9`; the selected bundle is not an
+`5f7d218ca7d947fb60c00ca772c006674ea427f7`. The SDK bundle and runtime that
+build and measure it are pinned in `contracts/avm-sdk.json`; the selected bundle is not an
 integrated network guarantee. The guest crate version alone does not identify the ABI.
 
 Both `snp` and `tdx` are enabled by default; `nitro` adds AWS Nitro Enclaves. For

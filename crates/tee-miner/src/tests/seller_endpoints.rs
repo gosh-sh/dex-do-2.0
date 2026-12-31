@@ -5,7 +5,6 @@ use super::*;
 use hpke::OpModeR;
 
 pub(super) struct Endpoints {
-    #[cfg_attr(not(feature = "test-certificates"), allow(dead_code))]
     pub(super) miner: Arc<Miner>,
     _directory: SocketDirectory,
     tasks: Vec<JoinHandle<()>>,
@@ -22,6 +21,11 @@ impl Drop for Endpoints {
             task.abort();
         }
     }
+}
+/// The certificate that `identity` signs for itself (T §8.1).
+fn certificate(identity: &Arc<crate::tls::TlsIdentity>) -> Arc<rustls::sign::SingleCertAndKey> {
+    let certificate = (*identity.self_signed().unwrap()).clone();
+    Arc::new(certificate.into())
 }
 /// T §4: the canonical endpoint of the fixture profile.
 pub(super) const ENDPOINT: &str = "https://bench.example/v1";
@@ -228,7 +232,11 @@ async fn handover_encrypts_the_config_address_to_the_buyer_bound_to_the_stream()
     // The info binds the stream address: another stream does not open it.
     assert!(open(&enc, &ciphertext, &[0x25; 64]).is_err());
     // Fresh encapsulation for every call.
-    let (again, _) = signed_handover(h.handover(&body).await, sign, &STREAM).await;
+    let (again, second) = signed_handover(h.handover(&body).await, sign, &STREAM).await;
+    assert_eq!(
+        open(&again, &second, &STREAM).unwrap(),
+        b"seller.example:8701"
+    );
     assert_ne!(enc, again);
     // The address follows the current `config`, never the call.
     h.config("[::1]:8701").await;
@@ -265,17 +273,26 @@ async fn handover_to_a_key_without_a_shared_secret_is_the_signed_void_handover()
     let h = Endpoints::start().await;
     h.config("seller.example:8701").await;
     let sign = Endpoints::sign(&h.status().await);
-    // Small-order points, whose DH is zero, which RFC 9180 refuses: the all-zero key, the
-    // point 1 and a point of order 8.
-    for key in [
+    // Five canonical low-order coordinates, the two noncanonical
+    // encodings of zero and one and the high-bit aliases of all seven.
+    for encoded in [
         "00".repeat(32),
         format!("01{}", "00".repeat(31)),
         "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800".to_owned(),
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157".to_owned(),
+        format!("ec{}7f", "ff".repeat(30)),
+        format!("ed{}7f", "ff".repeat(30)),
+        format!("ee{}7f", "ff".repeat(30)),
     ] {
-        let body = json!({"stream":hex::encode(STREAM),"buyer_box_pubkey":key});
-        let (enc, ciphertext) = signed_handover(h.handover(&body).await, sign, &STREAM).await;
-        assert_eq!(enc, [0; 32], "{key}");
-        assert_eq!(ciphertext, [0; 16], "{key}");
+        for high_bit in [0, 0x80] {
+            let mut bytes = hex::decode(&encoded).unwrap();
+            bytes[31] |= high_bit;
+            let key = hex::encode(bytes);
+            let body = json!({"stream":hex::encode(STREAM),"buyer_box_pubkey":key});
+            let (enc, ciphertext) = signed_handover(h.handover(&body).await, sign, &STREAM).await;
+            assert_eq!(enc, [0; 32], "{key}");
+            assert_eq!(ciphertext, [0; 16], "{key}");
+        }
     }
 }
 
@@ -301,7 +318,7 @@ async fn handover_address_bound_fits_the_event_limit_and_bodies_are_exact() {
     for bad in [
         // The first address whose handover event would exceed it.
         format!("{}:8701", "a".repeat(279)),
-        "seller.example:8700".into(),
+        "seller.example:1023".into(),
         ":8701".into(),
         "seller example:8701".into(),
         "seller.example/x:8701".into(),
@@ -414,7 +431,7 @@ async fn tool_state_is_per_seller_program_and_kept_in_memory_unsealed() {
 pub(super) fn releases(count: usize) -> Value {
     json!({"releases":(0..count).map(|index| json!({
         "release_id":hex::encode([index as u8; 32]),
-        "measurements_sha256":hex::encode([0x80 | index as u8; 32])})).collect::<Vec<_>>(),
+        "measurements_sha256":hex::encode([0x80 | index as u8; 32]),"retire_at":null})).collect::<Vec<_>>(),
         "critical_at":0,"transfer_critical_at":0,"chain_time":0,"valid_until":0,"policy_selection":hex::encode([0u8; 32])})
 }
 
@@ -433,6 +450,64 @@ async fn admitted_releases_only_from_the_market_seller_with_no_release_count_bou
         assert_eq!(response.status(), 200);
         assert_eq!(response.json::<Value>().await.unwrap(), json!({}));
     }
+    let mut precise = releases(1);
+    let chain = (1u64 << 53) + 1;
+    for limit in [u64::MAX, chain] {
+        for field in [
+            "critical_at",
+            "transfer_critical_at",
+            "chain_time",
+            "valid_until",
+        ] {
+            precise[field] = json!(limit);
+        }
+        precise["releases"][0]["retire_at"] = json!(limit);
+        assert_eq!(put(&h.seller, &precise).await.unwrap().status(), 200);
+    }
+    precise["releases"][0]["retire_at"] = json!(chain + 1);
+    precise["valid_until"] = Value::Null;
+    let accepted = put(&h.seller, &precise).await.unwrap();
+    assert_eq!(accepted.status(), 200);
+    assert_eq!(accepted.json::<Value>().await.unwrap(), json!({}));
+    for field in [
+        "critical_at",
+        "transfer_critical_at",
+        "chain_time",
+        "valid_until",
+    ] {
+        for bad in [json!(1.0), json!("1"), json!(false)] {
+            let mut view = precise.clone();
+            view[field] = bad;
+            assert_error(put(&h.seller, &view).await.unwrap(), 400, "malformed").await;
+        }
+    }
+    let text = precise
+        .to_string()
+        .replace(&chain.to_string(), "18446744073709551616");
+    assert_ne!(text, precise.to_string());
+    let response = h
+        .seller
+        .put("http://miner/v1/tool/admitted")
+        .header("content-type", "application/json")
+        .body(text)
+        .send()
+        .await
+        .unwrap();
+    assert_error(response, 400, "malformed").await;
+    // T §10.13: both cutoffs are explicit; `null` is none known.
+    let mut open = releases(1);
+    open["valid_until"] = json!(null);
+    assert_eq!(put(&h.seller, &open).await.unwrap().status(), 200);
+    let mut no_retire_at = releases(1);
+    no_retire_at["releases"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("retire_at");
+    let mut no_valid_until = releases(1);
+    no_valid_until
+        .as_object_mut()
+        .unwrap()
+        .remove("valid_until");
     let mut bad_hex = releases(1);
     bad_hex["releases"][0]["release_id"] = json!(hex::encode([1; 31]));
     let mut extra = releases(1);
@@ -462,6 +537,8 @@ async fn admitted_releases_only_from_the_market_seller_with_no_release_count_bou
         outer,
         no_critical_at,
         no_transfer_critical_at,
+        no_retire_at,
+        no_valid_until,
         marks,
         view_lag,
         json!({}),
@@ -511,7 +588,7 @@ async fn seller_socket_json_bodies_above_64_kib_are_accepted() {
         ),
         (
             Method::PUT,
-            "/v1/tool/keys/wallet_ed25519",
+            "/v1/tool/keys/wallet_id",
             json!({"value":hex::encode([0x22; 32])}),
         ),
         (Method::POST, "/v1/offer", offer),
@@ -560,33 +637,34 @@ async fn the_sellers_client_sets_the_config_of_the_seller_program() {
     assert_eq!(&read.bytes().await.unwrap()[..], &config[..]);
 }
 
-/// T §8.1 "Test builds", §9.3, §9.4, market P2: the seller's client of a test build trusts only the
-/// test CA, so its operator API requests reach a test-build miner at TCP 8700 of its address.
-#[cfg(feature = "test-certificates")]
+/// T §8.1, §9.3, §9.4, market P2: the seller's client compares the miner's self-signed certificate
+/// with the attested key, so its operator API requests reach the miner at the port of its address
+/// and no server with another key.
 #[tokio::test]
-async fn the_sellers_client_of_a_test_build_reaches_the_operator_api_of_a_test_build_miner() {
+async fn the_sellers_client_reaches_the_operator_api_with_the_attested_key_only() {
     use tee_seller_client::Miner as _;
     let h = Endpoints::start().await;
     // The owner binding and the first secret.
     h.config("seller.example:8701").await;
-    // TCP 8700 of a loopback address of its own, with the certificate that a test build signs for it.
-    let listener = super::seller_e2e::listen_at(8700).await;
-    let ip = listener.local_addr().unwrap().ip();
-    let identity = h.miner.tls_identity();
-    let certificates = Arc::new(crate::tls::CertificateState::new(identity.clone()));
-    let chain = crate::test_ca::issue(&identity, ip, std::time::SystemTime::now()).unwrap();
-    certificates.install(chain, ip).unwrap();
+    let listener = super::seller_e2e::listen().await;
+    let at = listener.local_addr().unwrap();
     let (_stop, stop) = tokio::sync::watch::channel(false);
     let router = h.miner.clone().operator_router();
+    let certificates = certificate(&h.miner.tls_identity());
     let server = tokio::spawn(crate::tls::serve(listener, router, certificates, stop));
     let status = h.status().await;
     let kem = decode32(status["key_manifest"]["kem"].as_str().unwrap());
-    let operator =
-        tee_seller_client::Operator::new(h.owner.clone(), Endpoints::sign(&status), kem, 2)
-            .unwrap();
-    assert!(operator.attest(ip, [0x5a; 32]).await.unwrap().is_some());
+    let operator = |tls| {
+        let sign = Endpoints::sign(&status);
+        tee_seller_client::Operator::new(h.owner.clone(), sign, kem, tls, 2).unwrap()
+    };
+    let other = crate::tls::TlsIdentity::new().unwrap();
+    let other = operator(other.spki_sha256());
+    assert!(other.attest(at, [0x5a; 32]).await.is_err());
+    let operator = operator(h.miner.tls_identity().spki_sha256());
+    assert!(operator.attest(at, [0x5a; 32]).await.unwrap().is_some());
     let config = br#"{"address":"203.0.113.7:8701","cache_key":"4242424242424242424242424242424242424242424242424242424242424242","models":{"canonical":{"https://bench.example/v1":{"prices":[1,1,1],"deals":1}}}}"#;
-    operator.config(ip, config).await.unwrap();
+    operator.config(at, config).await.unwrap();
     let read = h
         .seller
         .get("http://miner/v1/tool/data/config")
@@ -599,40 +677,35 @@ async fn the_sellers_client_of_a_test_build_reaches_the_operator_api_of_a_test_b
 
 /// T §7.3, §8.1, §9.3, seller SDK proposal §3: the production operator transport of the seller
 /// SDK (`tee_seller_client::Https`) reports the SHA-256 SPKI of the leaf of the actual TLS
-/// connection. At a test-build miner it equals the `tls_spki_sha256` of the manifest bytes that
-/// the miner's `/v1/attest` evidence covers; a connection served with another key's certificate
-/// from the same CA reports another key, which `SellerClient::connect` refuses before any binding
-/// or secret (`sdk_tests::connect_sends_nothing_to_a_foreign_or_unattested_miner`).
-#[cfg(feature = "test-certificates")]
+/// connection. At a miner it equals the `tls_spki_sha256` of the manifest bytes that the miner's
+/// `/v1/attest` evidence covers; a connection served with another key's certificate reports another
+/// key, which `SellerClient::connect` refuses before any binding or secret
+/// (`sdk_tests::connect_sends_nothing_to_a_foreign_or_unattested_miner`).
 #[tokio::test]
 async fn the_seller_sdks_https_transport_reports_the_attested_leaf_key() {
     use tee_seller_client::OperatorApi as _;
     let h = Endpoints::start().await;
     let (_stop, stop) = tokio::sync::watch::channel(false);
     let mut servers = Vec::new();
-    let mut ips = Vec::new();
+    let mut addresses = Vec::new();
     let other = crate::tls::TlsIdentity::new_for_test([0x26; 32]).unwrap();
     for identity in [h.miner.tls_identity(), other.clone()] {
-        let listener = super::seller_e2e::listen_at(8700).await;
-        let ip = listener.local_addr().unwrap().ip();
-        let certificates = Arc::new(crate::tls::CertificateState::new(identity.clone()));
-        let chain = crate::test_ca::issue(&identity, ip, std::time::SystemTime::now()).unwrap();
-        certificates.install(chain, ip).unwrap();
+        let listener = super::seller_e2e::listen().await;
+        addresses.push(listener.local_addr().unwrap());
         let router = h.miner.clone().operator_router();
         servers.push(tokio::spawn(crate::tls::serve(
             listener,
             router,
-            certificates,
+            certificate(&identity),
             stop.clone(),
         )));
-        ips.push(ip);
     }
     let https = tee_seller_client::Https::new().unwrap();
     let nonce = json!({"nonce":hex::encode([0x5a; 32])});
     let mut leaves = Vec::new();
-    for ip in &ips {
+    for at in addresses {
         let answer = https
-            .request(*ip, http::Method::POST, "/v1/attest", Some(&nonce))
+            .request(at, http::Method::POST, "/v1/attest", Some(&nonce))
             .await
             .unwrap();
         assert_eq!(answer.status, 200);
@@ -827,4 +900,369 @@ async fn tm19_the_core_handover_matches_the_literal_domain_stream_and_buyer_key(
     assert_eq!(opened(&other, &info), None);
     assert_eq!(opened(&secret, &info[..22]), None);
     assert_eq!(opened(&secret, &[&info[..23], &[0x25; 64]].concat()), None);
+}
+
+/// T §10.13: the local opening of a handoff source is public bytes without authority: it installs
+/// no view, and an opening that carries an authority mark is refused and changes no mark.
+#[tokio::test]
+async fn t10_13_an_authority_mark_in_the_opening_bytes_is_never_imported() {
+    let h = Endpoints::start().await;
+    let put = |body: &Value| {
+        let request = h.seller.put("http://miner/v1/tool/admitted").json(body);
+        async move { request.send().await.unwrap().status() }
+    };
+    let opening = |measurements: Value, collateral: Value| {
+        json!({"local_release":"07".repeat(32), "measurements":BASE64.encode(measurements.to_string()),
+            "collateral":BASE64.encode(collateral.to_string())})
+    };
+    let (measurements, collateral) = (
+        json!({"os_images":[],"uki":[]}),
+        json!({"kind":"nitro","data":{}}),
+    );
+    let plain = opening(measurements.clone(), collateral.clone());
+    assert_eq!(put(&plain).await, 200);
+    let mut view = releases(1);
+    view["critical_at"] = json!(5);
+    view["transfer_critical_at"] = json!(6);
+    assert_eq!(put(&view).await, 200);
+    let mut marked = vec![(plain, 200)];
+    for mark in ["critical_at", "transfer_critical_at", "chain_time"] {
+        let (mut one, mut other) = (measurements.clone(), collateral.clone());
+        one[mark] = json!(9_000);
+        other["data"][mark] = json!(9_000);
+        marked.push((opening(one, collateral.clone()), 400));
+        marked.push((opening(measurements.clone(), other), 400));
+    }
+    for (opening, status) in marked {
+        assert_eq!(put(&opening).await, status, "{opening}");
+        let admitted = h.miner.admitted.lock().unwrap();
+        let view = admitted.as_ref().unwrap();
+        assert_eq!((view.critical_at, view.transfer_critical_at), (5, 6));
+        assert_eq!((view.chain_time, view.releases.len()), (0, 1));
+    }
+}
+
+/// P2: "one deterministic P2 validator in core and seller": the core's
+/// verdict on each shared case; the seller program's own test reads the same
+/// file.
+#[tokio::test]
+async fn p2_the_core_gives_the_shared_config_verdicts() {
+    let shared: Value = serde_json::from_str(include_str!(
+        "../../../tee-miner-provider-api/tests/p2-config-cases.json"
+    ))
+    .unwrap();
+    let h = Endpoints::start().await;
+    for case in shared["cases"].as_array().unwrap() {
+        let mut candidate = shared["base"].clone();
+        let (parent, field) = case[0].as_str().unwrap().rsplit_once('/').unwrap();
+        candidate.pointer_mut(parent).unwrap()[field] = case[1].clone();
+        let answer = h
+            .send_config_bytes(&serde_json::to_vec(&candidate).unwrap())
+            .await;
+        let expected = if case[2] == true { 200 } else { 400 };
+        assert_eq!(answer.status(), expected, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn seller_changes_address_only_when_config_eight_has_been_applied() {
+    let h = Endpoints::start().await;
+    for _ in 1..=7 {
+        h.config("a.test:9000").await;
+    }
+    assert_eq!(h.status().await["last_seq"], 7);
+    let sign = Endpoints::sign(&h.status().await);
+    let (_, public) = buyer_box();
+    let body = json!({"stream":hex::encode(STREAM),"buyer_box_pubkey":hex::encode(public)});
+    let address = async |expected: &str| {
+        let response = h.handover(&body).await;
+        assert_eq!(response.status(), 200);
+        let (enc, ciphertext) = signed_handover(response, sign, &STREAM).await;
+        assert_eq!(
+            open(&enc, &ciphertext, &STREAM).unwrap(),
+            expected.as_bytes()
+        );
+    };
+    address("a.test:9000").await;
+    for bad in [
+        json!({"stream":hex::encode(STREAM),"buyer_box_pubkey":hex::encode(public),"address":"b.test:9000"}),
+        json!({"buyer_box_pubkey":hex::encode(public)}),
+        json!({"stream":hex::encode([1;63]),"buyer_box_pubkey":hex::encode(public)}),
+    ] {
+        assert_error(h.handover(&bad).await, 400, "malformed").await;
+    }
+    assert_error(
+        h.operator
+            .post(format!("{}/v1/handover", h.operator_url))
+            .json(&body)
+            .send()
+            .await
+            .unwrap(),
+        404,
+        "not_found",
+    )
+    .await;
+    assert_error(
+        h.beta
+            .post("http://miner/v1/handover")
+            .json(&body)
+            .send()
+            .await
+            .unwrap(),
+        503,
+        "not_ready",
+    )
+    .await;
+    assert_eq!(h.send_config("b.test:9000").await.status(), 200);
+    assert_error(h.handover(&body).await, 503, "not_ready").await;
+    assert_eq!(
+        h.applied(json!({"config_seq":8,"models":{}}))
+            .await
+            .status(),
+        200
+    );
+    address("b.test:9000").await;
+}
+
+#[tokio::test]
+async fn the_config_read_waits_five_seconds_and_returns_only_the_next_document() {
+    let stand = Endpoints::start().await;
+    for port in [8701, 8702] {
+        assert_eq!(
+            stand
+                .send_config(&format!("seller.example:{port}"))
+                .await
+                .status(),
+            200
+        );
+    }
+    let body = |port| {
+        serde_json::to_vec(
+            &json!({"address":format!("seller.example:{port}"),"cache_key":"41".repeat(32),
+        "models":{"canonical":{ENDPOINT:{"prices":[1,1,1],"deals":1}}}}),
+        )
+        .unwrap()
+    };
+    let first = body(8703);
+    let next = body(8704);
+    let get = |seq: u64| {
+        stand
+            .seller
+            .get("http://miner/v1/tool/data/config")
+            .header("miner-seq", seq)
+            .send()
+    };
+    let check = |answer: reqwest::Response, seq: u64, data: Vec<u8>| async move {
+        assert_eq!(answer.status(), 200);
+        assert_eq!(answer.headers()["content-type"], "application/octet-stream");
+        assert_eq!(answer.headers()["miner-seq"], seq.to_string());
+        assert_eq!(answer.bytes().await.unwrap(), data);
+    };
+    assert_eq!(stand.send_config_bytes(&first).await.status(), 200);
+    let response = stand
+        .seller
+        .get("http://miner/v1/tool/data/config")
+        .send()
+        .await
+        .unwrap();
+    check(response, 3, first).await;
+    let missing = stand
+        .seller
+        .get("http://miner/v1/tool/data/none")
+        .send()
+        .await
+        .unwrap();
+    assert_error(missing, 404, "not_found").await;
+    let waiting = get(3);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut waiting)
+            .await
+            .is_err()
+    );
+    assert_eq!(stand.send_config_bytes(&next).await.status(), 200);
+    check(waiting.await.unwrap(), 4, next.clone()).await;
+    check(
+        tokio::time::timeout(std::time::Duration::from_secs(1), get(2))
+            .await
+            .unwrap()
+            .unwrap(),
+        4,
+        next,
+    )
+    .await;
+    assert_error(
+        stand
+            .beta
+            .get("http://miner/v1/tool/data/config")
+            .send()
+            .await
+            .unwrap(),
+        404,
+        "not_found",
+    )
+    .await;
+}
+
+// T 10.8, M G4/S2, cases 8c9ffa5d and d377a0ea (signer).
+#[tokio::test]
+async fn invoice_originals_only() {
+    let h = Endpoints::start().await;
+    let key = h.miner.keys.sign_key();
+    let url = "http://miner/v1/invoice";
+    let signed = |domain: &[u8], statuses: &[u8]| {
+        let mut body = vec![7; 96];
+        body.extend_from_slice(&(statuses.len() as u16).to_le_bytes());
+        let mut digest = Sha256::new();
+        digest.update(domain);
+        digest.update(&body);
+        for (i, status) in statuses.iter().enumerate() {
+            let n = i as u64 + 1;
+            let mut cert = [0; 119];
+            cert[..4].copy_from_slice(b"TMU5");
+            cert[4..36].copy_from_slice(key.verifying_key().as_bytes());
+            let mut context = Sha256::new();
+            context.update(b"tee-market/v1/context\0");
+            context.update([7; 64]);
+            context.update(n.to_be_bytes());
+            cert[36..68].copy_from_slice(&context.finalize());
+            cert[68..100].fill(7);
+            cert[108] = *status;
+            cert[110] = 11;
+            // One used line of a paid result.
+            let paid = matches!(status, 1 | 6);
+            cert[112] = u8::from(paid);
+            cert[118] = u8::from(paid);
+            let cert = &cert[..if paid { 119 } else { 113 }];
+            body.extend_from_slice(&n.to_le_bytes());
+            body.extend_from_slice(cert);
+            body.extend_from_slice(&key.sign(&Sha256::digest(cert)).to_bytes());
+            digest.update(n.to_le_bytes());
+            digest.update(&cert[100..]);
+        }
+        (body, key.sign(&digest.finalize()).to_bytes())
+    };
+    let make = |statuses: &[u8]| signed(b"tee-market/v1/invoice\0", statuses);
+    // S5: the byte 1 makes an empty bill the last one, signed under its own domain.
+    let (mut last, expected) = signed(b"tee-market/v1/invoice-last\0", &[]);
+    last.push(1);
+    let response = h.seller.post(url).body(last).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+    let (body, _) = make(&[1, 6]);
+    assert_error(
+        h.beta.post(url).body(body.clone()).send().await.unwrap(),
+        403,
+        "forbidden",
+    )
+    .await;
+    for statuses in [
+        &[1, 6][..],
+        &[3, 4, 5],
+        &vec![1; tee_market_api::InvoiceList::MAX_ROWS],
+        // S5: the empty bill of a running answer.
+        &[],
+    ] {
+        let (input, expected) = make(statuses);
+        let response = h.seller.post(url).body(input).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+    }
+    let mut invalid = vec![
+        make(&[2]).0,
+        make(&[3, 1]).0,
+        make(&[6, 5]).0,
+        make(&[0]).0,
+        body[..body.len() - 1].to_vec(),
+        vec![0; 32],
+    ];
+    for offset in [0, 64, 96, 98, 106, 110, 142, 174, 206, 288] {
+        let mut changed = body.clone();
+        changed[offset] ^= 1;
+        invalid.push(changed);
+    }
+    // Even correctly signed malformed originals are insufficient.
+    // The last ones: the number of lines, and a line that counts nothing.
+    for offset in [0, 4, 36, 68, 112, 118] {
+        let mut bad = body.clone();
+        bad[106 + offset] ^= 1;
+        let sig = key.sign(&Sha256::digest(&bad[106..225]));
+        bad[225..289].copy_from_slice(&sig.to_bytes());
+        invalid.push(bad);
+    }
+    let mut oversized = make(&vec![1; tee_market_api::InvoiceList::MAX_ROWS]).0;
+    oversized.push(0);
+    invalid.push(oversized);
+    let mut repeated = body.clone();
+    repeated.copy_within(98..289, 289);
+    invalid.push(repeated);
+    for extra in [0, 1] {
+        invalid.push([&body[..], &[extra]].concat());
+    }
+    for extra in [&[0][..], &[2], &[1, 1]] {
+        invalid.push([&make(&[]).0[..], extra].concat());
+    }
+    for input in invalid {
+        let response = h.seller.post(url).body(input).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+    }
+}
+
+// T 10.8, G4, G12. Exercise the seller's binary request and actual W4 fields.
+#[tokio::test]
+async fn seller_invoice_round_trip() {
+    let stand = Endpoints::start().await;
+    let key = stand.miner.keys.sign_key();
+    let stream = [17; 64];
+    let model = [24; 32];
+    let mut originals = Vec::new();
+    let mut expected = vec![0; 113];
+    expected.extend_from_slice(&2u16.to_le_bytes());
+    for n in [7u64, 3] {
+        let mut cert = [0; 183];
+        cert[..4].copy_from_slice(b"TMU5");
+        cert[4..36].copy_from_slice(key.verifying_key().as_bytes());
+        let mut context = Sha256::new();
+        context.update(b"tee-market/v1/context\0");
+        context.update(stream);
+        context.update(n.to_be_bytes());
+        cert[36..68].copy_from_slice(&context.finalize());
+        cert[68..100].copy_from_slice(&model);
+        cert[108] = 1;
+        // One used line, 0, with the count `n`.
+        cert[112] = 1;
+        cert[115..119].copy_from_slice(&(n as u32).to_be_bytes());
+        let sig = key.sign(&Sha256::digest(&cert[..119]));
+        cert[119..].copy_from_slice(&sig.to_bytes());
+        expected.extend_from_slice(&n.to_le_bytes());
+        expected.extend_from_slice(&cert[100..119]);
+        originals.push((n, tee_market_api::Certificate(cert.to_vec())));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"tee-market/v1/invoice\0");
+    hash.update(stream);
+    hash.update(model);
+    hash.update(&expected[113..]);
+    expected.extend_from_slice(&key.sign(&hash.finalize()).to_bytes());
+    let call = tee_seller::sign_invoice(
+        &stand.seller,
+        stream,
+        model,
+        key.verifying_key().to_bytes(),
+        &originals,
+    )
+    .await
+    .unwrap();
+    let body = call.send_body(0).unwrap();
+    assert!(body.ends_with(&expected));
+    originals[1].1 .0[150] ^= 1;
+    assert!(tee_seller::sign_invoice(
+        &stand.seller,
+        stream,
+        model,
+        key.verifying_key().to_bytes(),
+        &originals
+    )
+    .await
+    .is_err());
 }

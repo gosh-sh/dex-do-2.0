@@ -446,6 +446,25 @@ fn td_features_refuse_debug_and_unadmitted_vector_bits() {
     );
 }
 
+/// SEC-04: a TD may have only the attribute SEPT_VE_DISABLE and only the listed
+/// extended features; every other bit, the migration bit 29 among them, is refused on its own.
+#[test]
+fn td_features_refuse_every_bit_beyond_the_admitted_ones() {
+    let admitted: [&[usize]; 2] = [&[28], &[0, 1, 2, 5, 6, 7, 9, 17, 18]];
+    for (field, admitted) in admitted.into_iter().enumerate() {
+        for bit in 0..64 {
+            let mut value = [[0; 8]; 2];
+            value[field][bit / 8] = 1 << (bit % 8);
+            let expected = match admitted.contains(&bit) {
+                true => Ok(()),
+                false => Err(Reject::Policy),
+            };
+            let found = tdx::verify_td_features(&value[0], &value[1]);
+            assert_eq!(found, expected, "field {field} bit {bit}");
+        }
+    }
+}
+
 #[test]
 fn ppq_genuine_enclave_quote_binds_the_tls_and_hpke_keys() {
     use crate::{appraise_ppq_private, ppq, PpqPolicy};

@@ -141,10 +141,8 @@ fn usage(chat: &Value) -> Value {
 /// The Messages answer `id` of a whole Chat Completions answer.
 fn message(id: &str, chat: &Value) -> Value {
     let (choice, mut content) = (&chat["choices"][0], Vec::new());
-    if let Some(text) = choice["message"]["content"]
-        .as_str()
-        .filter(|text| !text.is_empty())
-    {
+    let text = tee_buyer::text(&choice["message"]);
+    if !text.is_empty() {
         content.push(json!({"type": "text", "text": text}));
     }
     for call in openai::calls(choice) {

@@ -43,6 +43,11 @@ impl QualifiedHandle {
         !self.connection.is_closed() && authority.permits(&self.verified)
     }
 
+    /// T §10.10: an offer may last until `expires_at` on this evidence.
+    pub(crate) fn lasts_until(&self, expires_at: u64) -> bool {
+        expires_at <= self.verified.valid_until
+    }
+
     fn matches(&self, session: Option<&Arc<Session>>, model: &str) -> bool {
         self.model == model
             && session.is_some_and(|session| Weak::ptr_eq(&self.session, &Arc::downgrade(session)))
@@ -360,10 +365,12 @@ impl ProtectedRoute {
         self.writes.permitted()
     }
 
-    /// X6: reserve this exact handle through preparation and the first write.
+    /// X6: keep this exact reserved handle through preparation and the first
+    /// write.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare<'a>(
-        self: &'a Arc<Self>,
+        &self,
+        mut dispatch: QualifiedDispatch<'a>,
         plugin: &dyn ProviderPlugin,
         net: &Origins,
         profile: &Profile,
@@ -371,10 +378,10 @@ impl ProtectedRoute {
         model: &ModelEntry,
         body: serde_json::Value,
         stream: bool,
+        cache_long_s: u32,
         operation: OperationHandle,
     ) -> Result<(Prepared, QualifiedDispatch<'a>), PluginError> {
         let mut revoked = self.revoked.subscribe();
-        let mut dispatch = self.reserve().await;
         let handle = dispatch.slot.as_mut().ok_or_else(unqualified)?;
         if !self.permits()
             || handle.connection.is_closed()
@@ -398,7 +405,7 @@ impl ProtectedRoute {
                     instance_sha256: &handle.verified.instance_sha256,
                     upstream_key: &handle.verified.upstream_key,
                 },
-                body, stream, operation,
+                body, stream, cache_long_s, operation,
             ) => prepared,
         }?;
         if !self.permits() || handle.connection.is_closed() {
@@ -407,7 +414,7 @@ impl ProtectedRoute {
         Ok((prepared, dispatch))
     }
 
-    async fn reserve(self: &Arc<Self>) -> QualifiedDispatch<'_> {
+    pub(crate) async fn reserve(self: &Arc<Self>) -> QualifiedDispatch<'_> {
         QualifiedDispatch {
             route: self,
             slot: self.handle.lock().await,
@@ -432,7 +439,8 @@ impl ProtectedRoute {
         {
             return Err(unqualified());
         }
-        self.reserve().await.send(current, model, request).await
+        let dispatch = self.reserve().await;
+        dispatch.send(current, model, request, &mut None).await
     }
 }
 
@@ -445,22 +453,35 @@ pub(crate) struct QualifiedDispatch<'a> {
 }
 
 impl QualifiedDispatch<'_> {
+    /// Sets `passed` to the SHA-256 of the body when the gate permits its
+    /// write, and back to `None` on an error: the gate at the socket may still
+    /// have refused, or the connection closed, and nobody knows how much left.
     pub(crate) async fn send(
         mut self,
         current: Option<&Arc<Session>>,
         model: &str,
         request: Request,
+        passed: &mut Option<[u8; 32]>,
     ) -> Result<(Head, ProviderBody), PluginError> {
         let route = self.route;
+        let request_sha256 = Sha256::digest(&request.body).into();
+        let permitted = || {
+            *passed = route.permits().then_some(request_sha256);
+            passed.is_some()
+        };
         let mut revoked = route.revoked.subscribe();
         if !route.permits() {
             return Err(unqualified());
         }
-        let (head, body) = tokio::select! {
+        let sent = tokio::select! {
             biased;
             _ = revoked.changed() => Err(unqualified()),
-            sent = send_qualified_when(&mut self.slot, current, model, request, || route.permits()) => sent,
-        }?;
+            sent = send_qualified_when(&mut self.slot, current, model, request, permitted) => sent,
+        };
+        if sent.is_err() {
+            *passed = None;
+        }
+        let (head, body) = sent?;
         self.completed = true;
         drop(self);
         if !route.permits() {
@@ -508,8 +529,8 @@ pub struct Qualify<'a> {
     pub model: &'a ModelEntry,
     /// The seller TLS SPKI digest of the calling tool's manifest binding.
     pub manifest_spki_sha256: Option<[u8; 32]>,
-    /// Signs a digest with the registered miner key; lowercase hex.
-    pub sign: &'a (dyn Fn(&[u8]) -> String + Sync),
+    /// Signs a digest with the registered miner key, while this miner may; lowercase hex.
+    pub sign: &'a (dyn Fn(&[u8]) -> Option<String> + Sync),
 }
 
 fn hex_field<const N: usize>(
@@ -613,7 +634,7 @@ pub async fn qualify_route(
         return Err(NotReady);
     }
     let binding = qualification.canonical().ok_or(Malformed)?;
-    let signature = (q.sign)(&Sha256::digest(&binding));
+    let signature = (q.sign)(&Sha256::digest(&binding)).ok_or(NotReady)?;
     let fixed = format!(r#"{{"binding":{binding},"evidence":"","signature":"{signature}"}}"#);
     if fixed.len() + 2 * handle.evidence().len() > q.admitted.package_bytes.min(PACKAGE_BOUND) {
         return Err(NotReady);
@@ -667,7 +688,6 @@ pub(crate) fn fixture_profile(
             connection_binding_sha256: digest(openings.connection_binding),
         },
         openings,
-        source_snapshot: None,
         evidence,
         receipt,
         package_bytes: PACKAGE_BOUND,
@@ -683,7 +703,6 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use std::{
         collections::BTreeMap,
-        convert::Infallible,
         net::SocketAddr,
         sync::{
             atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -809,6 +828,24 @@ mod tests {
         certificate: Vec<u8>,
         connections: Arc<AtomicUsize>,
         requests: Arc<Mutex<Vec<(Method, String)>>>,
+        held: Arc<Held>,
+    }
+
+    /// The body of a request to `/held`: its first part is read, the rest after a permit.
+    #[derive(Default)]
+    struct Held {
+        begun: tokio::sync::Notify,
+        rest: tokio::sync::Notify,
+        read: AtomicUsize,
+    }
+
+    /// Tells the end of a held request, also when the connection ended it.
+    struct Ended(Arc<Held>);
+
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            self.0.begun.notify_one();
+        }
     }
 
     /// A dummy TLS upstream: `/evidence/<model>/<hex challenge>` answers the
@@ -831,12 +868,14 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::new(Held::default());
+        let slow = held.clone();
         let (counted, recorded) = (connections.clone(), requests.clone());
         let leaf: [u8; 32] = Sha256::digest(&certificate).into();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 counted.fetch_add(1, Ordering::SeqCst);
-                let (acceptor, recorded) = (acceptor.clone(), recorded.clone());
+                let (acceptor, recorded, slow) = (acceptor.clone(), recorded.clone(), slow.clone());
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(socket).await else {
                         return;
@@ -847,7 +886,7 @@ mod tests {
                         .export_keying_material(&mut exporter, LABEL, None)
                         .unwrap();
                     let service = service_fn(move |request: http::Request<Incoming>| {
-                        let recorded = recorded.clone();
+                        let (recorded, slow) = (recorded.clone(), slow.clone());
                         async move {
                             let path = request.uri().path().to_owned();
                             recorded
@@ -871,13 +910,35 @@ mod tests {
                                         valid_until: u64::MAX,
                                     }))
                                 }
+                                ["", "hangup"] => {
+                                    return Err(std::io::Error::other("no response"));
+                                }
+                                ["", "redirect", port] => {
+                                    let to = format!("https://localhost:{port}/infer");
+                                    response = response.status(307).header("location", to);
+                                    "redirect".to_owned()
+                                }
+                                ["", "held"] => {
+                                    let _ended = Ended(slow.clone());
+                                    let mut parts = axum::body::Body::new(request.into_body())
+                                        .into_data_stream();
+                                    let mut first = true;
+                                    while let Some(Ok(part)) = parts.next().await {
+                                        slow.read.fetch_add(part.len(), Ordering::SeqCst);
+                                        if std::mem::take(&mut first) {
+                                            slow.begun.notify_one();
+                                            slow.rest.notified().await;
+                                        }
+                                    }
+                                    "held".to_owned()
+                                }
                                 ["", "close"] => {
                                     response = response.header("connection", "close");
                                     "closed".to_owned()
                                 }
                                 _ => "ok".to_owned(),
                             };
-                            Ok::<_, Infallible>(response.body(body).unwrap())
+                            Ok(response.body(body).unwrap())
                         }
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
@@ -891,6 +952,7 @@ mod tests {
             certificate,
             connections,
             requests,
+            held,
         }
     }
 
@@ -1023,6 +1085,7 @@ mod tests {
             _: &ModelEntry,
             _: serde_json::Value,
             _: bool,
+            _: u32,
             _: OperationHandle,
         ) -> Result<Prepared, PluginError> {
             Err(PluginError::Timeout)
@@ -1034,9 +1097,6 @@ mod tests {
             _: &Session,
         ) -> Result<Option<Spend>, PluginError> {
             Ok(None)
-        }
-        fn probe_body(&self) -> serde_json::Value {
-            serde_json::json!({})
         }
         async fn qualify(
             &self,
@@ -1338,6 +1398,7 @@ mod tests {
                 _: &ModelEntry,
                 _: serde_json::Value,
                 _: bool,
+                _: u32,
                 _: OperationHandle,
             ) -> Result<Prepared, PluginError> {
                 Err(PluginError::Timeout)
@@ -1349,9 +1410,6 @@ mod tests {
                 _: &Session,
             ) -> Result<Option<Spend>, PluginError> {
                 Ok(None)
-            }
-            fn probe_body(&self) -> serde_json::Value {
-                serde_json::json!({})
             }
         }
         let upstream = upstream().await;
@@ -1512,6 +1570,154 @@ mod tests {
         assert_eq!(private_writes(&upstream), 1);
     }
 
+    /// X6: a refusal at the start of the dispatch, at its write or at the
+    /// socket leaves neither a byte nor the digest of a passed body, and a
+    /// connection that ends without a response leaves no digest.
+    #[tokio::test]
+    async fn x6_a_refused_write_passes_no_body() {
+        const ALWAYS: usize = usize::MAX;
+        for (permits, path, sent, writes) in [
+            (0, "/infer", false, 0),
+            (1, "/infer", false, 0),
+            (2, "/infer", false, 0),
+            (ALWAYS, "/hangup", false, 1),
+            (ALWAYS, "/infer", true, 1),
+        ] {
+            let upstream = upstream().await;
+            let session = session();
+            let handle = qualified(&upstream, Mode::Honest, &session).await.unwrap();
+            let base = authority().time;
+            let left = Arc::new(AtomicUsize::new(0));
+            let gate = left.clone();
+            let current = Authority {
+                time: base,
+                current: Arc::new(move || {
+                    let left = |left: usize| left.checked_sub(1);
+                    let permitted = gate.fetch_update(Ordering::SeqCst, Ordering::SeqCst, left);
+                    permitted.is_ok().then_some(base)
+                }),
+            };
+            let route = Arc::new(ProtectedRoute::new(
+                qualification_record(seller_connection_sha256(&[12; 32])),
+                handle,
+                &admitted(),
+                "qualification-signature".to_owned(),
+                current,
+            ));
+            left.store(permits, Ordering::SeqCst);
+            let request = request(path);
+            let digest = Sha256::digest(&request.body).into();
+            let mut passed = None;
+            let answer = route
+                .reserve()
+                .await
+                .send(Some(&session), "dummy-model", request, &mut passed)
+                .await;
+            assert_eq!(answer.is_ok(), sent, "{permits} {path}");
+            assert_eq!(passed, sent.then_some(digest), "{permits} {path}");
+            assert_eq!(private_writes(&upstream), writes, "{permits} {path}");
+        }
+    }
+
+    /// X6: the core follows no redirect of a protected request, to its own origin or another one:
+    /// the private request goes out once and only on the qualified connection.
+    #[tokio::test]
+    async fn x6_a_redirect_of_a_protected_request_is_not_followed() {
+        let (upstream, other) = (upstream().await, upstream().await);
+        let session = session();
+        let own = seller_connection_sha256(&[12; 32]);
+        let route = route(&upstream, &session).await;
+        for (n, target) in [&upstream, &other].into_iter().enumerate() {
+            let path = format!("/redirect/{}", target.address.port());
+            let sent = route.dispatch(&own, true, Some(&session), "dummy-model", request(&path));
+            let (head, _) = sent.await.unwrap();
+            assert_eq!(head.status, 307);
+            assert_eq!(private_writes(&upstream), n + 1);
+        }
+        assert_eq!(upstream.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(other.connections.load(Ordering::SeqCst), 0);
+    }
+
+    /// X6: the cutoff of the evidence also ends a request that is under way: nothing of an answer
+    /// comes out from that second on, without any notice of an invalidation.
+    #[tokio::test]
+    async fn x6_the_evidence_cutoff_suppresses_the_answer_of_a_request_under_way() {
+        for (end, passes) in [(DEADLINE - 1, true), (DEADLINE, false)] {
+            let upstream = upstream().await;
+            let session = session();
+            let handle = qualified(&upstream, Mode::Deadline, &session);
+            let handle = handle.await.unwrap();
+            let base = authority().time;
+            let now = Arc::new(AtomicU64::new(DEADLINE - 1));
+            let clock = now.clone();
+            let current = move || {
+                let chain_time = clock.load(Ordering::SeqCst);
+                Some(AppraisalTime { chain_time, ..base })
+            };
+            let own = seller_connection_sha256(&[12; 32]);
+            let route = Arc::new(ProtectedRoute::new(
+                qualification_record(own),
+                handle,
+                &admitted(),
+                "qualification-signature".to_owned(),
+                Authority {
+                    time: base,
+                    current: Arc::new(current),
+                },
+            ));
+            let request = request("/infer");
+            let sent = route.dispatch(&own, true, Some(&session), "dummy-model", request);
+            let (_, mut body) = sent.await.unwrap();
+            now.store(end, Ordering::SeqCst);
+            assert_eq!(body.next().await.unwrap().is_ok(), passes);
+        }
+    }
+
+    /// X6: the cutoff of the evidence also falls between two parts of a request body: from that second
+    /// on no further private byte is written, without any notice, and the request ends with an error.
+    #[tokio::test]
+    async fn x6_the_evidence_cutoff_stops_the_rest_of_a_request_body() {
+        // More than the buffers of a connection hold.
+        const BODY: usize = 64 << 20;
+        for (end, passes) in [(DEADLINE - 1, true), (DEADLINE, false)] {
+            let upstream = upstream().await;
+            let session = session();
+            let handle = qualified(&upstream, Mode::Deadline, &session);
+            let handle = handle.await.unwrap();
+            let base = authority().time;
+            let now = Arc::new(AtomicU64::new(DEADLINE - 1));
+            let clock = now.clone();
+            let current = move || {
+                let chain_time = clock.load(Ordering::SeqCst);
+                Some(AppraisalTime { chain_time, ..base })
+            };
+            let own = seller_connection_sha256(&[12; 32]);
+            let route = Arc::new(ProtectedRoute::new(
+                qualification_record(own),
+                handle,
+                &admitted(),
+                "qualification-signature".to_owned(),
+                Authority {
+                    time: base,
+                    current: Arc::new(current),
+                },
+            ));
+            let mut private = request("/held");
+            private.body = vec![b'x'; BODY];
+            let sent = route.dispatch(&own, true, Some(&session), "dummy-model", private);
+            let cut = async {
+                upstream.held.begun.notified().await;
+                now.store(end, Ordering::SeqCst);
+                upstream.held.rest.notify_one();
+                upstream.held.begun.notified().await;
+            };
+            let (sent, ()) = tokio::join!(sent, cut);
+            assert_eq!(sent.is_ok(), passes);
+            let read = upstream.held.read.load(Ordering::SeqCst);
+            assert_eq!(read == BODY, passes, "{read}");
+        }
+    }
+
     /// X6.2: an invalidation observed during a dispatch cancels its late
     /// response and every later private write.
     #[tokio::test]
@@ -1558,21 +1764,31 @@ mod tests {
         input: &serde_json::Value,
         manifest: [u8; 32],
     ) -> Result<(Vec<u8>, Arc<ProtectedRoute>), QualifyError> {
+        qualify_under(upstream, session, input, manifest, admitted(), authority()).await
+    }
+
+    async fn qualify_under(
+        upstream: &Upstream,
+        session: &Arc<Session>,
+        input: &serde_json::Value,
+        manifest: [u8; 32],
+        admitted: AdmittedProfile,
+        authority: Authority,
+    ) -> Result<(Vec<u8>, Arc<ProtectedRoute>), QualifyError> {
         let net = origins(upstream);
         let key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
         let sign = move |digest: &[u8]| {
             use ed25519_dalek::Signer;
-            hex::encode(key.sign(digest).to_bytes())
+            Some(hex::encode(key.sign(digest).to_bytes()))
         };
         let profile = profile(upstream);
-        let admitted = admitted();
         let model = model();
         let q = Qualify {
             plugin: &Dummy(Mode::Honest),
             net: &net,
             profile: &profile,
             admitted: &admitted,
-            authority: authority(),
+            authority,
             session,
             model: &model,
             manifest_spki_sha256: Some(manifest),
@@ -1655,6 +1871,131 @@ mod tests {
         assert_eq!(upstream.connections.load(Ordering::SeqCst), 0);
     }
 
+    /// C7.1, P13: authority that ends while the evidence is read makes no
+    /// qualification.
+    #[tokio::test]
+    async fn c7_1_authority_that_ended_during_the_qualification_refuses_it() {
+        let upstream = upstream().await;
+        let session = session();
+        let input = qualify_input([9; 32], admitted().profile.sha256());
+        let ended = Authority {
+            current: Arc::new(|| None),
+            ..authority()
+        };
+        let refused = qualify_under(&upstream, &session, &input, [9; 32], admitted(), ended).await;
+        assert_eq!(refused.err(), Some(QualifyError::NotReady));
+        assert_eq!(upstream.connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// X6, SSSC-06: a profile that promises a provider receipt has a package exactly with the
+    /// genuine receipt of the exchange; without one, with one of another answer or with an altered
+    /// one none is made. The package holds the receipt whole.
+    #[tokio::test]
+    async fn x6_a_package_is_made_only_with_the_genuine_promised_receipt() {
+        let upstream = upstream().await;
+        let session = session();
+        let input = qualify_input([9; 32], admitted().profile.sha256());
+        let (_, route) = qualify_with(&upstream, &session, &input, [9; 32])
+            .await
+            .unwrap();
+        let package = |receipt: Option<&[u8]>, response| {
+            let observed = Observed {
+                n: 7,
+                native_receipt: b"native",
+                request_sha256: [1; 32],
+                response_sha256: Some(response),
+                provider_receipt: receipt,
+            };
+            route.package(&observed, &|_: &[u8]| "signature".to_owned())
+        };
+        let genuine = Sha256::digest([[1; 32], [2; 32]].concat());
+        let made = package(Some(&genuine), [2; 32]).unwrap();
+        let made: serde_json::Value = serde_json::from_slice(&made).unwrap();
+        assert_eq!(made["provider_receipt"], hex::encode(genuine));
+        assert_eq!(
+            made["protected"]["provider_receipt_sha256"],
+            hex::encode(Sha256::digest(genuine))
+        );
+        let mut altered = genuine;
+        altered[31] ^= 1;
+        for (receipt, response) in [
+            (None, [2; 32]),
+            (Some(&genuine[..]), [3; 32]),
+            (Some(&altered[..]), [2; 32]),
+            (Some(&genuine[..31]), [2; 32]),
+        ] {
+            assert!(package(receipt, response).is_none());
+        }
+    }
+    /// X6.2: the complete answer and the complete package fit in the profile's
+    /// package limit, or they are not made.
+    #[tokio::test]
+    async fn x6_2_an_answer_or_package_above_the_profile_limit_is_not_made() {
+        let upstream = upstream().await;
+        let session = session();
+        let input = qualify_input([9; 32], admitted().profile.sha256());
+        let (_, mut route) = qualify_with(&upstream, &session, &input, [9; 32])
+            .await
+            .unwrap();
+        // The evidence alone fits; with the binding around it, it does not.
+        let mut small = admitted();
+        small.package_bytes = 2 * route.evidence.len() + 400;
+        let refused = qualify_under(&upstream, &session, &input, [9; 32], small, authority()).await;
+        assert_eq!(refused.err(), Some(QualifyError::NotReady));
+
+        let receipt = Sha256::digest([[1; 32], [2; 32]].concat());
+        let observed = Observed {
+            n: 7,
+            native_receipt: b"native",
+            request_sha256: [1; 32],
+            response_sha256: Some([2; 32]),
+            provider_receipt: Some(&receipt),
+        };
+        let sign = |_: &[u8]| "signature".to_owned();
+        let length = route.package(&observed, &sign).unwrap().len();
+        for (limit, made) in [(length, true), (length - 1, false)] {
+            Arc::get_mut(&mut route).unwrap().package_bytes = limit;
+            assert_eq!(route.package(&observed, &sign).is_some(), made);
+        }
+    }
+
+    /// P13, X6.2: a route sends nothing more under another policy, release or
+    /// measurement, or at an earlier chain time.
+    #[tokio::test]
+    async fn x6_another_authority_or_an_earlier_time_ends_the_route() {
+        let upstream = upstream().await;
+        let session = session();
+        let own = seller_connection_sha256(&[12; 32]);
+        let edits: [fn(&mut AppraisalTime); 5] = [
+            |time| time.policy_selection = [9; 32],
+            |time| time.policy_effective_at = 1,
+            |time| time.release_id = [9; 32],
+            |time| time.measurements_sha256 = [9; 32],
+            |time| time.chain_time = 0,
+        ];
+        for (sent, edit) in edits.into_iter().enumerate() {
+            let time = authority().time;
+            let view = Arc::new(Mutex::new(time));
+            let current = view.clone();
+            let route = Arc::new(ProtectedRoute::new(
+                qualification_record(own),
+                qualified(&upstream, Mode::Honest, &session).await.unwrap(),
+                &admitted(),
+                "qualification-signature".to_owned(),
+                Authority {
+                    time,
+                    current: Arc::new(move || Some(*current.lock().unwrap())),
+                },
+            ));
+            let send =
+                || route.dispatch(&own, true, Some(&session), "dummy-model", request("/infer"));
+            assert!(send().await.is_ok());
+            edit(&mut view.lock().unwrap());
+            assert!(send().await.is_err());
+            assert_eq!(private_writes(&upstream), sent + 1);
+        }
+    }
+
     /// X6: a route ends when its connection closes, never reconnecting.
     #[tokio::test]
     async fn x6_a_closed_connection_ends_the_route() {
@@ -1678,6 +2019,123 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         assert_eq!(upstream.connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// X6.1: a profile of another model, endpoint or adapter, one that does not
+    /// commit its openings and a model with two names are refused before the
+    /// connection, whichever caller selected them.
+    #[tokio::test]
+    async fn x6_only_the_profile_of_this_model_endpoint_and_adapter_is_qualified() {
+        let upstream = upstream().await;
+        let changes: [fn(&mut AdmittedProfile, &mut ModelEntry); 5] = [
+            |a, _| a.profile.model = "other-model".to_owned(),
+            |a, _| a.profile.provider = "other".to_owned(),
+            |a, _| a.profile.plugin_release_id = [4; 32],
+            |a, _| a.openings.policy = b"other",
+            |_, m| m.canonical = "other-model".to_owned(),
+        ];
+        for change in changes {
+            let (mut admitted, mut model) = (admitted(), model());
+            change(&mut admitted, &mut model);
+            let refused = qualify(
+                &Dummy(Mode::Honest),
+                &origins(&upstream),
+                &profile(&upstream),
+                &admitted,
+                &session(),
+                &model,
+                &[5; 32],
+                authority().time,
+            )
+            .await;
+            assert!(refused.is_err());
+            assert_eq!(upstream.connections.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// C7.1: a qualification for another model than the selected one is
+    /// malformed.
+    #[tokio::test]
+    async fn c7_1_a_qualification_for_another_model_is_malformed() {
+        let upstream = upstream().await;
+        let mut input = qualify_input([9; 32], admitted().profile.sha256());
+        input["request"]["model"] = "other-model".into();
+        let refused = qualify_with(&upstream, &session(), &input, [9; 32]).await;
+        assert_eq!(refused.err(), Some(QualifyError::Malformed));
+    }
+
+    /// X6.1: only the endpoint, the model under one name, the session and the
+    /// adapter of the qualification reach a preparation, which may send
+    /// private bytes.
+    #[tokio::test]
+    async fn x6_only_the_qualified_pair_and_adapter_prepare_a_request() {
+        let upstream = upstream().await;
+        let own = session();
+        let (dummy, standard) = (
+            Dummy(Mode::Honest),
+            tee_miner_provider_openai::OpenAiCompatible,
+        );
+        let (right, mut moved) = (profile(&upstream), profile(&upstream));
+        moved.id = "other".to_owned();
+        let mut renamed = model();
+        renamed.canonical = "other-model".to_owned();
+        type Case<'a> = (
+            &'a dyn ProviderPlugin,
+            &'a Profile,
+            ModelEntry,
+            Arc<Session>,
+            &'a str,
+        );
+        let cases: [Case<'_>; 5] = [
+            // The preparation of the test adapter answers.
+            (
+                &dummy,
+                &right,
+                model(),
+                own.clone(),
+                "protected preparation unsupported",
+            ),
+            (&standard, &right, model(), own.clone(), "unqualified"),
+            (&dummy, &moved, model(), own.clone(), "unqualified"),
+            (&dummy, &right, renamed, own.clone(), "unqualified"),
+            (&dummy, &right, model(), session(), "unqualified"),
+        ];
+        for (plugin, profile, model, session, answer) in cases {
+            let route = route(&upstream, &own).await;
+            let operation = OperationHandle::new(
+                [2; 32],
+                tee_miner_provider_api::SessionRef {
+                    key_origin: KeyOrigin::Operator,
+                    key_id: None,
+                },
+            );
+            let net = origins(&upstream);
+            let body = serde_json::json!({});
+            let dispatch = route.reserve().await;
+            let prepared = route
+                .prepare(
+                    dispatch, plugin, &net, profile, &session, &model, body, false, 0, operation,
+                )
+                .await;
+            assert!(
+                matches!(prepared.err(), Some(PluginError::BadRequest(text)) if text == answer)
+            );
+        }
+    }
+
+    /// M P14: a refusal frees only a number that no core request holds yet.
+    #[tokio::test]
+    async fn x6_a_recorded_request_keeps_its_number() {
+        let upstream = upstream().await;
+        let session = session();
+        let route = route(&upstream, &session).await;
+        let context = g1_context(&[2; 64], 7);
+        assert!(route.claim(7, &context));
+        route.release(7);
+        assert!(route.claim(7, &context));
+        route.record(7, "id");
+        route.release(7);
+        assert!(!route.claim(7, &context));
     }
 
     /// X6: a protected request is admitted only with the M G1 context of the

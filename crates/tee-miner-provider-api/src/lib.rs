@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_core::Stream;
-use futures_util::StreamExt;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use http::{
     header::{ACCEPT_ENCODING, CONTENT_LENGTH, HOST, USER_AGENT},
     HeaderMap, HeaderName, HeaderValue, Method,
@@ -24,16 +24,34 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zeroize::Zeroizing;
 
+pub use connections::Connections;
+
 const AUXILIARY_LIMIT: usize = 4 * 1024 * 1024;
-const AUXILIARY_TIMEOUT: Duration = Duration::from_secs(30);
 const USER_AGENT_VALUE: &str = concat!("tee-miner/", env!("CARGO_PKG_VERSION"));
 // The specified PluginError enum has no internal-error variant. Keep it intact
 // and reserve one exact, nonsecret value for the §11.4 rule-violation mapping.
 const RULE_VIOLATION: &str = "tee-miner: internal origin rule violation";
+const CONNECTION_CLOSED: &str = "qualified connection closed";
+/// The reserved values of a machine that is locked and of one that its guest switched off.
+const LOCKED: &str = "the provider machine is locked";
+const SWITCHED_OFF: &str = "the guest switched the provider machine off";
+const INVALID: &str = "the provider named invalid fields of the request";
+const UNREADABLE: &str = "the provider answered with invalid JSON";
+const GRANT_REMOVED: &str = "provider grant removed";
 
+pub mod attested_tls;
+mod cache_writes;
+mod connections;
 pub mod daughter_locator;
 pub mod endpoint;
+pub mod form;
+pub mod prices;
+pub mod room;
+pub mod sale;
 pub mod seller_config;
+pub mod whole;
+
+pub use cache_writes::CacheWrites;
 
 #[derive(Clone)]
 pub struct Profile {
@@ -86,31 +104,25 @@ pub trait DeployProgress: Send + Sync {
     /// and all authenticated receipts have been recorded.
     fn finished(&self) {}
 
-    /// The HTTP exchange in flight is the only wait that survives cancellation.
-    fn exchanging(&self, _active: bool) {}
-
-    /// A mutation with no receipt yet cannot be proved by an empty listing.
+    /// A mutation goes out; it is open until `refused` or `finished`.
     fn changing(&self) {}
 
-    /// An accepted machine operation now needs an unlocked inspection.
-    fn accepted(&self) {}
+    /// The console refused the last mutation: it changed nothing.
+    fn refused(&self) {}
+
+    /// The console is asked again for this reason; `None`: it answered and goes on.
+    fn waiting(&self, _reason: Option<&'static str>) {}
 
     fn record(&self, step: DeployStep, machine_id: Option<&str>, image_id: Option<&str>);
 }
 
-/// The authenticated order's resource label and optional daughter discovery bytes.
+/// The authenticated order's resource label, and the public launch data of its machine: the
+/// locator of the order and the port that the module chose (`daughter_locator`).
+#[derive(Clone, Copy)]
 pub struct OrderLabel<'a> {
     pub digest: &'a str,
-    pub daughter_locator: Option<[u8; 40]>,
-}
-
-impl<'a> From<&'a str> for OrderLabel<'a> {
-    fn from(digest: &'a str) -> Self {
-        Self {
-            digest,
-            daughter_locator: None,
-        }
-    }
+    pub locator: [u8; 40],
+    pub port: u16,
 }
 
 #[async_trait]
@@ -232,6 +244,9 @@ pub struct Machine {
     /// the image the console reports the machine booted from, `None` only when
     /// the console names none.
     pub image_id: Option<String>,
+    /// From `inspect`: the SHA-256 that the console reports of the machine's launch data, `None`
+    /// for a machine without them.
+    pub launch_sha256: Option<[u8; 32]>,
 }
 
 /// A failed `ConsolePlugin::deploy`: the step that failed and the console IDs
@@ -390,6 +405,7 @@ impl OperationHandle {
     }
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub origin: String,
     pub subdomain: Option<String>,
@@ -413,10 +429,47 @@ pub struct ProviderError {
     pub raw: String,
 }
 
+/// Technical section 11.2: whether the `delta` of a streamed Chat Completions choice has a fragment
+/// of the response content. Providers send the reasoning as `reasoning`, `reasoning_content` or
+/// `reasoning_details`, or in a list of parts in `content`; `refusal` is the text of a refusal, and
+/// `function_call` is the older form of `tool_calls`.
+pub fn is_content(delta: &serde_json::Value) -> bool {
+    let reasoning = [
+        "content",
+        "reasoning",
+        "reasoning_content",
+        "reasoning_details",
+    ];
+    is_visible(delta) || reasoning.iter().any(|name| filled(&delta[name]))
+}
+
+/// Whether that content has more than reasoning: text or a function call.
+pub fn is_visible(delta: &serde_json::Value) -> bool {
+    let visible = match &delta["content"] {
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .any(|part| !matches!(part["type"].as_str(), Some("thinking" | "reasoning"))),
+        content => filled(content),
+    };
+    let others = ["refusal", "tool_calls", "function_call"];
+    visible || others.iter().any(|name| filled(&delta[name]))
+}
+
+fn filled(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Array(parts) => !parts.is_empty(),
+        serde_json::Value::Object(fields) => fields.values().any(filled),
+        _ => false,
+    }
+}
+
 /// Response progress events that the parser passes to the core while it reads the body.
 pub trait Progress: Send {
     /// A fragment of response content arrived; service events are not content.
     fn content(&mut self);
+    /// The content of the last `content` had more than reasoning (`is_visible`).
+    fn visible(&mut self) {}
     /// The provider reported an error in a stream event or a body field.
     fn provider_error(&mut self, error: ProviderError);
     /// The parser has read the end of the response in the provider's protocol
@@ -439,7 +492,54 @@ pub struct Prepared {
     pub parser: Box<dyn Parser>,
 }
 
+/// The other spellings of one request that the provider refused before any
+/// work (technical sections 10.6, step 6, and 11.3).
+pub trait Respell: Send {
+    /// The provider refused `body` with `error`.
+    fn refused(&mut self, body: &[u8], error: &[u8]) -> Respelled;
+    /// The provider answered `body` with `200`.
+    fn accepted(&mut self, body: &[u8]);
+    /// That answer was certified: its spelling is used from now on.
+    fn certified(&mut self);
+}
+
+/// What a refusal means for the request.
+#[derive(Default)]
+pub struct Respelled {
+    /// The refusal names another cause than the spelling before it removed.
+    pub other_cause: bool,
+    /// The same request in a spelling not yet sent; `None` when none is left.
+    pub body: Option<Vec<u8>>,
+}
+
+/// The parameter that a refusal names, and its code: `error.param` and
+/// `error.code` of the OpenAI format, or the last place in `detail[0].loc`.
+pub fn refused_parameter(error: &[u8]) -> (Option<String>, Option<String>) {
+    let error: serde_json::Value = serde_json::from_slice(error).unwrap_or_default();
+    let place = &error["detail"][0]["loc"];
+    let error = match error["error"].is_object() {
+        true => &error["error"],
+        false => &error,
+    };
+    let place = place.as_array().and_then(|place| place.last());
+    let name = error["param"]
+        .as_str()
+        .or(place.and_then(|place| place.as_str()))
+        .and_then(|name| name.split(['.', '[']).next())
+        .filter(|name| !name.is_empty())
+        .filter(|name| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+    (
+        name.map(str::to_owned),
+        error["code"].as_str().map(str::to_owned),
+    )
+}
+
 pub trait Decoder: Send {
+    /// The provider's response head, before any body byte (technical section
+    /// 10.6, step 7); an error is a decoder error.
+    fn head(&mut self, _headers: &HeaderMap) -> Result<(), PluginError> {
+        Ok(())
+    }
     fn decode(&mut self, chunk: Bytes) -> Result<Bytes, PluginError>;
     fn finish(&mut self) -> Result<Bytes, PluginError>;
     /// The provider's `Content-Type` as the tool receives it (technical section
@@ -522,7 +622,7 @@ impl Decoder for SecretRedactor {
 pub type Body = Pin<Box<dyn Stream<Item = Bytes> + Send>>;
 
 /// The upstream stream exposed to the miner core. Dropping it cancels the
-/// upstream response; the core owns its idle and whole-request deadlines.
+/// upstream response; the core decides when it ends (technical section 10.6, step 11).
 pub type ProviderBody = Pin<Box<dyn Stream<Item = Result<Bytes, PluginError>> + Send>>;
 
 #[async_trait]
@@ -547,13 +647,22 @@ pub struct Outcome {
     pub error: bool,
     /// A command for the buyer's program in the response does not parse (technical section 10.6, step 13).
     pub malformed: bool,
+    /// The output limit ended the answer before any visible text or function
+    /// call (technical section 10.9).
+    pub unanswered: bool,
     pub upstream_id: Option<String>,
     pub model_reported: Option<String>,
     pub usage: Option<Box<RawValue>>,
     pub input_tokens: Option<u64>,
     /// Part of `input_tokens` read from the provider cache; 0 when the provider does not report it.
     pub cached_tokens: Option<u64>,
+    /// Part of `input_tokens` written to the provider cache, except the long ones; 0 without a report.
+    pub write_short_tokens: Option<u64>,
+    /// Part of `input_tokens` written to it for the `cache_long_s` of the call.
+    pub write_long_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// The values at the places from which the lines of the sale are counted.
+    pub answer: std::collections::BTreeMap<String, serde_json::Value>,
     pub provenance: Option<Box<RawValue>>,
     /// X6: the exact raw provider receipt of a protected outcome, when its
     /// admitted profile requires one; ordinary outcomes have none.
@@ -588,6 +697,58 @@ impl PluginError {
     /// must map to 500 internal rather than an upstream transport failure.
     pub fn is_internal(&self) -> bool {
         matches!(self, Self::Transport(message) if message == RULE_VIOLATION)
+    }
+
+    /// The request got no answer: it timed out, its transport failed, the answer is unreadable, or
+    /// the status says that the provider could not answer now. What it did is not known.
+    pub fn is_unanswered(&self) -> bool {
+        match self {
+            Self::Timeout | Self::Provider(408 | 429 | 500..=599) => true,
+            Self::Transport(message) => {
+                message == "provider transport failed"
+                    || message == CONNECTION_CLOSED
+                    || message == UNREADABLE
+                    || matches!(message.as_str(), "connection_lost" | "provider_unreachable")
+            }
+            _ => false,
+        }
+    }
+
+    /// The provider names fields of the request that are not valid; the same request fails again.
+    pub fn invalid() -> Self {
+        Self::BadRequest(INVALID.to_owned())
+    }
+
+    pub fn is_invalid(&self) -> bool {
+        matches!(self, Self::BadRequest(message) if message == INVALID)
+    }
+
+    /// An answer that is no JSON says nothing.
+    pub fn unreadable() -> Self {
+        Self::Transport(UNREADABLE.to_owned())
+    }
+
+    /// The program itself did not send the request.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Transport(message) if message == GRANT_REMOVED)
+    }
+
+    /// A machine that the console keeps locked: ask again, nothing is refused.
+    pub fn locked() -> Self {
+        Self::Transport(LOCKED.to_owned())
+    }
+
+    pub fn is_locked(&self) -> bool {
+        matches!(self, Self::Transport(message) if message == LOCKED)
+    }
+
+    /// A started machine that is off again: its guest ended.
+    pub fn switched_off() -> Self {
+        Self::Transport(SWITCHED_OFF.to_owned())
+    }
+
+    pub fn is_switched_off(&self) -> bool {
+        matches!(self, Self::Transport(message) if message == SWITCHED_OFF)
     }
 }
 
@@ -709,6 +870,21 @@ fn rule_violation() -> PluginError {
 }
 
 fn transport_error(error: reqwest::Error) -> PluginError {
+    use std::error::Error;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(socket) = cause.downcast_ref::<io::Error>() {
+            if socket.kind() == io::ErrorKind::ConnectionAborted
+                && matches!(
+                    socket.to_string().as_str(),
+                    "connection_lost" | "provider_unreachable"
+                )
+            {
+                return PluginError::Transport(socket.to_string());
+            }
+        }
+        source = cause.source();
+    }
     if error.is_timeout() {
         PluginError::Timeout
     } else {
@@ -755,9 +931,11 @@ impl reqwest::dns::Resolve for PublicResolver {
     }
 }
 
-/// One connection pool and the accepted origins of one measured profile.
+/// The connections and the accepted origins of one measured profile.
 pub struct Origins {
-    client: Client,
+    /// Makes the client of one new connection.
+    client: Arc<dyn Fn() -> reqwest::Result<Client> + Send + Sync>,
+    connections: Arc<Connections>,
     origins: BTreeMap<String, Origin>,
     miner_pubkey: [u8; 32],
     live: Live,
@@ -797,6 +975,7 @@ impl Live {
 /// Only `Origins::connect_live` makes one; it has no clone and no
 /// serialization, and a closed connection is never opened again.
 pub struct LiveConnection {
+    watch: Option<Arc<Watch>>,
     sender: hyper::client::conn::http1::SendRequest<http_body_util::Full<Bytes>>,
     driver: tokio::task::JoinHandle<()>,
     origin: String,
@@ -879,7 +1058,16 @@ impl LiveConnection {
         *outgoing.method_mut() = request.method;
         *outgoing.uri_mut() = request.path.parse().map_err(|_| rule_violation())?;
         *outgoing.headers_mut() = headers;
-        let closed = || PluginError::Transport("qualified connection closed".to_owned());
+        let watch = self.watch.clone();
+        let closed = move || {
+            PluginError::Transport(
+                watch
+                    .as_ref()
+                    .and_then(|w| w.reason())
+                    .unwrap_or(CONNECTION_CLOSED)
+                    .to_owned(),
+            )
+        };
         self.sender.ready().await.map_err(|_| closed())?;
         if !permitted() {
             return Err(PluginError::BadRequest("unqualified".to_owned()));
@@ -894,9 +1082,8 @@ impl LiveConnection {
             headers: response.headers().clone(),
             peer_certificate: self.peer_certificate.clone(),
         };
-        let body = http_body_util::BodyExt::into_data_stream(response.into_body()).map(|chunk| {
-            chunk.map_err(|_| PluginError::Transport("qualified connection closed".to_owned()))
-        });
+        let body = http_body_util::BodyExt::into_data_stream(response.into_body())
+            .map(move |chunk| chunk.map_err(|_| closed()));
         Ok((head, Box::pin(body)))
     }
 }
@@ -988,6 +1175,30 @@ fn request_headers(
     Ok(headers)
 }
 
+mod silence;
+pub use silence::Watch;
+
+/// Direct HTTPS without an independent address at dial time (§17).
+/// The transport keeps the watch through TLS and the entire response.
+pub fn watched_client() -> reqwest::ClientBuilder {
+    Client::builder().transport_write_gate(Arc::new(RwLock::new(true)), |tcp, _| {
+        let watch = Watch::start(tcp, "provider_unreachable", || None)?;
+        Ok(Box::new(move || watch.reason()))
+    })
+}
+
+fn provider_watch(
+    stream: &tokio::net::TcpStream,
+    host: &str,
+    origins: &BTreeMap<String, Origin>,
+) -> io::Result<Watch> {
+    let control = origins
+        .values()
+        .find(|other| !other.wildcard && other.host != host)
+        .map(|other| format!("{}:{}", other.host, other.port.unwrap_or(443)));
+    Watch::start(stream, "provider_unreachable", move || control.clone())
+}
+
 /// TLS and HTTP/1.1 on one byte stream: the sender, the leaf certificate and
 /// the exporter value under `label`.
 async fn handshake<IO>(
@@ -1034,6 +1245,16 @@ where
     Ok((sender, driver, certificate, exporter))
 }
 
+/// A connection to the byte relay of `Origins::through`, which only Unix has.
+#[cfg(unix)]
+async fn relay(socket: &std::path::Path) -> std::io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(socket).await
+}
+#[cfg(not(unix))]
+async fn relay(_: &std::path::Path) -> std::io::Result<tokio::net::TcpStream> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 impl Origins {
     pub fn new(profile: &Profile, miner_pubkey: [u8; 32]) -> Result<Self, String> {
         Self::connect(profile, miner_pubkey, None)
@@ -1051,47 +1272,87 @@ impl Origins {
         Self::connect(profile, miner_pubkey, Some(socket))
     }
 
+    fn parse_origins(profile: &Profile) -> Result<BTreeMap<String, Origin>, String> {
+        profile
+            .origins
+            .iter()
+            .map(|(name, value)| Ok((name.clone(), Origin::parse(value)?)))
+            .collect()
+    }
+
     fn connect(
         profile: &Profile,
         miner_pubkey: [u8; 32],
         socket: Option<&std::path::Path>,
     ) -> Result<Self, String> {
-        let write_authority = Arc::new(RwLock::new(true));
-        let mut builder = Client::builder()
-            .transport_write_gate(write_authority.clone())
-            .use_rustls_tls()
-            .tls_built_in_root_certs(false)
-            .tls_built_in_webpki_certs(true)
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
-            .min_tls_version(reqwest::tls::Version::TLS_1_2)
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .tls_info(true)
-            .user_agent(USER_AGENT_VALUE);
-        // A replaced grant must be able to finish reading an already-written
-        // request without HTTP/2 outbound flow-control frames on the old socket.
-        // Its new requests are refused by the raw transport gate.
-        if endpoint::canonical_endpoint(&profile.id) {
-            builder = builder.http1_only();
+        #[cfg(not(unix))]
+        if socket.is_some() {
+            return Err("the relay's socket is only on Unix".to_owned());
         }
-        match socket {
-            Some(socket) => builder = builder.unix_socket(socket),
+        let write_authority = Arc::new(RwLock::new(true));
+        let gate = write_authority.clone();
+        let http1 = endpoint::canonical_endpoint(&profile.id);
+        let relay = socket.map(std::path::Path::to_path_buf);
+        let controls = Self::parse_origins(profile)?;
+        let mut origins = Self::with_builder(profile, miner_pubkey, move || {
+            let controls = controls.clone();
+            let mut builder = Client::builder()
+                .transport_write_gate(gate.clone(), move |tcp, host| {
+                    let watch = provider_watch(tcp, host, &controls)?;
+                    Ok(Box::new(move || watch.reason()))
+                })
+                .use_rustls_tls()
+                .tls_built_in_root_certs(false)
+                .tls_built_in_webpki_certs(true)
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .no_proxy()
+                .min_tls_version(reqwest::tls::Version::TLS_1_2)
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
+                .tls_info(true)
+                .user_agent(USER_AGENT_VALUE);
+            // A replaced grant must be able to finish reading an already-written
+            // request without HTTP/2 outbound flow-control frames on the old socket.
+            // Its new requests are refused by the raw transport gate.
+            if http1 {
+                builder = builder.http1_only();
+            }
+            #[cfg(unix)]
+            if let Some(relay) = &relay {
+                return builder.unix_socket(relay.clone());
+            }
             // Technical section 11.4: each resolved connection goes only to
             // a public routable address.
-            None => builder = builder.dns_resolver(std::sync::Arc::new(PublicResolver)),
-        }
-        let client = builder
-            .build()
-            .map_err(|_| "could not initialize provider HTTPS client".to_owned())?;
-        let mut origins = Self::with_client(profile, miner_pubkey, client)?;
+            builder.dns_resolver(std::sync::Arc::new(PublicResolver))
+        })?;
+        (origins.client)().map_err(|_| "could not initialize provider HTTPS client".to_owned())?;
         origins.live.socket = socket.map(std::path::Path::to_path_buf);
         origins.write_authority = write_authority;
         Ok(origins)
+    }
+
+    /// Like `with_client`, with a client of its own for each connection, as in
+    /// a release.
+    #[doc(hidden)]
+    pub fn with_builder(
+        profile: &Profile,
+        miner_pubkey: [u8; 32],
+        builder: impl Fn() -> reqwest::ClientBuilder + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let mut origins = Self::with_client(profile, miner_pubkey, Client::new())?;
+        origins.client = Arc::new(move || connections::single(builder()));
+        Ok(origins)
+    }
+
+    /// Counts this profile's connections in `connections`, with those of the
+    /// other profiles of the same CVM (technical section 10.6).
+    pub fn counted_in(mut self, connections: Arc<Connections>) -> Self {
+        self.connections = connections;
+        self
     }
 
     /// Inject an already-built client from a trusted test caller. The caller
@@ -1104,13 +1365,18 @@ impl Origins {
         miner_pubkey: [u8; 32],
         client: Client,
     ) -> Result<Self, String> {
-        let origins = profile
-            .origins
-            .iter()
-            .map(|(name, value)| Ok((name.clone(), Origin::parse(value)?)))
-            .collect::<Result<_, String>>()?;
+        let origins = Self::parse_origins(profile)?;
+        Self::from_origins(origins, miner_pubkey, client)
+    }
+
+    fn from_origins(
+        origins: BTreeMap<String, Origin>,
+        miner_pubkey: [u8; 32],
+        client: Client,
+    ) -> Result<Self, String> {
         Ok(Self {
-            client,
+            client: Arc::new(move || Ok(client.clone())),
+            connections: Connections::new(usize::MAX),
             origins,
             miner_pubkey,
             live: Live::webpki()?,
@@ -1137,6 +1403,7 @@ impl Origins {
     pub fn without_pool(&self) -> Self {
         Self {
             client: self.client.clone(),
+            connections: self.connections.clone(),
             write_authority: self.write_authority.clone(),
             origins: BTreeMap::new(),
             miner_pubkey: self.miner_pubkey,
@@ -1171,10 +1438,9 @@ impl Origins {
         let tls = self.live.tls.clone();
         let write_gate = WriteGate::default();
         let failed = || PluginError::Transport("provider transport failed".to_owned());
+        let mut watch = None;
         let (sender, driver, peer_certificate, exporter) = if let Some(socket) = &self.live.socket {
-            let io = tokio::net::UnixStream::connect(socket)
-                .await
-                .map_err(|_| failed())?;
+            let io = relay(socket).await.map_err(|_| failed())?;
             handshake(
                 io,
                 tls,
@@ -1196,6 +1462,9 @@ impl Origins {
             let mut io = None;
             for address in addresses {
                 if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+                    watch = Some(Arc::new(
+                        provider_watch(&stream, &host, &self.origins).map_err(|_| failed())?,
+                    ));
                     io = Some(stream);
                     break;
                 }
@@ -1208,9 +1477,14 @@ impl Origins {
                 write_gate.clone(),
                 self.write_authority.clone(),
             )
-            .await?
+            .await
+            .map_err(|e| match watch.as_ref().and_then(|w| w.reason()) {
+                Some(word) => PluginError::Transport(word.to_owned()),
+                None => e,
+            })?
         };
         Ok(LiveConnection {
+            watch,
             sender,
             driver,
             origin: origin.to_owned(),
@@ -1230,6 +1504,7 @@ impl Origins {
             .write_authority
             .write()
             .unwrap_or_else(|e| e.into_inner()) = false;
+        self.connections.forget(&self.write_authority);
     }
 
     /// Public signing identity only; no miner secret key is available here.
@@ -1237,38 +1512,79 @@ impl Origins {
         &self.miner_pubkey
     }
 
-    /// Bounded helper request for activation, preparation, spend or parsing.
+    /// Helper request for activation, preparation, spend or parsing, with a
+    /// bounded body. It ends with the provider's answer, a broken connection
+    /// or its caller.
     /// The collected body is zeroized when its last Bytes handle is dropped.
     pub async fn send(&self, request: Request) -> Result<(Head, Bytes), PluginError> {
-        tokio::time::timeout(AUXILIARY_TIMEOUT, async {
-            let (head, body) = self.send_stream(request).await?;
-            Ok((head, collect_helper_body(body).await?))
-        })
-        .await
-        .map_err(|_| PluginError::Timeout)?
+        let (head, body) = self.send_stream(request).await?;
+        Ok((head, collect_helper_body(body).await?))
     }
 
-    /// The miner core forwards this stream and enforces the infer deadlines.
+    /// Wait for a provider job before reading its state again.
+    pub async fn pause(&self, pause: Duration) {
+        tokio::time::sleep(pause).await;
+    }
+
+    /// `send` of a request that changes nothing at the provider, as `ask_again` repeats it. A
+    /// failed answer counts only when no other request is open or the grant was removed.
+    pub async fn read(&self, request: Request) -> Result<(Head, Bytes), PluginError> {
+        let counts = |answer: &Result<(Head, Bytes), PluginError>| {
+            let usable = answer
+                .as_ref()
+                .is_ok_and(|(head, _)| head.status != 429 && head.status < 500);
+            usable
+                || !*self
+                    .write_authority
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+        };
+        ask_again(|| self.send(request.clone()), counts).await
+    }
+
+    /// The miner core forwards this stream and decides when it ends.
     pub async fn send_stream(&self, request: Request) -> Result<(Head, ProviderBody), PluginError> {
+        let mut request = request;
+        let body = Bytes::from(std::mem::take(&mut request.body));
+        self.send_body(&request, body).await
+    }
+
+    /// Like `send_stream`, with `body` in place of the request's own.
+    pub async fn send_body(
+        &self,
+        request: &Request,
+        body: Bytes,
+    ) -> Result<(Head, ProviderBody), PluginError> {
         if !*self
             .write_authority
             .read()
             .unwrap_or_else(|e| e.into_inner())
         {
-            return Err(PluginError::Transport("provider grant removed".to_owned()));
+            return Err(PluginError::Transport(GRANT_REMOVED.to_owned()));
         }
         let origin = self
             .origins
             .get(&request.origin)
             .ok_or_else(rule_violation)?;
-        let url = origin.url(&request)?;
-        let headers = request_headers(request.headers, request.body.len())?;
-        let response = self
-            .client
-            .request(request.method, url)
-            .headers(headers)
-            .body(request.body)
-            .send()
+        let url = origin.url(request)?;
+        let headers = request_headers(request.headers.clone(), body.len())?;
+        let slot = self
+            .connections
+            .acquire(
+                &self.write_authority,
+                url.origin().ascii_serialization(),
+                &*self.client,
+            )
+            .await
+            .map_err(transport_error)?;
+        let response = slot
+            .send(|client| {
+                client
+                    .request(request.method.clone(), url)
+                    .headers(headers)
+                    .body(body)
+                    .send()
+            })
             .await
             .map_err(transport_error)?;
         let certificate = response
@@ -1284,10 +1600,38 @@ impl Origins {
             headers: response.headers().clone(),
             peer_certificate: Bytes::copy_from_slice(certificate),
         };
-        let body = response
-            .bytes_stream()
-            .map(|chunk| chunk.map_err(transport_error));
+        let mut body = Box::pin(response.bytes_stream());
+        let mut slot = Some(slot);
+        let body = futures_util::stream::poll_fn(move |cx| {
+            let chunk = std::task::ready!(body.as_mut().poll_next(cx));
+            if chunk.is_none() {
+                if let Some(slot) = slot.take() {
+                    slot.finish();
+                }
+            }
+            Poll::Ready(chunk.map(|chunk| chunk.map_err(transport_error)))
+        });
         Ok((head, Box::pin(body)))
+    }
+}
+
+/// Starts a further attempt beside the open ones, after a pause of 1 s that doubles each time. The
+/// first answer that `counts` is returned; another one only when no other attempt is open.
+pub async fn ask_again<F: std::future::Future>(
+    attempt: impl Fn() -> F,
+    counts: impl Fn(&F::Output) -> bool,
+) -> F::Output {
+    let mut open = FuturesUnordered::new();
+    let mut pause = Duration::from_secs(1);
+    loop {
+        open.push(attempt());
+        let again = tokio::time::Instant::now() + pause;
+        while let Ok(Some(answer)) = tokio::time::timeout_at(again, open.next()).await {
+            if counts(&answer) || open.is_empty() {
+                return answer;
+            }
+        }
+        pause *= 2;
     }
 }
 
@@ -1307,6 +1651,17 @@ pub trait ProviderPlugin: Send + Sync {
         profile: &Profile,
         credential: Zeroizing<Vec<u8>>,
     ) -> Result<Session, PluginError>;
+    /// The context lengths that the provider's authenticated metadata reports
+    /// now, by its model ids (technical section 11.3); `None` when it gives
+    /// none or cannot be read.
+    async fn context_lengths(
+        &self,
+        _net: &Origins,
+        _profile: &Profile,
+        _session: &Session,
+    ) -> Option<BTreeMap<String, Option<u32>>> {
+        None
+    }
     #[allow(clippy::too_many_arguments)]
     async fn prepare(
         &self,
@@ -1316,17 +1671,52 @@ pub trait ProviderPlugin: Send + Sync {
         model: &ModelEntry,
         body: serde_json::Value,
         stream: bool,
+        cache_long_s: u32,
         operation: OperationHandle,
     ) -> Result<Prepared, PluginError>;
+    /// Whether the provider names the account or the key of the session as used
+    /// up; only asked after a refused probe (technical section 11.3).
+    /// Everything else, also a question that still runs, is `false`.
+    async fn account_empty(&self, _net: &Origins, _profile: &Profile, _session: &Session) -> bool {
+        false
+    }
+    /// The other spellings of one request of `model` (technical section
+    /// 11.3), for a `probe` or a seller's request; `None` when there are none.
+    fn respell(
+        &self,
+        _session: &Session,
+        _model: &ModelEntry,
+        _probe: bool,
+    ) -> Option<Box<dyn Respell>> {
+        None
+    }
+    /// Whether `prepare_call` serves the operations beside chat (technical section 11.3).
+    fn operations(&self) -> bool {
+        false
+    }
+    /// The request of an operation beside chat. A plugin without them sells only chat.
+    async fn prepare_call(
+        &self,
+        _net: &Origins,
+        _profile: &Profile,
+        _session: &Session,
+        _model: &ModelEntry,
+        _call: form::Call,
+    ) -> Result<Prepared, PluginError> {
+        Err(PluginError::BadRequest(
+            "the provider's plugin serves only chat".to_owned(),
+        ))
+    }
     async fn spend(
         &self,
         net: &Origins,
         profile: &Profile,
         session: &Session,
     ) -> Result<Option<Spend>, PluginError>;
-    /// Fixed channel-probe body (technical section 10.9) in the provider's native format,
-    /// with the section 17 output-token limit in the format's native field.
-    fn probe_body(&self) -> serde_json::Value;
+    /// Channel probe in the provider's native format (sections 10.9 and 17).
+    fn probe_body(&self, messages: serde_json::Value, limit: u32) -> serde_json::Value {
+        serde_json::json!({"messages": messages, "max_tokens": limit})
+    }
     /// X6 `qualify(profile, model, challenge)`: on a new live connection of
     /// `net` and the activated `session`, obtains the exact public evidence of
     /// `model` for `challenge`, with no private bytes. An ordinary provider
@@ -1374,6 +1764,7 @@ pub trait ProviderPlugin: Send + Sync {
         _qualification: QualifiedPreparation<'_>,
         _body: serde_json::Value,
         _stream: bool,
+        _cache_long_s: u32,
         _operation: OperationHandle,
     ) -> Result<Prepared, PluginError> {
         Err(PluginError::BadRequest(

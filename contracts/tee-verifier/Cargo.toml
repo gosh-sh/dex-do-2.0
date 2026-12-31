@@ -14,10 +14,11 @@ crate-type = ["rlib", "cdylib"]
 default = []
 snp = ["tee-miner-verifier/snp", "tee-miner-verifier-avm/snp"]
 tdx = ["tee-miner-verifier/tdx", "tee-miner-verifier-avm/tdx"]
-nitro = ["tee-miner-verifier/nitro", "tee-miner-verifier-avm/nitro", "dep:ed25519-dalek"]
+nitro = ["tee-miner-verifier/nitro", "tee-miner-verifier-avm/nitro", "dep:ed25519-dalek", "common/wallet-authority"]
 test-policy = []
 
 [dependencies]
+common = { path = "../common" }
 avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
 tee-market-api = { path = "../../crates/tee-market-api" }
 tee-miner-verifier = { path = "../../crates/tee-miner-verifier", default-features = false }
@@ -40,6 +41,7 @@ sha2 = "0.10.9"
 common = { path = "../common", features = ["testing"] }
 miner-order-contract = { path = "../miner-order" }
 mining_root = { path = "../mining_root" }
+wallet = { path = "../wallet" }
 base64 = "0.22"
 ed25519-dalek = "2"
 p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }

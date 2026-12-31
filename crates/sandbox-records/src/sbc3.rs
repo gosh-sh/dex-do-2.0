@@ -28,8 +28,11 @@ pub const ORDER_SALT_PREFIX: &[u8] = b"sandbox.order";
 pub const SERVICE_SALT: &[u8] = b"tee.sandbox";
 /// The market's native K1 package vector (`tee_market_api::k1`).
 pub const VECTOR_LEN: usize = k1::IDS_LEN;
-pub type Vector = [u8; VECTOR_LEN];
-pub const SERVICE_INIT_LEN: usize = 64 + VECTOR_LEN + 32 + 32 + 64;
+pub const CONFIGURED_VECTOR_LEN: usize = k1::CONFIGURED_INIT_LEN;
+pub use k1::PackageIds as Vector;
+/// Length on a fresh market. A retained release includes the full K1 suffix too.
+pub const SERVICE_INIT_LEN: usize = 64 + VECTOR_LEN + 32 + 32;
+pub const CONFIGURED_SERVICE_INIT_LEN: usize = 128 + CONFIGURED_VECTOR_LEN;
 pub const STAGE_BOOT: u8 = 0;
 pub const STAGE_SESSION: u8 = 1;
 
@@ -251,21 +254,18 @@ pub fn report_data(stage: u8, challenge: &[u8; 32], record_sha256: &[u8; 32]) ->
     out
 }
 
-/// K1 `Shared` of a network and its package vector.
-pub fn shared(network: &[u8; 32], vector: &Vector) -> Result<Shared> {
-    Ok(k1::shared(
-        network,
-        &k1::ids_of(vector).ok_or(Error::Malformed)?,
-    ))
+/// K1 market of a network and its constructor bytes.
+pub fn shared(network: &[u8; 32], vector: &[u8]) -> Result<Shared> {
+    k1::shared_from_init(network, vector).ok_or(Error::Malformed)
 }
 
 /// The K1 wallet of `key` (customer or seller wallet).
-pub fn wallet(network: &[u8; 32], vector: &Vector, key: &[u8; 32]) -> Result<A64> {
+pub fn wallet(network: &[u8; 32], vector: &[u8], key: &[u8; 32]) -> Result<A64> {
     Ok(k1::wallet(&shared(network, vector)?, key).0)
 }
 
 /// The K1 order contract of the module operator with account id `operator`.
-pub fn operator_order(network: &[u8; 32], vector: &Vector, operator: &[u8; 32]) -> Result<A64> {
+pub fn operator_order(network: &[u8; 32], vector: &[u8], operator: &[u8; 32]) -> Result<A64> {
     Ok(k1::order_of(&shared(network, vector)?, operator).0)
 }
 
@@ -324,44 +324,40 @@ pub fn order_address(
 }
 
 /// ServiceInit (GOSH Sandbox §4): network[32], GOSH DApp id[32] (the same
-/// bytes), the K1 package vector, seller key[32], order package[32],
-/// sponsor[64].
+/// bytes), the K1 package vector, seller key[32], order package[32].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceInit {
     pub network: [u8; 32],
     pub vector: Vector,
     pub seller_key: [u8; 32],
     pub order_package: [u8; 32],
-    pub sponsor: A64,
 }
 
 impl ServiceInit {
-    pub fn to_bytes(&self) -> [u8; SERVICE_INIT_LEN] {
-        let mut b = [0u8; SERVICE_INIT_LEN];
-        b[..32].copy_from_slice(&self.network);
-        b[32..64].copy_from_slice(&self.network);
-        const V: usize = 64 + VECTOR_LEN;
-        b[64..V].copy_from_slice(&self.vector);
-        b[V..V + 32].copy_from_slice(&self.seller_key);
-        b[V + 32..V + 64].copy_from_slice(&self.order_package);
-        b[V + 64..].copy_from_slice(&self.sponsor);
-        b
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [
+            self.network.as_slice(),
+            &self.network,
+            &self.vector,
+            &self.seller_key,
+            &self.order_package,
+        ]
+        .concat()
     }
 
-    /// Exactly SERVICE_INIT_LEN bytes whose two network fields are equal and whose reserved
-    /// sponsor bytes are zero.
+    /// The two network fields must agree. K1 authenticates the complete intervening vector.
     pub fn parse(b: &[u8]) -> Result<Self> {
-        const V: usize = 64 + VECTOR_LEN;
-        // GOSH Sandbox §4: reserved[64]=zero, the retained ServiceBinding sponsor.
-        if b.len() != SERVICE_INIT_LEN || b[..32] != b[32..64] || b[V + 64..] != [0; 64] {
+        if !matches!(b.len(), SERVICE_INIT_LEN | CONFIGURED_SERVICE_INIT_LEN)
+            || b[..32] != b[32..64]
+        {
             return Err(Error::Malformed);
         }
+        let v = b.len() - 64;
         Ok(ServiceInit {
             network: arr(&b[..32]),
-            vector: arr(&b[64..V]),
-            seller_key: arr(&b[V..V + 32]),
-            order_package: arr(&b[V + 32..V + 64]),
-            sponsor: arr(&b[V + 64..]),
+            vector: Vector::parse(&b[64..v]).map_err(|_| Error::Malformed)?,
+            seller_key: arr(&b[v..v + 32]),
+            order_package: arr(&b[v + 32..]),
         })
     }
 
@@ -385,5 +381,108 @@ impl ServiceInit {
         a[..32].copy_from_slice(&id);
         a[32..].copy_from_slice(&id);
         Ok(a)
+    }
+}
+
+/// Stable owner-Wallet Service deployment. V1 ServiceInit remains byte-for-byte unchanged.
+pub const STABLE_SERVICE_PREFIX: [u8; 4] = *b"SVC2";
+pub const STABLE_SERVICE_SALT: &[u8] = b"tee.sandbox.v2";
+pub const STABLE_SERVICE_INIT_LEN: usize = SERVICE_INIT_LEN + 4;
+pub const CONFIGURED_STABLE_SERVICE_INIT_LEN: usize = CONFIGURED_SERVICE_INIT_LEN + 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StableServiceInit {
+    pub network: [u8; 32],
+    pub vector: Vector,
+    pub seller_wallet_id: [u8; 32],
+    pub order_package: [u8; 32],
+}
+impl StableServiceInit {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = STABLE_SERVICE_PREFIX.to_vec();
+        b.extend_from_slice(
+            &ServiceInit {
+                network: self.network,
+                vector: self.vector,
+                seller_key: self.seller_wallet_id,
+                order_package: self.order_package,
+            }
+            .to_bytes(),
+        );
+        b
+    }
+    pub fn parse(b: &[u8]) -> Result<Self> {
+        if !matches!(
+            b.len(),
+            STABLE_SERVICE_INIT_LEN | CONFIGURED_STABLE_SERVICE_INIT_LEN
+        ) {
+            return Err(Error::Malformed);
+        }
+        let v = ServiceInit::parse(
+            b.strip_prefix(&STABLE_SERVICE_PREFIX)
+                .ok_or(Error::Malformed)?,
+        )?;
+        Ok(Self {
+            network: v.network,
+            vector: v.vector,
+            seller_wallet_id: v.seller_key,
+            order_package: v.order_package,
+        })
+    }
+    pub fn seller_wallet(&self) -> Result<A64> {
+        wallet(&self.network, &self.vector, &self.seller_wallet_id)
+    }
+    /// A child in the actual seller Wallet DApp. Neither owner nor salt changes
+    /// when the owner's operational key rotates.
+    pub fn address(&self, service_package: &[u8; 32]) -> Result<A64> {
+        let wallet = self.seller_wallet()?;
+        let owner: [u8; 32] = wallet[32..].try_into().map_err(|_| Error::Malformed)?;
+        let id = k1::account_id(
+            service_package,
+            &owner,
+            STABLE_SERVICE_SALT,
+            &self.to_bytes(),
+        );
+        let mut a = wallet;
+        a[32..].copy_from_slice(&id);
+        Ok(a)
+    }
+}
+
+/// Strict length+prefix dispatch; old init data is never reinterpreted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceIdentityInit {
+    Legacy(ServiceInit),
+    Stable(StableServiceInit),
+}
+impl ServiceIdentityInit {
+    pub fn parse(b: &[u8]) -> Result<Self> {
+        match b.len() {
+            SERVICE_INIT_LEN | CONFIGURED_SERVICE_INIT_LEN => {
+                ServiceInit::parse(b).map(Self::Legacy)
+            }
+            STABLE_SERVICE_INIT_LEN | CONFIGURED_STABLE_SERVICE_INIT_LEN => {
+                StableServiceInit::parse(b).map(Self::Stable)
+            }
+            _ => Err(Error::Malformed),
+        }
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Legacy(v) => v.to_bytes(),
+            Self::Stable(v) => v.to_bytes(),
+        }
+    }
+    pub fn seller_wallet(&self) -> Result<A64> {
+        match self {
+            Self::Legacy(v) => v.seller_wallet(),
+            Self::Stable(v) => v.seller_wallet(),
+        }
+    }
+    pub fn address(&self, service_package: &[u8; 32]) -> Result<A64> {
+        match self {
+            Self::Legacy(v) => v.address(service_package),
+            Self::Stable(v) => v.address(service_package),
+        }
     }
 }

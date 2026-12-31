@@ -1,10 +1,12 @@
 //! External load stand adapter. This module only exists in `cargo test`.
 use super::*;
+use tee_miner_provider_api::form;
 use tee_miner_provider_openrouter::OpenRouter;
 
 #[derive(Default)]
 pub(super) struct BenchPlugin {
     pub(super) before_probe_send: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(super) operations: bool,
 }
 
 #[async_trait]
@@ -14,9 +16,6 @@ impl ProviderPlugin for BenchPlugin {
     }
     fn stream_format(&self) -> tee_miner_provider_api::StreamFormat {
         OpenRouter.stream_format()
-    }
-    fn probe_body(&self) -> Value {
-        OpenRouter.probe_body()
     }
     fn check_profile(&self, profile: &Profile) -> Result<(), String> {
         if profile.origins.len() == 1 && profile.params == json!({}) {
@@ -47,6 +46,7 @@ impl ProviderPlugin for BenchPlugin {
         model: &ModelEntry,
         body: Value,
         stream: bool,
+        cache_long_s: u32,
         operation: tee_miner_provider_api::OperationHandle,
     ) -> Result<Prepared, PluginError> {
         if body.get("script").is_none() {
@@ -55,8 +55,48 @@ impl ProviderPlugin for BenchPlugin {
             }
         }
         OpenRouter
-            .prepare(net, profile, session, model, body, stream, operation)
+            .prepare(
+                net,
+                profile,
+                session,
+                model,
+                body,
+                stream,
+                cache_long_s,
+                operation,
+            )
             .await
+    }
+    fn operations(&self) -> bool {
+        self.operations
+    }
+    async fn prepare_call(
+        &self,
+        _: &Origins,
+        _: &Profile,
+        _: &Session,
+        _: &ModelEntry,
+        call: form::Call,
+    ) -> Result<Prepared, PluginError> {
+        Ok(Prepared {
+            request: tee_miner_provider_api::Request {
+                origin: "api".into(),
+                subdomain: None,
+                method: reqwest::Method::POST,
+                path: format!("/v1{}", call.path),
+                headers: vec![(
+                    reqwest::header::CONTENT_TYPE,
+                    call.content_type.parse().unwrap(),
+                )],
+                body: call.body,
+            },
+            stream: false,
+            decoder: None,
+            parser: Box::new(form::FormParser {
+                form: form::TOKENS.clone(),
+                known: None,
+            }),
+        })
     }
     async fn spend(
         &self,

@@ -1,6 +1,6 @@
 [descriptor]
 execution_mode = "message_isolated"
-state_schema_id = "e3b2392cfeac168e466d4176102ea65cf91a5733fb61b69e2a6cee213381cb93"
+state_schema_id = "4d2db1240c641d5e82cbdd0fbe2305fa64777147a9efc7ec4ab242bbf94ad528"
 
 [abi]
 state_root_type_id = 1
@@ -8,7 +8,7 @@ state_root_type_id = 1
 [[abi.types]]
 id = 1
 kind = "bytes"
-name = "boosts_state_v5"
+name = "boosts_state_v6"
 
 [[abi.types]]
 id = 2
@@ -63,11 +63,7 @@ name = "boosts.get_reward"
 input_type_id = 5
 
 [[abi.methods]]
-name = "boosts.try_commit"
-input_type_id = 5
-
-[[abi.methods]]
-name = "boosts.try_reveal"
+name = "boosts.initial_joined"
 input_type_id = 5
 
 [[abi.methods]]
@@ -170,11 +166,16 @@ name = "level_before"
 
 [[abi.events.fields]]
 id = 4
+type_id = 2
+name = "nonce"
+
+[[abi.events.fields]]
+id = 5
 type_id = 3
 name = "price"
 
 [[abi.events.fields]]
-id = 5
+id = 6
 type_id = 2
 name = "root_sent"
 
@@ -198,11 +199,16 @@ name = "level_before"
 
 [[abi.events.fields]]
 id = 4
+type_id = 2
+name = "nonce"
+
+[[abi.events.fields]]
+id = 5
 type_id = 3
 name = "price"
 
 [[abi.events.fields]]
-id = 5
+id = 6
 type_id = 2
 name = "root_sent"
 
@@ -226,21 +232,18 @@ name = "level_before"
 
 [[abi.events.fields]]
 id = 4
+type_id = 2
+name = "nonce"
+
+[[abi.events.fields]]
+id = 5
 type_id = 3
 name = "price"
 
 [[abi.events.fields]]
-id = 5
+id = 6
 type_id = 2
 name = "root_sent"
-
-[[abi.events]]
-name = "tee.boosts.key"
-
-[[abi.events.fields]]
-id = 1
-type_id = 5
-name = "wallet_key"
 
 [[abi.events]]
 name = "tee.boosts.paid"
@@ -262,36 +265,41 @@ name = "commission"
 
 [[abi.events.fields]]
 id = 4
-type_id = 2
-name = "input"
+type_id = 3
+name = "free_shell"
 
 [[abi.events.fields]]
 id = 5
 type_id = 2
-name = "mining_epoch"
+name = "input"
 
 [[abi.events.fields]]
 id = 6
+type_id = 2
+name = "mining_epoch"
+
+[[abi.events.fields]]
+id = 7
 type_id = 5
 name = "model_hash"
 
 [[abi.events.fields]]
-id = 7
+id = 8
 type_id = 2
 name = "output"
 
 [[abi.events.fields]]
-id = 8
+id = 9
 type_id = 2
 name = "paid_n"
 
 [[abi.events.fields]]
-id = 9
+id = 10
 type_id = 2
 name = "refused_n"
 
 [[abi.events.fields]]
-id = 10
+id = 11
 type_id = 4
 name = "stream"
 
@@ -310,11 +318,16 @@ name = "epoch"
 
 [[abi.events.fields]]
 id = 3
+type_id = 3
+name = "free_shell"
+
+[[abi.events.fields]]
+id = 4
 type_id = 2
 name = "portions"
 
 [[abi.events.fields]]
-id = 4
+id = 5
 type_id = 2
 name = "reason"
 
@@ -387,6 +400,11 @@ name = "level_before"
 
 [[abi.events.fields]]
 id = 3
+type_id = 2
+name = "nonce"
+
+[[abi.events.fields]]
+id = 4
 type_id = 3
 name = "shell"
 
@@ -441,6 +459,11 @@ name = "held"
 
 [[abi.events.fields]]
 id = 3
+type_id = 2
+name = "nonce"
+
+[[abi.events.fields]]
+id = 4
 type_id = 3
 name = "required"
 
@@ -464,6 +487,11 @@ name = "level"
 
 [[abi.events.fields]]
 id = 4
+type_id = 2
+name = "nonce"
+
+[[abi.events.fields]]
+id = 5
 type_id = 3
 name = "required"
 
@@ -474,6 +502,11 @@ name = "tee.boosts.migration_cancelled"
 id = 1
 type_id = 3
 name = "held"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "nonce"
 
 [[abi.events]]
 name = "tee.call.failed"
@@ -525,5 +558,5 @@ message = "not covered"
 
 [build]
 stack_bytes = 1048576
-arena_bytes = 1048576
+arena_bytes = 4456448
 max_memory_bytes = 8388608

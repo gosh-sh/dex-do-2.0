@@ -17,14 +17,20 @@ The runner then checks every recorded case with the documented SDK
 `avm-local-stand check-contract-tests` command. Overall success requires both
 the independent native assertions and the pinned VM expectation for the complete
 recorded corpus. Admitted inputs require exact native/WASM output equality,
-including SDK status, state changes, messages, and events. SDK 0.7.2 with runtime
-`8fd9a745` admits ProcessMessage frames up to 5,242,880 bytes (the
+including SDK status, state changes, messages, and events. The pinned SDK's
+runtime admits ProcessMessage frames up to 5,242,880 bytes (the
 1,048,576-byte input cap, which the frame's account data does not count against,
 and the 4,194,304-byte account data cap) and Init frames up to 3,276,800 bytes. Larger frames remain recorded and replayed with VM status 42
 and empty VM output; their exact native output is retained separately in
 `native_output`. This expectation follows the pinned entrypoint limits, before
 guest execution, and does not itself measure spent fuel.
 The native result alone never establishes runtime acceptance.
+
+An ordinary run also checks two rules of technical specification section 20.4 on the module that it
+replays. The four calls of `one_pass.rs` run once more with their FUEL: a signature with two long
+scalars costs little more than with one, because one pass doubles for both. The builder's command and
+flags compile the crates once more to assembly, and no crate calls the software multiplication
+`__multi3`. The receipt keeps the FUEL as `scalar_fuel`. A `--for-testing` run leaves both out.
 
 Native acceptance uses `opt-level = 3` and `debug = 0`, inheriting the dev
 profile's debug assertions and overflow checks. Large-state tests construct a
@@ -45,7 +51,7 @@ and adds no initial environment variable. Start with only `PATH`, `HOME`,
 installed SDK and the existing Python environment containing `blake3` on
 `PATH`. No download is required.
 
-The pinned SDK 0.7.2 raw checker reports actual memory aggregates for its
+The pinned SDK's raw checker reports actual memory aggregates for its
 complete batch. It does not write the per-run memory sidecar that the stateful
 stand capture wrapper expects. For raw checks the runner suppresses only
 `AVM_MEMORY_TEST_VECTORS` in the checker subprocess, retaining executable
@@ -96,7 +102,8 @@ pinned runtime's 3,145,440-byte code cap, source and policy identities, exact
 vector counts and all equality results.
 
 `test_build_policy.py` checks the fixed build-policy interface in a disposable
-projection. The ordinary release check accepts the approved policy, fails
+projection. The ordinary release check accepts the approved policy, compares
+the scope and the form of the policy record that this build writes (K4), fails
 when it is missing, and rejects a synthetic substitution with a matching
 digest at the production paths. The explicit `test-policy` checks exercise
 the synthetic test fixtures and their validation.

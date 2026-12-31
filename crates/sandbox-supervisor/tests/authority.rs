@@ -100,3 +100,15 @@ async fn a_known_cutoff_ends_before_the_paid_end_and_is_never_extended() {
     late.limit(900);
     assert!(!late.current());
 }
+
+/// Security Protocol S3, test canon EP-07 "no separate freshness timeout": without any new chain
+/// time the authority holds up to the paid end, however long that is, and ends there.
+#[tokio::test(start_paused = true)]
+async fn an_hour_without_a_new_chain_time_ends_only_at_the_paid_end() {
+    let authority = Authority::new(4_500, 900, Instant::now());
+    let watch = authority.subscribe();
+    tokio::time::advance(Duration::from_secs(3_599)).await;
+    assert!(authority.current() && *watch.borrow());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!authority.current() && !*watch.borrow());
+}

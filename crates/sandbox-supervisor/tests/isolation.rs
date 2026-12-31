@@ -18,6 +18,9 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+#[path = "isolation/concurrent.rs"]
+mod concurrent;
+
 /// `argv` as the workload user `uid` (its own group, no supplementary groups) with an
 /// empty environment.
 fn as_user(uid: u32, argv: &[&str]) -> Output {

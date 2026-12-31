@@ -1,39 +1,8 @@
 //! The addresses of the market's contracts (`TEE_Market.md` K1).
 
-use sha2::{Digest, Sha256};
-use tee_market_api::k1::{shared_from_init, CONFIGURED_INIT_LEN, IDS_LEN};
-
-/// The complete K1 address preimage used by contracts that share the package tuple.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PackageIds {
-    Legacy([u8; 320]),
-    WithCatalog([u8; 352]),
-    WithRoot([u8; tee_market_api::k1::CONFIGURED_INIT_LEN]),
-}
-
-impl PackageIds {
-    /// Read the lowercase hex K1 preimage pinned by the image.
-    pub fn from_hex(text: &str) -> Option<Self> {
-        use crate::state::decode_hex;
-        let packages = match text.len() / 2 {
-            CONFIGURED_INIT_LEN => Self::WithRoot(decode_hex(text).ok()?),
-            IDS_LEN => Self::WithCatalog(decode_hex(text).ok()?),
-            _ => Self::Legacy(decode_hex(text).ok()?),
-        };
-        shared_from_init(&[0; 32], packages.as_ref())?;
-        Some(packages)
-    }
-}
-
-impl AsRef<[u8]> for PackageIds {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Legacy(ids) => ids,
-            Self::WithCatalog(ids) => ids,
-            Self::WithRoot(init) => init,
-        }
-    }
-}
+pub use tee_market_api::k1::PackageIds;
+#[cfg(test)]
+use tee_market_api::k1::{shared_from_init, IDS_LEN};
 
 /// The index of each package in [`PackageIds`].
 const BOOK: usize = 0;
@@ -42,16 +11,10 @@ const PARAMETERS: usize = 5;
 const VERIFIER_NITRO: usize = 6;
 const VERIFIER_SNP: usize = 7;
 const VERIFIER_TDX: usize = 8;
-const WALLET: usize = 9;
 
-/// The salt of the book of a canonical model and flags 0 (N2).
-pub fn book_salt(model: &str) -> Vec<u8> {
-    [
-        &b"market.book"[..],
-        &Sha256::digest(model),
-        &0u64.to_be_bytes(),
-    ]
-    .concat()
+/// The salt of the book of a canonical model and of the pricing method `flags` (N2).
+pub fn book_salt(model: &str, flags: u64) -> Vec<u8> {
+    [&b"market.book"[..], model.as_bytes(), &flags.to_be_bytes()].concat()
 }
 
 /// The AVM account id of a contract of the package at `package` with an empty `ui_name` and the
@@ -83,32 +46,22 @@ fn gosh_dapp(gosh: &[u8; 32], salt: &[u8], packages: &PackageIds, package: usize
     [*gosh, account].concat().try_into().expect("64 bytes")
 }
 
-/// The book of a canonical model and flags 0, in the network of the GOSH DApp `gosh`. Its DApp id is
+/// The book of a canonical model and of the pricing method `flags`, in the network of the GOSH DApp `gosh`. Its DApp id is
 /// its account id.
-pub fn book(packages: &PackageIds, gosh: &[u8; 32], model: &str) -> [u8; 64] {
-    own_dapp(account(packages, BOOK, gosh, &book_salt(model)))
+pub fn book(packages: &PackageIds, gosh: &[u8; 32], model: &str, flags: u64) -> [u8; 64] {
+    own_dapp(account(packages, BOOK, gosh, &book_salt(model, flags)))
 }
 
-/// The book of the model whose SHA-256 is `model_hash`, as a listing names it (N3).
-pub fn book_of_hash(packages: &PackageIds, gosh: &[u8; 32], model_hash: &[u8; 32]) -> [u8; 64] {
-    let salt = [&b"market.book"[..], model_hash, &0u64.to_be_bytes()].concat();
-    own_dapp(account(packages, BOOK, gosh, &salt))
-}
-
-/// The wallet of the key `key`, in the user's DApp, whose id is its account id.
-pub fn wallet(packages: &PackageIds, gosh: &[u8; 32], key: &[u8; 32]) -> [u8; 64] {
-    own_dapp(account(packages, WALLET, gosh, key))
+/// K1: the stable deployment identity selects the Wallet.
+pub fn wallet(packages: &PackageIds, gosh: &[u8; 32], id: &[u8; 32]) -> [u8; 64] {
+    let shared = tee_market_api::k1::shared_from_init(gosh, packages.as_ref())
+        .expect("validated market packages");
+    tee_market_api::k1::wallet(&shared, id).0
 }
 
 /// The parameters contract.
 pub fn parameters(packages: &PackageIds, gosh: &[u8; 32]) -> [u8; 64] {
     gosh_dapp(gosh, b"parameters", packages, PARAMETERS)
-}
-
-/// B §5, K1. The multisig's canonical mining root in the GOSH DApp.
-pub(crate) fn mining_root(packages: &PackageIds, gosh: &[u8; 32]) -> Option<[u8; 64]> {
-    use tee_market_api::k1;
-    Some(k1::mining_root(&k1::shared_from_init(gosh, packages.as_ref())?).0)
 }
 
 /// The contract with the deployer and miner code.
@@ -136,8 +89,8 @@ mod tests {
     use super::*;
 
     fn packages() -> PackageIds {
-        let packages: Vec<u8> = (1..=10).flat_map(|id| [id; 32]).collect();
-        PackageIds::Legacy(packages.try_into().unwrap())
+        let packages: Vec<u8> = (1..=11).flat_map(|id| [id; 32]).collect();
+        PackageIds::fresh(packages.try_into().unwrap())
     }
 
     /// The account id of one K1 row, its preimage spelled out.
@@ -155,24 +108,52 @@ mod tests {
     /// Against an implementation of K1 of its own, in Python.
     #[test]
     fn k1_the_book_of_a_model() {
-        let address = book(&packages(), &[0x0a; 32], "canonical");
-        let account = "9e033804b46698c07bc04dd8f87f844036ce2aca16e2312770967c77a6540efb";
-        assert_eq!(hex::encode(address), account.repeat(2));
+        let address = book(&packages(), &[0x0a; 32], "canonical", 0);
+        let account = row(1, [0x0a; 32], &book_salt("canonical", 0));
+        assert_eq!(address, own_dapp(account));
     }
 
     #[test]
-    fn adding_the_catalog_changes_existing_addresses() {
-        let legacy = packages();
-        let mut ids = [11; 352];
-        ids[..320].copy_from_slice(legacy.as_ref());
-        let gosh = [0x0a; 32];
-        let key = [0x0b; 32];
-        let extended = PackageIds::WithCatalog(ids);
-        assert_ne!(wallet(&legacy, &gosh, &key), wallet(&extended, &gosh, &key));
-        assert_ne!(code_store(&legacy, &gosh), code_store(&extended, &gosh));
+    fn malformed_package_vectors_are_rejected() {
+        assert!(PackageIds::from_hex(&hex::encode([7; 320])).is_none());
+        let mut old = vec![7; 352];
+        old.extend_from_slice(b"ROOt");
+        old.extend_from_slice(&[0x64; 32]);
+        assert!(PackageIds::from_hex(&hex::encode(old)).is_none());
+        assert_eq!(
+            PackageIds::from_hex(&hex::encode(packages().as_ref())),
+            Some(packages())
+        );
     }
 
-    /// K1: a wallet is in its own DApp with its key as the salt; the parameters contract, the
+    #[test]
+    fn retained_root_is_part_of_the_network_init() {
+        let gosh = [8; 32];
+        let mut init = packages().as_ref().to_vec();
+        init.extend_from_slice(b"ROOT");
+        init.extend_from_slice(&[42; 32]);
+        let mut zero = init.clone();
+        zero[IDS_LEN + 4..].fill(0);
+        assert!(PackageIds::from_hex(&hex::encode(zero)).is_none());
+        let pinned = PackageIds::from_hex(&hex::encode(&init)).unwrap();
+        assert_eq!(pinned.as_ref(), init);
+        let market = shared_from_init(&gosh, pinned.as_ref()).unwrap();
+        assert_eq!(
+            tee_market_api::k1::mining_root(&market).account_id(),
+            [42; 32]
+        );
+        let key = [9; 32];
+        assert_eq!(
+            wallet(&pinned, &gosh, &key),
+            tee_market_api::k1::wallet(&market, &key).0
+        );
+        assert_ne!(
+            wallet(&pinned, &gosh, &key),
+            wallet(&packages(), &gosh, &key)
+        );
+    }
+
+    /// K1: a wallet is in its own DApp with its ID as the salt; the parameters contract, the
     /// contract with the deployer and miner code and the verifier contracts are in the GOSH DApp
     /// with their ASCII salts, each with the id of its own package.
     #[test]

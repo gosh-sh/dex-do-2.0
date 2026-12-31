@@ -197,47 +197,52 @@ def k1(package, owner, salt, constructor, own_dapp=False):
 
 
 def challenge_from_state(raw, caller):
-    """Read the challenge from the verifier's account state."""
-    if int.from_bytes(raw[:4], 'little') != len(raw)-4 or raw[36:40] not in (b'TVS1', b'TVS2'):
-        raise ValueError('not a verifier state')
-    if raw[36:40] == b'TVS2':
-        start = 4 + 32 + 4 + 64 + 10 * 32 + 1 + 4 + 4 + 8
-        releases = int.from_bytes(raw[start:start + 4], 'little')
-        release_bytes = int.from_bytes(raw[start + 4:start + 8], 'little')
-        uki_start = start + 8 + 4 * releases
-        uki = int.from_bytes(raw[uki_start:uki_start + 4], 'little')
-        return _challenge(raw, caller, uki_start + 4 + 8 * uki + release_bytes, indexed=True)
-    # TVS1 stores the multisig, ten K1 ids, lock flag, lifetimes and counter.
-    # Retain the layout used by the legacy stand demo as a fallback.
-    for at in (4 + 32 + 4 + 64 + 10 * 32 + 1 + 4 + 4 + 8,
-               4 + 32 + 4 + 64 + 64 + 10 * 32 + 4 + 4 + 8 + 1,
-               4 + 32 + 4 + 64 + 64 + 5 * 32 + 4 + 4 + 8 + 1):
-        try:
-            return _challenge(raw, caller, at)
-        except IndexError as error:
-            last = error
-    raise last
+    """Read an unconsumed challenge from the current indexed TVS3/TVS4 state."""
+    if int.from_bytes(raw[:4], 'little') != len(raw) - 4 or raw[36:40] not in (b'TVS3', b'TVS4'):
+        raise ValueError('not a current verifier state')
 
+    # ABI length, owner key, TVS3, owner, eleven K1 IDs, lock flag,
+    # challenge/registration lifetimes and challenge counter.
+    at = 4 + 32 + 4 + 64 + 11 * 32 + 1 + 4 + 4 + 8
+    if raw[36:40] == b'TVS4':
+        sequence = int.from_bytes(raw[at:at + 8], 'little')
+        if not 0 < sequence < 1 << 56:
+            raise ValueError('invalid notification sequence')
+        at += 8
 
-def _challenge(raw, caller, at, indexed=False):
-    for extra in ((40,) if indexed else (32, 40)):
-        count = int.from_bytes(raw[at:at+4], 'little')
-        at += 4
-        for _ in range(count):
-            at += extra
-            size = int.from_bytes(raw[at:at+4], 'little')
-            at += 4+size
-    count = int.from_bytes(raw[at:at+4], 'little')
-    at += 4
-    if at + 116*count != len(raw):
-        raise IndexError('not this layout')
-    for _ in range(count):
-        record = raw[at:at+116]
-        if record[:64] == address_bytes(caller):
-            if record[112:116] != b'\xff'*4:
+    def take(size):
+        nonlocal at
+        if at + size > len(raw):
+            raise ValueError('truncated verifier state')
+        chunk = raw[at:at + size]
+        at += size
+        return chunk
+
+    def count():
+        return int.from_bytes(take(4), 'little')
+
+    releases = count()
+    release_bytes = count()
+    take(4 * releases)
+    take(8 * count())
+    take(release_bytes)
+    caches = count()
+    if caches > (len(raw) - at) // 44:
+        raise ValueError('truncated verifier cache')
+    for _ in range(caches):
+        take(40)  # cache key and expiration
+        take(count())
+
+    challenges = count()
+    if at + 116 * challenges != len(raw):
+        raise ValueError('invalid verifier challenge region')
+    caller_bytes = address_bytes(caller)
+    for _ in range(challenges):
+        record = take(116)
+        if record[:64] == caller_bytes:
+            if record[112:116] != b'\xff' * 4:
                 raise ValueError('challenge already consumed')
             return record[64:96]
-        at += 116
     raise ValueError('caller has no challenge')
 
 
@@ -248,7 +253,7 @@ def received(raw):
 
 SNAPSHOT = ('Cargo.toml', 'crates', 'vendor', 'tests', 'contracts/tee-verifier',
             'contracts/common', 'contracts/miner-order', 'contracts/mining_root', 'contracts/mining-vote',
-            'contracts/test-support/tee-evidence')
+            'contracts/wallet', 'contracts/test-support/tee-evidence')
 
 
 def git_checkout():

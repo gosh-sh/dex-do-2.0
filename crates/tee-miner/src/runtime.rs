@@ -5,7 +5,13 @@ use crate::{
 };
 use async_trait::async_trait;
 use hyper::service::Service as _;
-use std::{io, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::Arc,
+};
 use tee_miner_provider_api::{state_disk_candidates, Origins};
 use tokio::{
     net::{TcpListener, UnixListener},
@@ -288,7 +294,7 @@ pub(crate) fn evidence_profile(
     let profile = tee_confidential_verify::release_profile(endpoint, model)?;
     profile
         .matches(endpoint, model, digest)
-        .then(|| Arc::new(profile.clone()))
+        .then(|| Arc::new(profile))
 }
 
 #[cfg(feature = "test-certificates")]
@@ -335,163 +341,39 @@ pub fn start(run: impl std::future::Future<Output = Result<(), String>>) -> Resu
     result
 }
 
-pub fn arguments(
-    args: impl IntoIterator<Item = String>,
-) -> Result<(Vec<String>, Option<std::net::IpAddr>), String> {
+pub fn arguments(args: impl IntoIterator<Item = String>) -> Result<(Vec<String>, u16), String> {
     let mut args = args.into_iter();
     let mut tools = Vec::new();
-    let mut tls_ip = None;
+    let mut port = None;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--tool" => tools.push(args.next().ok_or("expected tool id")?),
-            "--tls-ip" if tls_ip.is_none() => {
-                tls_ip = Some(
-                    args.next()
-                        .ok_or("expected TLS IP")?
-                        .parse()
-                        .map_err(|_| "invalid literal TLS IP")?,
-                );
+            "--port" if port.is_none() => {
+                let text = args.next().ok_or("expected port")?;
+                port = Some(text.parse().map_err(|_| "invalid port")?);
             }
-            _ => return Err("expected --tool <id> or one --tls-ip <literal-IP>".to_owned()),
+            _ => return Err("expected --tool <id> or one --port <port>".to_owned()),
         }
     }
     if tools.is_empty() {
         return Err("expected --tool <id>".to_owned());
     }
-    Ok((tools, tls_ip))
+    // T §3.4: a machine without launch data has its operator API on TCP 8700.
+    Ok((tools, port.unwrap_or(8700)))
 }
 
-pub(crate) struct PreparedRuntime {
-    pub(crate) public_ip: std::net::IpAddr,
-    pub(crate) inherited_http01: Option<std::net::TcpListener>,
-}
-
-// This must be the first descriptor operation before Tokio or client setup.
-fn original_http01() -> Result<Option<std::net::TcpListener>, String> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    let flags = unsafe { libc::fcntl(3, libc::F_GETFD) };
-    if flags < 0 {
-        if io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
-            return Ok(None);
+/// T §3.4: the listener on `port` for every configured address family. A system without IPv6 has
+/// the IPv4 one alone.
+async fn bind_every_family(port: u16) -> io::Result<TcpListener> {
+    match TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await {
+        Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await
         }
-        return Err("cannot inspect inherited HTTP-01 descriptor".to_owned());
+        bound => bound,
     }
-    let fd = unsafe { OwnedFd::from_raw_fd(3) };
-    for (option, expected) in [
-        (libc::SO_TYPE, libc::SOCK_STREAM),
-        (libc::SO_ACCEPTCONN, 1),
-        (libc::SO_PROTOCOL, libc::IPPROTO_TCP),
-    ] {
-        let mut value: libc::c_int = 0;
-        let mut size = std::mem::size_of_val(&value) as libc::socklen_t;
-        if unsafe {
-            libc::getsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                option,
-                (&mut value as *mut libc::c_int).cast(),
-                &mut size,
-            )
-        } < 0
-            || size as usize != std::mem::size_of_val(&value)
-            || value != expected
-        {
-            return Err("inherited HTTP-01 descriptor is not a listening TCP socket".to_owned());
-        }
-    }
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err("cannot protect inherited HTTP-01 descriptor".to_owned());
-    }
-    let listener = std::net::TcpListener::from(fd);
-    if listener
-        .local_addr()
-        .map_err(|_| "invalid inherited HTTP-01 address")?
-        .port()
-        != 80
-    {
-        return Err("inherited HTTP-01 listener must use port 80".to_owned());
-    }
-    Ok(Some(listener))
 }
 
-fn configured_addresses() -> Result<Vec<std::net::IpAddr>, String> {
-    let mut first = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut first) } < 0 {
-        return Err("cannot enumerate configured addresses".to_owned());
-    }
-    struct Interfaces(*mut libc::ifaddrs);
-    impl Drop for Interfaces {
-        fn drop(&mut self) {
-            unsafe { libc::freeifaddrs(self.0) };
-        }
-    }
-    let _interfaces = Interfaces(first);
-    let mut at = first;
-    let mut result = Vec::new();
-    while !at.is_null() {
-        let interface = unsafe { &*at };
-        if !interface.ifa_addr.is_null() && interface.ifa_flags & libc::IFF_UP as u32 != 0 {
-            match unsafe { (*interface.ifa_addr).sa_family as libc::c_int } {
-                libc::AF_INET => {
-                    let address = unsafe { &*interface.ifa_addr.cast::<libc::sockaddr_in>() };
-                    result.push(
-                        std::net::Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()).into(),
-                    );
-                }
-                libc::AF_INET6 => {
-                    let address = unsafe { &*interface.ifa_addr.cast::<libc::sockaddr_in6>() };
-                    result.push(std::net::Ipv6Addr::from(address.sin6_addr.s6_addr).into());
-                }
-                _ => {}
-            }
-        }
-        at = interface.ifa_next;
-    }
-    Ok(result)
-}
-
-pub(crate) fn prepare_runtime(tls_ip: Option<std::net::IpAddr>) -> Result<PreparedRuntime, String> {
-    let inherited_http01 = original_http01()?;
-    let public_ip = match tls_ip {
-        Some(ip) => tee_miner_provider_api::select_public_ip([ip]),
-        None => tee_miner_provider_api::select_public_ip(configured_addresses()?),
-    }
-    .ok_or("no usable public TLS IP")?;
-    if let Some(listener) = &inherited_http01 {
-        if listener
-            .local_addr()
-            .map_err(|_| "invalid inherited HTTP-01 address")?
-            .is_ipv6()
-            != public_ip.is_ipv6()
-        {
-            return Err("inherited HTTP-01 listener address family mismatch".to_owned());
-        }
-    }
-    Ok(PreparedRuntime {
-        public_ip,
-        inherited_http01,
-    })
-}
-
-// Evaluation of run(...) precedes start(...), which constructs Tokio.
-pub fn run(
-    tools: Vec<String>,
-    tls_ip: Option<std::net::IpAddr>,
-) -> impl std::future::Future<Output = Result<(), String>> {
-    let prepared = prepare_runtime(tls_ip);
-    async move { run_prepared(tools, prepared?).await }
-}
-
-fn bind_address(ip: std::net::IpAddr, port: u16) -> std::net::SocketAddr {
-    let wildcard = if ip.is_ipv4() {
-        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-    } else {
-        std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-    };
-    std::net::SocketAddr::new(wildcard, port)
-}
-
-async fn run_prepared(tools: Vec<String>, prepared: PreparedRuntime) -> Result<(), String> {
+pub async fn run(tools: Vec<String>, port: u16) -> Result<(), String> {
     let snp = use_sev_guest(
         Path::new("/var/run/dstack.sock"),
         Path::new("/dev/sev-guest"),
@@ -517,10 +399,6 @@ async fn run_prepared(tools: Vec<String>, prepared: PreparedRuntime) -> Result<(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return Err("cannot read network release".into()),
     };
-    let challenges = crate::acme::ChallengeState::new();
-    let public_ip = prepared.public_ip;
-    #[cfg(not(feature = "test-certificates"))]
-    let acme_challenges = challenges.clone();
     let tools_for_keys = tools.clone();
     let policy = crate::handoff::Policy::compiled()?;
     // Sections 3.5 and 6.1, Start; TDX does not seal.
@@ -535,7 +413,7 @@ async fn run_prepared(tools: Vec<String>, prepared: PreparedRuntime) -> Result<(
     } else {
         Found::default()
     };
-    let (key_mark, failed) = KeyMark::new(found, move |seed, stop| {
+    let (key_mark, failed) = KeyMark::new(found, move |seed| {
         let seed = Seed {
             policy: policy.clone(),
             ..seed
@@ -551,48 +429,11 @@ async fn run_prepared(tools: Vec<String>, prepared: PreparedRuntime) -> Result<(
         if let Some(network_release) = &network_release {
             miner.set_network_release(*network_release);
         }
-        let identity = miner.tls_identity();
-        let certificates = Arc::new(crate::tls::CertificateState::new(identity.clone()));
-        // A test build signs its certificate at once and uses no ACME
-        // (technical section 8.1, "Test builds").
-        #[cfg(feature = "test-certificates")]
-        let maintain: futures_util::future::BoxFuture<'static, Result<(), String>> = {
-            certificates.install(
-                crate::test_ca::issue(&identity, public_ip, std::time::SystemTime::now())?,
-                public_ip,
-            )?;
-            let mut stop = stop;
-            Box::pin(async move {
-                let _ = stop.wait_for(|stopped| *stopped).await;
-                Ok(())
-            })
-        };
-        #[cfg(not(feature = "test-certificates"))]
-        let maintain: futures_util::future::BoxFuture<'static, Result<(), String>> =
-            Box::pin(crate::acme::maintain(
-                crate::acme::AcmeClient::new(miner.acme_key.clone())?,
-                public_ip,
-                identity,
-                certificates.clone(),
-                acme_challenges.clone(),
-                stop,
-            ));
-        Ok((miner, certificates, maintain))
+        Ok(miner)
     });
-    let http01 = match prepared.inherited_http01 {
-        Some(listener) => {
-            listener
-                .set_nonblocking(true)
-                .map_err(|_| "cannot configure inherited HTTP-01 listener")?;
-            TcpListener::from_std(listener).map_err(|_| "cannot adopt HTTP-01 listener")?
-        }
-        None => TcpListener::bind(bind_address(prepared.public_ip, 80))
-            .await
-            .map_err(|_| "cannot bind HTTP-01 listener")?,
-    };
     // Bound before any tool socket exists, so a seller tool cannot take the
-    // port; HTTPS is served on it only once a certificate is installed.
-    let operator = TcpListener::bind(bind_address(prepared.public_ip, 8700))
+    // port; HTTPS is served on it only once the first keys exist.
+    let operator = bind_every_family(port)
         .await
         .map_err(|_| "cannot bind operator API")?;
     let mut sockets = Vec::new();
@@ -612,13 +453,8 @@ async fn run_prepared(tools: Vec<String>, prepared: PreparedRuntime) -> Result<(
     }
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "cannot register SIGTERM")?;
-    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let (stop, _) = tokio::sync::watch::channel(false);
     let mut servers = JoinSet::<Result<(), String>>::new();
-    servers.spawn(crate::tls::serve_http(
-        http01,
-        challenges.clone().router(),
-        receiver.clone(),
-    ));
     for (tool, listener) in sockets {
         let router = key_mark.clone().tool_router(&tool);
         servers.spawn(serve_tools(listener, router));
@@ -638,8 +474,13 @@ pub(crate) async fn serve_tools(
         let mut closed = close.subscribe();
         let router = hyper_util::service::TowerToHyperService::new(router.clone());
         tokio::spawn(async move {
+            // X6.2: dropped at the end of this connection.
+            let (_open, ended) = tokio::sync::watch::channel(());
             let service = hyper::service::service_fn(
-                move |request: hyper::Request<hyper::body::Incoming>| {
+                move |mut request: hyper::Request<hyper::body::Incoming>| {
+                    request
+                        .extensions_mut()
+                        .insert(crate::ToolConnection(ended.clone()));
                     Handoff::new(router.call(request))
                 },
             );
@@ -659,7 +500,7 @@ pub(crate) async fn serve_tools(
     }
 }
 
-/// Serves the operator API once a certificate is installed, until `terminate` (SIGTERM), a
+/// Serves the operator API once the first keys exist, until `terminate` (SIGTERM), a
 /// finished handoff (section 6.2) or the end of a server, which is an error. Technical section 6,
 /// "Stop on SIGTERM": stop accepting, abort the unfinished requests to the provider (they are not
 /// certified) and exit with code 0.
@@ -694,4 +535,51 @@ pub(crate) async fn serve_until(
     servers.abort_all();
     while servers.join_next().await.is_some() {}
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T §3.4: the HTTPS listener serves every configured address family.
+    #[tokio::test]
+    async fn t3_4_the_listener_serves_ipv4_and_ipv6() {
+        let listener = bind_every_family(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for local in ["127.0.0.1", "::1"] {
+            tokio::net::TcpStream::connect((local, port)).await.unwrap();
+        }
+    }
+
+    /// T §17: a seller program's socket has none of the 30 s bounds of the operator API: a head, a
+    /// body and the taking of an answer may each pause longer and still end normally.
+    #[tokio::test(start_paused = true)]
+    async fn t17_a_tool_socket_has_no_time_bound_of_its_own() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const LENGTH: usize = 8 << 20;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tool.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let handler = |body: axum::body::Bytes| async move {
+            assert_eq!(body, "xy");
+            vec![b'a'; LENGTH]
+        };
+        let router = axum::Router::new().route("/", axum::routing::post(handler));
+        let serving = tokio::spawn(serve_tools(listener, router));
+        let mut client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        for part in [
+            "POST / HTTP/1.1\r\nHost: miner\r\nConnection: close\r\n",
+            "Content-Length: 2\r\n\r\nx",
+            "y",
+        ] {
+            client.write_all(part.as_bytes()).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+        }
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let head = answer.windows(4).position(|part| part == b"\r\n\r\n");
+        assert_eq!(answer.len() - head.unwrap() - 4, LENGTH);
+        serving.abort();
+    }
 }

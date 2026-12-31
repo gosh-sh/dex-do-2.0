@@ -8,8 +8,17 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ ./crates/
 COPY clients/ ./clients/
+COPY contracts/book/ ./contracts/book/
+COPY contracts/boosts/ ./contracts/boosts/
+COPY contracts/code-store/ ./contracts/code-store/
 COPY contracts/common/ ./contracts/common/
+COPY contracts/mamaboard-catalog/ ./contracts/mamaboard-catalog/
+COPY contracts/mining-vote/ ./contracts/mining-vote/
 COPY contracts/mining_root/ ./contracts/mining_root/
+COPY contracts/provider-eligibility/ ./contracts/provider-eligibility/
+COPY contracts/stream/ ./contracts/stream/
+COPY contracts/tee-verifier/ ./contracts/tee-verifier/
+COPY contracts/wallet/ ./contracts/wallet/
 COPY vendor/reqwest/ ./vendor/reqwest/
 COPY vendor/sev-8.0.0/ ./vendor/sev-8.0.0/
 COPY vendor/dcap-qvl-0.7.0/ ./vendor/dcap-qvl-0.7.0/
@@ -26,5 +35,4 @@ RUN --mount=type=bind,from=cargo-inputs,target=/cargo-inputs \
 
 FROM scratch
 COPY --from=build /build/target/x86_64-unknown-linux-musl/release/tee-miner /tee-miner
-COPY deploy/profiles.json /etc/tee-miner/profiles.json
 ENTRYPOINT ["/tee-miner"]

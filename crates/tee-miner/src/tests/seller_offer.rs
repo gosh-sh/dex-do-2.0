@@ -1,18 +1,55 @@
-//! Independent G10 v3 / T §10.10 contract: the miner signs only the offer that
+//! Independent G10 / T §10.10 contract: the miner signs only the offer that
 //! the measured seller allocated, of an endpoint with its exact discovered and
 //! qualified model, on the seller's exclusive socket.
 use super::seller_endpoints::{releases, Endpoints, ENDPOINT};
 use super::*;
 use tee_miner_provider_api::{KeyOrigin, Session};
 
-/// The fields of the market G10 v3 offer: the reference allocation with the
+/// The fields of the market G10 offer: the reference allocation with the
 /// exact canonical endpoint, and the `/v1/offer` model (T §10.10).
 pub(super) fn offer() -> Value {
+    let rates = list(&[ROW_1, ROW_2]);
     json!({"book":hex::encode([0x11;64]),"wallet_pubkey":hex::encode([0x22;32]),
-        "prices":[100,25,200],"provider":ENDPOINT,"model":"canonical","context_length":4096,
+        "rates":rates,"provider":ENDPOINT,"model":"canonical",
         "add_slots":3,"slot_backing":BACKING,
         "expires_at":4_102_444_800u64,
         "boost_previous_signed_at":1_700_000_000u64,"boost_through":1_700_000_900u64})
+}
+
+/// The price list of the vector (M G12): the hash of its text, the number of lines and, for the
+/// input, the cached input, the short and the long write and the output, the lines of its rows.
+const TEXT: &str = "5555555555555555555555555555555555555555555555555555555555555555";
+/// The end of a row and its five prices.
+type Row = [&'static str; 6];
+const ROW_1: Row = [
+    "00000400",
+    "0000000000000064",
+    "0000000000000019",
+    "000000000000007d",
+    "00000000000000c7",
+    "00000000000000c8",
+];
+const ROW_2: Row = [
+    "00001000",
+    "00000000000000c9",
+    "0000000000000032",
+    "00000000000000fa",
+    "0000000000000190",
+    "000000000000012c",
+];
+fn list(rows: &[Row]) -> String {
+    let line = |kind: usize, row: &Row| format!("{kind:02x}0000{}{}", row[0], row[1 + kind]);
+    let of = |kind| rows.iter().map(move |row| line(kind, row));
+    let lines: Vec<_> = (0..5).flat_map(of).collect();
+    counted(lines.len(), &lines.concat())
+}
+fn counted(count: usize, lines: &str) -> String {
+    format!("{TEXT}{count:04x}{lines}")
+}
+/// `row` with other text at `at`.
+fn with(mut row: Row, at: usize, text: &'static str) -> Row {
+    row[at] = text;
+    row
 }
 
 /// The u128 backing of the vector, above 2^64 - 1: a `serde_json::Value`
@@ -26,22 +63,21 @@ fn text(body: &Value) -> String {
 }
 
 /// The offset of `add_slots` in the preimage: after the domain, book,
-/// wallet, prices, endpoint length byte, endpoint and context length (G10).
-const SLOTS: usize = 20 + 64 + 32 + 24 + 1 + ENDPOINT.len() + 4;
+/// wallet, rates, endpoint length byte and endpoint (G10).
+const SLOTS: usize = RATES + 34 + 10 * 15 + 1 + ENDPOINT.len();
+/// The offset of the rates: after the domain, book and wallet.
+const RATES: usize = 20 + 64 + 32;
 
-/// The reference preimage without its trailing `signed_at` (M G10 v3).
+/// The reference preimage without its trailing `signed_at` (M G10).
 fn reference_prefix() -> Vec<u8> {
     hex::decode(
         [
-            hex::encode(b"tee-market/v3/offer\0"),
+            hex::encode(b"tee-market/v5/offer\0"),
             "11".repeat(64),
             "22".repeat(32),
-            "0000000000000064".into(),
-            "0000000000000019".into(),
-            "00000000000000c8".into(),
+            list(&[ROW_1, ROW_2]),
             format!("{:02x}", ENDPOINT.len()),
             hex::encode(ENDPOINT),
-            "00001000".into(),
             "00000003".into(),
             "0102030405060708090a0b0c0d0e0f10".into(),
             "00000000f4865700".into(),
@@ -67,12 +103,20 @@ async fn seller() -> Endpoints {
     assert_eq!(put.status(), 200);
     let key = h
         .seller
-        .put("http://miner/v1/tool/keys/wallet_ed25519")
+        .put("http://miner/v1/tool/keys/wallet_id")
         .json(&json!({"value":hex::encode([0x22; 32])}))
         .send()
         .await
         .unwrap();
     assert_eq!(key.status(), 200);
+    let signer = h
+        .seller
+        .put("http://miner/v1/tool/keys/wallet_ed25519")
+        .json(&json!({"value":hex::encode([0x33; 32])}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signer.status(), 200);
     qualify(&h, true);
     h
 }
@@ -106,7 +150,7 @@ async fn sign(h: &Endpoints, body: &Value) -> reqwest::Response {
 }
 
 #[tokio::test]
-async fn miner_offer_signs_the_g10_v2_reference_vector_and_every_new_field() {
+async fn miner_offer_signs_the_g10_reference_vector_and_every_field_of_it() {
     let h = seller().await;
     let status = h.status().await;
     let key = VerifyingKey::from_bytes(&decode32(status["key_manifest"]["sign"].as_str().unwrap()))
@@ -133,9 +177,16 @@ async fn miner_offer_signs_the_g10_v2_reference_vector_and_every_new_field() {
         }
         pre.extend_from_slice(&signed_at.to_be_bytes());
         key.verify_strict(&Sha256::digest(&pre), &sig).unwrap();
-        // Each new numeric field is signed: add_slots, slot_backing,
-        // expires_at, boost_previous_signed_at, boost_through, signed_at.
-        for at in [4, 20, 28, 36, 44, 52].map(|at| SLOTS + at) {
+        // Each numeric field is signed: both times, the number of rows, each row's end and
+        // prices, add_slots, slot_backing, expires_at, boost_previous_signed_at, boost_through,
+        // signed_at.
+        let row = [4, 12, 20, 28, 36, 44];
+        let rates = [4, 8, 9]
+            .into_iter()
+            .chain(row.map(|at| 9 + at))
+            .chain(row.map(|at| 9 + 44 + at))
+            .map(|at| RATES + at);
+        for at in rates.chain([4, 20, 28, 36, 44, 52].map(|at| SLOTS + at)) {
             let mut changed = pre.clone();
             changed[at - 1] ^= 1;
             assert!(
@@ -173,6 +224,13 @@ async fn miner_signs_the_seller_program_request_of_a_backing_above_u64() {
     key.verify_strict(&Sha256::digest(&pre), &sig).unwrap();
 }
 
+/// The second row with a larger end.
+const ABOVE: Row = {
+    let mut row = ROW_2;
+    row[0] = "00002000";
+    row
+};
+
 #[tokio::test]
 async fn miner_offer_refuses_expired_mismatched_or_malformed_offers() {
     let h = seller().await;
@@ -181,8 +239,19 @@ async fn miner_offer_refuses_expired_mismatched_or_malformed_offers() {
         ("wallet_pubkey", json!(hex::encode([1; 31]))),
         // Another seller's wallet.
         ("wallet_pubkey", json!(hex::encode([0x23; 32]))),
-        ("prices", json!([1, 2, 3])),
-        ("prices", json!([-1, 0, 1])),
+        // M G3, G12: no line, an unknown kind, a size of a kind without sizes, lines out of their
+        // order or twice, a cached price above the input price, a byte less or more, another
+        // spelling, and no hex at all.
+        ("rates", json!(counted(0, ""))),
+        ("rates", json!(counted(1, "1a000000000400000000000000000a"))),
+        ("rates", json!(counted(1, "000100000004000000000000000064"))),
+        ("rates", json!(list(&[ROW_2, ROW_1]))),
+        ("rates", json!(list(&[ROW_1, ROW_1]))),
+        ("rates", json!(list(&[with(ROW_1, 2, "0000000000000065")]))),
+        ("rates", json!(list(&[ROW_1])[..34 * 2 + 5 * 30 - 2])),
+        ("rates", json!(list(&[ROW_1]) + "00")),
+        ("rates", json!(list(&[ROW_1]).to_uppercase())),
+        ("rates", json!([1, 2, 3])),
         ("provider", json!("foreign")),
         // T §4: another spelling, or an endpoint without a profile.
         ("provider", json!("https://bench.example/v1/")),
@@ -190,8 +259,6 @@ async fn miner_offer_refuses_expired_mismatched_or_malformed_offers() {
         // T §4, §10.10: a model ID that is not the exact discovered one.
         ("model", json!("other")),
         ("model", json!("canonical ")),
-        ("context_length", json!(0)),
-        ("context_length", json!(4_294_967_296u64)),
         ("add_slots", json!(4_294_967_296u64)),
         ("add_slots", json!(1.0)),
         ("slot_backing", json!(0)),
@@ -211,6 +278,22 @@ async fn miner_offer_refuses_expired_mismatched_or_malformed_offers() {
         body[field] = bad;
         assert_error(sign(&h, &body).await, 400, "malformed").await;
     }
+    for rates in [
+        list(&[ROW_1]),
+        list(&[ROW_1, ROW_2, ABOVE]),
+        // A cached price equal to the input price.
+        list(&[with(ROW_1, 2, "0000000000000064")]),
+        // The price of a picture, and that of a film in two sizes.
+        counted(1, "0f0000ffffffff00000000000000c8"),
+        counted(
+            2,
+            "110100ffffffff00000000000000c8110200ffffffff00000000000000c9",
+        ),
+    ] {
+        let mut body = offer();
+        body["rates"] = json!(rates);
+        assert_eq!(sign(&h, &body).await.status(), 200, "{rates}");
+    }
     for field in offer().as_object().unwrap().keys() {
         let mut body = offer();
         body.as_object_mut().unwrap().remove(field);
@@ -221,19 +304,39 @@ async fn miner_offer_refuses_expired_mismatched_or_malformed_offers() {
         body[extra] = json!(1);
         assert_error(sign(&h, &body).await, 400, "malformed").await;
     }
+    // X6: nor a claim of the caller that the endpoint runs in a TEE.
+    let mut body = offer();
+    body["tee"] = json!(true);
+    assert_error(sign(&h, &body).await, 400, "malformed").await;
 }
 
-/// T §10.10: no signature for a model whose latest qualification did not
-/// pass, or for an endpoint without a live session.
+/// T §10.10, market 3.2: no signature yet for a model whose latest qualification
+/// did not pass, or for an endpoint without a live session. Such an offer is not
+/// malformed: the same one is signed once the endpoint is ready.
 #[tokio::test]
 async fn miner_offer_needs_a_passed_qualification_and_a_live_session() {
     let h = seller().await;
     assert_eq!(sign(&h, &offer()).await.status(), 200);
     qualify(&h, false);
-    assert_error(sign(&h, &offer()).await, 400, "malformed").await;
+    assert_error(sign(&h, &offer()).await, 503, "not_ready").await;
+    // A malformed offer stays malformed while the endpoint is not ready.
+    let mut malformed = offer();
+    malformed["rates"] = json!(counted(0, ""));
+    assert_error(sign(&h, &malformed).await, 400, "malformed").await;
     qualify(&h, true);
     *h.miner.profile(ENDPOINT).unwrap().session.write().unwrap() = None;
-    assert_error(sign(&h, &offer()).await, 400, "malformed").await;
+    assert_error(sign(&h, &offer()).await, 503, "not_ready").await;
+    qualify(&h, true);
+    assert_eq!(sign(&h, &offer()).await.status(), 200);
+}
+
+/// T §6.2: once a handoff may have moved the miner's key, no offer is signed with it.
+#[tokio::test]
+async fn miner_offer_is_not_signed_once_a_handoff_may_have_moved_the_key() {
+    let h = seller().await;
+    assert_eq!(sign(&h, &offer()).await.status(), 200);
+    h.miner.keys_left().insert([0x5b; 32]);
+    assert_error(sign(&h, &offer()).await, 503, "not_ready").await;
 }
 
 #[tokio::test]
@@ -279,4 +382,52 @@ async fn miner_offer_is_only_on_the_market_sellers_socket() {
         "not_found",
     )
     .await;
+}
+
+/// T §10.10, market P13: `signed_at` is the chain time of the seller's view, not the guest clock,
+/// which is far behind it here.
+#[tokio::test]
+async fn t10_10_signed_at_is_the_chain_time_of_the_seller() {
+    let h = seller().await;
+    let started = std::time::Instant::now();
+    let chain_time = crate::now() / 1000 + 1_000_000;
+    let mut view = releases(1);
+    view["chain_time"] = json!(chain_time);
+    let put = h.seller.put("http://miner/v1/tool/admitted").json(&view);
+    assert_eq!(put.send().await.unwrap().status(), 200);
+    let response = sign(&h, &offer()).await;
+    assert_eq!(response.status(), 200);
+    let answer: Value = response.json().await.unwrap();
+    let signed_at = answer["signed_at"].as_u64().unwrap();
+    let latest = chain_time + started.elapsed().as_secs();
+    assert!((chain_time..=latest).contains(&signed_at), "{signed_at}");
+}
+
+/// T §8.2: the offer method is on the seller program's socket only.
+#[tokio::test]
+async fn t8_2_the_operator_port_signs_no_offer() {
+    let h = seller().await;
+    let body = offer();
+    assert_eq!(sign(&h, &body).await.status(), 200);
+    let request = h.operator.post(format!("{}/v1/offer", h.operator_url));
+    let request = request.header("content-type", "application/json");
+    let response = request.body(text(&body)).send().await.unwrap();
+    assert_error(response, 404, "not_found").await;
+}
+
+/// M G12: the number of lines is that of the lines that follow, and the last of several rows is
+/// checked too.
+#[tokio::test]
+async fn miner_offer_refuses_rows_that_do_not_fit_their_count() {
+    let h = seller().await;
+    let one = &list(&[ROW_1])[34 * 2..];
+    for rates in [
+        counted(10, one),
+        counted(4, one),
+        list(&[ROW_1, ROW_2, with(ABOVE, 2, "00000000000000ca")]),
+    ] {
+        let mut body = offer();
+        body["rates"] = json!(rates);
+        assert_error(sign(&h, &body).await, 400, "malformed").await;
+    }
 }

@@ -42,6 +42,7 @@ fn td_attribute(bit: usize) -> Value {
 #[test]
 fn t20_2_debug_profiling_reserved_migration_sept_ve_and_service_td_attributes_are_refused() {
     let invalid = u64::from(contract_status(VerifyError::InvalidTdxEvidence));
+    assert_eq!(invalid, 1207);
     // DEBUG (bit 0), profiling (bits 4 to 6), reserved bits (1 to 3, 7 to 15,
     // 23 to 26, 32 to 61), SERVTD_EXT (17), migration (29), and SEPT_VE_DISABLE
     // (28), which the admitted quote sets, so the flip clears it.
@@ -69,6 +70,7 @@ fn t20_2_debug_profiling_reserved_migration_sept_ve_and_service_td_attributes_ar
 #[test]
 fn t20_2_mr_signer_seam_and_seam_attributes_must_match_the_signed_module_identity() {
     let invalid = u64::from(contract_status(VerifyError::InvalidTdxEvidence));
+    assert_eq!(invalid, 1207);
     for (name, offset) in [
         ("MR_SIGNER_SEAM", MR_SIGNER_SEAM),
         ("MR_SIGNER_SEAM last byte", MR_SIGNER_SEAM + 47),
@@ -79,10 +81,44 @@ fn t20_2_mr_signer_seam_and_seam_attributes_must_match_the_signed_module_identit
     }
 }
 
+/// The signed identity's attribute mask decides which SEAMATTRIBUTES bits must match it. The quote
+/// has none set; bit 0 of the identity is the only one that the second mask leaves out.
+#[test]
+fn t20_2_seam_attributes_match_the_signed_identity_under_its_attribute_mask() {
+    let invalid = u64::from(contract_status(VerifyError::InvalidTdxEvidence));
+    assert_eq!(invalid, 1207);
+    for (attributes, mask, code) in [
+        ("0100000000000000", "ffffffffffffffff", invalid),
+        ("0100000000000000", "feffffffffffffff", 0),
+        ("0200000000000000", "feffffffffffffff", invalid),
+    ] {
+        let mut f = Fixture::new();
+        let nonce = hex::encode(f.challenge(WALLET, 0));
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/tdx_module_identity.py"
+        );
+        let output = std::process::Command::new("python3")
+            .args(["-B", script, &nonce, attributes, mask])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let sample: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            f.call(store(), "tee.admit", &sample["admit"]).status_code,
+            0
+        );
+        let output = f.call(WALLET, "tee.verify", &sample["verify"]);
+        eprintln!("attributes {attributes}, mask {mask}, expected code {code}");
+        result(&output, WALLET, code);
+    }
+}
+
 #[test]
 fn t20_2_tcb_info_and_qe_identity_each_meet_the_tcb_evaluation_minimum() {
     // The fixed test policy's minimum is 17.
     let rejected = u64::from(contract_status(VerifyError::PolicyRejected));
+    assert_eq!(rejected, 1209);
     for (tcb_info, qe_identity, expected) in [
         (18, 18, 0),
         (17, 17, 0),
@@ -100,6 +136,7 @@ fn t20_2_tcb_info_and_qe_identity_each_meet_the_tcb_evaluation_minimum() {
 #[test]
 fn t20_2_a_td15_quote_v5_is_admitted_only_with_a_zero_mr_service_td() {
     let invalid = u64::from(contract_status(VerifyError::InvalidTdxEvidence));
+    assert_eq!(invalid, 1207);
     verifies_with("TD 1.5, zero MR_SERVICE_TD", json!({"td15": true}), 0);
     for (name, offset) in [
         ("MR_SERVICE_TD", MR_SERVICE_TD),

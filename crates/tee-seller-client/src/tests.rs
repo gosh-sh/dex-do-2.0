@@ -7,7 +7,7 @@ use sev::{
 };
 use sha2::{Digest, Sha256};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use tee_miner_verifier::{
@@ -57,6 +57,7 @@ fn fixture(text: &str) -> CollateralPreparationCall {
 fn event(source: [u8; 64], name: &str, data: Value) -> Event {
     static ID: AtomicU64 = AtomicU64::new(0);
     Event {
+        chain_order: String::new(),
         id: ID.fetch_add(1, Ordering::SeqCst).to_be_bytes().to_vec(),
         source,
         name: name.into(),
@@ -70,14 +71,22 @@ fn of_order(order: u64, wallet: [u8; 64], operator: [u8; 32]) -> Value {
     json!({"order":order,"wallet":hex::encode(wallet),"operator":hex::encode(operator)})
 }
 fn success(source: [u8; 64], order: u64, wallet: [u8; 64], operator: [u8; 32], ip: &str) -> Event {
-    let mut data = of_order(order, wallet, operator);
-    data["deploy_cert"] = hex::encode([0x5a; 220]).into();
-    data["address"] = hex::encode(ip).into();
+    success_at(source, of_order(order, wallet, operator), wallet, api(ip))
+}
+fn success_at(source: [u8; 64], mut data: Value, wallet: [u8; 64], at: SocketAddr) -> Event {
+    let reader = SigningKey::from_bytes(&[0x55; 32]).verifying_key();
+    let sealed = address::seal(&reader.to_bytes(), address::ANSWER, &wallet, at).unwrap();
+    data["address"] = hex::encode(sealed).into();
     event(source, "deploy.success", data)
 }
 
 fn ours(ip: &str) -> Event {
     success(NITRO, ORDER, WALLET, OPERATOR, ip)
+}
+
+/// The operator API of the machine `ip` on the port of a machine without launch data.
+fn api(ip: &str) -> SocketAddr {
+    SocketAddr::new(ip.parse().unwrap(), 8700)
 }
 
 /// V4: the entry of a `prepare_collateral` of `caller`, emitted by `source`.
@@ -91,10 +100,10 @@ fn collateral(caller: [u8; 64], key: u8, expires_at: u64) -> Event {
 }
 
 fn registration_of(source: [u8; 64], expires_at: u64) -> Event {
-    let data = json!({"wallet_pubkey":hex::encode([0x55; 32]),"miner_pubkey":hex::encode([0x56; 32]),
+    let data = json!({"wallet_id":hex::encode([0x55; 32]),"miner_pubkey":hex::encode([0x56; 32]),
         "tls_spki_sha256":hex::encode([0x57; 32]),"platform":"snp","release_id":hex::encode([0x58; 32]),
         "issued_at":1,"expires_at":expires_at});
-    event(source, "tee.registration", data)
+    event(source, "tee.registration_v2", data)
 }
 fn registration(expires_at: u64) -> Event {
     registration_of(WALLET, expires_at)
@@ -119,7 +128,7 @@ fn wallet_sent(source: [u8; 64], nonce: u64) -> Event {
 fn seller() -> Seller {
     Seller {
         wallet: WALLET,
-        wallet_key: Zeroizing::new(vec![0x55; 32]),
+        wallet_key: Zeroizing::new(hex::encode([0x55; 32]).into_bytes()),
         verifier: VERIFIER,
         releases: RELEASES,
         nitro: NITRO,
@@ -174,6 +183,7 @@ struct Script {
     step_ms: u64,
     served: AtomicU64,
     untaken: AtomicU64,
+    refusal: Option<&'static str>,
     lost: AtomicU64,
     unanswered: AtomicU64,
     queued: AtomicU64,
@@ -182,7 +192,14 @@ struct Script {
     verifier_funding: Option<(u64, u128, u128)>,
     wallet_funding: Option<(u64, u128, u128)>,
     failing: AtomicU64,
+    /// The next reads of the wallet's funds that fail.
+    unread: AtomicU64,
+    /// K4: the code of the verifier, and the reads after which the network gives it.
+    code: Option<(u64, Vec<u8>)>,
     ended: Notify,
+    /// M 3.1: whether the client waits for the effect of its own message, now and at each read.
+    waiting: AtomicBool,
+    paces: Mutex<Vec<bool>>,
 }
 impl Scripted for Script {
     fn ended(&self) -> &Notify {
@@ -192,8 +209,45 @@ impl Scripted for Script {
 
 #[async_trait]
 impl Chain for Script {
+    async fn selected_code(
+        &self,
+        verifier: [u8; 64],
+        selected: tee_seller::network::code::Selected,
+    ) -> Option<Arc<[u8]>> {
+        assert_eq!(verifier, VERIFIER);
+        let (after, code) = self.code.as_ref()?;
+        let hash = tee_market_api::blake3::hash(code);
+        let named = tee_seller::daughter_chain::package(&hash) == selected.package;
+        let read = self.served.load(Ordering::SeqCst) >= *after;
+        (named && read).then(|| code[..].into())
+    }
+    fn waiting_for_effect(&self, waiting: bool) {
+        self.waiting.store(waiting, Ordering::SeqCst);
+    }
+    async fn never_ran(&self, wallet: &[u8; 64], nonce: u64, to: &[u8; 64]) -> bool {
+        assert_eq!((*wallet, *to), (WALLET, VERIFIER));
+        assert!(self.nonces().contains(&nonce));
+        self.left
+    }
+
+    async fn wallet_binding(&self, _: [u8; 64]) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        Ok(([0x77; 32], Some([0x55; 32])))
+    }
     fn wallet_public_key(&self, _: &[u8]) -> Result<[u8; 32], String> {
-        Err("unused".into())
+        Ok([0x55; 32])
+    }
+    async fn wallet_shortfall(
+        &self,
+        wallet: [u8; 64],
+        cost: u128,
+    ) -> Result<Option<(u128, u128)>, String> {
+        let unread = self.unread.load(Ordering::SeqCst);
+        if unread > 0 {
+            self.unread.store(unread - 1, Ordering::SeqCst);
+            return Err("the Block Manager refused the account read: HTTP 500".into());
+        }
+        let held = self.wallet_balance(wallet).await;
+        Ok(held.filter(|held| *held < cost).map(|held| (cost, held)))
     }
     async fn wallet_balance(&self, account: [u8; 64]) -> Option<u128> {
         let (funded_at, before, after) = match account {
@@ -213,6 +267,8 @@ impl Chain for Script {
             self.failing.store(failing - 1, Ordering::SeqCst);
             return Err("the Block Manager query failed".into());
         }
+        let pace = self.waiting.load(Ordering::SeqCst);
+        self.paces.lock().unwrap().push(pace);
         let events = self.reads.lock().unwrap().pop_front();
         let Some(events) = events else {
             self.ended.notify_one();
@@ -223,9 +279,6 @@ impl Chain for Script {
             events,
             block_time_ms: 5_000 + served * self.step_ms,
         })
-    }
-    async fn lookup_deal(&self, _: [u8; 64]) -> Result<ChainUpdate, String> {
-        Err("unused".into())
     }
     async fn wallet_send(
         &self,
@@ -240,7 +293,9 @@ impl Chain for Script {
         let untaken = self.untaken.load(Ordering::SeqCst);
         if untaken > 0 {
             self.untaken.store(untaken - 1, Ordering::SeqCst);
-            return Err(tee_seller::SendError::Refused("the node is busy".into()));
+            return Err(tee_seller::SendError::Refused(
+                self.refusal.unwrap_or("NonceReplay").into(),
+            ));
         }
         let queued = self.queued.load(Ordering::SeqCst);
         if queued > 0 {
@@ -280,7 +335,8 @@ impl Chain for Script {
     async fn message_status(&self, node: &str, message_hash: &str) -> Option<String> {
         let mut statuses = self.statuses.lock().unwrap();
         statuses.push((node.to_owned(), message_hash.to_owned()));
-        self.left.then(|| "MESSAGE_EXPIRED".to_owned())
+        self.left
+            .then(|| self.refusal.unwrap_or("MessageExpired").to_owned())
     }
 }
 
@@ -310,14 +366,14 @@ struct Machine {
     not_ready: AtomicU64,
     /// The failures of the next requests.
     failures: Mutex<VecDeque<Failure>>,
-    attested: Mutex<Vec<IpAddr>>,
-    configs: Mutex<Vec<(IpAddr, Value)>>,
+    attested: Mutex<Vec<SocketAddr>>,
+    configs: Mutex<Vec<(SocketAddr, Value)>>,
 }
 
 #[async_trait]
 impl Miner for Machine {
-    async fn attest(&self, ip: IpAddr, _: [u8; 32]) -> Result<Option<Value>, Failure> {
-        self.attested.lock().unwrap().push(ip);
+    async fn attest(&self, api: SocketAddr, _: [u8; 32]) -> Result<Option<Value>, Failure> {
+        self.attested.lock().unwrap().push(api);
         if let Some(failure) = self.failures.lock().unwrap().pop_front() {
             return Err(failure);
         }
@@ -328,12 +384,12 @@ impl Miner for Machine {
         }
         Ok(Some(evidence()))
     }
-    async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), Failure> {
+    async fn config(&self, api: SocketAddr, config: &[u8]) -> Result<(), Failure> {
         if let Some(failure) = self.failures.lock().unwrap().pop_front() {
             return Err(failure);
         }
         let config = serde_json::from_slice(config).unwrap();
-        self.configs.lock().unwrap().push((ip, config));
+        self.configs.lock().unwrap().push((api, config));
         Ok(())
     }
 }
@@ -360,10 +416,10 @@ async fn run_script(reads: Vec<Vec<Event>>, answers: Vec<Vec<Event>>) -> (Script
     run_on(script(reads, answers), Machine::default()).await
 }
 
-fn config(ip: &str, address: &str, key: u8) -> (IpAddr, Value) {
+fn config(ip: &str, address: &str, key: u8) -> (SocketAddr, Value) {
     let config = json!({"address":address,"cache_key":hex::encode([key; 32]),
         "models":seller().models});
-    (ip.parse().unwrap(), config)
+    (api(ip), config)
 }
 
 const ADDRESS: &str = "203.0.113.7:8701";
@@ -390,8 +446,7 @@ async fn p2_the_client_prepares_the_collateral_of_its_machine_and_sends_the_key_
     ]];
     let (script, machine, error) = run_script(reads, answers).await;
     assert_eq!(error, "the script has no more events");
-    let ip: IpAddr = "203.0.113.7".parse().unwrap();
-    assert_eq!(*machine.attested.lock().unwrap(), [ip]);
+    assert_eq!(*machine.attested.lock().unwrap(), [api("203.0.113.7")]);
     // V4, W1: one `prepare_collateral` through the seller wallet, signed with its key, with the
     // miner's evidence and the vendor's collateral in the forms of V10; its nonce is the time of the
     // newest block read, not the host's clock.
@@ -399,7 +454,7 @@ async fn p2_the_client_prepares_the_collateral_of_its_machine_and_sends_the_key_
     let [(key, nonce, call)] = &sent[..] else {
         panic!("one send: {sent:?}")
     };
-    assert_eq!((key.as_slice(), *nonce), (&[0x55; 32][..], 5_000));
+    assert_eq!((key, *nonce), (&*seller().wallet_key, 5_000));
     assert_eq!(
         (call.to, call.method.as_str(), call.value),
         (VERIFIER, PREPARE, 0)
@@ -412,6 +467,87 @@ async fn p2_the_client_prepares_the_collateral_of_its_machine_and_sends_the_key_
     // P2: the key of the seller wallet's new entry and the machine's address.
     let configs = machine.configs.lock().unwrap();
     assert_eq!(*configs, [config("203.0.113.7", ADDRESS, 0x03)]);
+}
+
+/// P2, V10: a machine that the module gave a random port is asked there, and its buyers get another
+/// port, the same in every `config` and at every start of the client, since a new one ends the
+/// connections of the buyers. Without the wallet's key there is no address.
+#[tokio::test(start_paused = true)]
+async fn p2_a_machine_on_a_random_port_has_one_buyer_port() {
+    let api: SocketAddr = "203.0.113.7:23456".parse().unwrap();
+    let data = of_order(ORDER, WALLET, OPERATOR);
+    let ours = success_at(NITRO, data, WALLET, api);
+    for _ in 0..3 {
+        let selected = event(VERIFIER, CODE_SELECTED, json!({}));
+        let reads = vec![vec![ours.clone()], vec![], vec![selected], vec![]];
+        let answers = vec![
+            vec![collateral(WALLET, 0x03, 300)],
+            vec![collateral(WALLET, 0x04, 300)],
+        ];
+        let (_, machine, _) = run_script(reads, answers).await;
+        assert_eq!(*machine.attested.lock().unwrap(), [api; 2]);
+        let configs = machine.configs.lock().unwrap();
+        let addresses = configs.iter().map(|(_, config)| &config["address"]);
+        assert_eq!(addresses.collect::<Vec<_>>(), ["203.0.113.7:6031"; 2]);
+    }
+
+    let other = Seller {
+        wallet_key: Zeroizing::new(hex::encode([0x56; 32]).into_bytes()),
+        ..seller()
+    };
+    let key = |seller: &Seller| SigningKey::from_bytes(&seed(&seller.wallet_key).unwrap());
+    let machine = |seller: &Seller| seller.machine(&key(seller), &mut false, &ours);
+    assert_eq!(machine(&other), None);
+    assert_eq!(machine(&seller()), Some(api));
+}
+
+/// T §22.6: a machine delivered before the addresses were encrypted gets its box by a recheck, whose
+/// event has order 0. Before the delivery of the own order it is one of an earlier machine.
+#[tokio::test(start_paused = true)]
+async fn p2_a_recheck_gives_the_address_of_an_earlier_delivery() {
+    let recheck = |port| {
+        let api = SocketAddr::new("203.0.113.7".parse().unwrap(), port);
+        success_at(NITRO, of_order(0, WALLET, OPERATOR), WALLET, api)
+    };
+    let mut old = of_order(ORDER, WALLET, OPERATOR);
+    old["address"] = hex::encode("203.0.113.7").into();
+    let old = event(NITRO, "deploy.success", old);
+    let foreign = of_order(0, OTHER, OPERATOR);
+    let foreign = success_at(NITRO, foreign, WALLET, "203.0.113.7:3000".parse().unwrap());
+    let new = vec![recheck(2000), old, foreign, recheck(8700)];
+    for events in [new, vec![recheck(2000), ours("203.0.113.7")]] {
+        let answers = vec![vec![collateral(WALLET, 0x03, 300)]];
+        let (_, machine, _) = run_script(vec![events, vec![]], answers).await;
+        assert_eq!(*machine.attested.lock().unwrap(), [api("203.0.113.7")]);
+    }
+}
+
+/// P2: the buyer port is never the one of the operator API and never one that Linux gives to an
+/// outgoing connection (32768 to 60999), for each port that a machine may have.
+#[test]
+fn p2_every_buyer_port_is_free_on_its_machine() {
+    let mut ports = HashSet::new();
+    for port in (1024..=u16::MAX).filter(|port| *port != 8700) {
+        let api = SocketAddr::new("203.0.113.7".parse().unwrap(), port);
+        let buyers = buyer_address(api);
+        assert_eq!(buyers.ip(), api.ip());
+        assert!((1024..=32767).contains(&buyers.port()), "{api}: {buyers}");
+        assert_ne!(buyers.port(), port);
+        ports.insert(buyers.port());
+    }
+    // 64,511 draws of 31,743 ports leave about 13 % of them out.
+    assert!(ports.len() > 25_000, "{}", ports.len());
+}
+
+/// M 3.1: the client reads per block until the machine of its paid order is delivered, and while its
+/// own message is awaited, then every 5 s.
+#[tokio::test(start_paused = true)]
+async fn the_delivery_of_the_paid_order_is_awaited_per_block() {
+    let reads = vec![vec![], vec![], vec![ours("203.0.113.7")], vec![]];
+    let (script, _, _) = run_script(reads, vec![vec![collateral(WALLET, 0x03, 300)]]).await;
+    let paces = script.paces.lock().unwrap();
+    assert_eq!(paces[..3], [true; 3]);
+    assert_eq!(paces.last(), Some(&false));
 }
 
 #[tokio::test(start_paused = true)]
@@ -429,7 +565,7 @@ async fn p2_an_ipv6_machine_has_its_address_in_brackets() {
 #[tokio::test(start_paused = true)]
 async fn p2_a_vlek_machine_has_the_address_of_its_cloud_provider_and_the_nonce_of_a_block_read() {
     let seller = Seller {
-        address: Some("198.51.100.9".parse().unwrap()),
+        address: Some(api("198.51.100.9")),
         ..seller()
     };
     // No `deploy.success`: the read of the block at 5 s right before the nonce sets the clock.
@@ -851,6 +987,41 @@ async fn k4_p2_a_selection_effective_later_supplies_the_new_cache_key_at_its_eff
     }
 }
 
+/// K4, V4: without a file the opening comes with the code from the network, also when that gives it
+/// only with a later read.
+#[tokio::test(start_paused = true)]
+async fn k4_the_code_of_the_network_opens_the_selection_without_a_file() {
+    for after in [0, 5] {
+        let selected = json!({"selected_code_id":hex::encode([7u8; 32]),
+            "code_hash":POLICY_WASM_HASH});
+        let reads = vec![
+            vec![ours("203.0.113.7")],
+            vec![],
+            vec![at(2, event(VERIFIER, CODE_SELECTED, selected))],
+            vec![],
+            vec![at(7, event(OTHER, "tee.other", json!({})))],
+            vec![at(8, event(OTHER, "tee.other", json!({})))],
+            vec![],
+            vec![at(9, event(OTHER, "tee.other", json!({})))],
+        ];
+        let answers = vec![
+            vec![collateral(WALLET, 0x03, 300)],
+            vec![collateral(WALLET, 0x03, 300)],
+            vec![collateral(WALLET, 0x04, 300)],
+        ];
+        let script = Script {
+            step_ms: 1_000,
+            code: Some((after, policy_wasm())),
+            ..script(reads, answers)
+        };
+        let machine = Machine::default();
+        let Err(error) = run(&script, &machine, &Fixed, &seller()).await;
+        assert_eq!(error, "the script has no more events");
+        assert_eq!(script.nonces(), [6_000, 9_000, 13_000], "{after}");
+        assert_eq!(machine.configs.lock().unwrap().len(), 2);
+    }
+}
+
 /// P2, K4: a selection in force at once, read while `send` waits for the outcome of an entry
 /// that the verifier made under the old policy, prepares the entry again after that call, and its
 /// new key follows in `config` without a registration.
@@ -1031,35 +1202,38 @@ async fn p13_w1_the_clients_clock_runs_on_between_reads_and_is_never_set_back() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn w1_p2_a_higher_nonce_of_the_wallet_before_the_clients_own_sends_the_call_again_at_once() {
-    // The first send is not executed, and the seller program's send of a higher nonce is read; a
-    // send of the seller program after the client's own does not stop its outcome.
-    let reads = vec![
-        vec![ours("203.0.113.7")],
-        vec![],
-        vec![wallet_sent(WALLET, 6_500)],
-        vec![],
-    ];
-    let answers = vec![vec![
-        wallet_sent(WALLET, 8_001),
-        collateral(WALLET, 0x03, 300),
-    ]];
-    let script = Script {
-        step_ms: 1_000,
-        lost: 1.into(),
-        ..script(reads, answers)
-    };
-    let (script, machine, error) = run_on(script, Machine::default()).await;
-    assert_eq!(error, "the script has no more events");
-    // No 300 s wait: the nonce of 6 s is sent again after the read of 7 s, at the read of 8 s.
-    assert_eq!(script.nonces(), [6_000, 8_000]);
-    let sent = script.sent.lock().unwrap();
-    assert_eq!(sent[0].2.body, sent[1].2.body);
-    assert_eq!(machine.attested.lock().unwrap().len(), 1);
-    assert_eq!(
-        *machine.configs.lock().unwrap(),
-        [config("203.0.113.7", ADDRESS, 0x03)]
-    );
+async fn p19_a_higher_nonce_of_the_wallet_alone_does_not_send_the_call_again() {
+    // The seller program's send of a higher nonce is read without the client's own, whose event can
+    // be missing (3.1): the call goes again only once the chain shows that it never ran. A send of
+    // the seller program after the client's own does not stop its outcome.
+    for (left, nonces) in [(false, vec![205_000]), (true, vec![205_000, 605_000])] {
+        let later = wallet_sent(WALLET, 205_500);
+        let reads = vec![
+            vec![ours("203.0.113.7")],
+            vec![],
+            vec![later],
+            vec![],
+            vec![],
+        ];
+        let answers = vec![vec![
+            wallet_sent(WALLET, 805_001),
+            collateral(WALLET, 0x03, 300),
+        ]];
+        let script = Script {
+            step_ms: 200_000,
+            lost: 1.into(),
+            left,
+            ..script(reads, answers)
+        };
+        let (script, machine, error) = run_on(script, Machine::default()).await;
+        assert_eq!(error, "the script has no more events");
+        assert_eq!(script.nonces(), nonces);
+        let sent = script.sent.lock().unwrap();
+        assert!(sent.iter().all(|call| call.2.body == sent[0].2.body));
+        assert_eq!(machine.attested.lock().unwrap().len(), 1);
+        let configs = machine.configs.lock().unwrap();
+        assert_eq!(configs.len(), usize::from(left));
+    }
 }
 
 /// P19, AVM SDK `statuses-and-errors.md`: a queued send without its outcome goes out again only
@@ -1090,7 +1264,7 @@ async fn p19_a_queued_send_goes_out_again_only_when_its_node_says_it_was_not_con
 }
 
 #[tokio::test(start_paused = true)]
-async fn p2_a_send_that_the_node_does_not_take_is_sent_again_at_the_first_newer_block() {
+async fn p2_nonce_replay_is_sent_again_at_the_first_newer_block() {
     // Without a newer block it is not sent again; with one, at once.
     for (step_ms, nonces) in [(0, vec![5_000]), (1_000, vec![6_000, 7_000])] {
         let reads = vec![vec![ours("203.0.113.7")], vec![], vec![], vec![]];
@@ -1155,14 +1329,14 @@ async fn p19_an_outage_passes_and_a_definitive_refusal_ends_the_client() {
     struct Refusing(Machine);
     #[async_trait]
     impl Miner for Refusing {
-        async fn attest(&self, ip: IpAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure> {
+        async fn attest(&self, api: SocketAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure> {
             let failures = std::mem::take(&mut *self.0.failures.lock().unwrap());
-            let evidence = self.0.attest(ip, nonce).await;
+            let evidence = self.0.attest(api, nonce).await;
             *self.0.failures.lock().unwrap() = failures;
             evidence
         }
-        async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), Failure> {
-            self.0.config(ip, config).await
+        async fn config(&self, api: SocketAddr, config: &[u8]) -> Result<(), Failure> {
+            self.0.config(api, config).await
         }
     }
     let machine = Refusing(Machine::default());
@@ -1173,13 +1347,13 @@ async fn p19_an_outage_passes_and_a_definitive_refusal_ends_the_client() {
     assert_eq!(error, "400 malformed");
 }
 
-/// V4: a seller wallet below the fixed 100 SHELL of the call would send nothing and emit nothing, so
+/// V4: a seller wallet above the attachment but below the full cost would send nothing and emit nothing, so
 /// the client sends the call only once the wallet holds them.
 #[tokio::test(start_paused = true)]
 async fn v4_the_call_waits_for_the_wallets_funds() {
     let script = Script {
         step_ms: 1_000,
-        wallet_funding: Some((4, 99_999_999_999, 100_000_000_000)),
+        wallet_funding: Some((4, 110_000_000_000, 900_000_000_000)),
         ..script(
             vec![vec![ours("203.0.113.7")], vec![], vec![], vec![], vec![]],
             vec![vec![collateral(WALLET, 0x02, 200)]],
@@ -1187,6 +1361,26 @@ async fn v4_the_call_waits_for_the_wallets_funds() {
     };
     let (script, machine, _) = run_on(script, Machine::default()).await;
     // The funds arrive with the fourth read, whose block time is 8 s.
+    assert_eq!(script.nonces(), [8_000]);
+    let configs = machine.configs.lock().unwrap();
+    assert_eq!(*configs, [config("203.0.113.7", ADDRESS, 0x02)]);
+}
+
+/// V4, P2: a read of the wallet's funds without an answer is repeated with the next chain read; the
+/// client's duty goes on.
+#[tokio::test]
+async fn v4_the_call_waits_for_the_read_of_the_wallets_funds() {
+    let script = Script {
+        step_ms: 1_000,
+        unread: 2.into(),
+        ..script(
+            vec![vec![ours("203.0.113.7")], vec![], vec![], vec![], vec![]],
+            vec![vec![collateral(WALLET, 0x02, 200)]],
+        )
+    };
+    let (script, machine, error) = run_on(script, Machine::default()).await;
+    assert_eq!(error, "the script has no more events");
+    // The third read of the funds follows the fourth chain read, whose block time is 8 s.
     assert_eq!(script.nonces(), [8_000]);
     let configs = machine.configs.lock().unwrap();
     assert_eq!(*configs, [config("203.0.113.7", ADDRESS, 0x02)]);
@@ -1238,8 +1432,11 @@ impl Scripted for Busy {
 }
 #[async_trait]
 impl Chain for Busy {
+    async fn wallet_binding(&self, _: [u8; 64]) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        Ok(([0x77; 32], Some([0x55; 32])))
+    }
     fn wallet_public_key(&self, _: &[u8]) -> Result<[u8; 32], String> {
-        Err("unused".into())
+        Ok([0x55; 32])
     }
     async fn next_events(&self) -> Result<ChainUpdate, String> {
         if self.0.lock().unwrap().now > 400_000 {
@@ -1252,9 +1449,6 @@ impl Chain for Busy {
             events: std::mem::take(&mut world.queue),
             block_time_ms: world.now,
         })
-    }
-    async fn lookup_deal(&self, _: [u8; 64]) -> Result<ChainUpdate, String> {
-        Err("unused".into())
     }
     async fn wallet_send(
         &self,
@@ -1386,19 +1580,20 @@ fn t9_3_the_evidence_is_a_200_and_the_miner_is_not_ready_with_503_not_ready() {
     let refused = operator::attested(StatusCode::BAD_REQUEST, b"{}").unwrap_err();
     let text = "POST /v1/attest answered 400 Bad Request";
     assert_eq!(refused, Failure::Final(text.into()));
-    assert!(operator::attested(StatusCode::OK, b"not json").is_err());
+    let cut = operator::attested(StatusCode::OK, b"not json");
+    assert!(matches!(cut, Err(Failure::Transient(_))));
 }
 
 #[tokio::test]
-async fn t9_the_operator_api_is_https_on_port_8700_of_the_machines_address() {
+async fn t9_the_operator_api_is_https_at_the_machines_address() {
     let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
-    let operator = Operator::new(key, [2; 32], [9; 32], 1).unwrap();
-    let ip: IpAddr = "::1".parse().unwrap();
-    let error = operator.attest(ip, [0; 32]).await.unwrap_err();
-    let text = "https://[::1]:8700/v1/attest is unavailable";
+    let operator = Operator::new(key, [2; 32], [9; 32], [3; 32], 1).unwrap();
+    let api: SocketAddr = "[::1]:1024".parse().unwrap();
+    let error = operator.attest(api, [0; 32]).await.unwrap_err();
+    let text = "https://[::1]:1024/v1/attest is unavailable";
     assert_eq!(error, Failure::Transient(text.into()));
-    let error = operator.config(ip, b"{}").await.unwrap_err();
-    let text = "https://[::1]:8700/v1/secrets is unavailable";
+    let error = operator.config(api, b"{}").await.unwrap_err();
+    let text = "https://[::1]:1024/v1/secrets is unavailable";
     assert_eq!(error, Failure::Transient(text.into()));
 }
 
@@ -1597,40 +1792,56 @@ fn genoa_evidence(key: u32, cert_chain: Vec<Vec<u8>>) -> EvidenceEnvelope {
 
 #[tokio::test]
 async fn p2_amd_kds_gives_the_vlek_collateral_with_the_hosts_vlek_that_the_core_prepares() {
-    let evidence = genoa_evidence(1, vec![VLEK.to_vec()]);
-    let chain = pem(VLEK_ASVK) + &pem(VLEK_ARK);
-    let answers = vec![
-        (
-            "/vlek/v1/Genoa/cert_chain".into(),
-            vec![],
-            chain.into_bytes(),
-        ),
-        ("/vlek/v1/Genoa/crl".into(), vec![], VLEK_CRL.to_vec()),
-    ];
-    let (base, asked) = origin(answers).await;
-    let vendor = vendor::recorded(plain(), &base);
-    let collateral = vendor.collateral(&evidence).await.unwrap();
-    assert_eq!(
-        *asked.lock().unwrap(),
-        ["/vlek/v1/Genoa/cert_chain", "/vlek/v1/Genoa/crl"]
-    );
-    let expected = Collateral::Snp(SnpCollateral {
-        ark_der: VLEK_ARK.to_vec(),
-        intermediate_der: VLEK_ASVK.to_vec(),
-        vek_der: VLEK.to_vec(),
-        crls_der: vec![VLEK_CRL.to_vec()],
-    });
-    assert_eq!(
-        serde_json::to_value(&collateral).unwrap(),
-        serde_json::to_value(&expected).unwrap()
-    );
     // The core authenticates ARK -> ASVK -> VLEK under a VLEK row of the synthetic ARK.
     let mut policy = fixture(SNP_CALL).policy;
     policy.snp.platforms.truncate(1);
     let row = &mut policy.snp.platforms[0];
     (row.product, row.key_type) = (SnpProduct::Genoa, SnpKeyType::Vlek);
     row.ark_sha256 = Sha256::digest(VLEK_ARK).into();
-    prepare_collateral(&evidence, &collateral, &policy, VLEK_NOW).unwrap();
+    // T §7.1, rule 75b8a38c. Only the leaf signature changes. Its bytes
+    // must reach the verifier through the seller's collateral resolver.
+    let mut damaged = VLEK.to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    for leaf in [VLEK, damaged.as_slice()] {
+        let evidence = genoa_evidence(1, vec![leaf.to_vec()]);
+        let chain = pem(VLEK_ASVK) + &pem(VLEK_ARK);
+        let answers = vec![
+            (
+                "/vlek/v1/Genoa/cert_chain".into(),
+                vec![],
+                chain.into_bytes(),
+            ),
+            ("/vlek/v1/Genoa/crl".into(), vec![], VLEK_CRL.to_vec()),
+        ];
+        let (base, asked) = origin(answers).await;
+        let vendor = vendor::recorded(plain(), &base);
+        let collateral = vendor.collateral(&evidence).await.unwrap();
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["/vlek/v1/Genoa/cert_chain", "/vlek/v1/Genoa/crl"]
+        );
+        let expected = Collateral::Snp(SnpCollateral {
+            ark_der: VLEK_ARK.to_vec(),
+            intermediate_der: VLEK_ASVK.to_vec(),
+            vek_der: leaf.to_vec(),
+            crls_der: vec![VLEK_CRL.to_vec()],
+        });
+        assert_eq!(
+            serde_json::to_value(&collateral).unwrap(),
+            serde_json::to_value(&expected).unwrap(),
+            "75b8a38c: seller uses the host leaf"
+        );
+        let result = prepare_collateral(&evidence, &collateral, &policy, VLEK_NOW);
+        if leaf == VLEK {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.err(),
+                Some(tee_miner_verifier::VerifyError::InvalidSnpEvidence),
+                "75b8a38c: refuse a forged VLEK signature"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1659,8 +1870,8 @@ async fn t7_1_the_vlek_is_the_one_entry_of_cert_chain_and_no_other_report_gets_a
     assert!(asked.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn v10_intel_pcs_gives_the_tdx_collateral_with_the_quotes_pck_chain() {
+/// The TDX fixture and the answers of Intel PCS to its four requests.
+fn intel() -> (CollateralPreparationCall, Vec<Answer>) {
     let call = fixture(TDX_CALL);
     let Collateral::Tdx(recorded) = &call.submission.collateral else {
         panic!("the fixture's collateral is TDX")
@@ -1714,13 +1925,78 @@ async fn v10_intel_pcs_gives_the_tdx_collateral_with_the_quotes_pck_chain() {
             recorded.root_ca_crl.clone(),
         ),
     ];
+    (call, answers)
+}
+
+/// P2, P19: whichever request to a vendor gets no answer, a cut one or the page of a front, the
+/// outcome is unknown and the next try gives the collateral; no such page is kept as the VCEK.
+#[tokio::test]
+async fn p19_a_vendor_request_without_an_answer_is_asked_again() {
+    use axum::{body::Body, http::Uri, response::Response};
+    let (snp, _, kds) = milan();
+    let (tdx, pcs) = intel();
+    for (platform, call, answers) in [("snp", snp, kds), ("tdx", tdx, pcs)] {
+        for number in 0..answers.len() {
+            for fault in ["502", "429", "page", "cut", "broken"] {
+                let answers = answers.clone();
+                let asked = AtomicU64::new(0);
+                let asked = Arc::new(asked);
+                let app = axum::Router::new().fallback(move |uri: Uri| {
+                    let at = asked.fetch_add(1, Ordering::SeqCst) as usize;
+                    let path = uri.path_and_query().unwrap().to_string();
+                    let answer = answers.iter().find(|answer| answer.0 == path).cloned();
+                    async move {
+                        let (_, headers, body) = answer.unwrap();
+                        let mut response = Response::builder();
+                        match (at == number, fault) {
+                            (true, "502" | "429") => response = response.status(fault),
+                            (true, "page") => {}
+                            (true, "broken") => panic!("the connection breaks off"),
+                            (lost, _) => {
+                                for (name, value) in headers {
+                                    response = response.header(name, value);
+                                }
+                                let length = if lost { body.len() / 2 } else { body.len() };
+                                let body = Body::from(body[..length].to_vec());
+                                return response.body(body).unwrap();
+                            }
+                        }
+                        response.body(Body::from("<html>front</html>")).unwrap()
+                    }
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let name = format!("vendor-{}-{platform}-{number}-{fault}", std::process::id());
+                let state = std::env::temp_dir().join(name);
+                std::fs::create_dir(&state).unwrap();
+                let vendor = || vendor::recorded(plain(), &base).with_state(&state);
+                let evidence = &call.submission.evidence;
+                let missed = vendor().collateral(evidence).await;
+                assert!(
+                    matches!(missed, Err(Failure::Transient(_))),
+                    "{platform} {number} {fault}: {missed:?}"
+                );
+                let collateral = vendor().collateral(evidence).await;
+                assert!(collateral.is_ok(), "{platform} {number} {fault}");
+                std::fs::remove_dir_all(state).unwrap();
+                server.abort();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn v10_intel_pcs_gives_the_tdx_collateral_with_the_quotes_pck_chain() {
+    let (call, answers) = intel();
+    let paths: Vec<_> = answers.iter().map(|answer| answer.0.clone()).collect();
+    let Collateral::Tdx(recorded) = &call.submission.collateral else {
+        panic!("the fixture's collateral is TDX")
+    };
     let (base, asked) = origin(answers).await;
     let vendor = vendor::recorded(plain(), &base);
     let collateral = vendor.collateral(&call.submission.evidence).await.unwrap();
-    assert_eq!(
-        *asked.lock().unwrap(),
-        [crl, tcb, qe, "/IntelSGXRootCA.der"]
-    );
+    assert_eq!(*asked.lock().unwrap(), paths);
     let Collateral::Tdx(fetched) = &collateral else {
         panic!("TDX collateral")
     };
@@ -1758,4 +2034,216 @@ fn v4_prepare_attachment_is_fixed_for_an_authenticated_snp_fixture() {
     assert_eq!(u32::from_le_bytes(body[76..80].try_into().unwrap()), 1);
     let attached = u128::from_le_bytes(body[84..100].try_into().unwrap());
     assert_eq!(attached, 100_000_000_000);
+}
+
+#[test]
+fn the_buyer_port_skips_the_operator_in_the_independent_digest_interval() {
+    let mut collision = false;
+    for host in ["203.0.113.7", "203.0.113.8", "2001:db8::7"] {
+        let ip = host.parse().unwrap();
+        let address = |port| SocketAddr::new(ip, port);
+        assert_eq!(buyer_address(address(8700)), address(8701));
+        let mut sides = [false; 3];
+        for port in (1024..=32767).filter(|p| *p != 8700) {
+            let api = address(port);
+            let mut input = b"tee-market/buyer-port\0".to_vec();
+            input.extend_from_slice(api.to_string().as_bytes());
+            let n = Sha256::digest(input)[..8]
+                .iter()
+                .fold(0u64, |v, b| v * 256 + u64::from(*b));
+            let candidate = 1024 + (n % 31_743) as u16;
+            let expected = address(if candidate < port {
+                candidate
+            } else {
+                candidate + 1
+            });
+            assert_eq!(buyer_address(api), expected);
+            assert!(expected.port() <= 32767);
+            sides[match candidate.cmp(&port) {
+                std::cmp::Ordering::Less => 0,
+                std::cmp::Ordering::Equal => 1,
+                std::cmp::Ordering::Greater => 2,
+            }] = true;
+        }
+        assert!(sides[0] && sides[2]);
+        collision |= sides[1];
+    }
+    assert!(collision);
+}
+
+#[test]
+fn the_success_event_yields_its_endpoint_only_to_the_sellers_wallet_in_the_answer_domain() {
+    for ip in ["203.0.113.7", "2001:db8::1"] {
+        let endpoint = SocketAddr::new(ip.parse().unwrap(), 21_000);
+        let delivery = success_at(NITRO, of_order(ORDER, WALLET, OPERATOR), WALLET, endpoint);
+        let key = SigningKey::from_bytes(&seed(&seller().wallet_key).unwrap());
+        let stranger = SigningKey::from_bytes(&[0x56; 32]);
+        let sealed = hex::decode(delivery.data["address"].as_str().unwrap()).unwrap();
+        assert_ne!(sealed, endpoint.to_string().as_bytes());
+        assert_eq!(
+            address::open(&key, address::ANSWER, &WALLET, &sealed),
+            Some(endpoint)
+        );
+        assert_eq!(
+            address::open(&stranger, address::ANSWER, &WALLET, &sealed),
+            None
+        );
+        assert_eq!(address::open(&key, address::ANSWER, &OTHER, &sealed), None);
+        assert_eq!(
+            seller().machine(&key, &mut false, &delivery),
+            Some(endpoint)
+        );
+        assert_eq!(seller().machine(&stranger, &mut false, &delivery), None);
+    }
+}
+
+#[path = "../../../tests/tee-verifier/fixtures/genuine_v2.rs"]
+mod capture;
+
+#[test]
+fn genuine_v2_milan_lookup() {
+    let envelope: tee_miner_verifier::EvidenceEnvelope = serde_json::from_slice(include_bytes!(
+        "../../../tests/tee-verifier/fixtures/snp-v2-2026-12-27/milan.json"
+    ))
+    .unwrap();
+    let carrier: Value = rmp_serde::from_slice(&envelope.attestation).unwrap();
+    let raw: Vec<u8> =
+        serde_json::from_value(carrier["platform"]["data"]["report"].clone()).unwrap();
+    let report = AttestationReport::from_bytes(&raw).unwrap();
+    let policy = capture::turin().policy;
+    assert_eq!(report.key_info.signing_key(), 0);
+    assert_eq!(
+        policy.snp.platforms[1].key_type,
+        tee_miner_verifier::SnpKeyType::Vcek
+    );
+    assert_eq!(report.measurement, policy.snp.uki[1].measurement);
+    assert!(tee_miner_verifier::snp_row_applies(
+        &report,
+        &policy.snp.platforms[1]
+    ));
+    assert_eq!(
+        vendor::vcek_path(&report),
+        Ok((
+            "Milan",
+            concat!(
+                "/vcek/v1/Milan/79ed23fab538463616c5a43aec294b907f138fd1a227f1bee073351a15ec0e12",
+                "5fd5a845c62c8eb50a45fc4705fe43aac9941c349f5c40e52df3e5160cebc830",
+                "?blSPL=4&teeSPL=0&snpSPL=29&ucodeSPL=222"
+            )
+            .into()
+        ))
+    );
+}
+
+/// T §14 step 3. Replay the connect identity checks with the original challenge
+/// and a scripted TLS peer. Only the issuer chain and CRL are served on loopback.
+#[tokio::test]
+async fn genuine_v2_seller() {
+    use tee_miner_verifier::{verify_attestation, EvidenceEnvelope, VerificationContext};
+    for (product, call, body, peer) in [
+        (
+            "Turin",
+            capture::turin(),
+            capture::ANSWER,
+            "c5bb173b2eae34541f5634a6460ee779fe179ef45599456ba71f73a1527d4179",
+        ),
+        (
+            "Milan",
+            capture::milan(),
+            capture::MILAN,
+            "9e9339252d55e2e9b7bf1a86488a8dd49f23bde441fc525043f43e5be13dd57b",
+        ),
+    ] {
+        let answer = crate::Answer {
+            status: 200,
+            body: body.to_vec(),
+            spki_sha256: Some(hex::decode(peer).unwrap().try_into().unwrap()),
+        };
+        let value = operator::attested(reqwest::StatusCode::OK, &answer.body)
+            .unwrap()
+            .unwrap();
+        let envelope: EvidenceEnvelope = serde_json::from_value(value).unwrap();
+        let Collateral::Snp(snp) = &call.submission.collateral else {
+            unreachable!()
+        };
+        let chain = pem(&snp.intermediate_der) + &pem(&snp.ark_der);
+        let answers = vec![
+            (
+                format!("/vcek/v1/{product}/cert_chain"),
+                vec![],
+                chain.into_bytes(),
+            ),
+            (
+                format!("/vcek/v1/{product}/crl"),
+                vec![],
+                snp.crls_der[0].clone(),
+            ),
+        ];
+        let (base, asked) = origin(answers).await;
+        let state = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/tee-verifier/fixtures/snp-v2-2026-12-27");
+        let vendor = vendor::recorded(plain(), &base).with_state(&state);
+        let collateral = vendor
+            .collateral(&envelope)
+            .await
+            .expect("seller cache hit");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                format!("/vcek/v1/{product}/cert_chain"),
+                format!("/vcek/v1/{product}/crl")
+            ]
+        );
+        let context = VerificationContext {
+            now_seconds: u64::from(capture::RECORDED),
+            expected_nonce: call.expected_nonce,
+        };
+        let verified = verify_attestation(&envelope, &collateral, &call.policy, &context)
+            .expect("seller admission");
+        let manifest: Value = serde_json::from_slice(&envelope.key_manifest).unwrap();
+        assert_eq!(manifest["v"], 2);
+        assert_eq!(sdk::hex32(&manifest["sign"]), Some(verified.miner_pubkey));
+        assert_eq!(
+            sdk::hex32(&manifest["tls_spki_sha256"]).unwrap(),
+            answer.spki_sha256.unwrap(),
+            "seller connection SPKI"
+        );
+        assert!(sdk::hex32(&manifest["kem"]).is_some());
+
+        crate::sdk_tests::replay_connect(capture::RECORDED, Arc::new(vendor), answer, call.policy)
+            .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn p2_a_permanent_node_refusal_reports_the_reason_once() {
+    for queued in [false, true] {
+        let reads = vec![vec![ours("203.0.113.7")], vec![], vec![], vec![]];
+        let script = Script {
+            step_ms: 1000,
+            refusal: Some("AccountKeyNotAllowed"),
+            untaken: u64::from(!queued).into(),
+            queued: u64::from(queued).into(),
+            left: queued,
+            ..script(reads, vec![vec![collateral(WALLET, 0x03, 300)]])
+        };
+        let (script, _, error) = run_on(script, Machine::default()).await;
+        assert_eq!(script.nonces(), vec![6000]);
+        assert!(error.contains("AccountKeyNotAllowed"), "{error}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_prepare_requires_native_proof_after_expiry() {
+    for proven in [false, true] {
+        let reads = vec![vec![ours("203.0.113.7")], vec![], vec![], vec![]];
+        let script = Script {
+            step_ms: tee_seller::expire_at(0) * 1000 + 1000,
+            lost: 1.into(),
+            left: proven,
+            ..script(reads, vec![vec![collateral(WALLET, 0x03, 3000)]])
+        };
+        let (script, _, _) = run_on(script, Machine::default()).await;
+        assert_eq!(script.nonces().len(), if proven { 2 } else { 1 });
+    }
 }

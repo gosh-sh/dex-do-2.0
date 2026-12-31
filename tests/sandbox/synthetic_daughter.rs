@@ -64,7 +64,13 @@ pub fn measurements(release: [u8; 32]) -> Vec<u8> {
 pub fn attestation(report_data: &[u8; 64]) -> Vec<u8> {
     let mut report = snp::report(report_data, snp::ReportCase::Good);
     report[0x48] = 1 << 2;
-    let signature: Signature = SigningKey::from_slice(&[0x73; 48])
+    sign(&mut report, 0x73);
+    uki(&report, report_data)
+}
+
+/// Signs `report` again with the public synthetic scalar of the repeated byte `scalar`.
+fn sign(report: &mut [u8], scalar: u8) {
+    let signature: Signature = SigningKey::from_slice(&[scalar; 48])
         .unwrap()
         .sign_prehash(&Sha384::digest(&report[..0x2a0]))
         .unwrap();
@@ -76,9 +82,60 @@ pub fn attestation(report_data: &[u8; 64]) -> Vec<u8> {
             report[offset + index] = *byte;
         }
     }
+}
+
+/// The measured-UKI `VersionedAttestation` of `report`, which binds `report_data`.
+fn uki(report: &[u8], report_data: &[u8; 64]) -> Vec<u8> {
     snp::messagepack(&json!({"version": 1,
         "platform": {"kind": "sev-snp", "data": {"report": report, "cert_chain": [], "mr_config": "{}"}},
         "stack": {"kind": "uki", "data": {"report_data": report_data.to_vec()}}}))
+}
+
+/// The chip id and the ARK of `synthetic-kds-crl`, whose issuer signed several revocation lists.
+const LISTED_CHIP_ID: [u8; 64] = [0xa1; 64];
+const LISTED_ARK: &[u8] =
+    include_bytes!("../tee-verifier/fixtures/synthetic-kds-crl/genoa-ark.der");
+
+/// The measured-UKI attestation of `report_data` by the chip `a` of `synthetic-kds-crl`.
+#[allow(dead_code, reason = "the tests of a list's end")]
+pub fn listed_attestation(report_data: &[u8; 64]) -> Vec<u8> {
+    let mut report = snp::report(report_data, snp::ReportCase::Good);
+    for offset in [0x38, 0x180, 0x1e0, 0x1f0] {
+        report[offset..offset + 8].copy_from_slice(&[1, 2, 0, 0, 0, 0, 3, 4]);
+    }
+    report[0x1a0..0x1e0].copy_from_slice(&LISTED_CHIP_ID);
+    sign(&mut report, 0x74);
+    uki(&report, report_data)
+}
+
+/// The collateral of [`listed_attestation`] with the revocation list `crl` of its issuer.
+#[allow(dead_code, reason = "the tests of a list's end")]
+pub fn listed_collateral(crl: &[u8]) -> Vec<u8> {
+    serde_json::to_vec(&verifier::Collateral::Snp(verifier::SnpCollateral {
+        ark_der: LISTED_ARK.to_vec(),
+        intermediate_der: include_bytes!(
+            "../tee-verifier/fixtures/synthetic-kds-crl/genoa-ask.der"
+        )
+        .to_vec(),
+        vek_der: include_bytes!("../tee-verifier/fixtures/synthetic-kds-crl/genoa-vcek-a.der")
+            .to_vec(),
+        crls_der: vec![crl.to_vec()],
+    }))
+    .unwrap()
+}
+
+/// The test trust policy of the chain of [`listed_attestation`], no release.
+#[allow(dead_code, reason = "the tests of a list's end")]
+pub fn listed_trust() -> verifier::VerificationPolicy {
+    let mut policy = vcek_trust();
+    policy.snp.platforms[0].ark_sha256 = Sha256::digest(LISTED_ARK).into();
+    policy
+}
+
+/// T §22 `hw_identity` of the chip of [`listed_attestation`].
+#[allow(dead_code, reason = "the tests of a list's end")]
+pub fn listed_hw_identity() -> [u8; 32] {
+    Sha256::digest(LISTED_CHIP_ID).into()
 }
 
 /// The core's collateral object of the synthetic VCEK chain (the module route, GOSH Sandbox §3).

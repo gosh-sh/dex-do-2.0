@@ -3,12 +3,13 @@
 //! each verified order address that selects this seller, from its reservation to its actual
 //! cleanup.
 //!
-//! The decision checkpoint is the finalized block of the verified created event: its proof and the
-//! inbound deploy of the same transaction establish the selected code, the committed funded init
-//! and its Terms. The order code emits the event only on a successful funded init (§2), and later
+//! The decision checkpoint is the finalized block of the verified created event: its parts and the
+//! account's `avm.account.init`, which only the VM emits, establish the selected code, the committed
+//! funded init and its Terms. The order code emits the event only on a successful funded init (§2), and later
 //! transitions arrive as the order's own verified `tee.sandbox.*` events (§5).
 #![forbid(unsafe_code)]
 
+pub use crate::avm_events::{Event, EventField};
 use crate::WalletCall;
 use sandbox_records::canon::{self, Reader};
 use sandbox_records::sbc3::{self, order_address, Certificate, ORDER_SALT_PREFIX};
@@ -19,7 +20,6 @@ pub use sandbox_records::{
 use serde_json::json;
 use serde_json::Value;
 use std::collections::BTreeMap;
-pub use tee_event_proof::{Event, EventField, Inbound};
 
 /// GOSH Sandbox §2: the event of a funded operational init.
 pub const ORDER_CREATED: &str = "tee.sandbox.order_created";
@@ -36,20 +36,16 @@ pub const CONFIGURED: &str = "tee.sandbox.configured";
 /// §5, M G11: the ordinary market wallet's event of a call its recipient refused.
 pub const CALL_FAILED: &str = tee_market_api::event::CALL_FAILED;
 /// §5 "Fee-paying caller supplies native reserve for cleanup": the SHELL the order debits for its
-/// outbound `miner.order.release_daughter` and that message's callback, one cross-DApp route and
-/// one callback fee, as the order contract computes it (`contracts/sandbox-order` `release`).
-pub const RELEASE_RESERVE: u128 = tee_market_api::ROUTE + tee_market_api::CALLBACK_FEE;
+/// outbound `miner.order.release_daughter` and that message's callback, as the order contract
+/// computes it (`contracts/sandbox-order` `release`).
+pub const RELEASE_RESERVE: u128 = tee_market_api::SANDBOX_RELEASE_DAUGHTER_FUNDING;
 
-/// S8.4: the configured storage funding of an ordering wallet or a CLOSED order
-/// (`network::Inputs`): the SHELL attachment for each started interval of unpaid storage.
+/// S8.4: fixed deployment funding. The interval field is retained for input compatibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageFunding {
     pub attachment: u128,
     pub interval_s: u64,
 }
-
-/// Technical section 22.6: a daughter's provider operation ends within one hour.
-pub const PROVIDER_RESPONSE_S: u64 = 3600;
 
 /// The storage rent state in the account state that the network's node currently serves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,7 +82,7 @@ impl Rent {
     /// started interval of unpaid time, and the earlier debt. The account pays its rent before
     /// anything else, also out of the message's own SHELL.
     pub fn reserve(&self, now_s: u64, storage: &StorageFunding) -> Option<u128> {
-        let intervals = 1 + u128::from(self.unpaid_s(now_s)? / storage.interval_s);
+        let intervals = 1 + u128::from(self.unpaid_s(now_s)?.checked_div(storage.interval_s)?);
         let attachments = storage.attachment.checked_mul(intervals)?;
         attachments.checked_add(self.due)
     }
@@ -99,7 +95,7 @@ pub enum Skip {
     Syntax,
     /// The topics do not name the actual source or the pinned order package (§2, step 1).
     Source,
-    /// The inbound message is not the committed deploy of the pinned order code (§2, step 2).
+    /// The account's Init is not the deploy of the pinned order code (§2, step 2).
     Deploy,
     /// The committed OrderInit, its network/vector, customer or the event fields differ (§2,
     /// step 3).
@@ -112,7 +108,7 @@ pub enum Skip {
     Duplicate,
 }
 
-/// The cheap facts of a row, before any proof is fetched (§2, step 1).
+/// The cheap facts of a row, before the order's own events are read (§2, step 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hint {
     pub order: A64,
@@ -120,9 +116,11 @@ pub struct Hint {
     pub rent: u128,
 }
 
-/// An order whose created event, deploy and init are verified (§2, steps 1-3).
+/// An order whose created event and init are verified (§2, steps 1-3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedOrder {
+    pub payer: A64,
+    pub funding_wallet: sandbox_records::LeaseFundingWallet,
     pub order: A64,
     pub terms: Terms,
     pub terms_sha256: [u8; 32],
@@ -132,16 +130,68 @@ pub struct VerifiedOrder {
     pub init_hash: [u8; 32],
 }
 
-/// §2, step 3: at `delivery_s` the order's `balance` still covers its `rent`, the outgoing funding
-/// of that payment (M G6), which its contract sends at the delivery, and the `storage` rent that
-/// it owes by then. The delivery itself brings no SHELL.
-pub fn funded(rent: u128, balance: u128, storage: &Rent, delivery_s: u64) -> bool {
-    rent.checked_add(tee_market_api::PAYOUT_FEE)
-        .and_then(|needed| needed.checked_add(storage.owed(delivery_s)?))
+/// Verify the release's selection inside its fixed order package.
+pub fn order_selection(release: &NetworkRelease) -> [u8; 32] {
+    tee_market_api::k1::selected_code(
+        &release.order_package,
+        &release.order_code_hash,
+        &release.order_descriptor_hash,
+    )
+    .selected_code_id
+}
+
+/// §2, "the complete native deploy-body/event size bounds": the network takes the order's deploy.
+/// It names committed code, so its body is the header, the `salt` and the `init` bytes (AVM SDK
+/// `runtime-limits.md`, `max_body_size`).
+pub fn deploy_fits(salt: &[u8], init: &[u8]) -> bool {
+    let limits = avm_config::network_execution_config([0; 32]).limits;
+    DEPLOY_HEADER + salt.len() + init.len() <= limits.max_body_size as usize
+}
+
+/// The header of an AVM deploy body (`avm-contracts.md`, Deploy Body Binary Layout).
+const DEPLOY_HEADER: usize = 288;
+
+/// §2: the least native fees with which an order can be created and delivered. The network takes
+/// the fixed fees and the whole FUEL reserve of the external deploy out of the
+/// address before the order's Init reads its balance (AVM SDK `fuel-and-fees.md`), and the close
+/// needs what `held` requires.
+pub fn order_fees() -> u128 {
+    tee_market_api::DEPLOY_COST + CLOSE_FEES
+}
+
+/// M G6: the outgoing funding of both payments of a close, the seller's and the customer's.
+const CLOSE_FEES: u128 = 2 * tee_market_api::PAYOUT_FEE;
+
+/// The canonical bytes of an order's account with its Terms and one authorization.
+const ORDER_BYTES: u128 = 979;
+
+/// What an order holds from its delivery to its close: its `rent` and the outgoing funding of both
+/// payments.
+pub fn held(rent: u128) -> Option<u128> {
+    rent.checked_add(CLOSE_FEES)
+}
+
+/// §2: the storage rent of an order for its `seconds`, which the customer funds with the rent.
+pub fn term_storage(seconds: u64) -> Option<u128> {
+    let price = avm_config::network_execution_config([0; 32]).economics;
+    let price = price.storage_price_per_byte_second;
+    ORDER_BYTES
+        .checked_mul(price)?
+        .checked_mul(u128::from(seconds))
+}
+
+/// §2, step 3: what the delivery needs in the order after its storage debt: the rent and the
+/// routes of the two payments of its end.
+pub fn funded(rent: u128, balance: u128, storage: &Rent, now_s: u64) -> bool {
+    if storage.frozen {
+        return false;
+    }
+    held(rent)
+        .and_then(|needed| needed.checked_add(storage.owed(now_s)?))
         .is_some_and(|needed| balance >= needed)
 }
 
-/// Open SDK view fields from the authenticated immutable deploy input.
+/// Open SDK view fields from the verified order.
 pub(crate) fn open_created(event: &mut crate::Event, order: &VerifiedOrder) {
     if let Value::Object(data) = &mut event.data {
         data.insert(
@@ -155,26 +205,24 @@ pub(crate) fn open_created(event: &mut crate::Event, order: &VerifiedOrder) {
     }
 }
 
-/// A Service funding transfer and a configuration share a destination. Read the actual
-/// authenticated Wallet input to distinguish them without assigning an outbound message hash.
-pub(crate) fn open_wallet_send(event: &mut crate::Event, body: &[u8]) -> Result<(), String> {
-    use tee_market_api::codec::Decode as _;
-    let send =
-        tee_market_api::SendArgs::from_body(body).map_err(|_| "invalid Wallet send input")?;
-    if event.data["to"] != hex::encode(send.to.0) {
-        return Err("Wallet send input destination differs".into());
-    }
-    let configures = send.method == crate::method_id("sandbox.configure");
-    event.data["sandbox_configure"] = json!(configures);
-    if configures {
-        if let Ok(body) = tee_market_api::codec::body_bytes(&send.body) {
-            event.data["sandbox_config"] = json!(hex::encode(body));
-        }
-    }
-    Ok(())
+/// W1: `body_sha256` of the seller Wallet's `tee.wallet.sent` that carries `config` to its service:
+/// the SHA-256 of the signed `body` argument, one ABI `bytes` value.
+pub fn configure_sha256(config: &SandboxConfigure) -> [u8; 32] {
+    let config = config.to_canonical();
+    let length = u32::try_from(config.len()).unwrap_or(u32::MAX);
+    sandbox_records::crypto::sha256(&[&length.to_le_bytes()[..], &config].concat())
 }
 
-/// §2, step 1 on an `avm_events` row: the syntax and source checks that precede proof retrieval.
+/// A service funding transfer and a configuration share a destination: the `body_sha256` of a
+/// `tee.wallet.sent` whose method is `sandbox.configure`.
+pub fn configure_sent(data: &Value) -> Option<[u8; 32]> {
+    if data["method"].as_u64() != Some(crate::method_id("sandbox.configure")) {
+        return None;
+    }
+    hex32(data["body_sha256"].as_str()?)
+}
+
+/// §2, step 1 on an `avm_events` row: the syntax and source checks that precede the read of the order.
 pub fn hint(row: &Value, release: &NetworkRelease) -> Result<Hint, Skip> {
     let event: Event = serde_json::from_value(row.clone()).map_err(|_| Skip::Syntax)?;
     checked(&event, release)
@@ -218,59 +266,108 @@ fn checked(event: &Event, release: &NetworkRelease) -> Result<Hint, Skip> {
     })
 }
 
-/// §2, steps 1-3 on the proven event and the inbound message of its transaction
-/// (`tee_event_proof::prove_event_message`): the committed external deploy of the pinned order code
-/// at the recomputed originator address, its canonical OrderInit for the admitted network and
-/// vector, the customer key and the event fields of that init.
-pub fn verify(
-    event: &Event,
-    inbound: &Inbound,
+/// §2, steps 1-3 on the order's own `events`: its created event with its Terms and the
+/// `avm.account.init` that the VM emits at the deploy of the pinned order package at the recomputed
+/// originator address, whose `init_data_hash` is the BLAKE3 of the canonical OrderInit for the
+/// admitted network and vector, the customer key and these Terms.
+pub const ORDER_FUNDED: &str = "tee.sandbox.order_funded";
+
+pub fn funded_address(event: &Event) -> Option<A64> {
+    let order = hex::decode(event.topics.first()?).ok()?.try_into().ok()?;
+    order_event(
+        event,
+        &order,
+        ORDER_FUNDED,
+        &[("payer", "address"), ("rent", "u128")],
+    )?;
+    Some(order)
+}
+
+pub fn funding_payer(event: &Event) -> Option<A64> {
+    funded_address(event)?;
+    address(event.field("payer", "address")?)
+}
+
+pub fn verify(events: &[Event], release: &NetworkRelease) -> Result<VerifiedOrder, Skip> {
+    let payer = events.iter().find_map(funding_payer).ok_or(Skip::Terms)?;
+    let proof = events
+        .iter()
+        .find_map(|e| crate::daughter_chain::authority_event(release, &payer, e))
+        .ok_or(Skip::Terms)?;
+    let funding_wallet = sandbox_records::LeaseFundingWallet {
+        owner: proof.owner.0,
+        deployment_nonce: proof.deployment_nonce,
+        migrate_boosts: proof.migrate_boosts,
+        wallet_id: proof.wallet_id,
+    };
+    let order = verify_init(events, release, &funding_wallet)?;
+    if !events.iter().any(|e| principal_funded(&order, e)) {
+        return Err(Skip::Terms);
+    }
+    Ok(order)
+}
+
+pub fn principal_funded(order: &VerifiedOrder, event: &Event) -> bool {
+    funded_address(event) == Some(order.order)
+        && event.field("rent", "u128").and_then(decimal) == Some(order.rent)
+        && funding_payer(event).is_some_and(|payer| payer == order.payer)
+}
+
+pub fn verify_init(
+    events: &[Event],
     release: &NetworkRelease,
+    funding_wallet: &sandbox_records::LeaseFundingWallet,
 ) -> Result<VerifiedOrder, Skip> {
+    let named = |name: &str| events.iter().find(|event| event.event_name == name);
+    let event = named(ORDER_CREATED).ok_or(Skip::Syntax)?;
     let hint = checked(event, release)?;
-    let deploy = DeployBody::parse(&inbound.body).ok_or(Skip::Deploy)?;
-    let destination = [inbound.destination.0, inbound.destination.1].concat();
-    let nonce: Option<[u8; 32]> = deploy
-        .salt
-        .strip_prefix(ORDER_SALT_PREFIX)
-        .and_then(|nonce| nonce.try_into().ok());
-    let (Some(nonce), true, None, Some(signer)) =
-        (nonce, inbound.deploy, inbound.source, inbound.signer)
+    let deploy = named(crate::daughter_chain::ACCOUNT_INIT).ok_or(Skip::Deploy)?;
+    let source = [&deploy.src_dapp_id[..], &deploy.src_account[..]].concat();
+    let field = |name| hex::decode(deploy.field(name, "data")?).ok();
+    let hash = |name| <[u8; 32]>::try_from(field(name)?).ok();
+    let salt = field("salt").ok_or(Skip::Deploy)?;
+    let nonce = salt.strip_prefix(ORDER_SALT_PREFIX);
+    let nonce: Option<[u8; 32]> = nonce.and_then(|nonce| nonce.try_into().ok());
+    let (Some(nonce), Some(owner), Some(init_hash)) =
+        (nonce, hash("owner"), hash("init_data_hash"))
     else {
         return Err(Skip::Deploy);
     };
-    if destination != hint.order
-        || signer != deploy.owner
-        || deploy.selected != release.order_selected_code_id
-        || deploy.package != release.order_package
-        || deploy.code_hash != release.order_code_hash
-        || deploy.descriptor_hash != release.order_descriptor_hash
-        || deploy.code_len != 0
-        || !deploy.ui_name.is_empty()
-        || *blake3::hash(deploy.init).as_bytes() != deploy.init_hash
-        || order_address(&deploy.package, &deploy.owner, &nonce, &deploy.init_hash) != hint.order
+    if source != hex::encode(hint.order)
+        || deploy.kind != "EXTERNAL"
+        || hash("selected_code") != Some(release.order_selected_code_id)
+        || hash("package") != Some(release.order_package)
+        || order_address(&release.order_package, &owner, &nonce, &init_hash) != hint.order
     {
         return Err(Skip::Deploy);
     }
-    let init = OrderInit::from_canonical(deploy.init).map_err(|_| Skip::Terms)?;
-    let terms = init.terms;
-    if init.network != release.network
-        || init.market_package_vector != release.market_package_vector
-        || terms.customer_pubkey != deploy.owner
+    let bytes = event.joined("tee.sandbox.order_init").ok_or(Skip::Terms)?;
+    let init = sandbox_records::OrderInitV2::from_canonical(&bytes).map_err(|_| Skip::Terms)?;
+    let payer = funding_wallet
+        .address(&init.order)
+        .map_err(|_| Skip::Terms)?;
+    if *blake3::hash(&bytes).as_bytes() != init_hash
+        || init.funding_wallet != *funding_wallet
+        || init.order.network != release.network
+        || init.order.market_package_vector != release.market_package_vector
+        || init.order.terms.customer_pubkey != owner
     {
         return Err(Skip::Terms);
     }
+    let terms = init.order.terms;
     let rent = terms.rent().map_err(|_| Skip::Terms)?;
     if terms.sha256() != hint.terms_sha256 || rent != hint.rent {
         return Err(Skip::Terms);
     }
     Ok(VerifiedOrder {
+        payer,
+        funding_wallet: funding_wallet.clone(),
         order: hint.order,
         terms,
         terms_sha256: hint.terms_sha256,
         rent,
         nonce,
-        init_hash: deploy.init_hash,
+        init_hash,
     })
 }
 
@@ -358,14 +455,14 @@ pub struct CallFailed {
 }
 
 /// The `tee.registration` event of the seller wallet.
-pub const REGISTRATION: &str = "tee.registration";
+pub const REGISTRATION: &str = "tee.registration_v2";
 
 /// The exact W4 registration serialization, and the block id and block time in seconds of its
 /// `tee.registration`, or of a later decision under it.
 pub type Registered = ([u8; sbc3::REGISTRATION_LEN], ([u8; 32], u64));
 
 /// Security Protocol S4, M C9.3: the exact W4 registration serialization of the seller wallet
-/// `wallet`'s `tee.registration`: miner_pubkey, tls_spki_sha256, platform (u8), release_id,
+/// `wallet`'s `tee.registration_v2`: miner_pubkey, tls_spki_sha256, platform (u8), release_id,
 /// issued_at and expires_at (u64le), 113 bytes.
 pub fn registration(event: &Event, wallet: &A64) -> Option<Registered> {
     let source = [&event.src_dapp_id[..], &event.src_account[..]].concat();
@@ -393,8 +490,7 @@ pub fn registration(event: &Event, wallet: &A64) -> Option<Registered> {
     Some((out, (block, event.time)))
 }
 
-/// §5, M G11: `tee.call.failed{to,nonce,status}` of the ordinary market wallet `wallet`. A
-/// historical method-only refusal names no call; its outcome is unknown (M D3), so it is none.
+/// §5, M G11: `tee.call.failed{to,nonce,status}` of the ordinary market wallet `wallet`. The nonce identifies the original call.
 pub fn call_failed(event: &Event, wallet: &A64) -> Option<CallFailed> {
     let values = order_event(
         event,
@@ -410,7 +506,7 @@ pub fn call_failed(event: &Event, wallet: &A64) -> Option<CallFailed> {
 }
 
 /// §1, Security Protocol (ServiceInit): the configuration committed by the service `service`'s
-/// `configured{enabled,min_price_per_minute,profile,slots}`.
+/// `configured{enabled,min_price_per_second,profile,slots}`.
 pub fn configured(event: &Event, service: &A64) -> Option<SandboxConfigure> {
     let values = order_event(
         event,
@@ -418,7 +514,7 @@ pub fn configured(event: &Event, service: &A64) -> Option<SandboxConfigure> {
         CONFIGURED,
         &[
             ("enabled", "u64"),
-            ("min_price_per_minute", "u128"),
+            ("min_price_per_second", "u128"),
             ("profile", "data"),
             ("slots", "u64"),
         ],
@@ -429,21 +525,27 @@ pub fn configured(event: &Event, service: &A64) -> Option<SandboxConfigure> {
             "0" => false,
             _ => return None,
         },
-        min_price_per_minute: values[1].parse().ok()?,
+        min_price_per_second: values[1].parse().ok()?,
         profile: sandbox_records::Profile::from_canonical(&hex::decode(values[2]).ok()?).ok()?,
         slots: values[3].parse().ok()?,
     })
 }
 
-/// The committed facts of an order's `lease_closed`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The committed facts of an order's `lease_closed`, the whole bill of the rental: `paid` is the
+/// seller's, `rent_refund` is the part of the rent that the customer gets back, and `refund` is
+/// everything that the order returns to the customer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Closed {
     pub delivered: bool,
     pub closed_at: u64,
+    pub starts_at: u64,
+    pub ends_at: u64,
+    pub paid: u128,
+    pub rent_refund: u128,
     pub refund: u128,
 }
 
-/// §5: `lease_closed{delivered,closed_at,refund}` of `order`.
+/// §5: `lease_closed` of `order`.
 pub fn lease_closed(event: &Event, order: &A64) -> Option<Closed> {
     let values = order_event(
         event,
@@ -452,7 +554,11 @@ pub fn lease_closed(event: &Event, order: &A64) -> Option<Closed> {
         &[
             ("closed_at", "u64"),
             ("delivered", "u64"),
+            ("ends_at", "u64"),
+            ("paid", "u128"),
             ("refund", "u128"),
+            ("rent_refund", "u128"),
+            ("starts_at", "u64"),
         ],
     )?;
     Some(Closed {
@@ -463,7 +569,11 @@ pub fn lease_closed(event: &Event, order: &A64) -> Option<Closed> {
             _ => return None,
         },
         closed_at: values[0].parse().ok()?,
-        refund: values[2].parse().ok()?,
+        ends_at: values[2].parse().ok()?,
+        paid: values[3].parse().ok()?,
+        refund: values[4].parse().ok()?,
+        rent_refund: values[5].parse().ok()?,
+        starts_at: values[6].parse().ok()?,
     })
 }
 
@@ -482,29 +592,68 @@ pub fn release_requested(event: &Event, order: &A64) -> Option<SandboxReleaseDau
     })
 }
 
-/// Extensions X12: `tee.sandbox.rekey{binding_sha256,generation,session_sha256}` of `order`: the
-/// committed generation and H(Rekey).
-pub fn rekey(event: &Event, order: &A64) -> Option<(u64, [u8; 32])> {
-    rekey_binding(event, order).map(|(generation, binding, _)| (generation, binding))
+/// Section 5: only the order's failed internal release can reopen deletion.
+pub fn failed_release(event: &Event, order: &A64) -> Option<(A64, [u8; 32], u64)> {
+    let values = order_event(
+        event,
+        order,
+        CALL_FAILED,
+        &[
+            ("cause_msg_hash", "data"),
+            ("method", "u64"),
+            ("status", "u64"),
+            ("to", "address"),
+        ],
+    )?;
+    if values[1].parse::<u64>().ok()? != crate::method_id("miner.order.release_daughter")
+        || values[2].parse::<u64>().ok()? == 0
+    {
+        return None;
+    }
+    Some((
+        address(values[3])?,
+        hex32(values[0])?,
+        values[2].parse().ok()?,
+    ))
 }
 
-/// [`rekey`] with the committed H(Session) of the new binding.
-pub fn rekey_binding(event: &Event, order: &A64) -> Option<(u64, [u8; 32], [u8; 32])> {
+/// Extensions X12: the committed facts of a `tee.sandbox.rekey` of `order`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rekeyed {
+    pub generation: u64,
+    /// H(Rekey).
+    pub binding_sha256: [u8; 32],
+    pub boot_sha256: [u8; 32],
+    pub evidence_sha256: [u8; 32],
+    /// H(Session) of the new binding.
+    pub session_sha256: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+/// Extensions X12: `tee.sandbox.rekey{binding_sha256,boot_sha256,evidence_sha256,generation,
+/// session_sha256,signature}` of `order`.
+pub fn rekey(event: &Event, order: &A64) -> Option<Rekeyed> {
     let values = order_event(
         event,
         order,
         REKEY,
         &[
             ("binding_sha256", "data"),
+            ("boot_sha256", "data"),
+            ("evidence_sha256", "data"),
             ("generation", "u64"),
             ("session_sha256", "data"),
+            ("signature", "data"),
         ],
     )?;
-    Some((
-        values[1].parse().ok()?,
-        hex32(values[0])?,
-        hex32(values[2])?,
-    ))
+    Some(Rekeyed {
+        generation: values[3].parse().ok()?,
+        binding_sha256: hex32(values[0])?,
+        boot_sha256: hex32(values[1])?,
+        evidence_sha256: hex32(values[2])?,
+        session_sha256: hex32(values[4])?,
+        signature: hex::decode(values[5]).ok()?.try_into().ok()?,
+    })
 }
 
 /// §§3-4: the seller's own check of the prepared Delivery before asking for its signature: the
@@ -551,15 +700,18 @@ pub fn sign_delivered_request(order: &A64, data: &sandbox_records::LeaseDelivere
     sign_request(order, "LEASE_DELIVERED", |o| data.encode(o))
 }
 
-/// Interfaces §4.1, ASSIGNMENT: the verified typed facts of the co-signed Assignment.
+/// Security Protocol S4, ASSIGNMENT: the verified order, Boot and typed facts of the co-signed
+/// Assignment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssignmentData {
-    pub allocation: [u8; 32],
-    pub boot_sha256: [u8; 32],
-    pub terms_sha256: [u8; 32],
+    pub decision: sandbox_records::Decision,
+    pub order_init: sandbox_records::OrderInitV2,
+    pub lease_nonce: [u8; 32],
+    pub boot: sandbox_records::Boot,
     pub challenge: [u8; 32],
-    /// The signed Assignment.parent_addresses (Interfaces §2).
+    /// The list and the salt whose hash the Assignment signs (Interfaces §2).
     pub parent_addresses: Vec<String>,
+    pub salt: [u8; 32],
     pub assignment_pubkey: [u8; 32],
     pub assignment_signature: [u8; 64],
 }
@@ -567,15 +719,17 @@ pub struct AssignmentData {
 pub fn sign_assignment_request(order: &A64, data: &AssignmentData) -> Vec<u8> {
     sign_request(order, "ASSIGNMENT", |o| {
         let mut w = canon::obj(o);
-        canon::hex(w.key("allocation"), &data.allocation);
         canon::hex(w.key("assignment_pubkey"), &data.assignment_pubkey);
         canon::hex(w.key("assignment_signature"), &data.assignment_signature);
-        canon::hex(w.key("boot_sha256"), &data.boot_sha256);
+        data.boot.encode(w.key("boot"));
         canon::hex(w.key("challenge"), &data.challenge);
+        data.decision.encode(w.key("decision"));
+        canon::hex(w.key("lease_nonce"), &data.lease_nonce);
+        data.order_init.encode(w.key("order_init"));
         canon::array(w.key("parent_addresses"), &data.parent_addresses, |o, a| {
             canon::string(o, a)
         });
-        canon::hex(w.key("terms_sha256"), &data.terms_sha256);
+        canon::hex(w.key("salt"), &data.salt);
         w.end();
     })
 }
@@ -671,18 +825,49 @@ pub fn invoice_call(
     call(order, "sandbox.invoice", &carrier.encode())
 }
 
-/// GOSH Sandbox §4: the seller's own service, the K1 address of its ServiceInit under the
-/// release's service package.
-pub fn service_address(release: &NetworkRelease, seller_pubkey: &[u8; 32]) -> Result<A64, Skip> {
-    sbc3::ServiceInit {
+fn service_init(release: &NetworkRelease, seller_wallet_id: &[u8; 32]) -> sbc3::StableServiceInit {
+    sbc3::StableServiceInit {
         network: release.network,
         vector: release.market_package_vector,
-        seller_key: *seller_pubkey,
+        seller_wallet_id: *seller_wallet_id,
         order_package: release.order_package,
-        sponsor: release.sponsor,
     }
-    .address(&release.service_package)
-    .map_err(|_| Skip::Config)
+}
+
+/// GOSH Sandbox §4: the seller's own service, the K1 address of its ServiceInit under the
+/// release's service package.
+pub fn service_address(release: &NetworkRelease, seller_wallet_id: &[u8; 32]) -> Result<A64, Skip> {
+    service_init(release, seller_wallet_id)
+        .address(&release.service_package)
+        .map_err(|_| Skip::Config)
+}
+
+/// GOSH Sandbox Interfaces, "Service": the seller Wallet's own deployment of its service over the
+/// published `code`. It brings the address, which holds `held`, to `funding`, at least the native
+/// Init fee and the balance that a new account starts with (M G8).
+pub fn service_deploy(
+    release: &NetworkRelease,
+    seller_wallet_id: &[u8; 32],
+    code: &tee_market_api::StreamCode,
+    funding: u128,
+    held: u128,
+) -> Result<WalletCall, Skip> {
+    let init = service_init(release, seller_wallet_id);
+    let wallet = init.seller_wallet().map_err(|_| Skip::Config)?;
+    let owner = wallet[32..].try_into().map_err(|_| Skip::Config)?;
+    let envelope = tee_market_api::k1::deploy_envelope(
+        code,
+        &owner,
+        sbc3::STABLE_SERVICE_SALT,
+        &init.to_bytes(),
+    );
+    let funding = funding.max(tee_market_api::INIT_FEE + tee_market_api::ACCOUNT_START);
+    Ok(WalletCall {
+        to: service_address(release, seller_wallet_id)?,
+        method: crate::calls::DEPLOY.into(),
+        body: json!({"bytes":hex::encode(envelope)}),
+        value: funding.saturating_sub(held),
+    })
 }
 
 /// GOSH Sandbox §5 "Messages, events and access": `sandbox.configure` to the seller's own service.
@@ -794,24 +979,22 @@ pub fn purchase(
 
 /// GOSH Sandbox §§3-4, M C15.7: the DaughterOrder for `order` and the ordering wallet's R2 call
 /// `miner.order.order` with the price attached, its body in the native R5 encodings and the seller
-/// key's strict signature over H(DaughterOrder) as `authorization`. The dedicated ordering wallet
-/// differs from the seller wallet (§3).
+/// key's strict signature over H(DaughterOrder) as `authorization`. New purchases use the
+/// seller wallet; an existing paid order retains its original ordering wallet.
 pub fn daughter_order(
     release: &NetworkRelease,
     order: &VerifiedOrder,
     purchase: &Purchase,
     seller: &ed25519_dalek::SigningKey,
-    ordering_pubkey: &[u8; 32],
-) -> Result<(sandbox_records::DaughterOrder, WalletCall), Skip> {
-    let seller_pubkey = seller.verifying_key().to_bytes();
+    seller_wallet_id: &[u8; 32],
+    seller_generation: u64,
+    ordering_wallet_id: &[u8; 32],
+) -> Result<(sandbox_records::DaughterOrderV2, WalletCall), Skip> {
+    let seller_pubkey = *seller_wallet_id;
     let service = service_address(release, &seller_pubkey)?;
     let (network, vector) = (&release.network, &release.market_package_vector);
     let ordering_wallet =
-        sbc3::wallet(network, vector, ordering_pubkey).map_err(|_| Skip::Config)?;
-    let seller_wallet = sbc3::wallet(network, vector, &seller_pubkey).map_err(|_| Skip::Config)?;
-    if ordering_wallet == seller_wallet {
-        return Err(Skip::Config);
-    }
+        sbc3::wallet(network, vector, ordering_wallet_id).map_err(|_| Skip::Config)?;
     let order_contract =
         sbc3::operator_order(network, vector, &purchase.operator).map_err(|_| Skip::Config)?;
     let record = sandbox_records::DaughterOrder {
@@ -833,6 +1016,12 @@ pub fn daughter_order(
         module_generation: purchase.module_generation,
         price: purchase.price,
     };
+    let record = sandbox_records::DaughterOrderV2 {
+        order: record,
+        seller_wallet_id: *seller_wallet_id,
+        seller_generation,
+        ordering_wallet_id: *ordering_wallet_id,
+    };
     use ed25519_dalek::Signer;
     let authorization = seller.sign(&sandbox_records::crypto::sha256(&record.to_canonical()));
     let binding: serde_json::Value =
@@ -844,13 +1033,13 @@ pub fn daughter_order(
         "hosting_profile_sha256": hex::encode(purchase.hosting_profile_sha256),
         "tenant_sha256": hex::encode(purchase.tenant_sha256),
         "release_id": hex::encode(purchase.release_id),
-        "service": hex::encode(record.service),
+        "service": hex::encode(record.order.service),
         "lease": hex::encode(order.order),
         "lease_owner": hex::encode(order.terms.customer_pubkey),
         "lease_nonce": hex::encode(order.nonce),
         "lease_init_hash": hex::encode(order.init_hash),
-        "seller_pubkey": hex::encode(seller_pubkey),
-        "ordering_pubkey": hex::encode(ordering_pubkey),
+        "version":2,"seller_wallet_id": hex::encode(seller_wallet_id),"seller_generation":seller_generation,
+        "ordering_wallet_id": hex::encode(ordering_wallet_id),
         "module_release_id": hex::encode(purchase.module_release_id),
         "module_generation": purchase.module_generation,
         "service_binding": binding,
@@ -863,100 +1052,6 @@ pub fn daughter_order(
         value: purchase.price,
     };
     Ok((record, call))
-}
-
-/// The `selected_code_id` and `code_hash` of a deploy input `body` (an `AvmDeployBody`).
-pub(crate) fn deployed_code(body: &[u8]) -> Option<([u8; 32], [u8; 32])> {
-    DeployBody::parse(body).map(|d| (d.selected, d.code_hash))
-}
-
-/// K1: the package and exact Init bytes of a committed child deploy with this owner and salt.
-#[cfg(feature = "test-certificates")]
-pub(crate) fn child_init(
-    body: &[u8],
-    owner: &[u8; 32],
-    salt: &[u8],
-) -> Option<([u8; 32], Vec<u8>)> {
-    let deploy = DeployBody::parse(body)?;
-    (deploy.ui_name.is_empty()
-        && deploy.owner == *owner
-        && deploy.salt == salt
-        && *blake3::hash(deploy.init).as_bytes() == deploy.init_hash)
-        .then(|| (deploy.package, deploy.init.to_vec()))
-}
-
-/// The fields of an `AvmDeployBody` that the predicate reads (acki-nacki bce992d7
-/// `specs/avm-vm/avm-contracts.md`, Deploy Body Binary Layout: a 288-byte header, then ui_name,
-/// salt, init_data, code, descriptor, ABI, deploy metadata and the optional owner signature).
-struct DeployBody<'a> {
-    selected: [u8; 32],
-    package: [u8; 32],
-    code_hash: [u8; 32],
-    descriptor_hash: [u8; 32],
-    owner: [u8; 32],
-    init_hash: [u8; 32],
-    code_len: usize,
-    ui_name: &'a [u8],
-    salt: &'a [u8],
-    init: &'a [u8],
-}
-
-impl<'a> DeployBody<'a> {
-    const HEADER: usize = 288;
-
-    fn parse(body: &'a [u8]) -> Option<Self> {
-        let header = body.get(..Self::HEADER)?;
-        if header[..4] != *b"ACDP" {
-            return None;
-        }
-        let at = |offset: usize| -> [u8; 32] {
-            header[offset..offset + 32].try_into().unwrap_or([0; 32])
-        };
-        let u16_at =
-            |offset: usize| usize::from(u16::from_le_bytes([header[offset], header[offset + 1]]));
-        let u32_at = |offset: usize| {
-            usize::try_from(u32::from_le_bytes(
-                header[offset..offset + 4].try_into().unwrap_or([0; 4]),
-            ))
-            .ok()
-        };
-        let flags = u16_at(4);
-        let (ui_name_len, salt_len) = (u16_at(264), u16_at(266));
-        let (init_len, code_len) = (u32_at(268)?, u32_at(272)?);
-        let (descriptor_len, abi_len) = (u32_at(276)?, u32_at(280)?);
-        let meta_len = u16_at(284);
-        let signature_len = if flags & (1 << 5) != 0 { 64 } else { 0 };
-        let total = [
-            ui_name_len,
-            salt_len,
-            init_len,
-            code_len,
-            descriptor_len,
-            abi_len,
-            meta_len,
-            signature_len,
-        ]
-        .iter()
-        .try_fold(Self::HEADER, |sum, len| sum.checked_add(*len))?;
-        if total != body.len() {
-            return None;
-        }
-        let ui_name = &body[Self::HEADER..][..ui_name_len];
-        let salt = &body[Self::HEADER + ui_name_len..][..salt_len];
-        let init = &body[Self::HEADER + ui_name_len + salt_len..][..init_len];
-        Some(DeployBody {
-            selected: at(8),
-            package: at(40),
-            code_hash: at(72),
-            descriptor_hash: at(104),
-            owner: at(136),
-            init_hash: at(168),
-            code_len,
-            ui_name,
-            salt,
-            init,
-        })
-    }
 }
 
 fn hex32(text: &str) -> Option<[u8; 32]> {
@@ -1084,7 +1179,7 @@ impl Slots {
         self.config.is_some_and(|config| {
             config.enabled
                 && order.terms.profile == config.profile
-                && order.terms.price_per_minute >= config.min_price_per_minute
+                && order.terms.price_per_second >= config.min_price_per_second
         })
     }
 
@@ -1145,6 +1240,11 @@ impl Slots {
         }
     }
 
+    /// A `Done` order whose events are read no more: nothing asks for it again.
+    pub fn forget(&mut self, order: &A64) {
+        self.orders.remove(order);
+    }
+
     /// §1: a slot reconstructed on restart from verified chain and hosting state.
     pub fn restore(&mut self, order: A64, stage: Stage) {
         self.orders.insert(order, stage);
@@ -1163,4 +1263,4 @@ impl Slots {
 
 #[cfg(test)]
 #[path = "sandbox_tests.rs"]
-mod tests;
+pub(crate) mod tests;

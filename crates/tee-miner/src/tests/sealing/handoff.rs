@@ -1,24 +1,21 @@
 //! Technical section 6.2 and section 18 item 12: handoffs between sealing
 //! instances whose evidence is the verifier stand's synthetic SNP evidence,
 //! never hardware evidence. Each instance serves its operator API over TLS with
-//! a certificate of a test CA for 127.0.0.1, and port 8700 of a handoff target
+//! its self-signed certificate on 127.0.0.1, and port 8700 of a handoff target
 //! stands for the port of that server.
 use super::*;
-use crate::{
-    accounting::Record,
-    crypto,
-    handoff::Policy,
-    seal::Sink,
-    tests::{synthetic_snp, tls::Ca},
-    Seed,
-};
+use crate::{accounting::Record, crypto, handoff::Policy, seal::Sink, tests::synthetic_snp, Seed};
 use std::{
     collections::BTreeSet,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
 
+mod bounds;
 mod busy;
+mod pinned;
+mod retirement;
+mod rules;
 
 const RELEASE: [u8; 32] = [0xab; 32];
 /// The `policy_critical_at` of the test image.
@@ -67,14 +64,12 @@ struct Instance {
 async fn instance(
     disk: &Disk,
     chip: &Arc<TestChip>,
-    ca: &Arc<Ca>,
     snp: bool,
     tools: &[&str],
     peer: u16,
 ) -> Instance {
     instance_found(
         Store::start(std::slice::from_ref(&disk.path), chip.clone()),
-        ca,
         snp,
         tools,
         peer,
@@ -83,21 +78,30 @@ async fn instance(
 }
 
 /// An instance that starts with what `found` gives it.
-async fn instance_found(
+async fn instance_found(found: Found, snp: bool, tools: &[&str], peer: u16) -> Instance {
+    with_reports(found, snp, tools, peer, false).await
+}
+
+async fn with_reports(
     found: Found,
-    ca: &Arc<Ca>,
     snp: bool,
     tools: &[&str],
     peer: u16,
+    reports: bool,
 ) -> Instance {
     let tools: Vec<String> = tools.iter().map(|tool| (*tool).to_owned()).collect();
-    let policy = Policy::new_for_test(compiled(), POLICY_CRITICAL_AT, ca.certificate.der(), peer);
-    let ca = ca.clone();
-    let (key_mark, _failed) = KeyMark::new(found, move |seed, mut stop| {
-        let profiles = json!({"v":1,"profiles":{"bench":{"plugin":"bench",
+    let policy = Policy::new_for_test(compiled(), POLICY_CRITICAL_AT, peer);
+    let (key_mark, _failed) = KeyMark::new(found, move |seed| {
+        let mut profiles = json!({"v":1,"profiles":{"bench":{"plugin":"bench",
             "origins":{"api":"https://provider.invalid"},"params":{},
             "data_policy":"unspecified",
             "models":{"canonical":{"provider_model":"provider/model","reported":["provider/model"]}}}}});
+        let plugin: Box<dyn ProviderPlugin> = if reports {
+            profiles["profiles"][retirement::PROVIDER] = profiles["profiles"]["bench"].clone();
+            Box::new(Endpoint(Default::default(), true))
+        } else {
+            Box::new(crate::tests::bench::BenchPlugin::default())
+        };
         let attestor: Arc<dyn Attestor> = match snp {
             true => Arc::new(synthetic_snp::attestor()),
             false => Arc::new(MockAttestor::default()),
@@ -106,28 +110,14 @@ async fn instance_found(
             policy: Some(policy.clone()),
             ..seed
         };
-        let miner = Miner::build(
+        Miner::build(
             &json_body(profiles),
             tools.clone(),
-            vec![Box::new(crate::tests::bench::BenchPlugin::default())],
+            vec![plugin],
             attestor,
             |profile, sign| Origins::with_client(profile, sign, reqwest::Client::new()),
             seed,
-        )?;
-        let identity = miner.tls_identity();
-        let clock = Arc::new(std::sync::atomic::AtomicU64::new(now()));
-        let root = vec![ca.certificate.der().to_vec()];
-        let certificates =
-            crate::tls::CertificateState::new_for_test(identity.clone(), root, clock);
-        let ip = vec!["127.0.0.1".to_owned()];
-        let chain = ca.issue(&identity, ip, now() - 10, now() + 3600, true);
-        certificates.install(chain, "127.0.0.1".parse().unwrap())?;
-        let maintain: futures_util::future::BoxFuture<'static, Result<(), String>> =
-            Box::pin(async move {
-                let _ = stop.wait_for(|stopped| *stopped).await;
-                Ok(())
-            });
-        Ok((miner, Arc::new(certificates), maintain))
+        )
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -143,15 +133,17 @@ async fn instance_found(
                 continue;
             };
             let miner = &generation.miner;
-            let view = miner.admitted.lock().unwrap().clone();
+            // One lock for reading and renewing: a body that comes between must not be undone.
+            let mut admitted = miner.admitted.lock().unwrap();
+            let view = admitted.as_mut();
             if let Some(view) = view.filter(|view| *refreshing.borrow() && !view.withdrawn) {
-                miner.set_admitted(view);
+                view.seq = *miner.views.borrow() + 1;
+                miner.views.send_replace(view.seq);
             }
         }
     });
-    let tasks = Arc::default();
     Instance {
-        stand: Stand { key_mark, tasks },
+        stand: Stand { key_mark },
         port,
         serving,
         refresh,
@@ -298,8 +290,8 @@ fn frozen(stand: &Stand) -> bool {
 
 /// A first start of A on its own machine, bound to `owner`, with a credential and seller
 /// program states, whose handoffs go to the instance at `peer`.
-async fn old_instance(disk: &Disk, ca: &Arc<Ca>, owner: &SigningKey, peer: u16) -> Instance {
-    let a = instance(disk, &TestChip::new(1), ca, true, &["seller", "beta"], peer).await;
+async fn old_instance(disk: &Disk, owner: &SigningKey, peer: u16) -> Instance {
+    let a = instance(disk, &TestChip::new(1), true, &["seller", "beta"], peer).await;
     admit(&a.stand, 5, &measurements()).await;
     install_opening(&a.stand, &measurements()).await;
     assert_eq!(a.stand.bind(owner).await.0, 200);
@@ -379,13 +371,12 @@ async fn taken(b: &Stand, sign: [u8; 32], answer: impl std::future::Future<Outpu
 /// stays frozen, answers `{"seq"}` and exits once that answer is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_handoff_moves_only_the_keys_and_the_old_instance_erases_and_exits() {
-    let ca = Arc::new(Ca::new());
     let (b_disk, b_chip) = (Disk::new(), TestChip::new(2));
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
     let (before, a_status) = (b.stand.status().await, a.stand.status().await);
     let (sign, b_sign) = (a.stand.sign(), b.stand.sign());
     let request_id = "11".repeat(16);
@@ -394,7 +385,23 @@ async fn t6_2_a_handoff_moves_only_the_keys_and_the_old_instance_erases_and_exit
         result: watch::channel(None).1,
         bytes: 0,
         protected: None,
+        context: [0; 32],
+        end: watch::channel(false).0,
+        answered: false,
     };
+    let mut pending = ["22", "33"].map(|tag| tag.repeat(16)).into_iter();
+    let draining = pending.by_ref().map(|id| {
+        let held = Record {
+            tool: Some("seller".to_owned()),
+            result: watch::channel(None).1,
+            bytes: 0,
+            protected: None,
+            context: [0; 32],
+            end: watch::channel(false).0,
+            answered: false,
+        };
+        (id, held)
+    });
     let miner = a.stand.miner();
     miner
         .records
@@ -402,8 +409,22 @@ async fn t6_2_a_handoff_moves_only_the_keys_and_the_old_instance_erases_and_exit
         .unwrap()
         .entries
         .insert(request_id.clone(), record);
-    let root = reqwest::Certificate::from_der(ca.certificate.der()).unwrap();
-    let client = reqwest::Client::builder().add_root_certificate(root);
+    {
+        let mut records = miner.records.lock().unwrap();
+        records.entries.extend(draining);
+        let completed = Record {
+            tool: None,
+            result: watch::channel(None).1,
+            bytes: 0,
+            protected: None,
+            context: [0; 32],
+            end: watch::channel(false).0,
+            answered: false,
+        };
+        records.entries.insert("44".repeat(16), completed);
+        assert_eq!(records.entries.len(), 4);
+    }
+    let client = reqwest::Client::builder().danger_accept_invalid_certs(true);
     let client = client.build().unwrap();
     let body = secret(&a_status, &owner, 2, &plaintext(b_sign, &measurements()));
     let url = format!("https://127.0.0.1:{}/v1/secrets", a.port);
@@ -424,16 +445,33 @@ async fn t6_2_a_handoff_moves_only_the_keys_and_the_old_instance_erases_and_exit
         "22".repeat(32)
     );
     let infer = || a.stand.call("seller", Method::POST, &infer, b"{}".to_vec());
-    refused(infer().await, 503, "not_ready");
+    let received = infer().await;
+    assert_eq!(received.0, 503, "new inference crossed the freeze");
+    refused(received, 503, "not_ready");
     settle().await;
     assert!(!answer.is_finished());
     assert_eq!(b.stand.sign(), b_sign);
+    for tag in ["22", "33"] {
+        miner
+            .records
+            .lock()
+            .unwrap()
+            .entries
+            .remove(&tag.repeat(16))
+            .unwrap();
+        miner.receipts_changed.send_replace(());
+        settle().await;
+        assert!(!answer.is_finished());
+        assert_eq!(b.stand.sign(), b_sign);
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(b.stand.sign(), b_sign, "seller debt");
     let receipt = format!("/v1/receipts/{request_id}");
     let deleted = a.stand.call("seller", Method::DELETE, &receipt, vec![]);
     assert_eq!(deleted.await.0, 200);
     assert_eq!(answer.await.unwrap(), (200, json_body(json!({"seq":2}))));
     let exited = tokio::time::timeout(Duration::from_secs(10), a.stand.key_mark.exited());
-    exited.await.unwrap();
+    assert!(exited.await.is_ok(), "A did not signal exit");
     assert_eq!(a_disk.seqs(), [None, None]);
     refused(infer().await, 503, "not_ready");
     let after = b.stand.status().await;
@@ -451,7 +489,7 @@ async fn t6_2_a_handoff_moves_only_the_keys_and_the_old_instance_erases_and_exit
     assert_eq!(after["profiles"]["bench"]["ready"], false);
     assert_eq!(b.stand.state().await, (200, b"own state".to_vec()));
     drop(b);
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller"], 0).await;
     assert_eq!(b.stand.sign(), sign);
 }
 
@@ -459,13 +497,12 @@ async fn t6_2_a_handoff_moves_only_the_keys_and_the_old_instance_erases_and_exit
 /// `done`, and A then erases both slots; both roles are refused without a body of §10.13.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_handoff_repeated_after_a_crash_ends_with_done() {
-    let ca = Arc::new(Ca::new());
     let (b_disk, b_chip) = (Disk::new(), TestChip::new(2));
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller", "beta"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller", "beta"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, unanswering(&b).await).await;
+    let a = old_instance(&a_disk, &owner, unanswering(&b).await).await;
     let (sign, b_sign) = (a.stand.sign(), b.stand.sign());
     let mut answer = Box::pin(handoff(
         &a.stand,
@@ -477,11 +514,10 @@ async fn t6_2_a_handoff_repeated_after_a_crash_ends_with_done() {
     drop(answer);
     drop((a, b));
     // A stopped without step 5; restart it from the slots that it left.
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller", "beta"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller", "beta"], 0).await;
     let a = instance(
         &a_disk,
         &TestChip::new(1),
-        &ca,
         true,
         &["seller", "beta"],
         b.port,
@@ -491,6 +527,28 @@ async fn t6_2_a_handoff_repeated_after_a_crash_ends_with_done() {
     assert!(frozen(&a.stand));
     refused(a.stand.put("seller", b"later").await, 503, "not_ready");
     assert_eq!(a.stand.state().await, (200, b"own state".to_vec()));
+    refused(
+        handoff(&a.stand, &owner, 3, plaintext(b_sign, &measurements())).await,
+        403,
+        "peer_rejected",
+    );
+    let body = start_body(&"51".repeat(32), sign);
+    let started = b
+        .stand
+        .call("operator", Method::POST, "/v1/import/start", body.clone());
+    refused(started.await, 403, "peer_rejected");
+    admit(&b.stand, 5, &measurements()).await;
+    let started = b
+        .stand
+        .call("operator", Method::POST, "/v1/import/start", body);
+    let started: Value = serde_json::from_slice(&started.await.1).unwrap();
+    assert_eq!(
+        (started["done"].clone(), started.get("nonce")),
+        (json!(true), None)
+    );
+    admit(&a.stand, 5, &measurements()).await;
+    // T §6.1: the restored credential becomes active with this first view, and the freeze still
+    // refuses the request.
     tokio::time::timeout(Duration::from_secs(10), async {
         while a
             .stand
@@ -518,26 +576,6 @@ async fn t6_2_a_handoff_repeated_after_a_crash_ends_with_done() {
         503,
         "not_ready",
     );
-    refused(
-        handoff(&a.stand, &owner, 3, plaintext(b_sign, &measurements())).await,
-        403,
-        "peer_rejected",
-    );
-    let body = start_body(&"51".repeat(32), sign);
-    let started = b
-        .stand
-        .call("operator", Method::POST, "/v1/import/start", body.clone());
-    refused(started.await, 403, "peer_rejected");
-    admit(&b.stand, 5, &measurements()).await;
-    let started = b
-        .stand
-        .call("operator", Method::POST, "/v1/import/start", body);
-    let started: Value = serde_json::from_slice(&started.await.1).unwrap();
-    assert_eq!(
-        (started["done"].clone(), started.get("nonce")),
-        (json!(true), None)
-    );
-    admit(&a.stand, 5, &measurements()).await;
     assert_ne!(a_disk.seqs(), [None, None]);
     let answer = handoff(&a.stand, &owner, 3, plaintext(b_sign, &measurements()));
     assert_eq!(answer.await, (200, json_body(json!({"seq":3}))));
@@ -557,20 +595,42 @@ async fn t6_2_a_handoff_repeated_after_a_crash_ends_with_done() {
 /// keeps its state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_the_old_instance_refuses_a_peer_that_fails_its_checks() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b_disk = Disk::new();
+    let b = instance(&b_disk, &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
-    let no_tee = instance(&Disk::new(), &TestChip::new(3), &ca, false, &["seller"], 0).await;
+    let no_tee = instance(&Disk::new(), &TestChip::new(3), false, &["seller"], 0).await;
     admit(&no_tee.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let (a_disk, b_sign) = (Disk::new(), b.stand.sign());
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
-    let to_no_tee = old_instance(&Disk::new(), &ca, &owner, no_tee.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
+    let to_no_tee = old_instance(&Disk::new(), &owner, no_tee.port).await;
+    for status in [200, 500] {
+        let reply = axum::http::StatusCode::from_u16(status).unwrap();
+        let router = axum::Router::new().route(
+            "/v1/import/start",
+            axum::routing::post(move || async move { (reply, "{") }),
+        );
+        let port = serve_peer_router(&b, router).await;
+        let disk = Disk::new();
+        let old = old_instance(&disk, &owner, port).await;
+        let before = (old.stand.sign(), disk.seqs());
+        refused(
+            handoff(&old.stand, &owner, 2, plaintext(b_sign, &measurements())).await,
+            502,
+            "peer_error",
+        );
+        assert_eq!((old.stand.sign(), disk.seqs()), before);
+        assert!(!frozen(&old.stand));
+    }
     let mut other = measurements();
     other.push(b' ');
     let slots = a_disk.seqs();
+    let source_before = a_disk.bytes();
+    let peer_bytes = b_disk.bytes();
     let unchanged = |a: &Instance| {
         assert_eq!(b.stand.sign(), b_sign);
+        assert!(b_disk.bytes() == peer_bytes);
+        assert!(a_disk.bytes() == source_before);
         assert!(!frozen(&a.stand));
         assert_eq!(a_disk.seqs(), slots);
     };
@@ -605,8 +665,15 @@ async fn t6_2_the_old_instance_refuses_a_peer_that_fails_its_checks() {
     // A greater `critical_at` gives A new keys first (§6.1).
     admit(&a.stand, POLICY_CRITICAL_AT + 1, &measurements()).await;
     assert_eq!(a.stand.bind(&owner).await.0, 200);
+    let changed = a_disk.bytes();
+    let new_sign = a.stand.sign();
+    assert!(changed != source_before);
     let answer = handoff(&a.stand, &owner, 1, plaintext(b_sign, &measurements()));
     refused(answer.await, 403, "peer_rejected");
+    assert_eq!(a.stand.sign(), new_sign);
+    assert!(!frozen(&a.stand));
+    assert!(a_disk.bytes() == changed);
+    assert!(b_disk.bytes() == peer_bytes);
     assert_eq!(b.stand.sign(), b_sign);
 }
 
@@ -619,12 +686,13 @@ async fn t6_2_the_old_instance_refuses_a_peer_that_fails_its_checks() {
 /// its keys, and A, whose secret B refused, answers `502 peer_error` and ends its freeze.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_the_new_instance_refuses_an_import_that_fails_its_checks() {
-    let ca = Arc::new(Ca::new());
     let owner = SigningKey::from_bytes(&[0x17; 32]);
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let b_sign = b.stand.sign();
-    let a = old_instance(&Disk::new(), &ca, &owner, b.port).await;
+    let source_disk = Disk::new();
+    let a = old_instance(&source_disk, &owner, b.port).await;
+    let source_bytes = source_disk.bytes();
     let sign = a.miner_seed();
     let nonce = [0x41; 32];
     let peer = start(&a.stand, &b.stand, nonce).await;
@@ -636,7 +704,10 @@ async fn t6_2_the_new_instance_refuses_an_import_that_fails_its_checks() {
         &aad,
         keys(&a.stand, &sign, 5),
     );
-    refused(answer.await, 409, "stale_nonce");
+    let stale = answer.await;
+    assert_eq!(stale.0, 409, "the challenge was not issued by B");
+    refused(stale, 409, "stale_nonce");
+    let before_rejection = b.stand.status().await;
     let answer = finish(
         &a.stand,
         &b.stand,
@@ -644,7 +715,16 @@ async fn t6_2_the_new_instance_refuses_an_import_that_fails_its_checks() {
         &aad,
         keys(&a.stand, &[0x31; 32], 5),
     );
-    refused(answer.await, 403, "peer_rejected");
+    let rejected_key = answer.await;
+    assert_eq!(rejected_key.0, 403, "another signing key was admitted");
+    refused(rejected_key, 403, "peer_rejected");
+    let rejected = b.stand.status().await;
+    assert!(rejected["owner_binding"].is_null());
+    for name in ["sign", "kem", "tls_spki_sha256"] {
+        let public = &before_rejection["key_manifest"][name];
+        assert!(public.is_string(), "{name}");
+        assert_eq!(&rejected["key_manifest"][name], public, "{name}");
+    }
     let answer = finish(&a.stand, &b.stand, peer, &aad, keys(&a.stand, &sign, 5));
     refused(answer.await, 409, "stale_nonce");
     let peer = start(&a.stand, &b.stand, nonce).await;
@@ -662,16 +742,9 @@ async fn t6_2_the_new_instance_refuses_an_import_that_fails_its_checks() {
         400,
         "bad_secret",
     );
+    // A second start supersedes the first even when both openings fit.
     let peer = start(&a.stand, &b.stand, nonce).await;
-    let expired = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
-    b.stand
-        .miner()
-        .imports
-        .lock()
-        .unwrap()
-        .get_mut(&peer)
-        .unwrap()
-        .1 = expired;
+    start(&a.stand, &b.stand, nonce).await;
     let aad = [nonce, peer].concat();
     let answer = finish(&a.stand, &b.stand, peer, &aad, keys(&a.stand, &sign, 5));
     refused(answer.await, 409, "stale_nonce");
@@ -682,9 +755,9 @@ async fn t6_2_the_new_instance_refuses_an_import_that_fails_its_checks() {
     refused(answer.await, 413, "too_large");
     assert_eq!(b.stand.sign(), b_sign);
     // A whole handoff to a B whose `critical_at` differs from A's `sign_mark`.
-    let marked = instance(&Disk::new(), &TestChip::new(4), &ca, true, &["seller"], 0).await;
+    let marked = instance(&Disk::new(), &TestChip::new(4), true, &["seller"], 0).await;
     admit(&marked.stand, 6, &measurements()).await;
-    let to_marked = old_instance(&Disk::new(), &ca, &owner, marked.port).await;
+    let to_marked = old_instance(&Disk::new(), &owner, marked.port).await;
     let marked_sign = marked.stand.sign();
     let answer = handoff(
         &to_marked.stand,
@@ -698,7 +771,7 @@ async fn t6_2_the_new_instance_refuses_an_import_that_fails_its_checks() {
     // A B that does not seal.
     let chip = TestChip::new(5);
     chip.set(|report| report.refuse_key = true);
-    let unsealed = instance(&Disk::new(), &chip, &ca, true, &["seller"], 0).await;
+    let unsealed = instance(&Disk::new(), &chip, true, &["seller"], 0).await;
     admit(&unsealed.stand, 5, &measurements()).await;
     assert!(!unsealed.stand.sealed().await);
     let body = start_body(&hex::encode(nonce), a.stand.sign());
@@ -706,7 +779,7 @@ async fn t6_2_the_new_instance_refuses_an_import_that_fails_its_checks() {
         .stand
         .call("operator", Method::POST, "/v1/import/start", body);
     refused(started.await, 409, "unsupported");
-    let to_unsealed = old_instance(&Disk::new(), &ca, &owner, unsealed.port).await;
+    let to_unsealed = old_instance(&Disk::new(), &owner, unsealed.port).await;
     let unsealed_sign = unsealed.stand.sign();
     let answer = handoff(
         &to_unsealed.stand,
@@ -718,10 +791,12 @@ async fn t6_2_the_new_instance_refuses_an_import_that_fails_its_checks() {
     assert!(!frozen(&to_unsealed.stand));
     // An operator key bound between `import/start` and `import/finish`.
     let peer = start(&a.stand, &b.stand, nonce).await;
-    assert_eq!(
-        b.stand.bind(&SigningKey::from_bytes(&[0x18; 32])).await.0,
-        200
-    );
+    let bound_owner = SigningKey::from_bytes(&[0x18; 32]);
+    let first = b.stand.bind(&bound_owner).await;
+    assert_eq!(first.0, 200);
+    let status = b.stand.status().await;
+    assert_eq!(b.stand.bind(&bound_owner).await, first);
+    refused(b.stand.bind(&owner).await, 409, "operator_set");
     let aad = [nonce, peer].concat();
     let answer = finish(&a.stand, &b.stand, peer, &aad, keys(&a.stand, &sign, 5));
     refused(answer.await, 409, "operator_set");
@@ -734,8 +809,14 @@ async fn t6_2_the_new_instance_refuses_an_import_that_fails_its_checks() {
     let answer = handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements()));
     refused(answer.await, 502, "peer_error");
     assert!(!frozen(&a.stand));
+    let after = b.stand.status().await;
+    for field in ["key_manifest", "owner_binding", "last_seq", "tool_data"] {
+        assert_eq!(after[field], status[field], "{field}");
+    }
+    assert!(source_disk.bytes() == source_bytes);
+    assert_eq!(a.stand.state().await, (200, b"own state".to_vec()));
     // The same keys, nonces and evidence move to an unbound B.
-    let free = instance(&Disk::new(), &TestChip::new(6), &ca, true, &["seller"], 0).await;
+    let free = instance(&Disk::new(), &TestChip::new(6), true, &["seller"], 0).await;
     admit(&free.stand, 5, &measurements()).await;
     let peer = start(&a.stand, &free.stand, nonce).await;
     let aad = [nonce, peer].concat();
@@ -749,9 +830,8 @@ async fn t6_2_the_new_instance_refuses_an_import_that_fails_its_checks() {
 /// even after A restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_failed_import_write_keeps_the_old_instance_frozen() {
-    let ca = Arc::new(Ca::new());
     let (b_disk, b_chip) = (Disk::new(), TestChip::new(2));
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let b_miner = b.stand.miner();
     let b_disk_handle = b_miner.disk.as_ref().unwrap();
@@ -772,7 +852,7 @@ async fn t6_2_a_failed_import_write_keeps_the_old_instance_frozen() {
     let port = serve_peer_router(&b, router.layer(axum::middleware::from_fn(observe))).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, port).await;
+    let a = old_instance(&a_disk, &owner, port).await;
     let sign = a.stand.sign();
     let b_sign = b.stand.sign();
     let b_tls = b_miner.tls_identity.spki_sha256();
@@ -783,13 +863,13 @@ async fn t6_2_a_failed_import_write_keeps_the_old_instance_frozen() {
     assert_eq!(b.stand.sign(), sign, "B holds the keys in memory only");
     assert!(!b.stand.sealed().await);
     drop(b);
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller"], 0).await;
     assert_eq!(b.stand.sign(), sign, "B restores the imported slot");
 
     let frozen_before_restart = frozen(&a.stand);
     drop(a);
     let found = Store::start(std::slice::from_ref(&a_disk.path), TestChip::new(1));
-    let a = instance_found(found, &ca, true, &["seller", "beta"], b.port).await;
+    let a = instance_found(found, true, &["seller", "beta"], b.port).await;
     assert_eq!(*a.stand.miner().keys_left(), BTreeSet::from([b_tls]));
     assert!(frozen_before_restart);
     assert!(frozen(&a.stand));
@@ -800,13 +880,12 @@ async fn t6_2_a_failed_import_write_keeps_the_old_instance_frozen() {
 /// once are tried again, and the handoff completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_writes_that_fail_once_are_tried_again_and_the_handoff_completes() {
-    let ca = Arc::new(Ca::new());
     let (b_disk, b_chip) = (Disk::new(), TestChip::new(2));
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
     let (sign, b_sign) = (a.stand.sign(), b.stand.sign());
     for stand in [&a.stand, &b.stand] {
         let store = stand.miner().disk.clone().unwrap().store.clone();
@@ -818,7 +897,7 @@ async fn t6_2_writes_that_fail_once_are_tried_again_and_the_handoff_completes() 
     assert_eq!(b.stand.sign(), sign);
     assert!(b.stand.sealed().await);
     drop(b);
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller"], 0).await;
     assert_eq!(b.stand.sign(), sign);
 }
 
@@ -826,12 +905,11 @@ async fn t6_2_writes_that_fail_once_are_tried_again_and_the_handoff_completes() 
 /// `502 peer_error`, stays frozen, seals nothing more and keeps both slots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_an_unanswered_import_finish_keeps_the_old_instance_frozen() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
     let slots = a_disk.seqs();
     let b_miner = b.stand.miner();
     // B's write of the keys waits until its server stopped with the request.
@@ -862,12 +940,11 @@ async fn t6_2_an_unanswered_import_finish_keeps_the_old_instance_frozen() {
 /// seals nothing more and keeps both slots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_handoff_dropped_before_the_answer_to_import_finish_keeps_the_old_instance_frozen() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, unanswering(&b).await).await;
+    let a = old_instance(&a_disk, &owner, unanswering(&b).await).await;
     let (sign, slots) = (a.stand.sign(), a_disk.seqs());
     let plaintext = plaintext(b.stand.sign(), &measurements());
     let mut answer = Box::pin(handoff(&a.stand, &owner, 2, plaintext));
@@ -879,12 +956,11 @@ async fn t6_2_a_handoff_dropped_before_the_answer_to_import_finish_keeps_the_old
     assert_ne!(a_disk.seqs(), slots, "the marker has been flushed");
 }
 
-/// T §6.2: B can take an unanswered `import/finish` after it issued a nonce for a retry.
-/// The retry then gets `409 stale_nonce` and A stays frozen with both slots intact.
+/// A delayed finish loses to a newer start. If the new answer is lost and A
+/// receives the stale answer instead, A stays frozen with both slots intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_stale_nonce_from_the_same_peer_keeps_the_old_instance_frozen() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let delayed = Arc::new(Mutex::new(None));
     let (received, mut finish_answer) = watch::channel(None);
@@ -904,9 +980,10 @@ async fn t6_2_a_stale_nonce_from_the_same_peer_keeps_the_old_instance_frozen() {
                 received.send_replace(None);
                 return std::future::pending().await;
             };
-            assert_eq!(next.clone().run(first).await.status(), 200);
+            let stale = next.clone().run(first).await;
             let request = delayed.lock().unwrap().take().unwrap();
-            let response = next.run(request).await;
+            assert_eq!(next.run(request).await.status(), 200);
+            let response = stale;
             let (parts, body) = response.into_parts();
             let body = to_bytes(body, usize::MAX).await.unwrap();
             received.send_replace(Some((parts.status.as_u16(), body.to_vec())));
@@ -917,7 +994,7 @@ async fn t6_2_a_stale_nonce_from_the_same_peer_keeps_the_old_instance_frozen() {
     let port = serve_peer_router(&b, router.layer(axum::middleware::from_fn(retry))).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, port).await;
+    let a = old_instance(&a_disk, &owner, port).await;
     let (sign, b_sign, slots) = (a.stand.sign(), b.stand.sign(), a_disk.seqs());
     let mut first = Box::pin(handoff(
         &a.stand,
@@ -929,6 +1006,11 @@ async fn t6_2_a_stale_nonce_from_the_same_peer_keeps_the_old_instance_frozen() {
         answer = &mut first => panic!("the first import/finish was answered: {answer:?}"),
         ready = tokio::time::timeout(Duration::from_secs(10), finish_answer.changed()) => ready.unwrap().unwrap(),
     }
+    // The first finish reached the delayed handler. Reopen A's durable bytes
+    // before allowing either the late answer or the second attempt.
+    let saved = Store::start(std::slice::from_ref(&a_disk.path), TestChip::new(1));
+    let peer = b.stand.miner().tls_identity.spki_sha256();
+    assert_eq!(saved.state.unwrap().keys_left, BTreeSet::from([peer]));
     drop(first);
     assert_eq!(b.stand.sign(), b_sign);
     assert!(frozen(&a.stand));
@@ -952,15 +1034,14 @@ async fn t6_2_a_stale_nonce_from_the_same_peer_keeps_the_old_instance_frozen() {
 /// verified instance C before sending any keys. A stays frozen and C keeps its own keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_handoff_to_another_instance_is_rejected_while_keys_may_have_left() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
-    let c = instance(&Disk::new(), &TestChip::new(3), &ca, true, &["seller"], 0).await;
+    let c = instance(&Disk::new(), &TestChip::new(3), true, &["seller"], 0).await;
     admit(&c.stand, 5, &measurements()).await;
     let (to, target) = watch::channel(unanswering(&b).await);
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, relay(target).await).await;
+    let a = old_instance(&a_disk, &owner, relay(target).await).await;
     let (sign, c_sign) = (a.stand.sign(), c.stand.sign());
     let answer = handoff(
         &a.stand,
@@ -978,7 +1059,7 @@ async fn t6_2_a_handoff_to_another_instance_is_rejected_while_keys_may_have_left
     let answer = handoff(&a.stand, &owner, 3, plaintext(c_sign, &measurements()));
     refused(answer.await, 403, "peer_rejected");
     // C gave a nonce but received no `import/finish`.
-    assert_eq!(c.stand.miner().imports.lock().unwrap().len(), 1);
+    assert!(c.stand.miner().imports.lock().unwrap().is_some());
     assert!(frozen(&a.stand));
     refused(a.stand.put("seller", b"later").await, 503, "not_ready");
     assert_eq!((b.stand.sign(), c.stand.sign()), (sign, c_sign));
@@ -989,15 +1070,14 @@ async fn t6_2_a_handoff_to_another_instance_is_rejected_while_keys_may_have_left
 /// end of its disk, and keeps its own keys, its state and both slots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_the_new_instance_refuses_keys_that_its_disk_cannot_hold() {
-    let ca = Arc::new(Ca::new());
     // Slot 1 holds a sealed state of at most 2048 bytes.
     let b_disk = Disk::sized(SLOT + 84 + 2048);
-    let b = instance(&b_disk, &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&b_disk, &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     assert_eq!(b.stand.put("seller", b"previous").await.0, 200);
     let (old, bytes) = (b.stand.miner(), b_disk.bytes());
     let owner = SigningKey::from_bytes(&[0x17; 32]);
-    let a = old_instance(&Disk::new(), &ca, &owner, b.port).await;
+    let a = old_instance(&Disk::new(), &owner, b.port).await;
     assert_eq!(a.stand.put("seller", &[7; 2048]).await.0, 200);
     let nonce = [0x41; 32];
     let peer = start(&a.stand, &b.stand, nonce).await;
@@ -1018,19 +1098,10 @@ async fn t6_2_the_new_instance_refuses_keys_that_its_disk_cannot_hold() {
 /// a state of exactly 1 MiB is sealed and restored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_the_new_instance_takes_keys_up_to_a_state_of_one_mib() {
-    let ca = Arc::new(Ca::new());
     let (b_disk, b_chip) = (Disk::new(), TestChip::new(2));
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller", "beta"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller", "beta"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
-    let a = instance(
-        &Disk::new(),
-        &TestChip::new(1),
-        &ca,
-        true,
-        &["seller"],
-        b.port,
-    )
-    .await;
+    let a = instance(&Disk::new(), &TestChip::new(1), true, &["seller"], b.port).await;
     admit(&a.stand, 5, &measurements()).await;
     // What B's second seller program adds to a state with the same items.
     let own = b.stand.len() - a.stand.len();
@@ -1059,7 +1130,7 @@ async fn t6_2_the_new_instance_takes_keys_up_to_a_state_of_one_mib() {
     }
     assert_eq!((b.stand.sign(), b.stand.len()), (sign, 1 << 20));
     drop(b);
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller", "beta"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller", "beta"], 0).await;
     assert_eq!((b.stand.sign(), b.stand.len()), (sign, 1 << 20));
 }
 
@@ -1067,25 +1138,24 @@ async fn t6_2_the_new_instance_takes_keys_up_to_a_state_of_one_mib() {
 /// again; that machine error stops A's sealing, and A serves on unsealed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_failed_write_of_the_peer_sends_no_import_finish() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
     drop(a);
     let slots = a_disk.seqs();
     // A starts again on its disk, which now takes no write.
     let read_only = std::fs::File::open(&a_disk.path).unwrap();
     let found = Store::open(read_only, TestChip::new(1)).unwrap();
-    let a = instance_found(found, &ca, true, &["seller", "beta"], b.port).await;
+    let a = instance_found(found, true, &["seller", "beta"], b.port).await;
     admit(&a.stand, 5, &measurements()).await;
     let b_sign = b.stand.sign();
     assert!(a.stand.sealed().await);
     let answer = handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements())).await;
     refused(answer, 500, "internal");
     assert_eq!(b.stand.sign(), b_sign);
-    assert_eq!(b.stand.miner().imports.lock().unwrap().len(), 1);
+    assert!(b.stand.miner().imports.lock().unwrap().is_some());
     assert!(!frozen(&a.stand));
     assert!(!a.stand.sealed().await);
     assert_eq!(a_disk.seqs(), slots);
@@ -1096,13 +1166,12 @@ async fn t6_2_a_failed_write_of_the_peer_sends_no_import_finish() {
 /// leaves an empty set on disk before A can serve again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_definitive_refusal_seals_the_state_without_the_peer() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     // B admits A but refuses the transferred keys' older sign_mark.
     admit(&b.stand, 6, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
     let b_sign = b.stand.sign();
     let previous = a_disk.seqs().into_iter().max().unwrap().unwrap();
     let answer = handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements())).await;
@@ -1118,7 +1187,6 @@ async fn t6_2_a_definitive_refusal_seals_the_state_without_the_peer() {
     let a = instance(
         &a_disk,
         &TestChip::new(1),
-        &ca,
         true,
         &["seller", "beta"],
         b.port,
@@ -1128,17 +1196,69 @@ async fn t6_2_a_definitive_refusal_seals_the_state_without_the_peer() {
     assert_eq!(a.stand.put("seller", b"later").await.0, 200);
 }
 
+/// T §6.2 steps 4 and 5: from the moment B may hold the keys, A signs no handover with them, also
+/// after a restart and after its last erase; a definitive refusal by B lets A sign again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t6_2_the_old_instance_signs_nothing_once_its_keys_may_have_left() {
+    async fn handover(a: &Stand) -> Answer {
+        let applied = json_body(json!({"sale_capacity":{"config_seq":2,"models":{}}}));
+        let put = a.call("seller", Method::PUT, "/v1/tool/admitted", applied);
+        assert_eq!(put.await.0, 200);
+        let body = json!({"stream":"11".repeat(64),"buyer_box_pubkey":"09".repeat(32)});
+        a.call("seller", Method::POST, "/v1/handover", json_body(body))
+            .await
+    }
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    let config = json_body(
+        json!({"address":"old.example:8701","cache_key":"41".repeat(32),
+        "models":{"canonical":{"https://bench.example/v1":{"prices":[1,1,1],"deals":1}}}}),
+    );
+    // B refuses the keys' older sign_mark in the first round.
+    for critical_at in [6, 5] {
+        let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
+        admit(&b.stand, critical_at, &measurements()).await;
+        let a_disk = Disk::new();
+        let a = old_instance(&a_disk, &owner, unanswering(&b).await).await;
+        let configured = a.stand.secret(&owner, "seller/config", 2, &config);
+        assert_eq!(configured.await.0, 200);
+        assert_eq!(handover(&a.stand).await.0, 200);
+        let (sign, b_sign) = (a.stand.sign(), b.stand.sign());
+        let mut answer = Box::pin(handoff(
+            &a.stand,
+            &owner,
+            3,
+            plaintext(b_sign, &measurements()),
+        ));
+        if critical_at == 6 {
+            refused(answer.await, 502, "peer_error");
+            assert_eq!(handover(&a.stand).await.0, 200);
+            continue;
+        }
+        taken(&b.stand, sign, &mut answer).await;
+        drop(answer);
+        refused(handover(&a.stand).await, 503, "not_ready");
+        drop(a);
+        let chip = TestChip::new(1);
+        let a = instance(&a_disk, &chip, true, &["seller", "beta"], b.port).await;
+        refused(handover(&a.stand).await, 503, "not_ready");
+        admit(&a.stand, 5, &measurements()).await;
+        let answer = handoff(&a.stand, &owner, 3, plaintext(b_sign, &measurements()));
+        assert_eq!(answer.await, (200, json_body(json!({"seq":3}))));
+        assert_eq!(a_disk.seqs(), [None, None]);
+        refused(handover(&a.stand).await, 503, "not_ready");
+    }
+}
+
 /// T §6.2 step 5: A answers the secret 200 and exits only with both slots erased. When the
 /// erase fails after B took the keys, A answers `500 internal` without the exit, stays frozen
 /// and does not take the secret's `seq`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_failed_erase_after_the_import_is_not_answered_as_a_finished_handoff() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, unanswering(&b).await).await;
+    let a = old_instance(&a_disk, &owner, unanswering(&b).await).await;
     let (sign, b_sign) = (a.stand.sign(), b.stand.sign());
     let mut answer = Box::pin(handoff(
         &a.stand,
@@ -1154,7 +1274,7 @@ async fn t6_2_a_failed_erase_after_the_import_is_not_answered_as_a_finished_hand
     // but A's disk now refuses the erase.
     let read_only = std::fs::File::open(&a_disk.path).unwrap();
     let found = Store::open(read_only, TestChip::new(1)).unwrap();
-    let a = instance_found(found, &ca, true, &["seller", "beta"], b.port).await;
+    let a = instance_found(found, true, &["seller", "beta"], b.port).await;
     admit(&a.stand, 5, &measurements()).await;
     install_opening(&a.stand, &measurements()).await;
     let plaintext = plaintext(b.stand.sign(), &measurements());
@@ -1185,12 +1305,11 @@ async fn t6_2_a_failed_erase_after_the_import_is_not_answered_as_a_finished_hand
 /// receipt gives `403 peer_rejected`: nothing moves, and A ends its freeze.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_release_dropped_while_the_old_instance_waits_is_not_given_the_keys() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
     let (b_sign, slots) = (b.stand.sign(), a_disk.seqs());
     let request_id = "11".repeat(16);
     let record = Record {
@@ -1198,6 +1317,9 @@ async fn t6_2_a_release_dropped_while_the_old_instance_waits_is_not_given_the_ke
         result: watch::channel(None).1,
         bytes: 0,
         protected: None,
+        context: [0; 32],
+        end: watch::channel(false).0,
+        answered: false,
     };
     let miner = a.stand.miner();
     miner
@@ -1236,8 +1358,7 @@ impl Instance {
 /// body neither lowers the transfer mark nor drops a known cutoff. Nothing moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_the_old_instance_refuses_a_retired_peer_and_a_transfer_mark_its_key_predates() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let b_sign = b.stand.sign();
@@ -1248,7 +1369,7 @@ async fn t6_2_the_old_instance_refuses_a_retired_peer_and_a_transfer_mark_its_ke
     ];
     for (transfer, retire_at, later) in views {
         let a_disk = Disk::new();
-        let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+        let a = old_instance(&a_disk, &owner, b.port).await;
         admit_view(&a.stand, 5, transfer, retire_at, &measurements()).await;
         let later = later.unwrap_or(transfer);
         admit_view(&a.stand, 5, later, None, &measurements()).await;
@@ -1260,7 +1381,7 @@ async fn t6_2_the_old_instance_refuses_a_retired_peer_and_a_transfer_mark_its_ke
         assert_eq!(b.stand.sign(), b_sign);
     }
     // The same B takes the keys of an A with a current view.
-    let a = old_instance(&Disk::new(), &ca, &owner, b.port).await;
+    let a = old_instance(&Disk::new(), &owner, b.port).await;
     let answer = handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements()));
     assert_eq!(answer.await, (200, json_body(json!({"seq":2}))));
     assert_eq!(b.stand.sign(), a.stand.sign());
@@ -1271,12 +1392,11 @@ async fn t6_2_the_old_instance_refuses_a_retired_peer_and_a_transfer_mark_its_ke
 /// own appraisal at `import/start`, `403 peer_rejected`; B keeps its keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_the_new_instance_refuses_a_retired_peer_and_a_transfer_mark_the_keys_predate() {
-    let ca = Arc::new(Ca::new());
     let owner = SigningKey::from_bytes(&[0x17; 32]);
-    let a = old_instance(&Disk::new(), &ca, &owner, 0).await;
+    let a = old_instance(&Disk::new(), &owner, 0).await;
     let sign = a.miner_seed();
     for (transfer, retire_at) in [(7, None), (5, Some(now() - 1))] {
-        let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+        let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
         admit_view(&b.stand, 5, transfer, retire_at, &measurements()).await;
         let b_sign = b.stand.sign();
         let nonce = [0x41; 32];
@@ -1303,13 +1423,12 @@ async fn t6_2_the_new_instance_refuses_a_retired_peer_and_a_transfer_mark_the_ke
 /// keeps its slots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_the_old_instance_accepts_done_only_with_its_own_owner_binding() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
-    let other = old_instance(&Disk::new(), &ca, &SigningKey::from_bytes(&[0x18; 32]), 0).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
+    let other = old_instance(&Disk::new(), &SigningKey::from_bytes(&[0x18; 32]), 0).await;
     let sign = a.miner_seed();
     let nonce = [0x41; 32];
     let peer = start(&a.stand, &b.stand, nonce).await;
@@ -1333,8 +1452,7 @@ async fn t6_2_the_old_instance_accepts_done_only_with_its_own_owner_binding() {
 /// it neither lowers a mark nor brings back a release that a newer body no longer lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t10_13_a_stale_view_answers_200_and_renews_no_permission() {
-    let ca = Arc::new(Ca::new());
-    let a = instance(&Disk::new(), &TestChip::new(1), &ca, true, &["seller"], 0).await;
+    let a = instance(&Disk::new(), &TestChip::new(1), true, &["seller"], 0).await;
     admit_view(&a.stand, 5, 7, None, &measurements()).await;
     let current = json!({"releases":[],"critical_at":5,"transfer_critical_at":7});
     let answer = view(&a.stand, current, now(), now() + 3600, SELECTION);
@@ -1355,11 +1473,10 @@ async fn t10_13_a_stale_view_answers_200_and_renews_no_permission() {
 /// when B would accept it. Nothing moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_the_old_instance_refuses_its_own_release_missing_from_its_view() {
-    let ca = Arc::new(Ca::new());
     let own: Value = serde_json::from_slice(&measurements()).unwrap();
     let own = serde_json::to_vec_pretty(&own).unwrap();
     assert_ne!(own, measurements());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     let releases = [measurements(), own.clone()].map(|bytes| {
         json!({"release_id":hex::encode(RELEASE),
             "measurements_sha256":hex::encode(Sha256::digest(bytes)),"retire_at":null})
@@ -1369,7 +1486,7 @@ async fn t6_2_the_old_instance_refuses_its_own_release_missing_from_its_view() {
     assert_eq!(answer.await.0, 200);
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
     let b_sign = b.stand.sign();
     install_opening(&a.stand, &own).await;
     let slots = a_disk.seqs();
@@ -1385,12 +1502,11 @@ async fn t6_2_the_old_instance_refuses_its_own_release_missing_from_its_view() {
 /// peer_rejected` before any freeze. A malformed opening is `400 malformed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_the_old_instance_appraises_itself_only_with_the_installed_local_opening() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = instance(&a_disk, &TestChip::new(1), &ca, true, &["seller"], b.port).await;
+    let a = instance(&a_disk, &TestChip::new(1), true, &["seller"], b.port).await;
     admit(&a.stand, 5, &measurements()).await;
     assert_eq!(a.stand.bind(&owner).await.0, 200);
     let b_sign = b.stand.sign();
@@ -1434,8 +1550,7 @@ async fn t6_2_the_old_instance_appraises_itself_only_with_the_installed_local_op
 /// in B's view gives no nonce: `403 peer_rejected`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_the_new_instance_appraises_itself_with_the_opening_of_import_start() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let a_sign = [0x51; 32];
     let call = |body: Value| {
@@ -1454,7 +1569,17 @@ async fn t6_2_the_new_instance_appraises_itself_with_the_opening_of_import_start
     let answer = call(json!({"nonce":"52".repeat(32),"sign":hex::encode(a_sign),
         "measurements":BASE64.encode(other),"collateral":BASE64.encode(collateral())}));
     refused(answer.await, 403, "peer_rejected");
-    assert!(b.stand.miner().imports.lock().unwrap().is_empty());
+    assert!(b.stand.miner().imports.lock().unwrap().is_none());
+    let mut changed = measurements();
+    let pos = changed
+        .iter()
+        .position(|byte| byte.is_ascii_digit())
+        .unwrap();
+    changed[pos] ^= 1;
+    let answer = call(json!({"nonce":"52".repeat(32),"sign":hex::encode(a_sign),
+        "measurements":BASE64.encode(changed),"collateral":BASE64.encode(collateral())}));
+    refused(answer.await, 403, "peer_rejected");
+    assert!(b.stand.miner().imports.lock().unwrap().is_none());
     let answer = b.stand.call(
         "operator",
         Method::POST,
@@ -1462,7 +1587,7 @@ async fn t6_2_the_new_instance_appraises_itself_with_the_opening_of_import_start
         start_body(&"52".repeat(32), a_sign),
     );
     assert_eq!(answer.await.0, 200);
-    assert_eq!(b.stand.miner().imports.lock().unwrap().len(), 1);
+    assert!(b.stand.miner().imports.lock().unwrap().is_some());
 }
 
 /// The body of §10.13 that admits the release that every instance runs.
@@ -1477,14 +1602,13 @@ fn release_body() -> Value {
 /// nothing moves. A current view permits it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t10_13_an_expired_refused_or_older_view_permits_no_handoff() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let b_sign = b.stand.sign();
     for case in ["expired", "refused", "older"] {
         let a_disk = Disk::new();
-        let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+        let a = old_instance(&a_disk, &owner, b.port).await;
         let at = now() + 10;
         match case {
             "expired" => {
@@ -1512,6 +1636,35 @@ async fn t10_13_an_expired_refused_or_older_view_permits_no_handoff() {
                 assert_eq!(older.await.0, 200);
             }
         }
+        let peer = instance(&Disk::new(), &TestChip::new(4), true, &["seller"], 0).await;
+        admit(&peer.stand, 5, &measurements()).await;
+        peer.refresh.send_replace(false);
+        let mut current = release_body();
+        current["chain_time"] = json!(at);
+        current["valid_until"] = json!(at);
+        current["policy_selection"] = json!(hex::encode(SELECTION));
+        if case == "refused" {
+            current["policy_selection"] = json!("zz");
+        }
+        let put = peer
+            .stand
+            .call(
+                "seller",
+                Method::PUT,
+                "/v1/tool/admitted",
+                json_body(current),
+            )
+            .await;
+        assert_eq!(put.0, if case == "refused" { 400 } else { 200 });
+        let peer_sign = peer.stand.sign();
+        let body = start_body(&"42".repeat(32), a.stand.sign());
+        let reply = peer
+            .stand
+            .call("operator", Method::POST, "/v1/import/start", body)
+            .await;
+        refused(reply, 403, "peer_rejected");
+        assert_eq!(peer.stand.sign(), peer_sign);
+        assert!(peer.stand.miner().imports.lock().unwrap().is_none());
         let slots = a_disk.seqs();
         let answer = handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements()));
         refused(answer.await, 403, "peer_rejected");
@@ -1519,7 +1672,7 @@ async fn t10_13_an_expired_refused_or_older_view_permits_no_handoff() {
         assert_eq!(a_disk.seqs(), slots, "{case}");
         assert_eq!(b.stand.sign(), b_sign, "{case}");
     }
-    let a = old_instance(&Disk::new(), &ca, &owner, b.port).await;
+    let a = old_instance(&Disk::new(), &owner, b.port).await;
     let answer = handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements()));
     assert_eq!(answer.await, (200, json_body(json!({"seq":2}))));
 }
@@ -1528,11 +1681,10 @@ async fn t10_13_an_expired_refused_or_older_view_permits_no_handoff() {
 /// the same view: it replaces an expired one and permits the handoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t10_13_a_same_second_distinct_selection_is_a_new_view() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
-    let a = old_instance(&Disk::new(), &ca, &owner, b.port).await;
+    let a = old_instance(&Disk::new(), &owner, b.port).await;
     let at = now() + 10;
     assert_eq!(
         view(&a.stand, release_body(), at, at, SELECTION).await.0,
@@ -1557,13 +1709,12 @@ async fn t10_13_a_same_second_distinct_selection_is_a_new_view() {
 /// owner key does not end A's handoff, and A keeps its slots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_done_requires_the_exact_owner_binding_not_only_the_operator() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
-    let other = old_instance(&Disk::new(), &ca, &owner, 0).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
+    let other = old_instance(&Disk::new(), &owner, 0).await;
     let sign = a.miner_seed();
     let nonce = [0x41; 32];
     let peer = start(&a.stand, &b.stand, nonce).await;
@@ -1592,13 +1743,12 @@ async fn t6_2_done_requires_the_exact_owner_binding_not_only_the_operator() {
 /// A fresh with new keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_power_loss_after_erasing_each_slot() {
-    let ca = Arc::new(Ca::new());
     let (b_disk, b_chip) = (Disk::new(), TestChip::new(2));
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller", "beta"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller", "beta"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, unanswering(&b).await).await;
+    let a = old_instance(&a_disk, &owner, unanswering(&b).await).await;
     let (sign, b_sign) = (a.stand.sign(), b.stand.sign());
     let mut answer = Box::pin(handoff(
         &a.stand,
@@ -1624,24 +1774,15 @@ async fn t6_2_power_loss_after_erasing_each_slot() {
     // The older slot is erased first; the power fails before the latest one.
     erase(older);
     let saved = a_disk.bytes();
-    let a = instance(
-        &a_disk,
-        &TestChip::new(1),
-        &ca,
-        true,
-        &["seller", "beta"],
-        0,
-    )
-    .await;
+    let a = instance(&a_disk, &TestChip::new(1), true, &["seller", "beta"], 0).await;
     assert_eq!(a.stand.sign(), sign);
     assert!(frozen(&a.stand));
     drop(a);
     a_disk.restore(&saved);
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller", "beta"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller", "beta"], 0).await;
     let a = instance(
         &a_disk,
         &TestChip::new(1),
-        &ca,
         true,
         &["seller", "beta"],
         b.port,
@@ -1656,15 +1797,7 @@ async fn t6_2_power_loss_after_erasing_each_slot() {
     // The power fails after both slots were erased: A starts fresh.
     a_disk.restore(&saved);
     erase(latest);
-    let a = instance(
-        &a_disk,
-        &TestChip::new(1),
-        &ca,
-        true,
-        &["seller", "beta"],
-        0,
-    )
-    .await;
+    let a = instance(&a_disk, &TestChip::new(1), true, &["seller", "beta"], 0).await;
     admit(&a.stand, 5, &measurements()).await;
     assert_ne!(a.stand.sign(), sign);
     assert!(!frozen(&a.stand));
@@ -1676,12 +1809,11 @@ async fn t6_2_power_loss_after_erasing_each_slot() {
 /// frozen slot and does not take the secret's `seq`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tm24_a_failed_erase_of_the_frozen_slot_is_not_answered_as_a_finished_handoff() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
     let (sign, b_sign) = (a.stand.sign(), b.stand.sign());
     let path = std::fs::canonicalize(&a_disk.path).unwrap();
     let read_only = std::fs::File::open(&path).unwrap();
@@ -1728,15 +1860,63 @@ async fn tm24_a_failed_erase_of_the_frozen_slot_is_not_answered_as_a_finished_ha
     assert_eq!(a.stand.status().await["last_seq"], 1);
 }
 
+/// TM-24, T §6.2: a failed flush after the erase of either slot ends the handoff without its
+/// success: the answer is 500, never 200. At the first slot the frozen one stays on the disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tm24_a_failed_flush_of_either_erase_is_not_answered_as_a_finished_handoff() {
+    for failing in [1, 2] {
+        let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
+        admit(&b.stand, 5, &measurements()).await;
+        let owner = SigningKey::from_bytes(&[0x17; 32]);
+        let a_disk = Disk::new();
+        let a = old_instance(&a_disk, &owner, b.port).await;
+        let (sign, b_sign) = (a.stand.sign(), b.stand.sign());
+        let path = std::fs::canonicalize(&a_disk.path).unwrap();
+        let store = a.stand.miner().disk.clone().unwrap().store.clone();
+        let (steps, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let mut erased = 0;
+        store.lock().await.observe = Some(Box::new(move |step| {
+            let _ = steps.send(step);
+            erased += usize::from(matches!(step, Step::Erase(_)));
+            if erased != failing || !matches!(step, Step::Erase(_)) {
+                return;
+            }
+            // The slot is erased and not flushed: each descriptor of A's disk becomes one that
+            // cannot be flushed (`fdatasync` of /dev/null is EINVAL).
+            let null = std::fs::File::open("/dev/null").unwrap();
+            for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+                let target = std::fs::read_link(entry.path());
+                let fd = entry.file_name().to_str().unwrap().parse::<i32>().unwrap();
+                if target.is_ok_and(|target| target == path) {
+                    let source = std::os::fd::AsRawFd::as_raw_fd(&null);
+                    assert_eq!(unsafe { libc::dup2(source, fd) }, fd);
+                }
+            }
+        }));
+        let answer = handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements())).await;
+        refused(answer, 500, "internal");
+        let mut observed = Vec::new();
+        while let Ok(step) = seen.try_recv() {
+            observed.push(step);
+        }
+        let erases = |step: &&Step| matches!(step, Step::Erase(_));
+        assert_eq!(observed.iter().filter(erases).count(), failing);
+        assert!(matches!(observed.last(), Some(Step::Erase(_))), "no flush");
+        let kept = a_disk.seqs().iter().flatten().count();
+        assert_eq!(kept, 2 - failing, "the frozen slot is erased last");
+        assert_eq!(b.stand.sign(), sign);
+        assert!(frozen(&a.stand));
+    }
+}
+
 /// T §10.13: `valid_until` `null` is no finite cutoff. A transfer phase needs a view accepted
 /// after it began, on each side: A waits for its own before the export decision, B for its own
 /// before it answers `import/start` and so before the commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t10_13_each_transfer_phase_waits_for_a_view_after_it_began() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
-    let a = old_instance(&Disk::new(), &ca, &owner, b.port).await;
+    let a = old_instance(&Disk::new(), &owner, b.port).await;
     a.refresh.send_replace(false);
     b.refresh.send_replace(false);
     let mut body = release_body();
@@ -1806,12 +1986,11 @@ async fn t10_13_each_transfer_phase_waits_for_a_view_after_it_began() {
 /// release has reached its actual retirement then refuses the export. Nothing moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t10_13_a_cleared_stale_or_retired_view_withholds_the_export() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
     a.refresh.send_replace(false);
     let at = now() + 10;
     assert_eq!(
@@ -1872,11 +2051,10 @@ async fn t10_13_a_cleared_stale_or_retired_view_withholds_the_export() {
 /// view, and native u64 cutoffs above 2^53 - 1 keep their exact values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t10_13_clearing_keeps_the_marks_and_cutoffs_and_cutoffs_are_exact() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
-    let a = old_instance(&Disk::new(), &ca, &owner, b.port).await;
+    let a = old_instance(&Disk::new(), &owner, b.port).await;
     a.refresh.send_replace(false);
     let big = (1u64 << 53) + 1;
     let mut body = release_body();
@@ -1916,6 +2094,26 @@ async fn t10_13_clearing_keeps_the_marks_and_cutoffs_and_cutoffs_are_exact() {
 }
 
 /// `PUT /v1/tool/admitted` of exactly `body`.
+/// T §6.2 step 5 (TM-24) "exit without any subsequent state/seq write": between A's answer and
+/// its exit a view with a later critical change replaces the keys that A handed over (§6.1), and
+/// the new keys stay in memory; both slots stay erased.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tm24_the_new_keys_of_a_later_view_are_not_sealed_after_the_handoff() {
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
+    admit(&b.stand, 5, &measurements()).await;
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    let a_disk = Disk::new();
+    let a = old_instance(&a_disk, &owner, b.port).await;
+    let (sign, b_sign) = (a.stand.sign(), b.stand.sign());
+    let answer = handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements())).await;
+    assert_eq!(answer, (200, json_body(json!({"seq":2}))));
+    assert_eq!(a_disk.seqs(), [None, None]);
+    admit(&a.stand, 6, &measurements()).await;
+    assert_ne!(a.stand.sign(), sign);
+    settle().await;
+    assert_eq!(a_disk.seqs(), [None, None]);
+}
+
 async fn put(stand: &Stand, body: &Value) -> Answer {
     stand
         .call(
@@ -1932,15 +2130,24 @@ async fn put(stand: &Stand, body: &Value) -> Answer {
 /// answers only after that flush returned, and writes no slot afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tm24_the_old_instance_erases_the_older_slot_first_and_the_frozen_slot_last() {
-    let ca = Arc::new(Ca::new());
     let (b_disk, b_chip) = (Disk::new(), TestChip::new(2));
-    let b = instance(&b_disk, &b_chip, &ca, true, &["seller"], 0).await;
+    let b = instance(&b_disk, &b_chip, true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let a_disk = Disk::new();
-    let a = old_instance(&a_disk, &ca, &owner, b.port).await;
+    let a = old_instance(&a_disk, &owner, b.port).await;
     let b_sign = b.stand.sign();
-    let store = a.stand.miner().disk.clone().unwrap().store.clone();
+    let miner = a.stand.miner();
+    let sign = a.stand.sign();
+    let disk = miner.disk.clone().unwrap();
+    // A real, runnable pre-freeze snapshot. Only the disk writer sees its bytes.
+    let pending = disk.write(crate::seal::encode(
+        &miner,
+        &miner.identity.read().unwrap(),
+        &BTreeSet::new(),
+    ));
+    tokio::pin!(pending);
+    let store = disk.store.clone();
     let (steps, mut seen) = tokio::sync::mpsc::unbounded_channel();
     let (permit, gate) = std::sync::mpsc::channel::<()>();
     let mut erasing = false;
@@ -1978,6 +2185,11 @@ async fn tm24_the_old_instance_erases_the_older_slot_first_and_the_frozen_slot_l
                         !answered.load(Ordering::SeqCst),
                         "answered before the erase was flushed"
                     );
+                    if erased == 1 {
+                        // Poll through the disk lock acquisition while the last flush
+                        // still owns the store. Resume this same write after release.
+                        assert!(futures_util::poll!(&mut pending).is_pending());
+                    }
                     erased += 1;
                     permit.send(()).unwrap();
                 }
@@ -2002,10 +2214,479 @@ async fn tm24_the_old_instance_erases_the_older_slot_first_and_the_frozen_slot_l
             Step::Flush(latest)
         ]
     );
+    drop(permit);
+    let wrote = pending.await;
+    assert!(!wrote, "queued state write succeeded after final erase");
+    assert_eq!(b.stand.sign(), sign);
+    for slot in 0..2 {
+        let copy = Disk::new();
+        let mut bytes = a_disk.bytes();
+        let other = (1 - slot) * SLOT;
+        bytes[other..other + SLOT].fill(0);
+        copy.restore(&bytes);
+        let boot = Stand::start(&copy, &TestChip::new(1)).await;
+        assert!(!boot.restored(), "restored erased slot {slot}");
+    }
     settle().await;
     assert!(
         seen.try_recv().is_err(),
         "no slot is written after the erase"
     );
     assert_eq!(a_disk.seqs(), [None, None]);
+    // A later critical view can erase again and replace the in-memory
+    // generation. Observe every write, including a write followed by erase.
+    admit(&a.stand, 6, &measurements()).await;
+    assert_ne!(a.stand.sign(), sign);
+    settle().await;
+    while let Ok(step) = seen.try_recv() {
+        assert!(!matches!(step, Step::Write(_)), "late state write");
+    }
+    assert_eq!(a_disk.seqs(), [None, None]);
+}
+
+/// T §6.1, §6.2: when the flush of A's slot with the peer fails again, A answers `500 internal`
+/// and sends no import finish, so B gets no keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tm24_a_failed_flush_of_the_peer_sends_no_import_finish() {
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
+    admit(&b.stand, 5, &measurements()).await;
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    let a_disk = Disk::new();
+    let a = old_instance(&a_disk, &owner, b.port).await;
+    let b_sign = b.stand.sign();
+    let store = a.stand.miner().disk.clone().unwrap().store.clone();
+    store.lock().await.fail_write_flush_and_erase = true;
+    let answer = handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements())).await;
+    refused(answer, 500, "internal");
+    assert_eq!(b.stand.sign(), b_sign);
+    assert!(a_disk.seqs().iter().any(Option::is_some));
+    assert_eq!(a.stand.status().await["last_seq"], 1);
+}
+
+mod host_copies;
+
+/// Repeat import/start against a receiver that has actually completed finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_authority_gets_done_and_another_authority_gets_operator_set() {
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
+    admit(&b.stand, 5, &measurements()).await;
+    let a = old_instance(&Disk::new(), &owner, b.port).await;
+    let before = b.stand.status().await;
+    let nonce = [0x71; 32];
+    let peer = start(&a.stand, &b.stand, nonce).await;
+    let aad = [nonce, peer].concat();
+    let wrong = keys(&a.stand, &[0x42; 32], 5);
+    refused(
+        finish(&a.stand, &b.stand, peer, &aad, wrong).await,
+        403,
+        "peer_rejected",
+    );
+    let refused_status = b.stand.status().await;
+    for field in ["key_manifest", "owner_binding", "last_seq", "tool_data"] {
+        assert_eq!(refused_status[field], before[field], "{field}");
+    }
+    assert!(refused_status["owner_binding"].is_null());
+    let peer = start(&a.stand, &b.stand, nonce).await;
+    let answer = finish(
+        &a.stand,
+        &b.stand,
+        peer,
+        &[nonce, peer].concat(),
+        keys(&a.stand, &a.miner_seed(), 5),
+    )
+    .await;
+    assert_eq!(answer.0, 200);
+    let imported = b.stand.status().await;
+    assert_eq!(
+        imported["owner_binding"],
+        a.stand.status().await["owner_binding"]
+    );
+    assert_eq!(b.stand.sign(), a.stand.sign());
+    let other = old_instance(&Disk::new(), &SigningKey::from_bytes(&[0x7b; 32]), b.port).await;
+    for authority in [&a.stand, &other.stand] {
+        let request = start_body(&"ad".repeat(32), authority.sign());
+        let reply = b
+            .stand
+            .call("operator", Method::POST, "/v1/import/start", request)
+            .await;
+        if authority.sign() == a.stand.sign() {
+            assert_eq!(reply.0, 200);
+            let result: Value = serde_json::from_slice(&reply.1).unwrap();
+            assert_eq!(result["done"], true);
+            assert!(result["evidence"].is_object());
+            assert!(result.get("nonce").is_none());
+        } else {
+            refused(reply, 409, "operator_set");
+        }
+        let status = b.stand.status().await;
+        for field in ["key_manifest", "owner_binding", "last_seq", "tool_data"] {
+            assert_eq!(status[field], imported[field]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_floor_during_drain_and_erasure_when_the_last_deal_ends() {
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
+    admit(&b.stand, 2000, &measurements()).await;
+    let disk = Disk::new();
+    let a = instance(&disk, &TestChip::new(1), true, &["seller"], b.port).await;
+    admit(&a.stand, 1000, &measurements()).await;
+    install_opening(&a.stand, &measurements()).await;
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    assert_eq!(a.stand.bind(&owner).await.0, 200);
+    assert_eq!(a.stand.put("seller", b"running").await.0, 200);
+    let old = a.stand.status().await;
+    let before = disk.bytes();
+    admit_view(&a.stand, 1000, 2000, None, &measurements()).await;
+    refused(
+        handoff(
+            &a.stand,
+            &owner,
+            1,
+            plaintext(b.stand.sign(), &measurements()),
+        )
+        .await,
+        403,
+        "peer_rejected",
+    );
+    assert_eq!(a.stand.status().await["key_manifest"], old["key_manifest"]);
+    assert_eq!(a.stand.state().await, (200, b"running".to_vec()));
+    assert_eq!(a.stand.attest("seller").await.0, 200);
+    assert!(disk.bytes() == before);
+    assert!(b.stand.miner().imports.lock().unwrap().is_none());
+    assert_eq!(b.stand.status().await["owner_binding"], Value::Null);
+    admit(&a.stand, 2000, &measurements()).await;
+    let new = a.stand.status().await;
+    assert!(new["owner_binding"].is_null());
+    for name in ["sign", "kem", "tls_spki_sha256"] {
+        assert_ne!(new["key_manifest"][name], old["key_manifest"][name]);
+    }
+    assert_eq!(a.stand.state().await.0, 404);
+    assert_eq!(disk.seqs(), [Some(1), None]);
+    assert!(disk.bytes()[SLOT..].iter().all(|b| *b == 0));
+}
+
+/// Observe the first call on the receiving side independently of its handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clearing_keeps_local_service_and_a_new_view_authorizes_the_same_transfer() {
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
+    admit(&b.stand, 5, &measurements()).await;
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    let a = old_instance(&Disk::new(), &owner, b.port).await;
+    let at = now() + 10;
+    let b_sign = b.stand.sign();
+    let sign = a.stand.sign();
+    let mut body = release_body();
+    body["chain_time"] = json!(at);
+    body["valid_until"] = Value::Null;
+    body["policy_selection"] = json!(hex::encode(SELECTION));
+    let mut marked = body.clone();
+    marked["releases"][0]["retire_at"] = json!(at + 5000);
+    assert_eq!(put(&a.stand, &marked).await.0, 200);
+    assert_eq!(put(&a.stand, &json!({"release_view":null})).await.0, 200);
+    refused(
+        handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements())).await,
+        403,
+        "peer_rejected",
+    );
+    assert_eq!(a.stand.state().await, (200, b"own state".to_vec()));
+    assert_eq!(a.stand.attest("seller").await.0, 200);
+    assert_eq!(a.stand.sign(), sign);
+    assert!(!frozen(&a.stand));
+    {
+        let miner = a.stand.miner();
+        let held = miner.admitted.lock().unwrap();
+        let view = held.as_ref().unwrap();
+        assert_eq!(
+            (
+                view.critical_at,
+                view.transfer_critical_at,
+                view.releases[0].retire_at
+            ),
+            (5, 5, Some(at + 5000))
+        );
+    }
+    for stand in [&a.stand, &b.stand] {
+        assert_eq!(put(stand, &body).await.0, 200);
+        let miner = stand.miner();
+        let held = miner.admitted.lock().unwrap();
+        let view = held.as_ref().unwrap();
+        assert_eq!(view.valid_until, None);
+        assert_eq!(
+            view.releases[0].retire_at,
+            if stand.sign() == sign {
+                Some(at + 5000)
+            } else {
+                None
+            }
+        );
+    }
+    assert_eq!(
+        handoff(&a.stand, &owner, 2, plaintext(b_sign, &measurements()))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(b.stand.sign(), sign);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_views_and_the_exact_cutoff_cannot_authorize_an_export() {
+    for transfer in [1000, 1001] {
+        let owner = SigningKey::from_bytes(&[0x27; 32]);
+        let disk = Disk::new();
+        let a = instance(&disk, &TestChip::new(1), true, &["seller"], 0).await;
+        a.refresh.send_replace(false);
+        let mut baseline = release_body();
+        baseline["critical_at"] = json!(1000);
+        baseline["transfer_critical_at"] = json!(1000);
+        baseline["releases"][0]["retire_at"] = json!(5000);
+        assert_eq!(
+            view(&a.stand, baseline.clone(), 4000, 10000, SELECTION)
+                .await
+                .0,
+            200
+        );
+        install_opening(&a.stand, &measurements()).await;
+        assert_eq!(a.stand.bind(&owner).await.0, 200);
+        let manifest = a.stand.status().await["key_manifest"].clone();
+        for (critical, mark, time) in [
+            (900, 1000, 4000),
+            (1000, 1000, 4000),
+            (1000, 1000, 3000),
+            (1000, transfer, 4000),
+        ] {
+            let mut input = baseline.clone();
+            input["critical_at"] = json!(critical);
+            input["transfer_critical_at"] = json!(mark);
+            assert_eq!(view(&a.stand, input, time, 10000, SELECTION).await.0, 200);
+            let miner = a.stand.miner();
+            assert_eq!(miner.sign_mark, 1000);
+            let applied = miner.admitted.lock().unwrap().clone().unwrap();
+            assert!(applied.chain_time >= 4000);
+            assert_eq!(applied.releases[0].retire_at, Some(5000));
+            assert_eq!(a.stand.status().await["key_manifest"], manifest);
+        }
+        let refuse = || handoff(&a.stand, &owner, 1, plaintext([0x36; 32], &measurements()));
+        if transfer == 1001 {
+            refused(refuse().await, 403, "peer_rejected");
+        }
+        baseline["transfer_critical_at"] = json!(transfer);
+        assert_eq!(
+            view(&a.stand, baseline, 5000, 10000, SELECTION).await.0,
+            200
+        );
+        refused(refuse().await, 403, "peer_rejected");
+        refused(
+            put(&a.stand, &json!({"unknown":true})).await,
+            400,
+            "malformed",
+        );
+        refused(refuse().await, 403, "peer_rejected");
+        assert_eq!(a.stand.status().await["key_manifest"], manifest);
+    }
+}
+
+/// JSON numbers must reach the release policy without a floating-point conversion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_times_are_exact_on_the_seller_socket_only() {
+    for number in [(1u64 << 53) + 1, u64::MAX] {
+        let a = instance(&Disk::new(), &TestChip::new(1), true, &["a", "seller"], 0).await;
+        let mut whole = release_body();
+        for field in [
+            "chain_time",
+            "critical_at",
+            "transfer_critical_at",
+            "valid_until",
+        ] {
+            whole[field] = json!(number);
+        }
+        whole["releases"][0]["retire_at"] = json!(number);
+        whole["policy_selection"] = json!(hex::encode(SELECTION));
+        let send = |name: &'static str, bytes: Vec<u8>| {
+            a.stand.call(name, Method::PUT, "/v1/tool/admitted", bytes)
+        };
+        refused(send("a", json_body(whole.clone())).await, 404, "not_found");
+        assert!(!a.stand.restored());
+        assert_eq!(put(&a.stand, &whole).await.0, 200);
+        let miner = a.stand.miner();
+        assert_eq!(miner.sign_mark, number);
+        let held = miner.admitted.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            (held.critical_at, held.transfer_critical_at, held.chain_time),
+            (number, number, number)
+        );
+        assert_eq!(held.valid_until, Some(number));
+        assert_eq!(held.releases[0].retire_at, Some(number));
+        whole["valid_until"] = Value::Null;
+        whole["releases"][0]["retire_at"] = Value::Null;
+        assert_eq!(put(&a.stand, &whole).await.0, 200);
+        let held = miner.admitted.lock().unwrap().clone().unwrap();
+        assert_eq!(held.valid_until, None);
+        assert_eq!(held.releases[0].retire_at, Some(number));
+        let mut extra = whole.clone();
+        extra["extra"] = json!(0);
+        let mut missing = whole.clone();
+        missing.as_object_mut().unwrap().remove("policy_selection");
+        for bad in [
+            whole.to_string().replace(&number.to_string(), "1.0"),
+            whole
+                .to_string()
+                .replace(&number.to_string(), "18446744073709551616"),
+            extra.to_string(),
+            missing.to_string(),
+        ] {
+            refused(send("seller", bad.into_bytes()).await, 400, "malformed");
+            assert_eq!(a.stand.sign(), miner.keys.sign_public);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_peers_accept_a_transfer_under_open_ended_release_views() {
+    let owner = SigningKey::from_bytes(&[0x19; 32]);
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
+    let a = old_instance(&Disk::new(), &owner, b.port).await;
+    let mut body = release_body();
+    body["chain_time"] = json!(now() + 1);
+    body["valid_until"] = Value::Null;
+    body["policy_selection"] = json!(hex::encode(SELECTION));
+    for peer in [&a.stand, &b.stand] {
+        assert_eq!(put(peer, &body).await.0, 200);
+        let miner = peer.miner();
+        let held = miner.admitted.lock().unwrap();
+        let view = held.as_ref().unwrap();
+        assert_eq!(view.valid_until, None);
+        assert_eq!(view.releases[0].retire_at, None);
+    }
+    let sign = a.stand.sign();
+    let answer = handoff(
+        &a.stand,
+        &owner,
+        2,
+        plaintext(b.stand.sign(), &measurements()),
+    )
+    .await;
+    assert_eq!(answer, (200, json_body(json!({"seq":2}))));
+    assert_eq!(b.stand.sign(), sign);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_or_changed_opening_never_reaches_import_finish() {
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
+    admit(&b.stand, 5, &measurements()).await;
+    let (log, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let inspect = move |request: axum::extract::Request, next: axum::middleware::Next| {
+        let log = log.clone();
+        async move {
+            log.send(request.uri().path().to_owned()).unwrap();
+            next.run(request).await
+        }
+    };
+    let router = b
+        .stand
+        .key_mark
+        .clone()
+        .operator_router()
+        .layer(axum::middleware::from_fn(inspect));
+    let port = serve_peer_router(&b, router).await;
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    let a = instance(&Disk::new(), &TestChip::new(1), true, &["seller"], port).await;
+    admit(&a.stand, 5, &measurements()).await;
+    assert_eq!(a.stand.bind(&owner).await.0, 200);
+    let a_sign = a.stand.sign();
+    let b_sign = b.stand.sign();
+    // One byte in the K3 preimage changes; the document remains valid JSON.
+    let mut changed = measurements();
+    let at = changed.iter().position(|b| b.is_ascii_digit()).unwrap();
+    changed[at] = if changed[at] == b'1' { b'2' } else { b'1' };
+    let wrong = local_opening(&changed);
+    for (sends_start, opening) in [(false, None), (true, Some(wrong))] {
+        if let Some(value) = opening {
+            assert_eq!(put(&a.stand, &value).await.0, 200);
+        }
+        let answer = handoff_as_is(&a.stand, &owner, 1, plaintext(b_sign, &measurements())).await;
+        refused(answer, 403, "peer_rejected");
+        if sends_start {
+            assert_eq!(seen.try_recv().unwrap(), "/v1/import/start");
+        }
+        assert!(seen.try_recv().is_err());
+        assert_eq!(a.stand.sign(), a_sign);
+        assert!(!frozen(&a.stand));
+        assert_eq!(a.stand.attest("seller").await.0, 200);
+    }
+    let pending = b.stand.miner().imports.lock().unwrap().is_some();
+    let mut wrong_start: Value =
+        serde_json::from_slice(&start_body(&"a1".repeat(32), a_sign)).unwrap();
+    wrong_start["measurements"] = json!(BASE64.encode(changed));
+    refused(
+        b.stand
+            .call(
+                "operator",
+                Method::POST,
+                "/v1/import/start",
+                json_body(wrong_start),
+            )
+            .await,
+        403,
+        "peer_rejected",
+    );
+    assert_eq!(b.stand.sign(), b_sign);
+    assert_eq!(b.stand.status().await["owner_binding"], Value::Null);
+    assert_eq!(b.stand.miner().imports.lock().unwrap().is_some(), pending);
+    install_opening(&a.stand, &measurements()).await;
+    assert_eq!(
+        handoff_as_is(&a.stand, &owner, 1, plaintext(b_sign, &measurements()))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(seen.try_recv().unwrap(), "/v1/import/start");
+    assert_eq!(seen.try_recv().unwrap(), "/v1/import/finish");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_opening_arrives_byte_for_byte_in_the_start_body() {
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
+    admit(&b.stand, 5, &measurements()).await;
+    let (log, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let inspect = move |request: axum::extract::Request, next: axum::middleware::Next| {
+        let log = log.clone();
+        async move {
+            let (parts, body) = request.into_parts();
+            let bytes = axum::body::to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+            log.send(serde_json::from_slice::<Value>(&bytes).unwrap())
+                .unwrap();
+            next.run(axum::http::Request::from_parts(
+                parts,
+                axum::body::Body::from(bytes),
+            ))
+            .await
+        }
+    };
+    let router = b
+        .stand
+        .key_mark
+        .clone()
+        .operator_router()
+        .layer(axum::middleware::from_fn(inspect));
+    let owner = SigningKey::from_bytes(&[0x1c; 32]);
+    let a = old_instance(&Disk::new(), &owner, serve_peer_router(&b, router).await).await;
+    let sign = a.stand.sign();
+    let expected = plaintext(b.stand.sign(), &measurements());
+    let sent: Value = serde_json::from_slice(&expected).unwrap();
+    assert_eq!(handoff(&a.stand, &owner, 2, expected).await.0, 200);
+    let start = observed.try_recv().unwrap();
+    let nonce = start["nonce"].as_str().unwrap();
+    assert_eq!(hex::decode(nonce).unwrap().len(), 32);
+    assert_eq!(
+        start,
+        json!({"nonce":nonce,"sign":hex::encode(sign),"measurements":sent["measurements"],"collateral":sent["collateral"]})
+    );
+    let finish = observed.try_recv().unwrap();
+    assert_eq!(finish.as_object().unwrap().len(), 5);
+    assert!(observed.try_recv().is_err());
+    assert_eq!(b.stand.sign(), sign);
 }

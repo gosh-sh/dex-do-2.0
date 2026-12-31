@@ -1,26 +1,21 @@
 mod accounting;
-// Test builds use no ACME (technical section 8.1, "Test builds").
-#[cfg_attr(feature = "test-certificates", allow(dead_code))]
-pub mod acme;
 pub mod core;
 mod crypto;
 mod handoff;
 mod inference;
+mod invoice;
 mod key_mark;
 mod owner_binding;
+mod probe_tasks;
 mod profiles;
 /// X6: the qualified live upstream handle.
 pub mod qualified;
 pub mod runtime;
 mod sandbox;
 mod seal;
-#[cfg(feature = "test-certificates")]
-pub mod test_ca;
 #[cfg(feature = "test-market")]
 pub mod test_market;
 pub mod tls;
-
-pub use tls::miner_certificate_roots;
 
 use accounting::Records;
 use async_trait::async_trait;
@@ -48,11 +43,14 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tee_market_api::Decode as _;
+use tee_miner_provider_api::room::{collect, Room};
 use tee_miner_provider_api::{
-    endpoint::{canonical_endpoint, model_id},
-    seller_config, KeyOrigin, Origins, PluginError, Profile, ProviderPlugin, SpendScope,
+    endpoint::{canonical_endpoint, endpoint_host, market_model, model_id},
+    seller_config, Connections, KeyOrigin, Origins, PluginError, Profile, ProviderPlugin,
+    SpendScope,
 };
-use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 use tower_http::catch_panic::CatchPanicLayer;
 use zeroize::Zeroizing;
 
@@ -140,7 +138,7 @@ pub(crate) struct Budgets {
     /// budget for the whole CVM.
     pub buffer_bytes: usize,
     /// The simultaneous connections and descriptors of the whole CVM: every
-    /// provider, buyer, operator, chain, ACME and background socket.
+    /// provider, buyer, operator, chain and background socket.
     pub connections: usize,
     /// The measured simultaneous buyer sockets of the seller program, from
     /// accept to close, within `connections` (sections 9.1 and 10.6).
@@ -162,23 +160,56 @@ impl Budgets {
             )
             .min(self.connections)
     }
+
+    /// Offline preparation can share the working memory left after each
+    /// slot reserves its buyer body, serialized request and delivery buffer.
+    pub(crate) fn slots<'a>(&self, mut plugins: impl Iterator<Item = &'a str>) -> usize {
+        let whole = self.concurrency();
+        if !plugins.all(prepares_offline) {
+            return whole;
+        }
+        let shared = self.buffer_bytes.saturating_sub(inference::REQUEST_WORK)
+            / (inference::REQUEST_BODY + inference::HELD_REQUEST + inference::DELIVERY_BUFFER);
+        whole.max(shared.min(self.capacity).min(self.connections))
+    }
+}
+
+/// Whether `prepare` of this compiled plugin only computes. Any other plugin
+/// may call the provider there (technical section 11.2) and keeps the parsed
+/// body meanwhile.
+pub(crate) fn prepares_offline(plugin: &str) -> bool {
+    [
+        tee_miner_provider_openai::ADAPTER,
+        "openrouter",
+        "tinfoil-router",
+    ]
+    .contains(&plugin)
 }
 
 /// The qualified shapes of this image. None is qualified yet, so a release
 /// build has no local capacity (technical section 10.9).
 const QUALIFIED: &[Qualified] = &[];
 
-/// The budgets for a guest with `vcpus` available vCPUs and `memory_mib` of
-/// RAM: the record of the largest capacity qualified for a shape that the
-/// guest's resources cover, its C_local never above 256 per available vCPU;
-/// all zero without one (technical sections 4, 10.6 and 10.9).
-pub(crate) fn qualified_budgets(table: &[Qualified], vcpus: usize, memory_mib: u64) -> Budgets {
+/// The budgets for a guest with `vcpus` available vCPUs, `memory_mib` of RAM
+/// and descriptors for `connections` requests: the record of the largest
+/// capacity qualified for a shape that the guest's resources cover, its C_local
+/// never above 256 per available vCPU and its connection budget never above
+/// `connections`; all zero without one (technical sections 4, 10.6 and 10.9).
+/// The buyer sockets are the seller program's, which bounds them by its own
+/// descriptor limit.
+pub(crate) fn qualified_budgets(
+    table: &[Qualified],
+    vcpus: usize,
+    memory_mib: u64,
+    connections: usize,
+) -> Budgets {
     let mut budgets = table
         .iter()
         .filter(|shape| shape.vcpus <= vcpus && shape.memory_mib <= memory_mib)
         .max_by_key(|shape| shape.budgets.capacity)
         .map_or_else(Budgets::default, |shape| shape.budgets);
     budgets.capacity = budgets.capacity.min(vcpus * 256);
+    budgets.connections = budgets.connections.min(connections);
     budgets
 }
 
@@ -236,21 +267,23 @@ fn open_descriptors() -> usize {
     std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count)
 }
 
-/// The test-only stand's connection budget (technical sections 10.6 and
-/// 18.8): each running request holds two of this process's descriptors, the
-/// seller program's connection to the tool socket that carries it and its
-/// provider connection, so the descriptors that `limit` leaves beside the
-/// `open` ones admit half as many requests.
-fn stand_connections(limit: usize, open: usize) -> usize {
+/// The requests that this process's descriptors carry (technical sections 10.6
+/// and 18.8): each running request holds two of them, the seller program's
+/// connection to the tool socket that carries it and its provider connection,
+/// so the descriptors that `limit` leaves beside the `open` ones admit half as
+/// many requests.
+fn descriptor_connections(limit: usize, open: usize) -> usize {
     limit.saturating_sub(open) / 2
 }
 
 /// The budgets of this guest (technical section 10.6): those of the record of
-/// its qualified shape. The test-only stand uses only the guest's hard
+/// its qualified shape, checked against the guest's available vCPUs, RAM and
+/// descriptors. The test-only stand uses only the guest's hard
 /// physical limits (section 10.9): 256 per available vCPU, the RAM available
 /// at start for each byte budget and as the bound of the receipt entries, and its
 /// descriptor limit, beside the descriptors open at start, for the connections.
 pub(crate) fn local_budgets() -> Budgets {
+    let connections = descriptor_connections(guest_descriptors(), open_descriptors());
     if test_stand() {
         let memory = stand_memory(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
         return Budgets {
@@ -258,11 +291,11 @@ pub(crate) fn local_budgets() -> Budgets {
             receipts: memory,
             receipt_bytes: memory,
             buffer_bytes: memory,
-            connections: stand_connections(guest_descriptors(), open_descriptors()),
+            connections,
             buyer_connections: guest_descriptors(),
         };
     }
-    qualified_budgets(QUALIFIED, guest_vcpus(), guest_memory_mib())
+    qualified_budgets(QUALIFIED, guest_vcpus(), guest_memory_mib(), connections)
 }
 
 /// The ordinary concurrency of a provider pool within C_local (technical
@@ -274,6 +307,12 @@ fn provider_limit(max_concurrent: Option<usize>, local: usize) -> usize {
     if test_stand() {
         return max_concurrent.unwrap_or(local);
     }
+    starting_limit(local)
+}
+
+/// The level at which a release build starts every provider pool (technical
+/// section 10.9: "a first unknown pool starts at one").
+fn starting_limit(local: usize) -> usize {
     local.min(1)
 }
 
@@ -299,14 +338,15 @@ type Pending = (
     tokio::sync::oneshot::Sender<Result<(), ApiError>>,
 );
 
+/// An Assignment that this launch signed, with its verified co-signature.
+type SignedAssignment = (sandbox_records::Assignment, [u8; 64]);
+
 /// Builds the network of a profile (technical section 11.4).
 type MakeOrigins = Box<dyn Fn(&Profile, [u8; 32]) -> Result<Origins, String> + Send + Sync>;
 
 pub struct Miner {
     keys: Keys,
     tls_identity: Arc<tls::TlsIdentity>,
-    /// The ACME account key (technical section 8.1).
-    acme_key: Arc<p256::ecdsa::SigningKey>,
     sign_mark: u64,
     disk: Option<Arc<seal::Disk>>,
     /// The changes of sealed items, and those of them that are sealed.
@@ -325,11 +365,16 @@ pub struct Miner {
     plugins: BTreeMap<String, Arc<dyn ProviderPlugin>>,
     make_origins: MakeOrigins,
     secret_transaction: Arc<AsyncMutex<()>>,
+    activations: core::Activations,
     /// The changes of sealed items that wait for the next write (T §9.4).
     pending: Mutex<Vec<Pending>>,
     attestation_lock: AsyncMutex<()>,
     attestor: Arc<dyn Attestor>,
     slots: Arc<Semaphore>,
+    /// The request work bytes (technical section 10.6).
+    parse: Arc<inference::Memory>,
+    /// The bytes for whole answers (technical section 10.6).
+    answers: Arc<inference::Memory>,
     /// The size of `slots`: the concurrency that C_local and the buffer and
     /// connection budgets admit (technical sections 4 and 10.6).
     slot_limit: usize,
@@ -371,18 +416,25 @@ pub struct Miner {
     retired: Arc<RwLock<bool>>,
     /// The approved NetworkRelease release input (GOSH Sandbox Interfaces §3).
     network_release: std::sync::OnceLock<sandbox_records::NetworkRelease>,
+    /// GOSH Sandbox Security Protocol S4: the one Assignment signed for each order address in
+    /// this launch, with its verified co-signature.
+    assignments: Mutex<BTreeMap<[u8; 64], SignedAssignment>>,
+    /// GOSH Sandbox §3: the Wallet keys that the seller tool has declared in this launch. A paid order
+    /// keeps the key that signed it.
+    wallet_keys: Mutex<BTreeSet<[u8; 32]>>,
     /// X6.1: test appraisers exercise the same gates as measured release profiles.
     #[cfg(test)]
     pub(crate) admitted_profiles:
         Mutex<BTreeMap<(String, String), Arc<qualified::AdmittedProfile>>>,
     /// X6, C7.1: the protected routes by H(Qualification), with their tool.
     pub(crate) protected: Mutex<qualified::ProtectedRoutes>,
-    #[cfg(test)]
-    request_timeout: RwLock<Duration>,
-    #[cfg(test)]
-    attestation_timeout: RwLock<Duration>,
+    /// Section 10.9: what the channel probes ask, and what gets their answers.
+    probe_tasks: probe_tasks::ProbeTasks,
     #[cfg(test)]
     send_poll_hooks: Mutex<Option<inference::SendPollHooks>>,
+    /// Completed upstream reads before awaiting the seller's delivery acknowledgment.
+    #[cfg(test)]
+    delivery_ends: std::sync::atomic::AtomicUsize,
     /// Upstream response heads observed so far (section 10.9 test timing).
     #[cfg(test)]
     heads: std::sync::atomic::AtomicUsize,
@@ -408,20 +460,26 @@ impl Miner {
         attestor: Arc<dyn Attestor>,
         client: reqwest::Client,
     ) -> Result<Arc<Self>, String> {
-        Self::new_for_test_with_budgets(profiles_json, tools, plugins, attestor, client, None)
+        let origins = move |profile: &_, sign| Origins::with_client(profile, sign, client.clone());
+        let seed = Seed::default();
+        let miner = Self::build(profiles_json, tools, plugins, attestor, origins, seed)?;
+        miner.admit_for_test();
+        Ok(miner)
     }
 
-    /// `new_for_test` with `budgets` in place of the guest's.
+    /// `new_for_test` with `budgets` in place of the guest's, and with one
+    /// client of `builder` for each connection, as in a release.
     #[cfg(test)]
     pub(crate) fn new_for_test_with_budgets(
         profiles_json: &[u8],
         tools: Vec<String>,
         plugins: Vec<Box<dyn ProviderPlugin>>,
         attestor: Arc<dyn Attestor>,
-        client: reqwest::Client,
+        builder: impl Fn() -> reqwest::ClientBuilder + Clone + Send + Sync + 'static,
         budgets: Option<Budgets>,
     ) -> Result<Arc<Self>, String> {
-        let origins = move |profile: &_, sign| Origins::with_client(profile, sign, client.clone());
+        let origins =
+            move |profile: &_, sign| Origins::with_builder(profile, sign, builder.clone());
         let seed = Seed {
             budgets,
             ..Seed::default()
@@ -511,7 +569,6 @@ impl Miner {
             return Err("unsupported profiles version".to_owned());
         }
         let budgets = local_budgets();
-        let global_limit = budgets.concurrency();
         let mut plugins_by_name: BTreeMap<String, Arc<dyn ProviderPlugin>> = BTreeMap::new();
         for plugin in plugins {
             if plugins_by_name
@@ -521,6 +578,7 @@ impl Miner {
                 return Err("duplicate plugin".to_owned());
             }
         }
+        let global_limit = budgets.slots(plugins_by_name.keys().map(String::as_str));
         let mut checked = Vec::new();
         for (id, config) in document.profiles {
             // Technical section 4: fixture profiles are test-only; a granted
@@ -574,17 +632,23 @@ impl Miner {
         let (tool_keys, checked, budgets, plugins) = Self::checked(profiles_json, tools, plugins)?;
         #[cfg(test)]
         let budgets = seed.budgets.unwrap_or(budgets);
-        let global_limit = budgets.concurrency();
+        let global_limit = budgets.slots(plugins.keys().map(String::as_str));
+        // Technical section 10.6: one limit for the open connections of all
+        // profiles. An unqualified guest admits no request; its activations
+        // stay within its descriptors.
+        let connections = Connections::new(match budgets.connections {
+            0 => descriptor_connections(guest_descriptors(), open_descriptors()),
+            limit => limit,
+        });
+        let make_origins = move |profile: &Profile, sign| {
+            make_origins(profile, sign).map(|net| net.counted_in(connections.clone()))
+        };
         let restored = seed.restored.is_some();
-        let (keys, tls_identity, acme_key, identity, keys_left) = match seed.restored {
+        let (keys, tls_identity, identity, keys_left) = match seed.restored {
             // The same measurement has the image's tools and profiles.
             Some(state) => (
                 Keys::from_bytes(&state.sign, &state.kem).ok_or("invalid sealed keys")?,
                 tls::TlsIdentity::from_secret(&state.tls)?,
-                Arc::new(
-                    p256::ecdsa::SigningKey::from_slice(&state.acme[..])
-                        .map_err(|_| "invalid sealed ACME key")?,
-                ),
                 state.identity,
                 state.keys_left,
             ),
@@ -606,13 +670,7 @@ impl Miner {
                     tool_state: BTreeMap::new(),
                 };
                 let tls_identity = tls::TlsIdentity::new()?;
-                (
-                    Keys::new(),
-                    tls_identity,
-                    tls::generate_signing_key(),
-                    identity,
-                    BTreeSet::new(),
-                )
+                (Keys::new(), tls_identity, identity, BTreeSet::new())
             }
         };
         let mut profiles = BTreeMap::new();
@@ -634,9 +692,11 @@ impl Miner {
                     spend_lock: AsyncMutex::new(()),
                     slots: Arc::new(Semaphore::new(limit)),
                     probe_lock: Arc::default(),
-                    limit: AtomicUsize::new(limit),
-                    admitted: AtomicU64::new(0),
-                    alongside: Mutex::default(),
+                    running: Arc::default(),
+                    learned: Mutex::default(),
+                    limit: AtomicUsize::new(limit).into(),
+                    admitted: AtomicU64::new(0).into(),
+                    alongside: Arc::default(),
                     probe: Arc::default(),
                     removed: AtomicBool::new(false),
                     send_order: RwLock::new(()),
@@ -659,24 +719,24 @@ impl Miner {
                 continue;
             };
             let net = make_origins(&profile, keys.sign_public)?;
-            profiles.insert(
-                url.clone(),
-                granted_profile(
-                    plugin,
-                    profile,
-                    net,
-                    global_limit,
-                    Some(credential.bytes.clone()),
-                ),
+            let granted = granted_profile(
+                plugin,
+                profile,
+                net,
+                global_limit,
+                Some(credential.bytes.clone()),
+                &profiles,
             );
+            profiles.insert(url.clone(), granted);
         }
         let (stopping, _) = watch::channel(false);
         let miner = Arc::new(Self {
             keys,
             retired: tls_identity.retired.clone(),
             network_release: std::sync::OnceLock::new(),
+            assignments: Mutex::default(),
+            wallet_keys: Mutex::default(),
             tls_identity,
-            acme_key,
             sign_mark: seed.sign_mark,
             disk: seed.disk,
             // New keys are the first change.
@@ -689,10 +749,13 @@ impl Miner {
             plugins,
             make_origins: Box::new(make_origins),
             secret_transaction: Arc::default(),
+            activations: core::Activations::default(),
             pending: Mutex::default(),
             attestation_lock: AsyncMutex::new(()),
             attestor,
             slots: Arc::new(Semaphore::new(global_limit)),
+            parse: inference::Memory::requests(budgets.buffer_bytes, global_limit),
+            answers: inference::Memory::answers(budgets.buffer_bytes, global_limit),
             slot_limit: global_limit,
             budgets,
             records: Mutex::new(Records {
@@ -714,53 +777,111 @@ impl Miner {
             #[cfg(test)]
             admitted_profiles: Mutex::default(),
             protected: Mutex::default(),
-            #[cfg(test)]
-            request_timeout: RwLock::new(Duration::from_secs(600)),
-            #[cfg(test)]
-            attestation_timeout: RwLock::new(Duration::from_secs(30)),
+            probe_tasks: probe_tasks::ProbeTasks::default(),
             #[cfg(test)]
             send_poll_hooks: Mutex::new(None),
+            #[cfg(test)]
+            delivery_ends: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             heads: std::sync::atomic::AtomicUsize::new(0),
         });
         if restored {
             let miner = miner.clone();
-            tokio::spawn(async move {
-                key_mark::until_retired(&miner.retired, async {
-                    for profile in miner.profile_list() {
-                        miner.activate_restored(&profile).await;
+            for profile in miner.profile_list() {
+                let restoring = miner.clone();
+                miner.while_serving(async move {
+                    if restoring.fresh_view(0).await.is_ok() {
+                        restoring.restore(&profile).await;
                     }
-                })
-                .await;
-            });
+                });
+            }
         }
         Ok(miner)
     }
 
+    /// Runs `work` until it ends, the miner stops or its keys retire.
+    fn while_serving(
+        self: &Arc<Self>,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let miner = self.clone();
+        tokio::spawn(async move {
+            let mut stop = miner.stopping.subscribe();
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => {}
+                _ = key_mark::until_retired(&miner.retired, work) => {}
+            }
+        });
+    }
+
+    /// `activate_restored` for a request, which does not wait for the provider.
+    pub(crate) fn activate_again(self: &Arc<Self>, profile: Arc<RuntimeProfile>) {
+        let miner = self.clone();
+        self.while_serving(async move {
+            let _ = miner.activate_restored(&profile).await;
+        });
+    }
+
+    /// Section 6.1: activates the sealed credential of `profile`, again after a
+    /// growing pause of at most 30 s while the provider gives no answer: the
+    /// seller sends no request for a profile that is not ready. A refused
+    /// credential is not sent again.
+    async fn restore(self: &Arc<Self>, profile: &Arc<RuntimeProfile>) {
+        for attempt in 0.. {
+            let failed = self.activate_restored(profile).await.err();
+            let active = || {
+                let session = profile.session.read().unwrap_or_else(|e| e.into_inner());
+                session.is_some()
+            };
+            if matches!(
+                failed,
+                Some(PluginError::BadCredential(_) | PluginError::BadRequest(_))
+            ) || profile.restored.lock().await.is_none()
+                || !profile.current()
+                || active()
+            {
+                return;
+            }
+            let pause = Duration::from_secs((1 << attempt.min(5)).min(30));
+            if let Some(error) = failed {
+                println!(
+                    "tee-miner: provider discovery: {}; again in {} s",
+                    ApiError::plugin(error).code(),
+                    pause.as_secs()
+                );
+            }
+            tokio::time::sleep(pause).await;
+        }
+    }
+
     /// Section 6.1: calls `activate` again for the sealed `provider_credential`
     /// of `profile`, at the restore and, where that failed, at the next request
-    /// of the profile; the requests that arrive during a call share it.
-    async fn activate_restored(self: &Arc<Self>, profile: &Arc<RuntimeProfile>) {
+    /// of the profile; nothing to do while such a call runs.
+    async fn activate_restored(
+        self: &Arc<Self>,
+        profile: &Arc<RuntimeProfile>,
+    ) -> Result<(), PluginError> {
+        if self.view_seq() == 0 {
+            return Ok(());
+        }
         let Ok(mut restored) = profile.restored.try_lock() else {
-            drop(profile.restored.lock().await);
-            return;
+            return Ok(());
         };
         let Some(credential) = restored.clone() else {
-            return;
+            return Ok(());
         };
         let session = profile
             .plugin
             .activate(&profile.net, &profile.profile, credential)
-            .await;
-        if let Ok(session) = session {
-            *restored = None;
-            // A credential accepted meanwhile keeps its session.
-            let mut active = profile.session.write().unwrap_or_else(|e| e.into_inner());
-            if active.is_none() {
-                discover(profile, &session);
-                *active = Some(Arc::new(session));
-            }
+            .await?;
+        *restored = None;
+        // A credential accepted meanwhile keeps its session.
+        let mut active = profile.session.write().unwrap_or_else(|e| e.into_inner());
+        if active.is_none() {
+            discover(profile, &session);
+            *active = Some(Arc::new(session));
         }
+        Ok(())
     }
 
     /// The chain time of the current section 10.13 view; `None` without one.
@@ -866,7 +987,11 @@ impl Miner {
 
     /// Section 10.9: the current pair must be selected by the accepted
     /// config that the seller has applied. Only the separate claim starts work.
-    pub(crate) fn probe_config(&self, provider: &str, model: &str) -> Option<u64> {
+    pub(crate) fn probe_config(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Option<(u64, seller_config::PairRates)> {
         let identity = self.identity.read().unwrap_or_else(|e| e.into_inner());
         let config = identity.tool_data.get("seller")?.get("config")?;
         let applied = self
@@ -877,9 +1002,22 @@ impl Miner {
         if applied != Some(config.seq) {
             return None;
         }
-        let selected = seller_config::validate(&config.bytes).ok()?;
-        selected.models.get(model)?.get(provider)?;
-        applied
+        let mut selected = seller_config::validate(&config.bytes).ok()?;
+        let pair = selected.models.get_mut(model)?.remove(provider)?;
+        Some((config.seq, pair.rates))
+    }
+
+    /// Market P2: whether the operator gave the pair a context length.
+    pub(crate) fn offers_length(&self, provider: &str, model: &str) -> bool {
+        let identity = self.identity.read().unwrap_or_else(|e| e.into_inner());
+        let config = identity
+            .tool_data
+            .get("seller")
+            .and_then(|data| data.get("config"));
+        config
+            .and_then(|config| seller_config::validate(&config.bytes).ok())
+            .and_then(|config| config.models.get(model)?.get(provider)?.context_length)
+            .is_some()
     }
 
     pub(crate) fn probe_config_current(&self, seq: u64) -> bool {
@@ -949,7 +1087,14 @@ impl Miner {
 
     /// Section 9.1: loss of the sale observation does not unapply the P2
     /// config. Keep its sequence for claim validation under section 10.9.
+    /// A number above the accepted one is of the former keys, whose seller
+    /// program may still report after the new ones came.
     pub(crate) fn set_sale_capacity(&self, body: Value) {
+        let accepted = {
+            let identity = self.identity.read().unwrap_or_else(|e| e.into_inner());
+            let seller = identity.tool_data.get("seller");
+            seller.and_then(|data| Some(data.get("config")?.seq))
+        };
         let observation = body["sale_capacity"].clone();
         let reasons = body["sale_seq"].as_u64().and_then(|seq| {
             serde_json::from_value(body["sale_blocked"].clone())
@@ -958,7 +1103,8 @@ impl Miner {
         });
         {
             let mut capacity = self.sale_capacity.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(seq) = observation["config_seq"].as_u64() {
+            let reported = observation["config_seq"].as_u64();
+            if let Some(seq) = reported.filter(|seq| Some(*seq) <= accepted) {
                 capacity.applied = capacity.applied.max(Some(seq));
             }
             capacity.reasons = reasons;
@@ -1032,6 +1178,21 @@ impl Miner {
     /// The instances that may hold this miner's keys (section 6.2).
     fn keys_left(&self) -> MutexGuard<'_, BTreeSet<[u8; 32]>> {
         self.keys_left.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hold the handoff lock through signing so the key cannot move between
+    /// the check and the signature (section 6.2, steps 4 and 5).
+    fn signing_guard(&self) -> Result<MutexGuard<'_, BTreeSet<[u8; 32]>>, ApiError> {
+        let keys_left = self.keys_left();
+        if !keys_left.is_empty() {
+            return Err(ApiError::not_ready());
+        }
+        Ok(keys_left)
+    }
+
+    fn sign_digest(&self, digest: &[u8]) -> Result<String, ApiError> {
+        let _guard = self.signing_guard()?;
+        Ok(self.keys.sign_digest(digest))
     }
 
     /// Seals the new keys of a generation (section 6.1) and returns once they
@@ -1205,13 +1366,18 @@ impl Miner {
             .route("/v1/purchase-report", get(tool_purchase))
             .route("/v1/tool/data/{name}", get(tool_data))
             .route("/v1/tool/keys/{purpose}", put(tool_key))
-            .route("/v1/infer", post(inference::infer))
+            .route(
+                "/v1/infer",
+                post(inference::infer).delete(inference::end_infer),
+            )
             .route("/v1/sandbox/qualify", post(tool_sandbox_qualify))
             .route("/v1/offer", post(tool_offer))
             .route("/v1/handover", post(tool_handover))
+            .route("/v1/invoice", post(invoice::sign))
             .route("/v1/tool/state", get(tool_state_get).put(tool_state_put))
             .route("/v1/tool/admitted", put(tool_admitted))
             .route("/v1/sandbox/sign", post(sandbox::sign))
+            .route("/v1/receipts/by-context/{context}", get(receipt_by_context))
             .route(
                 "/v1/receipts/{request_id}",
                 get(receipt).delete(delete_receipt),
@@ -1238,26 +1404,8 @@ impl Miner {
         self.shutdown();
     }
 
-    fn request_duration(&self) -> Duration {
-        #[cfg(test)]
-        {
-            *self
-                .request_timeout
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-        }
-        #[cfg(not(test))]
-        {
-            Duration::from_secs(600)
-        }
-    }
-
     fn manifest_snapshot(&self) -> (Value, Vec<u8>, [u8; 32]) {
-        core::manifest_snapshot(
-            &self.keys,
-            &self.identity,
-            Some(self.tls_identity.spki_sha256()),
-        )
+        core::manifest_snapshot(&self.keys, &self.identity, self.tls_identity.spki_sha256())
     }
 
     /// The guard before operational paths: the owner binding is set (technical
@@ -1284,7 +1432,7 @@ impl Miner {
                 &self.keys,
                 self.started_at,
                 &identity,
-                Some(self.tls_identity.spki_sha256()),
+                self.tls_identity.spki_sha256(),
             );
             let tool_data: BTreeMap<_, BTreeMap<_, _>> = identity
                 .tool_data
@@ -1315,13 +1463,21 @@ impl Miner {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .map(|(model, entry)| (model.clone(), entry.context_length))
+                .map(|(model, entry)| {
+                    let bound = selected
+                        .as_ref()
+                        .and_then(|config| config.models.get(model)?.get(&profile.profile.id))
+                        .is_some_and(|pair| pair.context_length.is_some());
+                    let found = || profile.learned(model).length.filter(|_| !bound);
+                    (model.clone(), entry.context_length.or_else(found))
+                })
                 .collect();
             (profile.profile.id.clone(), json!({"plugin":profile.plugin.name(), "models":profile.model_names(),
                 "context_lengths":context_lengths,
                 "region":profile.profile.region, "data_policy":profile.profile.data_policy, "ready":session.is_some(),
                 "key_origin":session.as_ref().map(|s| key_origin(&s.key_origin)), "key_id":session.as_ref().and_then(|s| s.key_id.as_deref()),
                 "slots":{"max":limit, "busy":limit.saturating_sub(profile_free), "free":profile_free.min(free)},
+                "requests":profile.requests(),
                 "probe":profile.probe.lock().unwrap_or_else(|e| e.into_inner()).latest}))
         }).collect();
         // Section 10.6: status/slots carries the seller program's buyer
@@ -1388,21 +1544,13 @@ impl Miner {
 
     /// The evidence of section 7.2 for `nonce`.
     async fn attest_nonce(&self, nonce: [u8; 32]) -> Result<Value, ApiError> {
-        #[cfg(not(test))]
-        let duration = Duration::from_secs(30);
-        #[cfg(test)]
-        let duration = *self
-            .attestation_timeout
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
         let evidence = core::attest(
             &self.keys,
             &self.identity,
             &self.attestation_lock,
             self.attestor.as_ref(),
             nonce,
-            duration,
-            Some(self.tls_identity.spki_sha256()),
+            self.tls_identity.spki_sha256(),
         )
         .await;
         let retired = self.retired.read().unwrap_or_else(|e| e.into_inner());
@@ -1420,6 +1568,14 @@ impl Miner {
             .profile(&query.profile)
             .ok_or_else(ApiError::not_found)?;
         let _guard = profile.spend_lock.lock().await;
+        if self
+            .records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frozen
+        {
+            return Err(ApiError::not_ready());
+        }
         let session = profile
             .session
             .read()
@@ -1458,10 +1614,12 @@ impl Miner {
             observed_at: now(),
             data: spend.data,
         };
-        let envelope = self
-            .keys
-            .envelope(b"tee-miner/v1/purchase", &payload)
-            .map_err(|_| ApiError::internal())?;
+        let envelope = {
+            let _guard = self.signing_guard()?;
+            self.keys
+                .envelope(b"tee-miner/v1/purchase", &payload)
+                .map_err(|_| ApiError::internal())?
+        };
         serde_json::to_value(envelope).map_err(|_| ApiError::internal())
     }
 }
@@ -1492,10 +1650,9 @@ struct PurchaseQuery {
 struct OfferInput {
     book: String,
     wallet_pubkey: String,
-    prices: [u64; 3],
+    rates: String,
     provider: String,
     model: String,
-    context_length: u32,
     add_slots: u32,
     slot_backing: u128,
     expires_at: u64,
@@ -1528,6 +1685,7 @@ pub(crate) struct AdmittedInput {
     /// The chain time of the view and its exclusive end, in chain seconds;
     /// `None` for `null`: no known cutoff.
     pub(crate) chain_time: u64,
+    #[serde(deserialize_with = "present")]
     pub(crate) valid_until: Option<u64>,
     /// The exact authenticated K4 selection of the view.
     pub(crate) policy_selection: String,
@@ -1566,6 +1724,7 @@ pub(crate) struct AdmittedRelease {
     pub(crate) release_id: String,
     pub(crate) measurements_sha256: String,
     /// The observed K3 cutoff in chain seconds, or `null`.
+    #[serde(deserialize_with = "present")]
     pub(crate) retire_at: Option<u64>,
 }
 #[derive(Deserialize)]
@@ -1686,7 +1845,9 @@ async fn set_operator(
 ) -> Result<Json<Value>, ApiError> {
     no_query(&request)?;
     let input: OwnerBindingRequest = read_json(request).await?;
-    let (binding, key) = core::owner_binding(&miner.keys, &miner.identity, input)?;
+    let (binding, key) = core::owner_binding(&miner.keys, &miner.identity, input, |digest| {
+        miner.sign_digest(digest)
+    })?;
     // T §9.2: an identical valid retry changes no state, so it writes nothing.
     let same = miner
         .identity
@@ -1703,7 +1864,7 @@ async fn set_operator(
     Ok(Json(core::bound_owner(
         &miner.keys,
         &miner.identity,
-        Some(miner.tls_identity.spki_sha256()),
+        miner.tls_identity.spki_sha256(),
     )))
 }
 
@@ -1711,8 +1872,6 @@ async fn accept_secret(
     State(miner): State<Arc<Miner>>,
     request: Request<Body>,
 ) -> Result<Response, ApiError> {
-    // One transaction owns sequence validation through commit; infer uses independent locks.
-    let transaction = miner.secret_transaction.clone().lock_owned().await;
     miner.require_owner_binding()?;
     let operator = miner
         .identity
@@ -1724,6 +1883,12 @@ async fn accept_secret(
     let bytes = read_json_bytes(request).await?;
     let input: SecretInput = serde_json::from_slice(&bytes).map_err(|_| ApiError::malformed())?;
     core::check_secret_fields(&input)?;
+    // One transaction owns sequence validation through commit, except while a provider is asked;
+    // infer uses independent locks.
+    let transaction = miner.secret_transaction.clone().lock_owned().await;
+    if miner.tls_identity.taken() {
+        return Err(ApiError::not_ready());
+    }
     let target = match input.kind.as_str() {
         // T §9.4 step 2: a test fixture profile, or a canonical endpoint
         // (T §4) that this grant authorizes.
@@ -1756,11 +1921,21 @@ async fn accept_secret(
         }
         _ => return Err(ApiError::malformed()),
     };
+    // Only the handoff retry above may use the local KEM while frozen.
+    if !miner.keys_left().is_empty() {
+        return Err(ApiError::not_ready());
+    }
     let plaintext = core::open_secret(&miner.keys, &miner.identity, &operator, &input)?;
     // Market P2, T §9.4: the shared validator, before the replacement or its
     // seal; a refusal keeps the accepted `config`.
     let config = if input.kind == "tool_data" && input.target == "seller/config" {
         let config = seller_config::validate(&plaintext).map_err(|_| ApiError::malformed())?;
+        if !config.same_name.is_empty() {
+            eprintln!(
+                "the models {:?} of the seller config have the same market name and are not offered",
+                config.same_name
+            );
+        }
         // Section 17: a config envelope above 64 KiB is accepted only when it
         // supplies the raw local handoff appraisal opening, raw collateral.
         if bytes.len() > BODY
@@ -1777,11 +1952,21 @@ async fn accept_secret(
     if policy && !policy_object(&plaintext) {
         return Err(ApiError::malformed());
     }
+    // T §9.4, §15: only after the seller program registered its keys (§10.5).
+    let registered = || {
+        let identity = miner.identity.read().unwrap_or_else(|e| e.into_inner());
+        identity.tool_keys.get("seller").is_some_and(|keys| {
+            keys.contains_key("wallet_ed25519") && keys.contains_key("tls_spki_sha256")
+        })
+    };
+    if policy && !registered() {
+        return Err(ApiError::not_ready());
+    }
     if !miner.keys_left().is_empty() {
         return Err(ApiError::not_ready());
     }
     let entry = ToolData {
-        bytes: plaintext.clone(),
+        bytes: plaintext,
         seq: input.seq,
     };
     // T §9.4: the change and the work that follows it run to the end in one
@@ -1789,12 +1974,11 @@ async fn accept_secret(
     // the next secret sees both; a retired generation polls it no more.
     let done = tokio::spawn(async move {
         key_mark::until_retired(&miner.retired, async {
-            let _transaction = transaction;
             secret_change(
                 &miner,
+                transaction,
                 &input,
                 target,
-                plaintext,
                 entry,
                 config.is_some(),
                 policy,
@@ -1813,15 +1997,15 @@ async fn accept_secret(
 /// Step 6 of T §9.4 for an ordinary secret, with its `last_seq`.
 async fn secret_change(
     miner: &Arc<Miner>,
+    transaction: OwnedMutexGuard<()>,
     input: &SecretInput,
     target: Target,
-    plaintext: Zeroizing<Vec<u8>>,
     entry: ToolData,
     config: bool,
     policy: bool,
 ) -> Result<Value, ApiError> {
     let result = match target {
-        Target::Grant => grant(miner, input, plaintext, entry).await?,
+        Target::Grant => grant(miner, transaction, input, entry.bytes.clone(), entry).await?,
         Target::Provider(profile) => {
             // Refused before `activate` can issue a key for it.
             let mut changed = miner
@@ -1833,25 +2017,28 @@ async fn secret_change(
                 .credentials
                 .insert(profile.credential_key.clone(), entry.clone());
             miner.fits(&changed)?;
-            let result = core::activate_provider(
-                &profile.session,
-                input.seq,
-                plaintext,
-                |credential| {
+            let (session, _transaction) = miner
+                .activations
+                .activate(
+                    &miner.secret_transaction,
+                    transaction,
+                    &input.target,
+                    input.seq,
                     profile
                         .plugin
-                        .activate(&profile.net, &profile.profile, credential)
-                },
-                || {
-                    let (key, seq) = (profile.credential_key.clone(), input.seq);
-                    miner.change_sealed(move |identity| {
-                        identity.credentials.insert(key, entry);
-                        identity.last_seq = seq;
-                        Ok(())
-                    })
-                },
-            )
+                        .activate(&profile.net, &profile.profile, entry.bytes.clone()),
+                )
+                .await?;
+            let (result, _) = core::install_session(&profile.session, input.seq, session, || {
+                let (key, seq) = (profile.credential_key.clone(), input.seq);
+                miner.change_sealed(move |identity| {
+                    identity.credentials.insert(key, entry);
+                    identity.last_seq = identity.last_seq.max(seq);
+                    Ok(())
+                })
+            })
             .await?;
+            miner.activations.supersede(&input.target, input.seq);
             miner.release_probes(&profile);
             result
         }
@@ -1864,6 +2051,7 @@ async fn secret_change(
                     Ok(())
                 })
                 .await?;
+            miner.activations.supersede(&input.target, seq);
             *miner
                 .seller_policy
                 .lock()
@@ -1884,6 +2072,7 @@ async fn secret_change(
                     Ok(())
                 })
                 .await?;
+            miner.activations.supersede(&input.target, seq);
             if config {
                 miner.reconcile_probe_selection();
             }
@@ -1925,6 +2114,7 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Resul
 /// settlement.
 async fn grant(
     miner: &Arc<Miner>,
+    transaction: OwnedMutexGuard<()>,
     input: &SecretInput,
     plaintext: Zeroizing<Vec<u8>>,
     entry: ToolData,
@@ -1950,11 +2140,23 @@ async fn grant(
                 Ok(())
             })
             .await?;
+        miner.activations.supersede(&url, input.seq);
         let old = miner.profile(&url);
         if let Some(old) = old {
             old.remove_grant(true);
-            // The held claim remains queryable until its members stop.
-            let _ended = old.probe_lock.lock().await;
+            // The held claim remains queryable until its members stop; a group
+            // of another endpoint of the pool is not waited for.
+            let running = !old
+                .probe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .running
+                .is_empty();
+            let _ended = if running {
+                Some(old.probe_lock.lock().await)
+            } else {
+                None
+            };
             let claims = old
                 .probe
                 .lock()
@@ -1982,7 +2184,10 @@ async fn grant(
     let profile = tee_miner_provider_openai::profile(&url).map_err(|_| ApiError::malformed())?;
     let net =
         (miner.make_origins)(&profile, miner.keys.sign_public).map_err(|_| ApiError::internal())?;
-    let mut runtime = granted_profile(plugin, profile, net, miner.slot_limit, None);
+    let mut runtime = {
+        let granted = miner.profiles.read().unwrap_or_else(|e| e.into_inner());
+        granted_profile(plugin, profile, net, miner.slot_limit, None, &granted)
+    };
     let mut changed = miner
         .identity
         .read()
@@ -1990,25 +2195,28 @@ async fn grant(
         .clone();
     changed.credentials.insert(url.clone(), entry.clone());
     miner.fits(&changed)?;
-    let result = core::activate_provider(
-        &runtime.session,
-        input.seq,
-        plaintext,
-        |credential| {
+    let (session, _transaction) = miner
+        .activations
+        .activate(
+            &miner.secret_transaction,
+            transaction,
+            &url,
+            input.seq,
             runtime
                 .plugin
-                .activate(&runtime.net, &runtime.profile, credential)
-        },
-        || {
-            let (key, seq) = (url.clone(), input.seq);
-            miner.change_sealed(move |identity| {
-                identity.credentials.insert(key, entry);
-                identity.last_seq = seq;
-                Ok(())
-            })
-        },
-    )
+                .activate(&runtime.net, &runtime.profile, plaintext),
+        )
+        .await?;
+    let (result, _) = core::install_session(&runtime.session, input.seq, session, || {
+        let (key, seq) = (url.clone(), input.seq);
+        miner.change_sealed(move |identity| {
+            identity.credentials.insert(key, entry);
+            identity.last_seq = identity.last_seq.max(seq);
+            Ok(())
+        })
+    })
     .await?;
+    miner.activations.supersede(&url, input.seq);
     if let Some(session) = runtime
         .session
         .read()
@@ -2036,6 +2244,7 @@ async fn grant(
         let runtime = Arc::get_mut(&mut runtime).expect("unpublished profile");
         runtime.probe = old.probe.clone();
         runtime.probe_lock = old.probe_lock.clone();
+        runtime.running = old.running.clone();
     } else if let Some(claims) = miner
         .revoked_probe_claims
         .lock()
@@ -2060,37 +2269,38 @@ async fn grant(
 }
 
 /// T §§4/11, X6.1: the adapter of a granted endpoint. The measured adapter
-/// whose release id an admitted protected profile of this exact endpoint
-/// names serves it; every other endpoint uses the standard adapter.
+/// that the release admits for this exact endpoint serves it; every other
+/// endpoint uses the standard adapter.
 fn endpoint_plugin(
     plugins: &BTreeMap<String, Arc<dyn ProviderPlugin>>,
     url: &str,
 ) -> Option<Arc<dyn ProviderPlugin>> {
+    let admitted = tee_confidential_verify::release_plugin(url);
     plugins
         .values()
-        .find(|plugin| {
-            plugin.protected_release_id().is_some_and(|id| {
-                tee_confidential_verify::RELEASE_PROFILES
-                    .iter()
-                    .any(|admitted| {
-                        admitted.profile.provider == url && admitted.profile.plugin_release_id == id
-                    })
-            })
-        })
+        .find(|plugin| admitted.is_some() && plugin.protected_release_id() == admitted)
         .or_else(|| plugins.get(tee_miner_provider_openai::ADAPTER))
         .cloned()
 }
 
-/// A profile of a granted endpoint, with its own provider pool.
+/// A profile of a granted endpoint, in the provider pool of the other
+/// endpoints of its host among `profiles` (technical section 4, M P8), or
+/// alone in a new one.
 fn granted_profile(
     plugin: Arc<dyn ProviderPlugin>,
     profile: Profile,
     net: Origins,
     slot_limit: usize,
     restored: Option<Zeroizing<Vec<u8>>>,
+    profiles: &BTreeMap<String, Arc<RuntimeProfile>>,
 ) -> Arc<RuntimeProfile> {
     let limit = provider_limit(None, slot_limit);
-    Arc::new(RuntimeProfile {
+    let host = endpoint_host(&profile.id);
+    let pool = profiles
+        .iter()
+        .find(|(url, other)| other.granted && **url != profile.id && endpoint_host(url) == host)
+        .map(|(_, other)| other.clone());
+    let mut runtime = RuntimeProfile {
         credential_key: profile.id.clone(),
         overrides: profile.request_overrides.clone(),
         profile,
@@ -2102,21 +2312,32 @@ fn granted_profile(
         spend_lock: AsyncMutex::new(()),
         slots: Arc::new(Semaphore::new(limit)),
         probe_lock: Arc::default(),
-        limit: AtomicUsize::new(limit),
-        admitted: AtomicU64::new(0),
-        alongside: Mutex::default(),
+        running: Arc::default(),
+        learned: Mutex::default(),
+        limit: AtomicUsize::new(limit).into(),
+        admitted: AtomicU64::new(0).into(),
+        alongside: Arc::default(),
         probe: Arc::default(),
         removed: AtomicBool::new(false),
         send_order: RwLock::new(()),
         terminated: AtomicBool::new(false),
         ended: watch::Sender::new(()),
         granted: true,
-    })
+    };
+    if let Some(pool) = pool {
+        runtime.slots = pool.slots.clone();
+        runtime.probe_lock = pool.probe_lock.clone();
+        runtime.limit = pool.limit.clone();
+        runtime.admitted = pool.admitted.clone();
+        runtime.alongside = pool.alongside.clone();
+    }
+    Arc::new(runtime)
 }
 
 /// Technical sections 4 and 11.3: the models of a granted profile are the
 /// exact API model IDs that the activation of `session` discovered; each is
-/// its own market model, provider model and reported name.
+/// its own provider model and reported name, and its market model is `market_model` of it. Models
+/// that share a market name are not offered, so that no buyer gets the one for the other.
 fn discover(profile: &RuntimeProfile, session: &tee_miner_provider_api::Session) {
     if !profile.granted {
         return;
@@ -2124,18 +2345,26 @@ fn discover(profile: &RuntimeProfile, session: &tee_miner_provider_api::Session)
     let Some(discovered) = tee_miner_provider_openai::discovered(session) else {
         return;
     };
-    let models = discovered
-        .iter()
-        .filter(|(id, _)| model_id(id))
-        .map(|(id, length)| {
-            (
-                id.clone(),
-                profiles::Model {
-                    provider_model: id.clone(),
-                    reported: vec![id.clone()],
-                    context_length: *length,
-                },
-            )
+    let mut named: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    for id in discovered.keys().filter(|id| model_id(market_model(id))) {
+        named.entry(market_model(id)).or_default().push(id);
+    }
+    let models = named
+        .into_iter()
+        .filter_map(|(name, ids)| {
+            let [id] = ids[..] else {
+                eprintln!(
+                    "{}: the models {ids:?} have the same market name and are not offered",
+                    profile.profile.id
+                );
+                return None;
+            };
+            let model = profiles::Model {
+                provider_model: id.clone(),
+                reported: vec![id.clone()],
+                context_length: discovered[id],
+            };
+            Some((name.to_owned(), model))
         })
         .collect();
     *profile.models.write().unwrap_or_else(|e| e.into_inner()) = models;
@@ -2240,8 +2469,9 @@ async fn tool_key(
         return Err(ApiError::malformed());
     }
     let input: KeyInput = read_json(request).await?;
-    decode_hex::<32>(&input.value).map_err(|_| ApiError::malformed())?;
+    let key = decode_hex::<32>(&input.value).map_err(|_| ApiError::malformed())?;
     let tool = state.tool.clone();
+    let wallet_key = tool == "seller" && purpose == "wallet_ed25519";
     state
         .miner
         .change_sealed(move |identity| {
@@ -2250,12 +2480,16 @@ async fn tool_key(
             Ok(())
         })
         .await?;
+    if wallet_key {
+        let keys = &state.miner.wallet_keys;
+        keys.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    }
     Ok(Json(
         json!({"key_manifest_hash":hex::encode(state.miner.manifest_snapshot().2)}),
     ))
 }
 
-/// Technical section 10.10, market G10: signs only the exact v3 offer that
+/// Technical section 10.10, market G10: signs only the exact offer that
 /// the measured seller allocated (P8), on its exclusive socket; callers cannot
 /// select an arbitrary digest. Typed fields take exact JSON integer lexemes.
 /// The offer names a granted canonical endpoint whose verified activation
@@ -2272,6 +2506,14 @@ async fn tool_offer(
     let input: OfferInput = read_json(request).await?;
     let book = decode_hex::<64>(&input.book).map_err(|_| ApiError::malformed())?;
     let wallet = decode_hex::<32>(&input.wallet_pubkey).map_err(|_| ApiError::malformed())?;
+    // Market G12: the bytes of the rates, in the form of G3.
+    let rates = hex::decode(&input.rates)
+        .ok()
+        .filter(|rates| {
+            let read = tee_market_api::Rates::from_bytes(rates);
+            hex::encode(rates) == input.rates && read.is_ok_and(|rates| rates.method().is_some())
+        })
+        .ok_or_else(ApiError::malformed)?;
     // P13: `signed_at` is the chain time of the seller's current view.
     let signed_at = state.miner.chain_now().ok_or_else(ApiError::not_ready)?;
     let seller_wallet = state
@@ -2281,20 +2523,22 @@ async fn tool_offer(
         .unwrap_or_else(|e| e.into_inner())
         .tool_keys
         .get(&state.tool)
-        .and_then(|keys| keys.get("wallet_ed25519"))
+        .and_then(|keys| keys.get("wallet_id"))
         .map(|key| decode_hex::<32>(key))
         .ok_or_else(ApiError::not_ready)?
         .map_err(|_| ApiError::internal())?;
     let profile = state.miner.profile(&input.provider);
-    // T §10.10: the exact endpoint with its live session, the exact
-    // discovered model and its still-valid qualification (§10.9).
+    // T §10.10: the exact granted endpoint and the exact discovered model.
+    let discovered = profile
+        .as_ref()
+        .is_some_and(|profile| profile.model_entry(&input.model).is_some());
+    // Its live session and the still-valid qualification of the model (§10.9).
     let qualified = profile.as_ref().is_some_and(|profile| {
-        profile.model_entry(&input.model).is_some()
-            && profile
-                .session
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
+        profile
+            .session
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
             && profile
                 .probe
                 .lock()
@@ -2305,17 +2549,18 @@ async fn tool_offer(
     // Both Boost fields zero: no completed interval; otherwise a prior
     // version and a past interval end (B §2).
     let boost = (input.boost_previous_signed_at, input.boost_through);
-    if input.prices[1] > input.prices[0]
-        || !canonical_endpoint(&input.provider)
+    if !canonical_endpoint(&input.provider)
         || !model_id(&input.model)
-        || !qualified
-        || input.context_length == 0
+        || !discovered
         || input.slot_backing == 0
         || input.expires_at <= signed_at
         || boost != (0, 0) && !(0 < boost.0 && boost.0 < boost.1 && boost.1 <= signed_at)
         || wallet != seller_wallet
     {
         return Err(ApiError::malformed());
+    }
+    if !qualified {
+        return Err(ApiError::not_ready());
     }
     use sha2::Digest as _;
     if let Some(selected) = &input.tee_profile_sha256 {
@@ -2337,39 +2582,58 @@ async fn tool_offer(
             .miner
             .evidence_profile(&input.provider, &input.model, &digest)
             .ok_or_else(ApiError::not_ready)?;
-        let authority = state
-            .miner
-            .protected_authority(&profile, &session, &model)
-            .ok_or_else(ApiError::not_ready)?;
-        let mut challenge = [0; 32];
-        OsRng.fill_bytes(&mut challenge);
-        let qualification = qualified::qualify(
-            profile.plugin.as_ref(),
-            &profile.net,
-            &profile.profile,
-            &admitted,
-            &session,
-            &model,
-            &challenge,
-            authority.time,
-        )
-        .await
-        .map_err(|_| ApiError::not_ready())?;
-        if !qualification.current(&authority) {
-            return Err(ApiError::not_ready());
+        // T §11.4: each attempt has its own chain time, challenge, connection, evidence and
+        // appraisal. `None`: the provider gave no answer.
+        let attempt = || async {
+            let signed_at = state.miner.chain_now().ok_or_else(ApiError::not_ready)?;
+            if input.expires_at <= signed_at || boost.1 > signed_at {
+                return Err(ApiError::malformed());
+            }
+            let authority = state
+                .miner
+                .protected_authority(&profile, &session, &model)
+                .ok_or_else(ApiError::not_ready)?;
+            let mut challenge = [0; 32];
+            OsRng.fill_bytes(&mut challenge);
+            let qualification = qualified::qualify(
+                profile.plugin.as_ref(),
+                &profile.net,
+                &profile.profile,
+                &admitted,
+                &session,
+                &model,
+                &challenge,
+                authority.time,
+            )
+            .await;
+            match qualification {
+                Ok(handle) if handle.current(&authority) => Ok(Some((signed_at, handle))),
+                Err(error) if error.is_unanswered() => Ok(None),
+                _ => Err(ApiError::not_ready()),
+            }
+        };
+        let mut ended = profile.ended.subscribe();
+        let answer = tokio::select! {
+            answer = tee_miner_provider_api::ask_again(attempt, |answer| !matches!(answer, Ok(None))) => answer?,
+            _ = ended.wait_for(|()| profile.removed.load(Ordering::SeqCst)) => None,
+        };
+        let (signed_at, qualification) = answer.ok_or_else(ApiError::not_ready)?;
+        if !qualification.lasts_until(input.expires_at) {
+            return Err(ApiError::malformed());
         }
         let evidence = qualification.evidence();
         let evidence_hash: [u8; 32] = sha2::Sha256::digest(evidence).into();
         let preimage = offer_preimage(
             &book,
             &wallet,
+            &rates,
             &input,
             signed_at,
             Some((digest, evidence_hash)),
         );
         let mut answer = json!({
             "signed_at": signed_at,
-            "offer_sig": state.miner.keys.sign_digest(&sha2::Sha256::digest(preimage)),
+            "offer_sig": state.miner.sign_digest(&sha2::Sha256::digest(preimage))?,
             "tee_profile_sha256": selected,
             "offer_evidence_sha256": hex::encode(evidence_hash),
             "evidence": "",
@@ -2385,33 +2649,31 @@ async fn tool_offer(
         answer["evidence"] = json!(hex::encode(evidence));
         return Ok(Json(answer));
     }
-    let preimage = offer_preimage(&book, &wallet, &input, signed_at, None);
+    let preimage = offer_preimage(&book, &wallet, &rates, &input, signed_at, None);
     Ok(Json(json!({"signed_at":signed_at,
-        "offer_sig":state.miner.keys.sign_digest(&sha2::Sha256::digest(preimage))})))
+        "offer_sig":state.miner.sign_digest(&sha2::Sha256::digest(preimage))?})))
 }
 
-/// Market G10: the v3 offer preimage over the exact canonical endpoint.
+/// Market G10: the offer preimage over the exact canonical endpoint.
 fn offer_preimage(
     book: &[u8; 64],
     wallet: &[u8; 32],
+    rates: &[u8],
     input: &OfferInput,
     signed_at: u64,
     protected: Option<([u8; 32], [u8; 32])>,
 ) -> Vec<u8> {
     let mut preimage = if protected.is_some() {
-        b"tee-market/v3/tee-offer\0".to_vec()
+        b"tee-market/v5/tee-offer\0".to_vec()
     } else {
-        b"tee-market/v3/offer\0".to_vec()
+        b"tee-market/v5/offer\0".to_vec()
     };
     preimage.extend_from_slice(book);
     preimage.extend_from_slice(wallet);
-    for price in input.prices {
-        preimage.extend_from_slice(&price.to_be_bytes());
-    }
+    preimage.extend_from_slice(rates);
     // A canonical endpoint has 1..255 bytes (T §4).
     preimage.push(input.provider.len() as u8);
     preimage.extend_from_slice(input.provider.as_bytes());
-    preimage.extend_from_slice(&input.context_length.to_be_bytes());
     preimage.extend_from_slice(&input.add_slots.to_be_bytes());
     preimage.extend_from_slice(&input.slot_backing.to_be_bytes());
     preimage.extend_from_slice(&input.expires_at.to_be_bytes());
@@ -2480,7 +2742,7 @@ async fn tool_handover(
     digest.update(&ciphertext);
     Ok(Json(
         json!({"enc":hex::encode(enc),"ciphertext":hex::encode(ciphertext),
-        "miner_sig":state.miner.keys.sign_digest(&digest.finalize())}),
+        "miner_sig":state.miner.sign_digest(&digest.finalize())?}),
     ))
 }
 
@@ -2490,9 +2752,10 @@ async fn tool_state_put(
     request: Request<Body>,
 ) -> Result<Json<Value>, ApiError> {
     no_query(&request)?;
-    let bytes = to_bytes(request.into_body(), usize::MAX)
+    // Section 6.1: a longer state fits no sealed state.
+    let bytes = to_bytes(request.into_body(), seal::MAX_STATE)
         .await
-        .map_err(|_| ApiError::malformed())?;
+        .map_err(|_| ApiError::too_large())?;
     let tool = state.tool.clone();
     state
         .miner
@@ -2551,6 +2814,10 @@ async fn tool_admitted(
     Ok(Json(json!({})))
 }
 
+/// The tool connection of a request: the end of its channel is its own end.
+#[derive(Clone)]
+pub(crate) struct ToolConnection(pub(crate) tokio::sync::watch::Receiver<()>);
+
 /// C7.1, X6: `POST /v1/sandbox/qualify` of the measured seller program.
 async fn tool_sandbox_qualify(
     State(state): State<ToolState>,
@@ -2561,7 +2828,16 @@ async fn tool_sandbox_qualify(
     if state.tool != "seller" {
         return Err(ApiError::not_found());
     }
-    let bytes = read_json_bytes(request).await?;
+    let ToolConnection(mut connection) = request
+        .extensions()
+        .get()
+        .cloned()
+        .ok_or_else(ApiError::internal)?;
+    // GOSH Sandbox Security Protocol S4: 2 MiB on the X6 paths, enforced while reading.
+    json_content(&request)?;
+    let bytes = to_bytes(request.into_body(), qualified::PACKAGE_BOUND)
+        .await
+        .map_err(|_| ApiError::malformed())?;
     let input: Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::malformed())?;
     if serde_json::to_vec(&input).map_err(|_| ApiError::malformed())? != bytes {
         return Err(ApiError::malformed());
@@ -2572,7 +2848,7 @@ async fn tool_sandbox_qualify(
         .ok_or_else(ApiError::malformed)?;
     let profile = miner.profile(profile_id).ok_or_else(ApiError::not_found)?;
     let (model, _) = profile
-        .model_entry(model)
+        .model_entry(market_model(model))
         .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "model_not_enabled"))?;
     let digest = input["tee_profile_sha256"]
         .as_str()
@@ -2598,7 +2874,7 @@ async fn tool_sandbox_qualify(
         .get(&state.tool)
         .and_then(|keys| keys.get("tls_spki_sha256"))
         .and_then(|value| decode_hex::<32>(value).ok());
-    let sign = |digest: &[u8]| miner.keys.sign_digest(digest);
+    let sign = |digest: &[u8]| miner.sign_digest(digest).ok();
     let qualify = qualified::Qualify {
         plugin: profile.plugin.as_ref(),
         net: &profile.net,
@@ -2626,6 +2902,16 @@ async fn tool_sandbox_qualify(
     protected.retain(|_, (_, route)| !route.ended());
     protected.insert(hash, (state.tool, route));
     drop(protected);
+    // X6.2: the route also ends with the tool connection that made it; a
+    // request that already uses it keeps it until its own end.
+    let miner = Arc::downgrade(&miner);
+    tokio::spawn(async move {
+        let _ = connection.changed().await;
+        if let Some(miner) = miner.upgrade() {
+            let mut protected = miner.protected.lock().unwrap_or_else(|e| e.into_inner());
+            protected.remove(&hash);
+        }
+    });
     let mut response = Response::new(Body::from(body));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -2938,6 +3224,32 @@ impl Miner {
     }
 }
 
+/// T §10.7, M G1: recover the handle even before the inference head.
+/// Never choose between ambiguous originals or expose probe handles.
+async fn receipt_by_context(
+    State(state): State<ToolState>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request<Body>,
+) -> Result<Json<Value>, ApiError> {
+    no_query(&request)?;
+    let Path(text) = path.map_err(|_| ApiError::malformed())?;
+    let context = decode_hex::<32>(&text).map_err(|_| ApiError::malformed())?;
+    let records = state
+        .miner
+        .records
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ids = records
+        .entries
+        .iter()
+        .filter(|(_, r)| r.context == context && r.tool.as_deref() == Some(state.tool.as_str()));
+    let (id, _) = ids.next().ok_or_else(ApiError::not_found)?;
+    if ids.next().is_some() {
+        return Err(ApiError::not_ready());
+    }
+    Ok(Json(json!({"request_id":id})))
+}
+
 async fn receipt(
     State(state): State<ToolState>,
     path: Result<Path<String>, PathRejection>,
@@ -3066,12 +3378,12 @@ async fn read_json<T: DeserializeOwned>(request: Request<Body>) -> Result<T, Api
 }
 
 /// Reads a JSON body. The operator API bounds its bodies before the handler
-/// (section 17); the seller-program sockets have no body bound.
+/// (section 17); on the seller-program sockets the free memory covers it.
 async fn read_json_bytes(request: Request<Body>) -> Result<bytes::Bytes, ApiError> {
     json_content(&request)?;
-    to_bytes(request.into_body(), usize::MAX)
+    collect(request.into_body().into_data_stream(), Room::default())
         .await
-        .map_err(|_| ApiError::malformed())
+        .ok_or_else(ApiError::not_ready)
 }
 
 /// The request declares a JSON body.
@@ -3197,12 +3509,13 @@ impl ApiError {
                 "the connection to the provider failed or the provider refused the request"
             }
             "attestation_unavailable" => "the attestation source did not answer",
+            "forbidden" => "only the market seller may request an invoice signature",
             "peer_rejected" => {
                 "the other instance of a handoff or the handoff's policy was refused"
             }
             "peer_error" => "the other instance of a handoff did not answer or answered wrongly",
             "stale_nonce" => "the import nonce is unknown, used or expired",
-            "provider_timeout" => "the provider did not answer in time",
+            "provider_timeout" => "the provider did not answer",
             _ => "the request failed",
         }
     }

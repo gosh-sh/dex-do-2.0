@@ -11,10 +11,9 @@ use sandbox_supervisor::release::{select, Loaded};
 fn release() -> NetworkRelease {
     NetworkRelease {
         network: [0x41; 32],
-        market_package_vector: [7; sandbox_records::sbc3::VECTOR_LEN],
+        market_package_vector: [7; sandbox_records::sbc3::VECTOR_LEN].into(),
         service_package: [1; 32],
         order_package: [2; 32],
-        sponsor: [3; 64],
         order_selected_code_id: [4; 32],
         order_code_hash: [5; 32],
         order_descriptor_hash: [6; 32],
@@ -53,7 +52,6 @@ fn manifest() -> DaughterManifest {
         service_binding: ServiceBinding {
             service_package: [1; 32],
             order_package: [2; 32],
-            sponsor: [3; 64],
         },
         source: Source {
             snapshot_hash: [0xaa; 32],
@@ -104,7 +102,11 @@ fn the_entry_of_the_launched_profile_with_matching_bytes_is_selected() {
 #[test]
 fn a_foreign_release_binding_profile_or_artifact_is_refused() {
     let mut other = release();
-    other.sponsor = [0; 64];
+    other.service_package = [0; 32];
+    assert!(select(&manifest(), &other, &profile(2), &loaded()).is_err());
+    // Interfaces §3: other release bytes under the same service binding: only the hash differs.
+    let mut other = release();
+    other.order_code_hash[0] ^= 1;
     assert!(select(&manifest(), &other, &profile(2), &loaded()).is_err());
     let mut m = manifest();
     m.service_binding.order_package = [0; 32];

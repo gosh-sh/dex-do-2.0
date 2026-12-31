@@ -8,8 +8,7 @@ rust-version.workspace = true
 [dependencies]
 # GOSH Sandbox Interfaces §§1-2: the canonical Sandbox records.
 sandbox-records = { path = "../sandbox-records", features = ["std"] }
-# `TEE_Market.md` 3.1: the proven event and the inbound message of its transaction.
-tee-event-proof = { path = "../tee-event-proof" }
+# `TEE_Market.md` 3.1: the proven events.
 # The Block Manager reading, the AVM SDK sending, the Sandbox order events and the daughter
 # TLS client.
 tee-seller = { path = "../tee-seller" }
@@ -53,3 +52,11 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+# One lease with every role in its own code (`src/tests/first_transfer.rs`): the daughter, its test
+# buyer and the miner's attestor.
+sandbox-supervisor = { path = "../sandbox-supervisor" }
+tee-buyer = { path = "../tee-buyer" }
+tee-miner = { path = "../tee-miner" }
+axum = { version = "0.8", features = ["http1", "tokio"], default-features = false }
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

@@ -3,7 +3,11 @@
 //! of `POST /v1/sandbox/qualify` and `POST /v1/sandbox/receipt`, and the
 //! qualifications this seller program obtained from its core.
 
-use crate::{state::decode_hex, SellerError};
+use crate::{
+    state::{decode_hex, REQUEST_WINDOW},
+    transport::{Connection as BuyerConnection, Held},
+    SellerError,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -17,8 +21,6 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
 };
-
-type Tls = tokio_rustls::server::TlsStream<TcpStream>;
 
 /// A TLS 1.3 stream whose keying material the evidence reads export.
 pub trait Exporting {
@@ -41,7 +43,7 @@ fn export13<D>(
     Some(value)
 }
 
-impl Exporting for Tls {
+impl<S> Exporting for tokio_rustls::server::TlsStream<S> {
     fn export(&self, label: &[u8], context: &[u8]) -> Option<[u8; 32]> {
         export13(self.get_ref().1, label, context)
     }
@@ -55,7 +57,7 @@ impl Exporting for tokio_rustls::client::TlsStream<TcpStream> {
 
 /// The accepted buyer TLS connection (or the buyer's own one to the seller),
 /// shared between hyper's I/O and the exporters of its requests.
-pub struct Connection<S = Tls>(Arc<Mutex<S>>);
+pub struct Connection<S>(Arc<Mutex<S>>);
 
 impl<S> Clone for Connection<S> {
     fn clone(&self) -> Self {
@@ -71,6 +73,11 @@ impl<S: Exporting> Connection<S> {
     fn export(&self, label: &[u8], context: &[u8]) -> Option<[u8; 32]> {
         let stream = self.0.lock().unwrap_or_else(|e| e.into_inner());
         stream.export(label, context)
+    }
+
+    /// Whether `other` is this same connection.
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// X6: `connection_binding` = SHA-256(TLS-Exporter(
@@ -129,7 +136,7 @@ use tee_market_api::{Protected, ProtectedSell};
 /// X6: checks the request's `Tee-Evidence-Sig` (lowercase hex) by the deal's
 /// C2 buyer key on this connection, before any lookup or disclosure.
 pub(crate) fn verify(
-    connection: &Connection,
+    connection: &Connection<impl Exporting>,
     signature: &str,
     buyer: &[u8; 32],
     deal: &[u8; 64],
@@ -240,10 +247,10 @@ pub(crate) struct ProtectedFacts {
     pub authority: Authority,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Authority {
     Current {
-        profile: &'static AdmittedProfile,
+        profile: Arc<AdmittedProfile>,
         time: AppraisalTime,
     },
     #[cfg(test)]
@@ -251,26 +258,13 @@ pub(crate) enum Authority {
 }
 
 impl Authority {
-    pub(crate) fn package_limit(self) -> usize {
+    pub(crate) fn package_limit(&self) -> usize {
         match self {
             Self::Current { profile, .. } => profile.package_bytes.min(PACKAGE_BOUND),
             #[cfg(test)]
             Self::Fixture => PACKAGE_BOUND,
         }
     }
-}
-
-/// X6.1: the network, the registration digest and H(EvidenceProfile) that a
-/// qualification signs.
-#[cfg(test)]
-pub(crate) type Signed = ([u8; 32], [u8; 32], [u8; 32]);
-
-/// X6.1: H(EvidenceProfile) of the admitted measured release's profile for
-/// the exact canonical endpoint and model; `None` while this release commits
-/// none, which disables protected claims only, never ordinary inference.
-pub(crate) fn selected_profile(provider: &str, model: &str) -> Option<[u8; 32]> {
-    let profile = tee_confidential_verify::release_profile(provider, model)?;
-    Some(profile.profile.sha256())
 }
 
 /// Open the exact public X11 suffix before assembling the native sell.
@@ -330,8 +324,8 @@ pub(crate) fn appraise_qualification(
     connection: &[u8; 32],
 ) -> Result<([u8; 32], u64), SellerError> {
     let bad = SellerError::not_ready;
-    let (profile, time) = match facts.authority {
-        Authority::Current { profile, time } => (profile, time),
+    let (profile, time) = match &facts.authority {
+        Authority::Current { profile, time } => (profile, *time),
         #[cfg(test)]
         Authority::Fixture => {
             // Legacy transport fixtures exercise the TLS and native custody paths.
@@ -377,57 +371,101 @@ pub(crate) fn signed_identities(
     chain.network_id().zip(seller.registration_sha256())
 }
 
-/// X6: the qualifications this seller program obtained, by H(Qualification):
-/// the deal and the buyer-seller connection binding they were made for. A
-/// challenge of a deal is used once.
-/// A qualification's deal and connection binding.
+/// A deal with a connection binding or a challenge.
 type Made = ([u8; 64], [u8; 32]);
 
+/// X6, X6.2: the qualifications this seller program obtained, by
+/// H(Qualification), and the challenges used for them. A qualification ends
+/// with its buyer connection, its deal or the next one of the two, and has a
+/// place in the buyer connection budget (T §10.6) until then. A used challenge
+/// stays until the connection or the deal ends, so it is used once.
 #[derive(Default)]
 pub(crate) struct Qualifications {
     bindings: Mutex<HashMap<[u8; 32], Qualified>>,
-    /// The used (deal, challenge) pairs.
-    challenges: Mutex<std::collections::HashSet<Made>>,
+    /// The used (deal, challenge) pairs, the last one of a deal and connection
+    /// with the place of its qualification.
+    challenges: Mutex<HashMap<Made, (BuyerConnection, Option<Held>)>>,
 }
 
-struct Qualified {
-    made: Made,
-    profile: [u8; 32],
-    registration: [u8; 32],
-    authority: Authority,
-    valid_until: u64,
+pub(crate) struct Qualified {
+    /// The deal and the buyer-seller connection binding it was made for.
+    pub made: Made,
+    pub connection: BuyerConnection,
+    /// Holds the tool connection that made it, whose end ends the core's route;
+    /// `None` once its current facts no longer admitted it.
+    pub route: Option<reqwest::Client>,
+    pub profile: [u8; 32],
+    pub registration: [u8; 32],
+    pub authority: Authority,
+    pub valid_until: u64,
+}
+
+impl Qualified {
+    fn current(&self, facts: &ProtectedFacts) -> bool {
+        self.route.is_some()
+            && self.profile == facts.tee_profile_sha256
+            && self.registration == facts.registration_sha256
+            && match (&self.authority, &facts.authority) {
+                (Authority::Current { time, .. }, Authority::Current { time: current, .. }) => {
+                    time.same_authority(*current)
+                        && current.chain_time >= time.chain_time
+                        && current.chain_time < self.valid_until
+                }
+                #[cfg(test)]
+                (Authority::Fixture, Authority::Fixture) => true,
+                #[cfg(test)]
+                _ => false,
+            }
+    }
 }
 
 impl Qualifications {
-    /// Claims `challenge` of `deal` once.
-    pub(crate) fn claim(&self, deal: [u8; 64], challenge: [u8; 32]) -> bool {
-        self.challenges
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((deal, challenge))
-    }
-
-    pub(crate) fn insert(
+    /// Claims `challenge` of `deal` once for `connection`. The previous
+    /// qualification of the two ends and gives its place to this one, which
+    /// otherwise takes the place of `hold`. A connection serves one request at
+    /// a time, so no request of the previous one is under way. A deal keeps at
+    /// most as many used challenges as request numbers (S1, P10); at that bound
+    /// its buyer opens a new connection.
+    pub(crate) fn claim(
         &self,
-        hash: [u8; 32],
         deal: [u8; 64],
-        binding: [u8; 32],
-        facts: &ProtectedFacts,
-        valid_until: u64,
-    ) {
+        challenge: [u8; 32],
+        connection: &BuyerConnection,
+        hold: impl FnOnce() -> Option<Held>,
+    ) -> Result<(), SellerError> {
+        let mut challenges = self.challenges.lock().unwrap_or_else(|e| e.into_inner());
+        if challenges.contains_key(&(deal, challenge)) {
+            return Err(SellerError::malformed());
+        }
+        let used = challenges.keys().filter(|(of, _)| *of == deal).count();
+        if used as u64 >= REQUEST_WINDOW {
+            return Err(SellerError::not_ready());
+        }
+        let previous = challenges
+            .iter_mut()
+            .filter(|((of, _), (known, _))| *of == deal && known.is(connection))
+            .find_map(|(_, (_, held))| held.take());
+        let held = previous.or_else(hold).ok_or_else(SellerError::not_ready)?;
+        challenges.insert((deal, challenge), (connection.clone(), Some(held)));
         self.bindings
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                hash,
-                Qualified {
-                    made: (deal, binding),
-                    profile: facts.tee_profile_sha256,
-                    registration: facts.registration_sha256,
-                    authority: facts.authority,
-                    valid_until,
-                },
-            );
+            .retain(|_, known| known.made.0 != deal || !known.connection.is(connection));
+        Ok(())
+    }
+
+    /// The connection of one of the claimed challenges.
+    #[cfg(test)]
+    pub(crate) fn a_connection(&self) -> BuyerConnection {
+        let challenges = self.challenges.lock().unwrap();
+        challenges.values().next().unwrap().0.clone()
+    }
+
+    pub(crate) fn insert(&self, hash: [u8; 32], qualified: Qualified) {
+        self.bindings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hash, qualified);
     }
 
     /// X6: the qualification `hash` was made for `deal` on a connection with
@@ -445,36 +483,46 @@ impl Qualifications {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(hash)
-            .is_some_and(|known| {
-                known.profile == facts.tee_profile_sha256
-                    && known.registration == facts.registration_sha256
-                    && match (known.authority, facts.authority) {
-                        (
-                            Authority::Current { time, .. },
-                            Authority::Current { time: current, .. },
-                        ) => {
-                            time.same_authority(current)
-                                && current.chain_time >= time.chain_time
-                                && current.chain_time < known.valid_until
-                        }
-                        #[cfg(test)]
-                        (Authority::Fixture, Authority::Fixture) => true,
-                        #[cfg(test)]
-                        _ => false,
-                    }
-            })
+            .is_some_and(|known| known.current(facts))
     }
 
-    /// The deal's entries end with the deal.
-    pub(crate) fn forget(&self, ended: impl Fn(&[u8; 64]) -> bool) {
+    /// The deal's entries end with the deal, and the core's route of a
+    /// qualification that its known current `facts` no longer admit ends too.
+    pub(crate) fn forget(
+        &self,
+        ended: impl Fn(&[u8; 64]) -> bool,
+        facts: impl Fn(&[u8; 64]) -> Option<ProtectedFacts>,
+    ) {
+        self.retain(|known| !ended(&known.made.0), |deal, _| !ended(deal));
+        let mut bindings = self.bindings.lock().unwrap_or_else(|e| e.into_inner());
+        for known in bindings.values_mut() {
+            if facts(&known.made.0).is_some_and(|facts| !known.current(&facts)) {
+                known.route = None;
+            }
+        }
+    }
+
+    /// The entries of a buyer connection end with it.
+    pub(crate) fn close(&self, connection: &BuyerConnection) {
+        self.retain(
+            |known| !known.connection.is(connection),
+            |_, of| !of.is(connection),
+        );
+    }
+
+    fn retain(
+        &self,
+        qualified: impl Fn(&Qualified) -> bool,
+        challenge: impl Fn(&[u8; 64], &BuyerConnection) -> bool,
+    ) {
         self.bindings
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, known| !ended(&known.made.0));
+            .retain(|_, known| qualified(known));
         self.challenges
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(deal, _)| !ended(deal));
+            .retain(|(deal, _), (connection, _)| challenge(deal, connection));
     }
 }
 

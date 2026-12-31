@@ -496,7 +496,6 @@ pub(crate) struct State {
     pub(crate) sign: Key,
     pub(crate) kem: Key,
     pub(crate) tls: Key,
-    pub(crate) acme: Key,
     pub(crate) sign_mark: u64,
     pub(crate) identity: Identity,
     pub(crate) keys_left: BTreeSet<[u8; 32]>,
@@ -528,10 +527,10 @@ impl Sink<'_> {
 }
 
 /// The sealed items of section 6.1, in a fixed order: the secrets of `sign`,
-/// `kem`, `tls` and the ACME account key, then `sign_mark`, `identity` and
-/// the TLS keys of any instances that may hold the transferred keys.
+/// `kem` and `tls`, then `sign_mark`, `identity` and the TLS keys of any
+/// instances that may hold the transferred keys.
 fn put(
-    secrets: [&[u8]; 4],
+    secrets: [&[u8]; 3],
     sign_mark: u64,
     identity: &Identity,
     keys_left: &BTreeSet<[u8; 32]>,
@@ -559,7 +558,7 @@ fn put(
 }
 
 fn sealed(
-    secrets: [&[u8]; 4],
+    secrets: [&[u8]; 3],
     sign_mark: u64,
     identity: &Identity,
     keys_left: &BTreeSet<[u8; 32]>,
@@ -575,20 +574,15 @@ fn sealed(
     state
 }
 
-/// The secrets of `sign`, `kem`, `tls` and the ACME account key of `miner`.
-pub(crate) fn miner_secrets(miner: &Miner) -> [Key; 4] {
+/// The secrets of `sign`, `kem` and `tls` of `miner`.
+pub(crate) fn miner_secrets(miner: &Miner) -> [Key; 3] {
     let (sign, kem) = miner.keys.secrets();
     let secret = |bytes: &[u8]| {
         let mut key = Zeroizing::new([0; 32]);
         key.copy_from_slice(bytes);
         key
     };
-    [
-        secret(sign),
-        secret(kem),
-        miner.tls_identity.secret(),
-        crate::tls::secret(&miner.acme_key),
-    ]
+    [secret(sign), secret(kem), miner.tls_identity.secret()]
 }
 
 /// The length of the sealed state of `miner` with `identity`.
@@ -661,7 +655,7 @@ impl<'a> Reader<'a> {
 
 impl State {
     pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
-        let secrets = [&self.sign, &self.kem, &self.tls, &self.acme];
+        let secrets = [&self.sign, &self.kem, &self.tls];
         sealed(
             secrets.map(|key| &key[..]),
             self.sign_mark,
@@ -672,8 +666,7 @@ impl State {
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut input = Reader(bytes);
-        let (sign, kem) = (input.secret()?, input.secret()?);
-        let (tls, acme) = (input.secret()?, input.secret()?);
+        let (sign, kem, tls) = (input.secret()?, input.secret()?, input.secret()?);
         let sign_mark = input.number()?;
         let last_seq = input.number()?;
         let mut bootstrap_nonce = [0; 32];
@@ -700,7 +693,6 @@ impl State {
             sign,
             kem,
             tls,
-            acme,
             sign_mark,
             keys_left,
             identity: Identity {

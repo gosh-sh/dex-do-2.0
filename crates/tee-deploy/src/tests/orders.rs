@@ -6,13 +6,19 @@ mod stand_e2e;
 #[path = "daughter_orders.rs"]
 mod daughter_orders;
 
+#[path = "delivered_machine.rs"]
+mod delivered_machine;
+
+#[path = "addresses.rs"]
+mod addresses;
+
 use super::support::*;
 use super::tls_fixture::{ManifestVersion, ReportCase, SyntheticSnp, NOW};
 use super::vcek_fixture::{Fault, Fixture, Product, Target as Host, NOW as HOST_NOW};
 use crate::answer::{self, AnswerBody, DeleteFailure, Resource, Step};
 use crate::orders::{
     prior_send, ChainSnapshot, DeployAnswer, DeployOrder, DeployResult, DeploymentChain, PriorSend,
-    NOT_ACTIVE,
+    NOT_ACTIVE, OUT_OF_FUEL,
 };
 
 #[tokio::test(start_paused = true)]
@@ -43,6 +49,11 @@ async fn compact_result_acknowledges_only_the_exact_signed_answer_digest() {
         wrong_emitter,
         DeployResult {
             attempt: 2,
+            ..result.clone()
+        },
+        // The summary of a recheck answer with the same bytes otherwise (T §22.6).
+        DeployResult {
+            order: 0,
             ..result.clone()
         },
         DeployResult { order: 2, ..result },
@@ -124,11 +135,12 @@ async fn compact_summary_preserves_the_full_identifier_scope_and_rejects_invalid
 }
 use crate::{Deployment, DeploymentInputs, MinerAttestation, MinerTransport, Release, TestOptions};
 use async_trait::async_trait;
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -136,12 +148,12 @@ use std::{
     time::Duration,
 };
 use tee_miner_provider_api::{
-    ConsolePlugin, ConsoleResources, DeployFailure, DeployProgress, DeployStep, KeyOrigin, Machine,
-    Origins, PluginError, Profile, ProviderOperationResult, Session,
+    daughter_locator, ConsolePlugin, ConsoleResources, DeployFailure, DeployProgress, DeployStep,
+    KeyOrigin, Machine, Origins, PluginError, Profile, Session,
 };
 use zeroize::Zeroizing;
 
-const RETRY: Duration = Duration::from_secs(600);
+const RETRY: Duration = crate::orders::VIEW_INTERVAL;
 fn order(number: u64) -> DeployOrder {
     DeployOrder {
         order_contract: order_contract(),
@@ -155,13 +167,20 @@ fn order(number: u64) -> DeployOrder {
 #[derive(Clone)]
 pub(super) enum Attempt {
     Fail(DeployStep, Option<&'static str>, Option<&'static str>),
+    /// The console answers the request of this step with this error.
+    Refused(DeployStep, fn() -> PluginError),
     UnknownCreate,
+    /// Selection has returned its receipt. Hold the guest inspection until cancellation.
+    Selected,
     TransportCreate,
+    /// The plugin refuses the plan before any console mutation.
+    RejectedPlan,
     Success,
     SuccessOn(&'static str),
     Panic,
     PanicAt(DeployStep, Option<&'static str>, Option<&'static str>),
     /// The console accepts the order of this machine and then never answers again.
+    #[cfg_attr(not(feature = "test-certificates"), allow(dead_code))]
     Hang(&'static str),
 }
 #[derive(Default)]
@@ -173,33 +192,43 @@ pub(super) struct State {
     list_delay: Option<Duration>,
     stop_locked: bool,
     selection_locked: bool,
+    fail_reuse_once: bool,
     /// Simulated receipt delay or a halted guest after selection.
     console_step: Option<(Option<DeployStep>, Option<Duration>)>,
     pause_upload: bool,
+    /// The port of each deployment's launch data.
+    ports: Vec<u16>,
+    /// The SHA-256 of the launch data on each delivered machine.
+    launches: BTreeMap<String, [u8; 32]>,
     machines: Vec<String>,
     images: Vec<String>,
     labelled: BTreeMap<String, ConsoleResources>,
-    operation_results: BTreeMap<String, Vec<ProviderOperationResult>>,
     lose_delete_response: bool,
     refuse_reuse: bool,
+    /// The console refuses every inspection of a machine with this status.
+    inspect_status: Option<u16>,
     fail_deletes: bool,
+    measure_delete_session: bool,
     fail_selection_read: bool,
     /// The status of a failed deletion instead of 503.
     deletion_status: Option<u16>,
     deployment_delay: Option<Duration>,
+    /// How long every attempt takes.
+    each_attempt: Duration,
     active: usize,
     max_active: usize,
     target_case: Option<ReportCase>,
     /// The hosts of the deployed machines in order; the last one repeats.
     target_hosts: Vec<(Fixture, Fault)>,
     stop_fails: bool,
-    /// The console accepts a stop and never confirms it.
+    /// The console accepts a stop and does not confirm it while this is set.
     stop_hangs: bool,
     /// Receipt of the first stop, delayed by the console.
     stop_receipt: Option<Arc<tokio::sync::Notify>>,
     target_panics: bool,
     stop_panics: bool,
     fail_find: bool,
+    pub(super) find_status: Option<u16>,
     omit_image: bool,
     expected_token: Option<Vec<u8>>,
     expected_find_token: Option<Vec<u8>>,
@@ -219,6 +248,10 @@ pub(super) struct State {
     kept: BTreeMap<&'static str, u16>,
     /// The console accepts a deletion and still lists the resource.
     lingers: bool,
+    /// The SHA-256 of the image bytes that each deployment got.
+    given_images: Vec<[u8; 32]>,
+    /// Runs at the next stop, before the console confirms it.
+    on_stop: Option<Box<dyn FnOnce() + Send>>,
 }
 /// VPSBG refuses a further upload with status 422.
 const IMAGE_LIMIT: usize = 5;
@@ -253,7 +286,7 @@ impl ConsolePlugin for DummyConsole {
         &self,
         _: &Origins,
         session: &Session,
-        _: &[u8],
+        image: &[u8],
         plan: &Value,
         label: tee_miner_provider_api::OrderLabel<'_>,
         progress: &dyn DeployProgress,
@@ -279,6 +312,7 @@ impl ConsolePlugin for DummyConsole {
             let mut guard = self.0.lock().unwrap();
             let s = &mut *guard;
             s.calls.push("deploy".into());
+            s.given_images.push(Sha256::digest(image).into());
             let uploads = s.plans.len();
             let ordered = !matches!(
                 s.attempts.front(),
@@ -305,6 +339,7 @@ impl ConsolePlugin for DummyConsole {
             }
             s.plans.push(plan.clone());
             s.labels.push(label.digest.into());
+            s.ports.push(label.port);
             s.active += 1;
             s.max_active = s.max_active.max(s.active);
             s.attempts
@@ -332,11 +367,7 @@ impl ConsolePlugin for DummyConsole {
             if step.is_some() {
                 progress.changing();
             }
-            if lasts.is_some() && !self.0.lock().unwrap().selection_locked {
-                progress.exchanging(true);
-            } else if lasts.is_some() {
-                progress.accepted();
-            } else {
+            if lasts.is_none() || self.0.lock().unwrap().selection_locked {
                 progress.finished();
             }
             match lasts {
@@ -378,7 +409,6 @@ impl ConsolePlugin for DummyConsole {
         if std::mem::take(&mut self.0.lock().unwrap().fail_selection_read) {
             progress.record(DeployStep::Start, Some("123"), Some(&image_id));
             progress.changing();
-            progress.accepted();
             tokio::time::sleep(Duration::from_secs(90)).await;
             self.0.lock().unwrap().active -= 1;
             return Err(DeployFailure {
@@ -387,6 +417,10 @@ impl ConsolePlugin for DummyConsole {
                 image_id: Some(image_id),
                 error: PluginError::Provider(502),
             });
+        }
+        let each = self.0.lock().unwrap().each_attempt;
+        if !each.is_zero() {
+            tokio::time::sleep(each).await;
         }
         let delay = self.0.lock().unwrap().deployment_delay.take();
         if let Some(delay) = delay {
@@ -419,12 +453,14 @@ impl ConsolePlugin for DummyConsole {
             Attempt::Fail(_, machine, image) | Attempt::PanicAt(_, machine, image) => {
                 (*machine, *image)
             }
-            Attempt::Success | Attempt::SuccessOn(_) => {
+            Attempt::Selected | Attempt::Success | Attempt::SuccessOn(_) => {
                 (Some(selected_machine.as_str()), Some(image_id.as_str()))
             }
+            Attempt::Refused(..) => (Some("123"), None),
             Attempt::Panic
             | Attempt::UnknownCreate
             | Attempt::TransportCreate
+            | Attempt::RejectedPlan
             | Attempt::Hang(_) => (None, None),
         };
         {
@@ -450,12 +486,35 @@ impl ConsolePlugin for DummyConsole {
             }
         }
         match action {
-            Attempt::Fail(step, machine, image) => Err(DeployFailure {
-                step,
-                error: PluginError::Provider(503),
-                machine_id: machine.map(str::to_owned),
-                image_id: image.map(str::to_owned),
-            }),
+            Attempt::Selected => {
+                progress.record(DeployStep::Start, machine, image);
+                progress.changing();
+                progress.finished();
+                std::future::pending().await
+            }
+            Attempt::Fail(step, machine, image) => {
+                // The provider refuses the request.
+                if step != DeployStep::Request {
+                    progress.changing();
+                    progress.record(step, machine, image);
+                }
+                Err(DeployFailure {
+                    step,
+                    error: PluginError::Provider(409),
+                    machine_id: machine.map(str::to_owned),
+                    image_id: image.map(str::to_owned),
+                })
+            }
+            Attempt::Refused(step, error) => {
+                progress.changing();
+                progress.record(step, Some("123"), None);
+                Err(DeployFailure {
+                    step,
+                    error: error(),
+                    machine_id: Some("123".into()),
+                    image_id: None,
+                })
+            }
             Attempt::UnknownCreate => {
                 progress.changing();
                 progress.record(DeployStep::Order, None, None);
@@ -466,29 +525,52 @@ impl ConsolePlugin for DummyConsole {
                     image_id: None,
                 })
             }
-            Attempt::TransportCreate => Err(DeployFailure {
-                step: DeployStep::Order,
-                error: PluginError::Transport("provider transport failed".into()),
+            Attempt::TransportCreate => {
+                progress.changing();
+                progress.record(DeployStep::Order, None, None);
+                Err(DeployFailure {
+                    step: DeployStep::Order,
+                    error: PluginError::Transport("provider transport failed".into()),
+                    machine_id: None,
+                    image_id: None,
+                })
+            }
+            Attempt::RejectedPlan => Err(DeployFailure {
+                step: DeployStep::Request,
+                error: PluginError::BadRequest("invalid plan".into()),
                 machine_id: None,
                 image_id: None,
             }),
-            Attempt::Success | Attempt::SuccessOn(_) => Ok(Machine {
-                machine_id: selected_machine,
-                address: MACHINE_ADDRESS.into(),
-                running: true,
-                image_id: (!self.0.lock().unwrap().omit_image).then_some(image_id),
-            }),
+            Attempt::Success | Attempt::SuccessOn(_) => {
+                let number = selected_machine.parse().unwrap();
+                let launch = daughter_locator::envelope(&label.locator, number, label.port);
+                let mut state = self.0.lock().unwrap();
+                let digest = Sha256::digest(launch).into();
+                state.launches.insert(selected_machine.clone(), digest);
+                Ok(Machine {
+                    machine_id: selected_machine,
+                    address: MACHINE_ADDRESS.into(),
+                    running: true,
+                    image_id: (!state.omit_image).then_some(image_id),
+                    launch_sha256: None,
+                })
+            }
             Attempt::Panic => panic!("synthetic deployment panic"),
             Attempt::PanicAt(step, machine, image) => {
                 progress.record(step, machine, image);
                 panic!("synthetic deployment panic after receipt");
             }
-            Attempt::Hang(_) => unreachable!("a hanging attempt never returns"),
+            Attempt::Hang(_) => {
+                unreachable!("a hanging attempt never returns")
+            }
         }
     }
     async fn inspect(&self, _: &Origins, _: &Session, id: &str) -> Result<Machine, PluginError> {
         let mut s = self.0.lock().unwrap();
         s.calls.push(format!("inspect:{id}"));
+        if let Some(status) = s.inspect_status {
+            return Err(PluginError::Provider(status));
+        }
         Ok(Machine {
             machine_id: id.into(),
             address: MACHINE_ADDRESS.into(),
@@ -501,6 +583,7 @@ impl ConsolePlugin for DummyConsole {
                 Some(stored) => stored.last().cloned(),
                 None => Some("456".into()),
             },
+            launch_sha256: s.launches.get(id).copied(),
         })
     }
     async fn check_reuse(
@@ -512,8 +595,11 @@ impl ConsolePlugin for DummyConsole {
         assert_session(&self.0, session);
         let mut s = self.0.lock().unwrap();
         s.calls.push(format!("reuse:{id}"));
+        if std::mem::take(&mut s.fail_reuse_once) {
+            return Err(PluginError::Provider(502));
+        }
         if s.refuse_reuse || s.selection_locked {
-            Err(PluginError::Provider(404))
+            Err(reuse_error(&s))
         } else {
             Ok(())
         }
@@ -527,17 +613,13 @@ impl ConsolePlugin for DummyConsole {
     ) -> Result<(), PluginError> {
         observer.changing();
         if self.0.lock().unwrap().stop_locked {
-            observer.accepted();
+            observer.waiting(Some("the server is locked"));
             if observer.finish_requested() {
                 self.0.lock().unwrap().stop_locked = false;
                 return Err(PluginError::Provider(409));
             }
-        } else if self.0.lock().unwrap().stop_receipt.is_some() {
-            observer.exchanging(true);
         }
-        let result = self.stop(net, session, id).await;
-        observer.exchanging(false);
-        result
+        self.stop(net, session, id).await
     }
     async fn stop(&self, _: &Origins, _: &Session, id: &str) -> Result<(), PluginError> {
         let receipt = self.0.lock().unwrap().stop_receipt.take();
@@ -545,19 +627,32 @@ impl ConsolePlugin for DummyConsole {
             self.0.lock().unwrap().calls.push(format!("stopping:{id}"));
             receipt.notified().await;
         }
-        if std::mem::take(&mut self.0.lock().unwrap().stop_locked) {
-            tokio::time::sleep(Duration::from_secs(7200)).await;
+        // The console unlocks the server after two hours, or when the test unlocks it.
+        for _ in 0..1_440 {
+            if !self.0.lock().unwrap().stop_locked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
+        self.0.lock().unwrap().stop_locked = false;
         if self.0.lock().unwrap().stop_hangs {
             self.0.lock().unwrap().calls.push(format!("stop:{id}"));
-            return std::future::pending().await;
+            while self.0.lock().unwrap().stop_hangs {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            self.0.lock().unwrap().detached = true;
+            return Ok(());
         }
         let mut s = self.0.lock().unwrap();
         s.calls.push(format!("stop:{id}"));
         let panics = s.stop_panics;
         let fails = s.stop_fails;
         s.detached = !fails;
+        let hook = s.on_stop.take();
         drop(s);
+        if let Some(hook) = hook {
+            hook();
+        }
         if panics {
             panic!("synthetic shutdown panic");
         }
@@ -592,6 +687,9 @@ impl ConsolePlugin for DummyConsole {
         }
         let mut s = self.0.lock().unwrap();
         s.calls.push(format!("find:{label}"));
+        if let Some(status) = s.find_status {
+            return Err(PluginError::Provider(status));
+        }
         if s.fail_find {
             return Err(PluginError::Provider(503));
         }
@@ -612,14 +710,6 @@ impl ConsolePlugin for DummyConsole {
             }
         }
         Ok(resources)
-    }
-    async fn order_operation_results(
-        &self,
-        _: &Origins,
-        _: &Session,
-        label: &str,
-    ) -> Option<Vec<ProviderOperationResult>> {
-        self.0.lock().unwrap().operation_results.get(label).cloned()
     }
     async fn delete_machine(
         &self,
@@ -644,7 +734,21 @@ fn deletion(
     kind: &str,
     id: &str,
 ) -> Result<(), PluginError> {
-    assert_session(state, session);
+    if state.lock().unwrap().measure_delete_session {
+        let captured = session
+            .state
+            .downcast_ref::<Zeroizing<Vec<u8>>>()
+            .unwrap()
+            .as_slice()
+            == TOKEN.as_bytes();
+        state
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("captured:{captured}"));
+    } else {
+        assert_session(state, session);
+    }
     let mut s = state.lock().unwrap();
     s.calls.push(format!("delete-{kind}:{id}"));
     if let Some(status) = s.kept.get(id) {
@@ -676,7 +780,7 @@ fn deletion(
                 resources.image_ids.retain(|v| v != id);
             }
         }
-        if s.lose_delete_response && kind == "image" {
+        if kind == "image" && std::mem::take(&mut s.lose_delete_response) {
             return Err(PluginError::Transport("provider transport failed".into()));
         }
         Ok(())
@@ -700,14 +804,28 @@ fn assert_session(state: &Mutex<State>, session: &Session) {
         "resource operation used a different captured console account"
     );
 }
+
+/// The address of the last deployment: the port is the one of its launch data.
+fn given(state: &Mutex<State>) -> SocketAddr {
+    machine_at(*state.lock().unwrap().ports.last().unwrap())
+}
+
 struct Target(Arc<SyntheticSnp>, Arc<Mutex<State>>);
 #[async_trait]
 impl MinerTransport for Target {
-    async fn attest(&self, address: &str, nonce: [u8; 32]) -> Result<MinerAttestation, String> {
-        assert_eq!(address, MACHINE_ADDRESS);
+    async fn attest(
+        &self,
+        address: SocketAddr,
+        nonce: [u8; 32],
+    ) -> Result<MinerAttestation, String> {
         let (case, panics, host) = {
             let s = self.1.lock().unwrap();
-            let machine = s.plans.len().saturating_sub(1);
+            // Simultaneous deployments can attest in either order.
+            let machine = s
+                .ports
+                .iter()
+                .rposition(|port| machine_at(*port) == address)
+                .expect("address from launch data");
             (
                 s.target_case.unwrap_or(ReportCase::Good),
                 s.target_panics,
@@ -726,11 +844,17 @@ impl MinerTransport for Target {
         }
         Ok(response)
     }
-    async fn daughter_boot(&self, _: &str, _: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    async fn daughter_boot(
+        &self,
+        _: SocketAddr,
+        _: [u8; 32],
+        _: &SigningKey,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
         unreachable!("the module called a daughter")
     }
 }
 struct Chain {
+    waiting_for_effect: AtomicBool,
     prime_live: AtomicBool,
     snapshot: Mutex<ChainSnapshot>,
     sent: Mutex<Vec<DeployAnswer>>,
@@ -743,11 +867,23 @@ struct Chain {
     fail_wait: AtomicBool,
     wait_seen: tokio::sync::Notify,
     event: tokio::sync::Notify,
+    /// The read of every ordering wallet's key.
+    wallet_key: Mutex<Result<Option<[u8; 32]>, String>>,
     /// The outcome of the next send, after it is recorded; `None` executes it.
     send_failure: Mutex<Option<crate::orders::SendFailure>>,
+    /// The nonces that the chain shows as never run, and how often it was asked.
+    never_ran: Mutex<Vec<u64>>,
+    asked: std::sync::atomic::AtomicUsize,
 }
 #[async_trait]
 impl DeploymentChain for Chain {
+    fn waiting_for_effect(&self, waiting: bool) {
+        self.waiting_for_effect.store(waiting, Ordering::SeqCst);
+    }
+    async fn never_ran(&self, nonce: u64) -> Result<bool, String> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        Ok(self.never_ran.lock().unwrap().contains(&nonce))
+    }
     async fn snapshot(&self) -> Result<ChainSnapshot, String> {
         if self.pause_replacement.swap(false, Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -769,6 +905,9 @@ impl DeploymentChain for Chain {
         self.event.notified().await;
         Ok(())
     }
+    async fn wallet_key(&self, _: &[u8; 64], _: u64) -> Result<Option<[u8; 32]>, String> {
+        self.wallet_key.lock().unwrap().clone()
+    }
     async fn send(
         &self,
         target: [u8; 64],
@@ -780,7 +919,13 @@ impl DeploymentChain for Chain {
         VerifyingKey::from_bytes(&answer.answer[4..36].try_into().unwrap())
             .unwrap()
             .verify_strict(
-                &Sha256::digest(&answer.answer),
+                &Sha256::digest(tee_market_api::module_identity::preimage(
+                    tee_market_api::module_identity::ANSWER,
+                    &chain_inputs().shared(),
+                    &chain_inputs().module_id(),
+                    1,
+                    &Sha256::digest(&answer.answer).into(),
+                )),
                 &Signature::from_bytes(&answer.answer_sig),
             )
             .unwrap();
@@ -804,10 +949,12 @@ impl DeploymentChain for Chain {
 impl Chain {
     fn new(orders: Vec<DeployOrder>) -> Self {
         Self {
+            waiting_for_effect: AtomicBool::new(false),
             prime_live: AtomicBool::new(true),
             snapshot: Mutex::new(ChainSnapshot {
                 orders,
                 registration_active: true,
+                module_authority: Some(installed_module()),
                 // D3: by default the earlier native history is read: complete with no answer.
                 prior_sends: Some(vec![]),
                 block_time: crate::orders::INGRESS_LIFETIME_S,
@@ -823,7 +970,10 @@ impl Chain {
             fail_wait: AtomicBool::new(false),
             wait_seen: tokio::sync::Notify::new(),
             event: tokio::sync::Notify::new(),
+            wallet_key: Mutex::new(Ok(Some(ordering_key().verifying_key().to_bytes()))),
             send_failure: Mutex::new(None),
+            never_ran: Mutex::new(vec![]),
+            asked: std::sync::atomic::AtomicUsize::new(0),
         }
     }
     fn recovery(orders: Vec<DeployOrder>) -> Self {
@@ -872,7 +1022,7 @@ fn module_with(
 }
 
 /// `module` before its owner binding.
-fn unbound(state: Arc<Mutex<State>>) -> Arc<Deployment> {
+pub(super) fn unbound(state: Arc<Mutex<State>>) -> Arc<Deployment> {
     let target = SyntheticSnp::new();
     let release = Sha256::digest(IMAGE).into();
     unbound_with(state, target.policy(release), target.collateral(), NOW)
@@ -964,7 +1114,6 @@ fn unbound_with_plans(
             origins_client: reqwest::Client::builder().no_proxy().build().unwrap(),
             nonces: vec![[0x55; 32]; 64],
             now_seconds,
-            first_try: Duration::ZERO,
             poll_interval: Duration::from_secs(10),
         },
     )
@@ -1008,6 +1157,46 @@ fn pinned_modules(state: Arc<Mutex<State>>, machines: &[(&str, u64)]) -> Arc<Dep
         .bind_owner(serde_json::from_value(binding).unwrap())
         .unwrap();
     deployment
+}
+
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn two_miner_orders_can_use_one_top_up() {
+    let s = state(vec![Attempt::Success; 2]);
+    let m = pinned_module(s.clone());
+    let c = Chain::new(vec![]);
+    let mut balance = 255_010_000_000;
+    for number in 1..=2 {
+        let funds = Some((
+            balance,
+            tee_seller::sandbox::Rent {
+                last_paid: 1,
+                ..Default::default()
+            },
+        ));
+        {
+            let mut view = c.snapshot.lock().unwrap();
+            view.module_shortfall = !crate::network::module_funded(funds, 1, true);
+            view.miner_shortfall = !crate::network::module_funded(funds, 1, false);
+        }
+        deliver_pinned(&m, &c, &s, number).await;
+        balance -= 33_010_000_000;
+    }
+}
+
+#[cfg(feature = "test-certificates")]
+#[tokio::test(start_paused = true)]
+async fn module_waits_for_answer_funding_before_provisioning() {
+    let state = state(vec![Attempt::Success]);
+    let module = pinned_modules(state.clone(), &[("dummy", 123)]);
+    let chain = Chain::new(vec![order(1)]);
+    chain.snapshot.lock().unwrap().miner_shortfall = true;
+    step(&module, &chain).await;
+    assert!(state.lock().unwrap().plans.is_empty());
+    assert!(chain.decoded().is_empty());
+    chain.snapshot.lock().unwrap().miner_shortfall = false;
+    step(&module, &chain).await;
+    assert_eq!(chain.decoded().len(), 1);
 }
 
 /// Test builds, owner value 2026-12-16: an order that comes less than
@@ -1441,11 +1630,11 @@ fn the_order_contract_has_the_k1_address_of_its_operator() {
     for (operator, account) in [
         (
             OPERATOR,
-            "133253a168d25f2b0fb5751b3e6121a76536883639940c425840afc2994f3fed",
+            "26f8815f41f82ff5af8327f93ab6dde5894931debae7cc0807869080c1f40904",
         ),
         (
             [0x34; 32],
-            "84a7786b181b70d8914ece8a5eecc886219fb27c560ed3a257cb993259973930",
+            "2858d30a3f1c2869cd8560bb863935982df72e28df25c482e54f8037a58db457",
         ),
     ] {
         let address = chain_inputs().order_contract(&operator);
@@ -1454,7 +1643,7 @@ fn the_order_contract_has_the_k1_address_of_its_operator() {
 }
 
 #[test]
-fn the_deploy_answer_body_is_the_72_byte_stamp_room_then_only_the_answer_and_its_signature() {
+fn the_deploy_answer_body_is_the_112_byte_stamp_room_then_only_the_answer_and_its_signature() {
     let envelope = DeployAnswer {
         nitro_verifier: [0x21; 64],
         answer: b"TDA1".to_vec(),
@@ -1462,11 +1651,11 @@ fn the_deploy_answer_body_is_the_72_byte_stamp_room_then_only_the_answer_and_its
         relay: None,
     };
     let body = envelope.body();
-    assert_eq!(body[..72], [0; 72]);
-    assert_eq!(body[72..76], [0xa5, 0, 0, 0]);
-    assert_eq!(body.len(), 76 + 165);
+    assert_eq!(body[..112], [0; 112]);
+    assert_eq!(body[112..116], [0xa5, 0, 0, 0]);
+    assert_eq!(body.len(), 116 + 165);
     assert_eq!(
-        serde_json::from_slice::<Value>(&body[76..]).unwrap(),
+        serde_json::from_slice::<Value>(&body[116..]).unwrap(),
         json!({"answer":"54444131","answer_sig":"25".repeat(64)}),
         "M V12: no outer order, wallet or module_pubkey"
     );
@@ -1506,7 +1695,7 @@ async fn an_unbound_module_takes_no_order_and_its_binding_wakes_the_worker() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_open_orders_of_the_operators_contract_start_and_attempts_are_serialized() {
+async fn only_open_orders_of_the_operators_contract_start() {
     let s = state(vec![Attempt::Success]);
     let m = module(s.clone());
     let c = Chain::new(vec![]);
@@ -1524,7 +1713,6 @@ async fn only_open_orders_of_the_operators_contract_start_and_attempts_are_seria
         s.lock().unwrap().labels,
         vec![crate::orders::order_label(&order_contract(), 1)]
     );
-    assert_eq!(s.lock().unwrap().max_active, 1);
     c.acknowledge();
     tokio::time::advance(RETRY).await;
     step(&m, &c).await;
@@ -1566,6 +1754,44 @@ async fn ep01_a_replayed_order_event_is_one_attempt_and_an_omitting_read_reopens
     step(&m, &c).await;
     assert_eq!(s.lock().unwrap().plans.len(), 1, "the omitting read");
     assert_eq!(c.sent.lock().unwrap().len(), 1, "the omitting read");
+}
+
+/// M 3.1, D1: an order from before events that are missing gets no server, a later one does. Once
+/// they are read, the order that was closed or answered in them still costs none.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_can_be_over_in_missing_events_costs_no_server() {
+    let s = state(vec![Attempt::Success, Attempt::Success]);
+    let m = module(s.clone());
+    let c = Chain::new(vec![order(1), order(2)]);
+    c.snapshot.lock().unwrap().held = [1].into();
+    for _ in 0..3 {
+        step(&m, &c).await;
+        tokio::time::advance(RETRY).await;
+    }
+    let label = |number| crate::orders::order_label(&order_contract(), number);
+    assert_eq!(s.lock().unwrap().labels, vec![label(2)]);
+    c.acknowledge();
+    {
+        let mut view = c.snapshot.lock().unwrap();
+        let mut answered = view.results[0].clone();
+        answered.order = 1;
+        view.results.push(answered);
+        view.held.clear();
+    }
+    step(&m, &c).await;
+    assert_eq!(s.lock().unwrap().labels, vec![label(2)]);
+
+    // An order that is still open then gets its server.
+    let s = state(vec![Attempt::Success]);
+    let m = module(s.clone());
+    let c = Chain::new(vec![order(1)]);
+    c.snapshot.lock().unwrap().held = [1].into();
+    step(&m, &c).await;
+    assert!(s.lock().unwrap().plans.is_empty());
+    c.snapshot.lock().unwrap().held.clear();
+    tokio::time::advance(RETRY).await;
+    step(&m, &c).await;
+    assert_eq!(s.lock().unwrap().plans.len(), 1);
 }
 
 /// EP-01 at the application consumer, M D1: an unknown observation, a chain read that fails, is
@@ -1631,15 +1857,18 @@ async fn answer_retry_waits_for_registration_and_reuses_exact_bytes_until_matchi
     let c = Chain::new(vec![order(1)]);
     step(&m, &c).await;
     assert_eq!(c.sent.lock().unwrap().len(), 1);
+    assert!(c.waiting_for_effect.load(Ordering::SeqCst));
     // D3: silence never resends, however long.
     tokio::time::advance(RETRY + Duration::from_secs(1)).await;
     step(&m, &c).await;
     assert_eq!(c.sent.lock().unwrap().len(), 1);
+    assert!(c.waiting_for_effect.load(Ordering::SeqCst));
     // D4: a proved `not_active` refusal (G11) resends only with current registration.
     c.snapshot.lock().unwrap().answer_refusals = vec![(1, NOT_ACTIVE)];
     c.snapshot.lock().unwrap().registration_active = false;
     step(&m, &c).await;
     assert_eq!(c.sent.lock().unwrap().len(), 1);
+    assert!(!c.waiting_for_effect.load(Ordering::SeqCst));
     c.snapshot.lock().unwrap().registration_active = true;
     step(&m, &c).await;
     {
@@ -1652,7 +1881,80 @@ async fn answer_retry_waits_for_registration_and_reuses_exact_bytes_until_matchi
     c.acknowledge();
     tokio::time::advance(RETRY).await;
     step(&m, &c).await;
+    assert!(!c.waiting_for_effect.load(Ordering::SeqCst));
     assert_eq!(c.sent.lock().unwrap().len(), 2);
+}
+
+/// W4, D4: the Wallet refuses a fresh answer with `not_active` while its module registration is of an
+/// earlier key. Every refusal is paid, so the answer goes again only after the new registration, once.
+#[tokio::test(start_paused = true)]
+async fn an_answer_refused_for_an_old_registration_goes_once_after_the_new_one() {
+    use crate::{
+        events::decode_event,
+        local_stand::tests::{event, Field, EXTERNAL},
+    };
+    let inputs = chain_inputs();
+    let id = inputs.module_id();
+    let wallet = inputs.wallet_of(&id);
+    let owner = tee_market_api::k1::multisig(&inputs.shared());
+    let m = module(state(vec![Attempt::Success]));
+    let c = Chain::new(vec![order(1)]);
+    let happens = |name: &str, fields: &[(&str, Field)]| {
+        let event = event(wallet, EXTERNAL, name, fields);
+        let mut snapshot = c.snapshot.lock().unwrap();
+        decode_event(&event, &inputs, Some(wallet), &mut snapshot).unwrap();
+    };
+    step(&m, &c).await;
+    assert_eq!(c.sent.lock().unwrap().len(), 1);
+    // The key changes before the answer runs: the Wallet keeps the old registration and refuses.
+    happens(
+        tee_market_api::wallet_account::OPERATIONAL_KEY_EVENT,
+        &[
+            ("deployment_nonce", Field::Data(&[0; 32])),
+            ("generation", Field::Number(2)),
+            ("migrate_boosts", Field::Number(0)),
+            ("operational_key", Field::Data(&[5; 32])),
+            ("owner", Field::Address(owner.0)),
+            ("version", Field::Number(1)),
+            ("wallet_id", Field::Data(&id)),
+        ],
+    );
+    happens(
+        "tee.call.failed",
+        &[
+            ("to", Field::Address(inputs.nitro_verifier)),
+            ("nonce", Field::Number(1)),
+            ("status", Field::Number(NOT_ACTIVE)),
+        ],
+    );
+    let registered = |generation, key: &[u8; 32]| {
+        happens(
+            "tee.module.active_v2",
+            &[
+                ("wallet_id", Field::Data(&id)),
+                ("generation", Field::Number(generation)),
+                ("module_pubkey", Field::Data(key)),
+                ("nitro_epoch", Field::Number(1)),
+                ("operator", Field::Data(&OPERATOR)),
+                ("release_id", Field::Data(&[0x71; 32])),
+            ],
+        );
+    };
+    for _ in 0..3 {
+        // Neither time nor the event of the old registration sends it.
+        registered(1, &[1; 32]);
+        tokio::time::advance(RETRY + Duration::from_secs(1)).await;
+        step(&m, &c).await;
+        assert_eq!(c.sent.lock().unwrap().len(), 1);
+    }
+    registered(2, &[5; 32]);
+    for _ in 0..3 {
+        step(&m, &c).await;
+        tokio::time::advance(RETRY + Duration::from_secs(1)).await;
+    }
+    let sent = c.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1672,6 +1974,8 @@ async fn failure_result_and_full_retry_interval_are_required_before_reuse_and_ol
         "no failure result means no next attempt"
     );
     c.acknowledge();
+    step(&m, &c).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
     step(&m, &c).await;
     let state = s.lock().unwrap();
     assert_eq!(state.plans.len(), 2);
@@ -1708,25 +2012,35 @@ async fn failure_result_and_full_retry_interval_are_required_before_reuse_and_ol
 /// planned onto the existing machine that the previous attempt named.
 #[tokio::test(start_paused = true)]
 async fn refused_existing_machine_answers_request_without_ids() {
-    let s = state(vec![
-        Attempt::Fail(DeployStep::Start, Some("123"), Some("455")),
-        Attempt::Fail(DeployStep::Request, None, None),
-    ]);
-    let m = module(s.clone());
-    let c = Chain::new(vec![order(1)]);
-    step(&m, &c).await;
-    c.acknowledge();
-    tokio::time::advance(RETRY).await;
-    step(&m, &c).await;
-    assert_eq!(s.lock().unwrap().plans[1], json!({"server_id":123}));
-    let decoded = c.decoded();
-    assert_eq!(decoded.len(), 2);
-    assert_eq!(decoded[1].attempt, 2);
-    assert!(
-        matches!(&decoded[1].body,AnswerBody::Failure{code,step:Step::Request,machine_id,image_id} if code=="provider_error"&&machine_id.is_empty()&&image_id.is_empty()),
-        "{:?}",
-        decoded[1].body
-    );
+    // T §22.3, item 7: the console refuses the machine, or the plugin refuses the plan.
+    for (refusal, expected) in [
+        (
+            Attempt::Fail(DeployStep::Request, None, None),
+            "provider_error",
+        ),
+        (Attempt::RejectedPlan, "rejected_by_plugin"),
+    ] {
+        let s = state(vec![
+            Attempt::Fail(DeployStep::Start, Some("123"), Some("455")),
+            refusal,
+        ]);
+        let m = module(s.clone());
+        let c = Chain::new(vec![order(1)]);
+        step(&m, &c).await;
+        c.acknowledge();
+        step(&m, &c).await;
+        tokio::time::advance(RETRY).await;
+        step(&m, &c).await;
+        assert_eq!(s.lock().unwrap().plans[1], json!({"server_id":123}));
+        let decoded = c.decoded();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[1].attempt, 2);
+        assert!(
+            matches!(&decoded[1].body,AnswerBody::Failure{code,step:Step::Request,machine_id,image_id} if code==expected&&machine_id.is_empty()&&image_id.is_empty()),
+            "{:?}",
+            decoded[1].body
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1739,15 +2053,17 @@ async fn refused_machine_is_deleted_and_a_fresh_machine_uses_the_packaged_plan()
     let m = module(s.clone());
     let c = Chain::new(vec![order(1)]);
     step(&m, &c).await;
+    // T §22.6 Leftovers: the machine goes only after the failure answer and before the next order.
+    assert_eq!(c.decoded().len(), 1);
+    assert_eq!(effects(&s), ["deploy"]);
     c.acknowledge();
-    tokio::time::advance(RETRY - Duration::from_secs(1)).await;
     step(&m, &c).await;
-    assert_eq!(s.lock().unwrap().plans.len(), 1);
     tokio::time::advance(Duration::from_secs(1)).await;
     step(&m, &c).await;
     let state = s.lock().unwrap();
     assert_eq!(state.plans[0], state.plans[1]);
-    assert!(state.calls.contains(&"delete-machine:123".into()));
+    let second = state.calls.iter().rposition(|call| call == "deploy");
+    assert!(position(&state, "delete-machine:123") < second.unwrap());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1855,23 +2171,33 @@ async fn step_once(module: &Deployment, chain: &Chain) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn unknown_provider_and_release_answer_request_without_console_mutation() {
-    for unknown_provider in [true, false] {
-        let s = state(vec![]);
-        let m = module(s.clone());
-        let mut unknown = order(1);
-        if unknown_provider {
-            unknown.provider = "missing".into();
-        } else {
-            unknown.release_id = [0x89; 32];
-        }
-        let c = Chain::new(vec![unknown]);
-        step(&m, &c).await;
-        assert!(s.lock().unwrap().plans.is_empty());
-        assert!(
-            matches!(&c.decoded()[0].body,AnswerBody::Failure{code,step:Step::Request,machine_id,image_id} if code=="not_found"&&machine_id.is_empty()&&image_id.is_empty())
-        );
-    }
+async fn an_unknown_provider_answers_request_without_console_mutation() {
+    let s = state(vec![]);
+    let m = module(s.clone());
+    let mut unknown = order(1);
+    unknown.provider = "missing".into();
+    let c = Chain::new(vec![unknown]);
+    step(&m, &c).await;
+    assert!(s.lock().unwrap().plans.is_empty());
+    assert!(
+        matches!(&c.decoded()[0].body,AnswerBody::Failure{code,step:Step::Request,machine_id,image_id} if code=="not_found"&&machine_id.is_empty()&&image_id.is_empty())
+    );
+}
+
+/// T §22, "Deployment order": for a miner release that the module image does not have, the order
+/// gets the release that the image installs now, the last miner release that it lists.
+#[tokio::test(start_paused = true)]
+async fn an_order_of_an_absent_miner_release_gets_the_current_one() {
+    let s = state(vec![Attempt::Success]);
+    let m = module(s.clone());
+    let c = Chain::new(vec![DeployOrder {
+        release_id: [0x89; 32],
+        ..order(1)
+    }]);
+    step(&m, &c).await;
+    let installed: [u8; 32] = Sha256::digest(IMAGE).into();
+    assert_eq!(s.lock().unwrap().given_images, [installed]);
+    assert!(matches!(c.decoded()[0].body, AnswerBody::Success { .. }));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1899,6 +2225,7 @@ async fn mismatch_and_unconfirmed_mismatch_shutdown_never_reuse_the_machine() {
             "shutdown itself must not delete"
         );
         c.acknowledge();
+        step(&m, &c).await;
         s.lock().unwrap().target_case = None;
         tokio::time::advance(RETRY).await;
         step(&m, &c).await;
@@ -1952,7 +2279,7 @@ fn position(state: &State, call: &str) -> usize {
 /// orders a new machine; the seller gets no answer for it.
 #[tokio::test(start_paused = true)]
 async fn a_wrong_host_machine_is_replaced_within_the_attempt() {
-    let wrong = crate::orders::WRONG_HOST_LIMIT as usize - 1;
+    let wrong = 2;
     let s = state(vec![
         Attempt::SuccessOn("123"),
         Attempt::SuccessOn("124"),
@@ -1962,7 +2289,7 @@ async fn a_wrong_host_machine_is_replaced_within_the_attempt() {
     let c = Chain::new(vec![order(1)]);
     step(&m, &c).await;
     let decoded = c.decoded();
-    assert_eq!(decoded.len(), 1);
+    assert!(matches!(&decoded[..], [sent] if sent.attempt == 1));
     assert!(
         matches!(&decoded[0].body, AnswerBody::Success { machine_id, .. } if machine_id == "125"),
         "{:?}",
@@ -1979,6 +2306,236 @@ async fn a_wrong_host_machine_is_replaced_within_the_attempt() {
     assert!(position(&state, "delete-image:456") < position(&state, "delete-machine:124"));
     assert!(!state.calls.contains(&"stop:125".into()));
     assert!(!state.calls.iter().any(|call| call.starts_with("reuse:")));
+}
+
+/// Test specification TM-11, "credential replacement with pending create": the late resources of a
+/// create with an unknown outcome are found and deleted with the session that ordered them, and only
+/// the next order uses the new credential.
+#[tokio::test(start_paused = true)]
+async fn a_credential_replaced_during_an_unknown_create_leaves_its_resources_to_the_old_session() {
+    let s = state(vec![Attempt::UnknownCreate, Attempt::Success]);
+    s.lock().unwrap().deploy_tokens = Some(vec![]);
+    let m = module(s.clone());
+    let c = Chain::new(vec![order(1)]);
+    step(&m, &c).await;
+    *m.providers["dummy"].session.write().unwrap() = Some(Arc::new(Session {
+        key_origin: KeyOrigin::Operator,
+        key_id: None,
+        state: Box::new(Zeroizing::new(SECOND_TOKEN.as_bytes().to_vec())),
+    }));
+    // The new account does not hold the machine that the list of the old one shows.
+    s.lock().unwrap().refuse_reuse = true;
+    s.lock().unwrap().labelled.insert(
+        crate::orders::order_label(&order_contract(), 1),
+        ConsoleResources {
+            machine_ids: vec!["777".into()],
+            image_ids: vec!["778".into()],
+        },
+    );
+    c.acknowledge();
+    step(&m, &c).await;
+    tokio::time::advance(RETRY).await;
+    step(&m, &c).await;
+    assert_eq!(
+        effects(&s),
+        [
+            "deploy",
+            "reuse:777",
+            "delete-machine:777",
+            "delete-image:778",
+            "deploy"
+        ]
+    );
+    let used = s.lock().unwrap().deploy_tokens.take().unwrap();
+    assert_eq!(used, [TOKEN.as_bytes(), SECOND_TOKEN.as_bytes()]);
+}
+
+/// The console calls that change something: all but the search for resources of the order.
+fn effects(state: &Mutex<State>) -> Vec<String> {
+    let mut calls = state.lock().unwrap().calls.clone();
+    calls.retain(|call| !call.starts_with("find:"));
+    calls
+}
+
+/// T §22.2 wrong host: the stopped machine and its own image are deleted before the module orders
+/// the next machine, so each wrong host costs at most one machine at a time.
+#[tokio::test(start_paused = true)]
+async fn each_wrong_host_machine_and_its_own_image_are_deleted_before_the_next_order() {
+    let s = state(vec![
+        Attempt::SuccessOn("123"),
+        Attempt::SuccessOn("124"),
+        Attempt::SuccessOn("125"),
+    ]);
+    s.lock().unwrap().stored_images = Some(vec![]);
+    let m = wrong_host_module(&s, 2);
+    let c = Chain::new(vec![order(1)]);
+    step(&m, &c).await;
+    assert_eq!(
+        effects(&s),
+        [
+            "deploy",
+            "stop:123",
+            "delete-machine:123",
+            "delete-image:image-0",
+            "deploy",
+            "stop:124",
+            "delete-machine:124",
+            "delete-image:image-1",
+            "deploy",
+        ]
+    );
+    assert!(
+        matches!(&c.decoded()[0].body, AnswerBody::Success { machine_id, image_id, .. }
+            if machine_id == "125" && image_id == "image-2")
+    );
+}
+
+/// T §22.2 wrong host: "the new machine is ordered with the provider's current console credential;
+/// without one, the attempt fails at step `request` as an attempt without a credential". The old
+/// machine and its image still go, with the session that owns them (`assert_session`).
+#[tokio::test(start_paused = true)]
+async fn a_wrong_host_without_a_current_credential_is_deleted_and_nothing_is_ordered() {
+    let s = state(vec![Attempt::SuccessOn("123"), Attempt::SuccessOn("124")]);
+    let m = wrong_host_module(&s, 1);
+    let module = m.clone();
+    s.lock().unwrap().on_stop = Some(Box::new(move || {
+        *module.providers["dummy"].session.write().unwrap() = None;
+    }));
+    let c = Chain::new(vec![order(1)]);
+    step(&m, &c).await;
+    assert_eq!(
+        effects(&s),
+        [
+            "deploy",
+            "stop:123",
+            "delete-machine:123",
+            "delete-image:456"
+        ]
+    );
+    let answers = c.decoded();
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].delete_failures.is_empty());
+    assert!(
+        matches!(&answers[0].body, AnswerBody::Failure { code, step: Step::Request, machine_id, image_id }
+            if code == "not_ready" && machine_id.is_empty() && image_id.is_empty()),
+        "{:?}",
+        answers[0].body
+    );
+}
+
+/// T §22, "Deployment order": the module "selects the policy-admitted UKI bytes from its own image,
+/// verifies their SHA-256, and calls the console plugin's `deploy`": of two packaged releases the
+/// console gets the bytes of the ordered one, and bytes with another hash reach no console.
+#[tokio::test(start_paused = true)]
+async fn the_console_gets_the_bytes_of_the_ordered_release_and_never_changed_bytes() {
+    const SECOND: &[u8] = b"MZ\0a second test-only UKI";
+    let release: [u8; 32] = Sha256::digest(SECOND).into();
+    for changed in [false, true] {
+        let s = state(vec![Attempt::Fail(
+            DeployStep::Start,
+            Some("123"),
+            Some("455"),
+        )]);
+        let mut m = module(s.clone());
+        let mut image = SECOND.to_vec();
+        if changed {
+            image[2] ^= 1;
+        }
+        let releases = &mut Arc::get_mut(&mut m).unwrap().releases;
+        assert!(releases.insert(release, image).is_none());
+        let c = Chain::new(vec![DeployOrder {
+            release_id: release,
+            ..order(1)
+        }]);
+        step(&m, &c).await;
+        let state = s.lock().unwrap();
+        let answer = c.decoded().remove(0);
+        let AnswerBody::Failure { code, step, .. } = answer.body else {
+            panic!("a failure")
+        };
+        if changed {
+            assert!(state.given_images.is_empty(), "{:?}", state.calls);
+            assert_eq!((code.as_str(), step), ("internal", Step::Request));
+        } else {
+            assert_eq!(state.given_images, [release]);
+            assert_eq!((code.as_str(), step), ("provider_error", Step::Start));
+        }
+    }
+}
+
+/// T §22: "on SIGTERM the module exits at once and drains nothing": with a console deployment in
+/// progress the module ends without a further console call, a wait or an answer.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_console_deployment_ends_at_once_and_drains_nothing() {
+    let s = state(vec![Attempt::Hang("123")]);
+    let deployment = module(s.clone());
+    let chain = Arc::new(Chain::new(vec![order(1)]));
+    prime_live(&deployment, &chain).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(crate::runtime::serve_orders(
+        deployment.clone(),
+        listener,
+        chain.clone(),
+        chain_inputs(),
+        async {
+            let _ = shutdown.await;
+        },
+    ));
+    settle().await;
+    assert_eq!(effects(&s), ["deploy"]);
+    let stopped = tokio::time::Instant::now();
+    stop.send(()).unwrap();
+    assert_eq!(running.await.unwrap(), Ok(()));
+    assert_eq!(stopped.elapsed(), Duration::ZERO);
+    assert_eq!(Arc::strong_count(&deployment), 1, "nothing runs on");
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    settle().await;
+    assert_eq!(effects(&s), ["deploy"]);
+    assert!(chain.sent.lock().unwrap().is_empty());
+}
+
+/// T §22.5: "exercise attestation while a long attempt runs": the module follows its event view
+/// meanwhile, so it attests its own manifest until the events stop for more than `challenge_s`.
+#[tokio::test(start_paused = true)]
+async fn the_module_attests_while_a_long_attempt_runs() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let s = state(vec![Attempt::Hang("123")]);
+    let deployment = module(s.clone());
+    let chain = Arc::new(Chain::new(vec![order(1)]));
+    chain.snapshot.lock().unwrap().challenge_s = Some(10);
+    prime_live(&deployment, &chain).await;
+    let task = tokio::spawn(deployment.clone().run_orders(chain.clone(), chain_inputs()));
+    settle().await;
+    let attest = || {
+        let body = json!({"nonce":"23".repeat(32)}).to_string();
+        let request = axum::http::Request::post("/v1/attest")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        crate::attest(axum::extract::State(deployment.clone()), request)
+    };
+    for _ in 0..4 {
+        tokio::time::advance(Duration::from_secs(8)).await;
+        {
+            let mut view = chain.snapshot.lock().unwrap();
+            view.block_height += 1;
+            view.event_count += 1;
+        }
+        chain.event.notify_one();
+        settle().await;
+        let evidence = attest().await.unwrap_or_else(|e| panic!("{}", e.code)).0;
+        let manifest = STANDARD.decode(evidence["key_manifest"].as_str().unwrap());
+        assert_eq!(
+            deployment.status()["key_manifest_hash"],
+            hex::encode(Sha256::digest(manifest.unwrap()))
+        );
+    }
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(attest().await.is_err_and(|e| e.code == "not_ready"));
+    assert_eq!(effects(&s), ["deploy"], "the attempt still runs");
+    assert!(chain.sent.lock().unwrap().is_empty());
+    task.abort();
 }
 
 /// Proposed T §22.2 wrong host: a failed shutdown ends the attempt at `stop`
@@ -2001,14 +2558,10 @@ async fn a_failed_wrong_host_shutdown_ends_the_attempt_at_stop() {
     assert!(!state.calls.iter().any(|call| call.starts_with("delete-")));
 }
 
-/// Proposed T §22.2 wrong host and M §6 `WRONG_HOST_LIMIT`: after that many
-/// wrong-host machines the attempt fails as any machine that cannot be brought
-/// up, `policy_rejected` at `certify` with the last machine, and the order stays
-/// open. Each machine was stopped and deleted; failed deletions are listed in the
-/// answer, and the next attempt never reuses such a machine and orders anew.
+/// Three wrong hosts are cleaned up before the fourth machine succeeds in the same attempt.
 #[tokio::test(start_paused = true)]
-async fn the_wrong_host_limit_fails_the_attempt_and_the_next_attempt_orders_anew() {
-    let limit = crate::orders::WRONG_HOST_LIMIT as usize;
+async fn a_fourth_machine_succeeds_in_the_same_attempt() {
+    let wrong = 3;
     for fail_deletes in [false, true] {
         let s = state(vec![
             Attempt::SuccessOn("123"),
@@ -2016,16 +2569,14 @@ async fn the_wrong_host_limit_fails_the_attempt_and_the_next_attempt_orders_anew
             Attempt::SuccessOn("125"),
             Attempt::SuccessOn("126"),
         ]);
-        let m = wrong_host_module(&s, limit);
+        let m = wrong_host_module(&s, wrong);
         s.lock().unwrap().fail_deletes = fail_deletes;
         let c = Chain::new(vec![order(1)]);
         step(&m, &c).await;
         let decoded = c.decoded();
-        assert_eq!(decoded.len(), 1);
+        assert!(matches!(&decoded[..], [sent] if sent.attempt == 1));
         assert!(
-            matches!(&decoded[0].body,AnswerBody::Failure{code,step,machine_id,image_id} if code=="policy_rejected"&&*step==Step::Certify&&machine_id=="125"&&image_id=="456"),
-            "{:?}",
-            decoded[0].body
+            matches!(&decoded[0].body, AnswerBody::Success { machine_id, .. } if machine_id == "126")
         );
         let failures: Vec<_> = decoded[0]
             .delete_failures
@@ -2035,7 +2586,6 @@ async fn the_wrong_host_limit_fails_the_attempt_and_the_next_attempt_orders_anew
         let expected = if fail_deletes {
             vec![
                 (Resource::Machine, "123"),
-                (Resource::Image, "456"),
                 (Resource::Machine, "124"),
                 (Resource::Machine, "125"),
             ]
@@ -2045,7 +2595,7 @@ async fn the_wrong_host_limit_fails_the_attempt_and_the_next_attempt_orders_anew
         assert_eq!(failures, expected);
         {
             let state = s.lock().unwrap();
-            assert_eq!(state.plans.len(), limit);
+            assert_eq!(state.plans.len(), wrong + 1);
             for machine in ["123", "124", "125"] {
                 assert!(
                     position(&state, &format!("stop:{machine}"))
@@ -2054,20 +2604,11 @@ async fn the_wrong_host_limit_fails_the_attempt_and_the_next_attempt_orders_anew
             }
             // Deletions keep failing: the labelled machines remain, and none is reused.
         }
-        c.acknowledge();
-        tokio::time::advance(RETRY).await;
-        step(&m, &c).await;
         let state = s.lock().unwrap();
         assert!(
             !state.calls.iter().any(|call| call.starts_with("reuse:")),
             "{:?}",
             state.calls
-        );
-        assert_eq!(state.plans.len(), limit + 1);
-        assert_eq!(state.plans[limit], json!({"name":"packaged-default"}));
-        drop(state);
-        assert!(
-            matches!(&c.decoded()[1].body, AnswerBody::Success { machine_id, .. } if machine_id == "126")
         );
     }
 }
@@ -2105,6 +2646,8 @@ async fn a_restart_after_a_failed_replacement_never_takes_the_replaced_machine()
     let restarted = wrong_host_module(&s, 1);
     s.lock().unwrap().target_hosts = vec![(turin, Fault::None)];
     step(&restarted, &c).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    step(&restarted, &c).await;
     assert!(
         matches!(&c.decoded()[1].body, AnswerBody::Failure { code, step: Step::Request, machine_id, image_id } if code == "restarted" && machine_id.is_empty() && image_id.is_empty()),
         "{:?}",
@@ -2128,24 +2671,27 @@ async fn a_restart_after_a_failed_replacement_never_takes_the_replaced_machine()
 }
 
 /// Proposed T §22.6 Restart: the rule holds for every restart, so a second
-/// restart after `policy_rejected` still takes no replaced machine.
+/// restart after a failed replacement still takes no replaced machine.
 #[tokio::test(start_paused = true)]
-async fn a_second_restart_after_policy_rejected_never_takes_a_replaced_machine() {
-    let limit = crate::orders::WRONG_HOST_LIMIT as usize;
+async fn a_second_restart_after_a_failed_replacement_never_takes_a_replaced_machine() {
+    let wrong = 2;
     let s = state(vec![
         Attempt::SuccessOn("123"),
         Attempt::SuccessOn("124"),
         Attempt::SuccessOn("125"),
         Attempt::SuccessOn("126"),
     ]);
-    let m = wrong_host_module(&s, limit);
+    let m = wrong_host_module(&s, wrong);
+    s.lock().unwrap().target_hosts[wrong].1 = Fault::WrongNonce;
     s.lock().unwrap().fail_deletes = true;
     let c = Chain::new(vec![order(1)]);
     step(&m, &c).await;
     c.acknowledge();
     drop(m);
     for restart in 1..=2 {
-        let restarted = wrong_host_module(&s, limit);
+        let restarted = wrong_host_module(&s, wrong);
+        step(&restarted, &c).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
         step(&restarted, &c).await;
         assert!(
             matches!(&c.decoded()[restart].body, AnswerBody::Failure { code, step: Step::Request, machine_id, image_id } if code == "restarted" && machine_id.is_empty() && image_id.is_empty()),
@@ -2161,24 +2707,27 @@ async fn a_second_restart_after_policy_rejected_never_takes_a_replaced_machine()
 /// neither take them for an interrupted attempt nor reuse one of them.
 #[tokio::test(start_paused = true)]
 async fn a_restart_never_takes_wrong_host_machines_due_for_deletion_for_an_interrupted_attempt() {
-    let limit = crate::orders::WRONG_HOST_LIMIT as usize;
+    let wrong = 2;
     let s = state(vec![
         Attempt::SuccessOn("123"),
         Attempt::SuccessOn("124"),
         Attempt::SuccessOn("125"),
         Attempt::SuccessOn("126"),
     ]);
-    let m = wrong_host_module(&s, limit);
+    let m = wrong_host_module(&s, wrong);
+    s.lock().unwrap().target_hosts[wrong].1 = Fault::WrongNonce;
     s.lock().unwrap().fail_deletes = true;
     let c = Chain::new(vec![order(1)]);
     step(&m, &c).await;
     assert!(
-        matches!(&c.decoded()[0].body, AnswerBody::Failure { code, machine_id, .. } if code == "policy_rejected" && machine_id == "125")
+        matches!(&c.decoded()[0].body, AnswerBody::Failure { code, machine_id, .. } if code == "provider_error" && machine_id == "125")
     );
     c.acknowledge();
     drop(m);
     let before = s.lock().unwrap().calls.len();
-    let restarted = wrong_host_module(&s, limit);
+    let restarted = wrong_host_module(&s, wrong);
+    step(&restarted, &c).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
     step(&restarted, &c).await;
     assert!(
         matches!(&c.decoded()[1].body, AnswerBody::Failure { code, step: Step::Request, machine_id, image_id } if code == "restarted" && machine_id.is_empty() && image_id.is_empty()),
@@ -2194,8 +2743,8 @@ async fn a_restart_never_takes_wrong_host_machines_due_for_deletion_for_an_inter
         "{:?}",
         state.calls
     );
-    assert_eq!(state.plans.len(), limit + 1);
-    assert_eq!(state.plans[limit], json!({"name":"packaged-default"}));
+    assert_eq!(state.plans.len(), wrong + 2);
+    assert_eq!(state.plans[wrong + 1], json!({"name":"packaged-default"}));
     // They are deletion debts, retried before the next attempt orders.
     let deploy = state
         .calls
@@ -2223,6 +2772,7 @@ async fn deletion_failures_continue_after_success_without_another_answer_or_deli
     let c = Chain::new(vec![order(1)]);
     step(&m, &c).await;
     c.acknowledge();
+    step(&m, &c).await;
     tokio::time::advance(RETRY).await;
     step(&m, &c).await;
     let decoded = c.decoded();
@@ -2243,7 +2793,7 @@ async fn deletion_failures_continue_after_success_without_another_answer_or_deli
         .iter()
         .filter(|s| *s == "delete-image:455")
         .count();
-    tokio::time::advance(RETRY - Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_millis(999)).await;
     step(&m, &c).await;
     assert_eq!(
         s.lock()
@@ -2254,7 +2804,7 @@ async fn deletion_failures_continue_after_success_without_another_answer_or_deli
             .count(),
         before
     );
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
     step(&m, &c).await;
     assert_eq!(
         s.lock()
@@ -2303,6 +2853,8 @@ async fn restart_does_not_answer_an_attempt_whose_resource_ids_are_already_in_a_
     }
     let restarted = module(s.clone());
     step(&restarted, &c).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    step(&restarted, &c).await;
     let startup = c.decoded();
     assert_eq!(startup.len(), 1);
     assert_eq!(
@@ -2317,10 +2869,6 @@ async fn restart_does_not_answer_an_attempt_whose_resource_ids_are_already_in_a_
     let answered = c.snapshot.lock().unwrap().results.clone();
     c.acknowledge();
     c.snapshot.lock().unwrap().results.splice(0..0, answered);
-    tokio::time::advance(RETRY - Duration::from_secs(1)).await;
-    step(&restarted, &c).await;
-    assert!(s.lock().unwrap().plans.is_empty());
-    tokio::time::advance(Duration::from_secs(1)).await;
     step(&restarted, &c).await;
     let decoded = c.decoded();
     assert_eq!(decoded.len(), 2);
@@ -2342,6 +2890,8 @@ async fn restart_with_new_labelled_resources_uses_highest_answered_attempt_plus_
         state.images = vec!["457".into()];
     }
     let restarted = module(s);
+    step(&restarted, &c).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
     step(&restarted, &c).await;
     let decoded = c.decoded();
     assert_eq!(decoded.len(), 1);
@@ -2413,6 +2963,7 @@ async fn credential_replacement_does_not_redirect_cleanup_or_reused_machine_to_a
         state: Box::new(Zeroizing::new(SECOND_TOKEN.as_bytes().to_vec())),
     }));
     c.acknowledge();
+    step(&m, &c).await;
     tokio::time::advance(RETRY).await;
     step(&m, &c).await;
     assert!(s.lock().unwrap().calls.contains(&"delete-image:455".into()));
@@ -2450,6 +3001,7 @@ async fn a_wrong_host_replacement_after_a_credential_replacement_uses_the_curren
         state: Box::new(Zeroizing::new(SECOND_TOKEN.as_bytes().to_vec())),
     }));
     c.acknowledge();
+    step(&m, &c).await;
     tokio::time::advance(RETRY).await;
     step(&m, &c).await;
     let state = s.lock().unwrap();
@@ -2523,6 +3075,7 @@ async fn pending_success_answer_does_not_suspend_outstanding_deletion_retries() 
     let c = Chain::new(vec![order(1)]);
     step(&m, &c).await;
     c.acknowledge();
+    step(&m, &c).await;
     tokio::time::advance(RETRY).await;
     step(&m, &c).await;
     // D3: the success answer, the second send, is refused (G11), so it is sent again.
@@ -2554,7 +3107,7 @@ async fn pending_success_answer_does_not_suspend_outstanding_deletion_retries() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn concurrent_chain_iterations_serialize_attempts_across_distinct_orders() {
+async fn concurrent_chain_iterations_attempt_each_order_once() {
     let s = state(vec![Attempt::Success, Attempt::Success]);
     let m = module(s.clone());
     let c = Chain::new(vec![order(1), order(2)]);
@@ -2565,11 +3118,31 @@ async fn concurrent_chain_iterations_serialize_attempts_across_distinct_orders()
     b.unwrap();
     let state = s.lock().unwrap();
     assert_eq!(state.plans.len(), 2);
-    assert_eq!(state.max_active, 1);
     let decoded = c.decoded();
     assert_eq!(decoded.len(), 2);
     assert_eq!(decoded[0].attempt, 1);
     assert_eq!(decoded[1].attempt, 1);
+}
+
+/// D4: an attempt that never ends holds no other order of the same provider.
+#[tokio::test(start_paused = true)]
+async fn an_endless_attempt_holds_no_other_order_of_its_provider() {
+    let s = state(vec![Attempt::Hang("123"), Attempt::SuccessOn("124")]);
+    let m = module(s.clone());
+    let c = Chain::new(vec![order(1), order(2)]);
+    let passed = tokio::time::timeout(Duration::from_secs(3600), step(&m, &c)).await;
+    assert!(passed.is_err(), "the first attempt goes on");
+    let state = s.lock().unwrap();
+    assert_eq!(state.max_active, 2);
+    let first = crate::orders::order_label(&order_contract(), 1);
+    assert_eq!(
+        state.labels[0], first,
+        "the first order has the endless one"
+    );
+    let answers = c.decoded();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].order, 2);
+    assert!(matches!(answers[0].body, AnswerBody::Success { .. }));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2586,6 +3159,8 @@ async fn restart_does_not_delete_an_unlabelled_resource_based_only_on_a_previous
     let s = state(vec![Attempt::Success]);
     let restarted = module(s.clone());
     step(&restarted, &c).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    step(&restarted, &c).await;
     let startup = c.decoded();
     assert_eq!(startup.len(), 1);
     assert_eq!(
@@ -2600,10 +3175,6 @@ async fn restart_does_not_delete_an_unlabelled_resource_based_only_on_a_previous
     let answered = c.snapshot.lock().unwrap().results.clone();
     c.acknowledge();
     c.snapshot.lock().unwrap().results.splice(0..0, answered);
-    tokio::time::advance(RETRY - Duration::from_secs(1)).await;
-    step(&restarted, &c).await;
-    assert!(s.lock().unwrap().plans.is_empty());
-    tokio::time::advance(Duration::from_secs(1)).await;
     step(&restarted, &c).await;
     let calls = s.lock().unwrap().calls.clone();
     assert!(!calls
@@ -2683,6 +3254,7 @@ async fn an_ambiguous_uploads_labelled_image_is_deleted_before_the_next_attempt(
         resources.images = vec!["orphan-455".into()];
     }
     c.acknowledge();
+    step(&m, &c).await;
     tokio::time::advance(RETRY).await;
     step(&m, &c).await;
     let resources = s.lock().unwrap();
@@ -2735,6 +3307,7 @@ async fn independent_panic_resource_cleanup_retains_the_attempts_selected_sessio
         if rotated {
             step(&m, &c).await;
             c.acknowledge();
+            step(&m, &c).await;
             *m.providers["dummy"].session.write().unwrap() = Some(Arc::new(Session {
                 key_origin: KeyOrigin::Operator,
                 key_id: None,
@@ -2750,6 +3323,7 @@ async fn independent_panic_resource_cleanup_retains_the_attempts_selected_sessio
             matches!(&decoded.last().unwrap().body,AnswerBody::Failure{code,step:Step::Start,machine_id,image_id} if code=="internal"&&machine_id=="124"&&image_id=="457")
         );
         c.acknowledge();
+        step(&m, &c).await;
         s.lock().unwrap().expected_find_token = None;
         tokio::time::advance(RETRY).await;
         step(&m, &c).await;
@@ -2889,6 +3463,38 @@ async fn an_unknown_send_outcome_is_never_resent_by_time() {
     assert_eq!(sent[0], sent[1]);
 }
 
+/// M D3: an answer whose send was lost goes again, the same, after each proof of the chain that
+/// it never ran, however many follow each other. A later send can prove loss before expiry. An
+/// answer without that proof is not sent again.
+#[tokio::test(start_paused = true)]
+async fn a_lost_answer_goes_again_after_each_proof_that_it_never_ran() {
+    let deployment = module(state(vec![Attempt::Success]));
+    let chain = Chain::new(vec![order(1)]);
+    let lose = |nonce| {
+        *chain.send_failure.lock().unwrap() = Some(crate::orders::SendFailure::Unknown(
+            "no native submission outcome".into(),
+            Some(nonce),
+        ))
+    };
+    let mut nonce = 1_000_000;
+    lose(nonce);
+    step(&deployment, &chain).await;
+    for sends in 1..4 {
+        let asked = chain.asked.load(Ordering::Relaxed);
+        chain.snapshot.lock().unwrap().block_time = nonce / 1000 + 1;
+        step(&deployment, &chain).await;
+        assert_eq!(chain.asked.load(Ordering::Relaxed), asked + 1);
+        assert_eq!(chain.sent.lock().unwrap().len(), sends, "silence");
+        chain.never_ran.lock().unwrap().push(nonce);
+        nonce += 1_000_000;
+        lose(nonce);
+        step(&deployment, &chain).await;
+        let sent = chain.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), sends + 1, "once for each loss");
+        assert_eq!(sent[0], sent[sends], "the same signed answer");
+    }
+}
+
 /// M D3/D4 (revised): a send that the native path proves not executed goes again on the next
 /// read with current registration, without waiting for a timer.
 #[tokio::test(start_paused = true)]
@@ -2916,7 +3522,7 @@ async fn round6j_worker_status_sanitizes_errors_and_clears_snapshot_error_on_rec
     let task = tokio::spawn(deployment.clone().run_orders(chain.clone(), chain_inputs()));
     chain.wait_seen.notified().await;
     chain.snapshot_seen.notified().await;
-    let status = deployment.status();
+    let status = public_worker_status(&deployment).await;
     assert_eq!(
         status["order_worker"]["snapshot_error"],
         "chain_snapshot_failed"
@@ -2928,13 +3534,13 @@ async fn round6j_worker_status_sanitizes_errors_and_clears_snapshot_error_on_rec
     deployment.orders_changed.notify_one();
     chain.snapshot_seen.notified().await;
     tokio::task::yield_now().await;
-    let status = deployment.status();
+    let status = public_worker_status(&deployment).await;
     assert!(status["order_worker"]["snapshot_error"].is_null());
     assert_eq!(status["order_worker"]["wait_error"], "chain_wait_failed");
     chain.event.notify_one();
     chain.snapshot_seen.notified().await;
     tokio::task::yield_now().await;
-    let status = deployment.status();
+    let status = public_worker_status(&deployment).await;
     task.abort();
     assert!(status["order_worker"]["snapshot_error"].is_null());
     assert!(status["order_worker"]["wait_error"].is_null());
@@ -2955,6 +3561,9 @@ impl DeploymentChain for ParentErrors {
     async fn next_event(&self) -> Result<(), String> {
         self.2.notify_one();
         Err(self.1.into())
+    }
+    async fn wallet_key(&self, _: &[u8; 64], _: u64) -> Result<Option<[u8; 32]>, String> {
+        unreachable!("no orders are read")
     }
     async fn send(
         &self,
@@ -3003,6 +3612,9 @@ impl DeploymentChain for BlockedSnapshot {
     }
     async fn next_event(&self) -> Result<(), String> {
         std::future::pending().await
+    }
+    async fn wallet_key(&self, _: &[u8; 64], _: u64) -> Result<Option<[u8; 32]>, String> {
+        unreachable!("no orders are read")
     }
     async fn send(
         &self,
@@ -3191,6 +3803,8 @@ async fn restart_of_a_reused_machine_ignores_discovery_order_and_preserves_previ
         let c = Chain::recovery(vec![order(1)]);
         c.snapshot.lock().unwrap().results = results;
         step(&m, &c).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        step(&m, &c).await;
         let decoded = c.decoded();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].attempt, 3);
@@ -3323,7 +3937,7 @@ async fn successful_restart_discovery_failure_remains_retryable_and_never_delete
         .calls
         .iter()
         .any(|call| call.starts_with("delete-")));
-    tokio::time::advance(RETRY - Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_millis(999)).await;
     step(&restarted, &c).await;
     assert!(!s
         .lock()
@@ -3331,7 +3945,7 @@ async fn successful_restart_discovery_failure_remains_retryable_and_never_delete
         .calls
         .iter()
         .any(|call| call.starts_with("delete-")));
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
     step(&restarted, &c).await;
     assert!(s
         .lock()
@@ -3478,10 +4092,10 @@ async fn run_orders_survives_transient_success_cleanup_discovery_and_retries_at_
         key_id: None,
         state: Box::new(Zeroizing::new(SECOND_TOKEN.as_bytes().to_vec())),
     }));
-    tokio::time::advance(RETRY - Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_millis(999)).await;
     tokio::task::yield_now().await;
     let early_calls = s.lock().unwrap().calls.clone();
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
     let retried =
         tokio::time::timeout(Duration::from_secs(1), chain.snapshot_seen.notified()).await;
     tokio::task::yield_now().await;
@@ -3501,7 +4115,7 @@ async fn run_orders_survives_transient_success_cleanup_discovery_and_retries_at_
             .filter(|call| call.starts_with("find:"))
             .count(),
         1,
-        "discovery retry waits for the full retry interval"
+        "discovery retry waits for the whole pause"
     );
     assert!(!early_calls
         .iter()
@@ -3535,14 +4149,16 @@ async fn round5_all_success_results_protect_their_machine_and_image() {
     let (chain, _) = successful_result().await;
     let mut second = chain.snapshot.lock().unwrap().results[0].clone();
     second.attempt += 1;
+    second.machine_id_sha256 = Sha256::digest(b"124").into();
     second.image_id_sha256 = Sha256::digest(b"789").into();
     chain.snapshot.lock().unwrap().results.push(second);
     let resources = state(vec![]);
     resources.lock().unwrap().labelled.insert(
         crate::orders::order_label(&order_contract(), 1),
         ConsoleResources {
-            machine_ids: vec!["123".into()],
-            image_ids: vec!["456".into(), "789".into(), "old".into()],
+            // T §22.6: a delivered id protects "for that resource kind" only.
+            machine_ids: vec!["123".into(), "124".into(), "456".into()],
+            image_ids: vec!["456".into(), "789".into(), "123".into(), "old".into()],
         },
     );
     let restarted = module(resources.clone());
@@ -3552,6 +4168,9 @@ async fn round5_all_success_results_protect_their_machine_and_image() {
         .unwrap();
     let calls = resources.lock().unwrap().calls.clone();
     assert!(calls.contains(&"delete-image:old".into()));
+    assert!(calls.contains(&"delete-image:123".into()));
+    assert!(calls.contains(&"delete-machine:456".into()));
+    assert!(!calls.contains(&"delete-machine:124".into()));
     assert!(!calls.contains(&"delete-image:789".into()));
     assert!(!calls.contains(&"delete-image:456".into()));
     assert!(!calls.contains(&"delete-machine:123".into()));
@@ -3585,6 +4204,102 @@ async fn round5_worker_retries_open_order_discovery_and_snapshot_errors() {
     }
 }
 
+/// `TEE_Market.md` D4: "Each order's initial attempt or startup recovery waits for active module
+/// registration": without it no console call and no answer.
+#[tokio::test(start_paused = true)]
+async fn the_first_attempt_and_the_startup_recovery_wait_for_active_registration() {
+    for recovered in [false, true] {
+        let s = state(vec![Attempt::Success]);
+        let m = module(s.clone());
+        let mut c = Chain::new(vec![order(1)]);
+        if recovered {
+            c = Chain::recovery(vec![order(1)]);
+            let label = crate::orders::order_label(&order_contract(), 1);
+            let resources = ConsoleResources {
+                machine_ids: vec!["777".into()],
+                image_ids: vec![],
+            };
+            s.lock().unwrap().labelled.insert(label, resources);
+        }
+        c.snapshot.lock().unwrap().registration_active = false;
+        for _ in 0..3 {
+            step(&m, &c).await;
+            tokio::time::advance(RETRY).await;
+        }
+        assert_eq!(s.lock().unwrap().calls, [""; 0]);
+        assert!(c.sent.lock().unwrap().is_empty());
+        c.snapshot.lock().unwrap().registration_active = true;
+        step(&m, &c).await;
+        assert_eq!(s.lock().unwrap().plans.len(), usize::from(!recovered));
+        let sent = c.decoded();
+        assert_eq!(sent.len(), 1);
+        match &sent[0].body {
+            AnswerBody::Success { .. } => assert!(!recovered),
+            AnswerBody::Failure { code, .. } => {
+                assert_eq!((recovered, &**code), (true, "restarted"))
+            }
+        }
+    }
+}
+
+/// `TEE_Market.md` D4: "Once that order is initialized, subsequent retry attempts do not wait for
+/// registration to remain active."
+#[tokio::test(start_paused = true)]
+async fn a_retry_of_an_initialized_order_does_not_wait_for_registration() {
+    let s = state(vec![
+        Attempt::Fail(DeployStep::Request, None, None),
+        Attempt::Success,
+    ]);
+    let m = module(s.clone());
+    let c = Chain::new(vec![order(1)]);
+    step(&m, &c).await;
+    c.acknowledge();
+    step(&m, &c).await;
+    assert_eq!(s.lock().unwrap().plans.len(), 1);
+    c.snapshot.lock().unwrap().registration_active = false;
+    tokio::time::advance(RETRY).await;
+    step(&m, &c).await;
+    assert_eq!(s.lock().unwrap().plans.len(), 2);
+    let last = c.decoded().pop().unwrap();
+    assert_eq!(last.attempt, 2);
+    assert!(matches!(last.body, AnswerBody::Success { .. }));
+}
+
+/// `TEE_Market.md` D4: a paid order stays open until a module serves it. A later module serves the
+/// order that an earlier one answered `not_found`, also when its image has only a later miner release.
+#[tokio::test(start_paused = true)]
+async fn an_order_answered_not_found_is_served_by_a_later_module_with_its_miner_release() {
+    let installed: [u8; 32] = Sha256::digest(IMAGE).into();
+    for release_id in [installed, [0x89; 32]] {
+        let s = state(vec![Attempt::Success]);
+        let mut earlier = module(s.clone());
+        Arc::get_mut(&mut earlier).unwrap().releases.clear();
+        let c = Chain::new(vec![DeployOrder {
+            release_id,
+            ..order(1)
+        }]);
+        step(&earlier, &c).await;
+        let refused = c.decoded().pop().unwrap();
+        assert!(matches!(&refused.body, AnswerBody::Failure { code, .. } if code == "not_found"));
+        assert!(s.lock().unwrap().plans.is_empty());
+        c.acknowledge();
+        let later = module(s.clone());
+        c.prime_live.store(false, Ordering::Relaxed);
+        for _ in 0..4 {
+            step(&later, &c).await;
+            c.acknowledge();
+            tokio::time::advance(RETRY).await;
+        }
+        assert_eq!(s.lock().unwrap().given_images, [installed]);
+        // The later module first answers its own start (T §22.6, Restart).
+        let sent = c.decoded();
+        let attempts: Vec<_> = sent.iter().map(|answer| answer.attempt).collect();
+        assert_eq!(attempts, [1, 2, 3]);
+        assert!(matches!(&sent[1].body, AnswerBody::Failure { code, .. } if code == "restarted"));
+        assert!(matches!(sent[2].body, AnswerBody::Success { .. }));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn round5_inactive_registration_after_failed_discovery_waits_without_polling() {
     let resources = state(vec![Attempt::Success]);
@@ -3613,57 +4328,6 @@ async fn round5_inactive_registration_after_failed_discovery_waits_without_polli
     assert!(resources.lock().unwrap().plans.is_empty());
 }
 
-#[tokio::test(start_paused = true)]
-async fn acknowledged_second_failure_does_not_skip_due_cleanup_during_attempt_backoff() {
-    let s = state(vec![
-        Attempt::Fail(DeployStep::Start, Some("123"), Some("455")),
-        Attempt::Fail(DeployStep::Start, Some("123"), Some("456")),
-    ]);
-    s.lock().unwrap().fail_deletes = true;
-    let m = module(s.clone());
-    let c = Chain::new(vec![order(1)]);
-    let started = tokio::time::Instant::now();
-
-    step(&m, &c).await;
-    c.acknowledge();
-    step(&m, &c).await;
-    assert_eq!(started.elapsed(), Duration::ZERO);
-
-    // At t=600 cleanup fails, scheduling its own next deadline at t=1200.
-    // The second deployment then finishes at t=700, after a simulated wait.
-    s.lock().unwrap().deployment_delay = Some(Duration::from_secs(100));
-    tokio::time::advance(RETRY).await;
-    step(&m, &c).await;
-    assert_eq!(started.elapsed(), Duration::from_secs(700));
-    assert_eq!(c.sent.lock().unwrap().len(), 2);
-    assert_eq!(c.decoded()[1].attempt, 2);
-    assert!(matches!(c.decoded()[1].body, AnswerBody::Failure { .. }));
-    c.acknowledge();
-    step(&m, &c).await;
-
-    // Acknowledging that answer sets the next deployment deadline to t=1300.
-    // Its earlier cleanup deadline must still trigger deletion at t=1200.
-    let deletion_count = || {
-        s.lock()
-            .unwrap()
-            .calls
-            .iter()
-            .filter(|call| call.as_str() == "delete-image:455")
-            .count()
-    };
-    let before = deletion_count();
-    assert_eq!(before, 1, "old image deletion first attempted at t=600");
-    tokio::time::advance(Duration::from_secs(500)).await;
-    assert_eq!(started.elapsed(), Duration::from_secs(1200));
-    step(&m, &c).await;
-    assert_eq!(s.lock().unwrap().plans.len(), 2);
-    assert_eq!(
-        deletion_count(),
-        before + 1,
-        "cleanup deadline at t=1200 must run despite next deployment backoff until t=1300"
-    );
-}
-
 /// The wrapper parks permanently after a finite snapshot budget. This makes a
 /// busy retry loop observable without letting the regression hang the runner.
 struct UnknownProviderBoundedChain {
@@ -3682,6 +4346,9 @@ impl DeploymentChain for UnknownProviderBoundedChain {
     }
     async fn next_event(&self) -> Result<(), String> {
         self.inner.next_event().await
+    }
+    async fn wallet_key(&self, wallet: &[u8; 64], order: u64) -> Result<Option<[u8; 32]>, String> {
+        self.inner.wallet_key(wallet, order).await
     }
     async fn send(
         &self,
@@ -3749,10 +4416,13 @@ async fn a_newer_module_release_ends_the_module_before_any_order() {
     let console = state(vec![Attempt::Success]);
     let chain = Arc::new(Chain::recovery(vec![order(1)]));
     chain.snapshot.lock().unwrap().module_release = Some([0x72; 32]);
+    let running = module(console.clone());
+    let sign = running.status()["key_manifest"]["sign"].clone();
+    assert_eq!(sign.as_str().unwrap().len(), 64);
     let ended = tokio::time::timeout(
         Duration::from_secs(5),
         crate::runtime::serve_orders(
-            module(console.clone()),
+            running,
             tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
             chain.clone(),
             chain_inputs(),
@@ -3764,6 +4434,10 @@ async fn a_newer_module_release_ends_the_module_before_any_order() {
     assert_eq!(ended, Err(RELEASE_ADDED.to_owned()));
     assert!(console.lock().unwrap().calls.is_empty());
     assert!(chain.sent.lock().unwrap().is_empty());
+    let restarted = module(console);
+    let next = restarted.status()["key_manifest"]["sign"].clone();
+    assert_eq!(next.as_str().unwrap().len(), 64);
+    assert_ne!(sign, next);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3775,6 +4449,27 @@ async fn the_running_module_release_does_not_end_the_module() {
 }
 
 /// A worker in the attempt of order 1, which runs for an hour.
+fn critical_module(console: Arc<Mutex<State>>, at: u64) -> (Arc<Deployment>, [u8; 32]) {
+    let wasm = verifier_executable(&format!(
+        r#"{{"critical":true,"current":{{}},"effective_at":"{at}","previous":{{}},"scope":"nitro:*:*"}}"#
+    ));
+    let hash = *blake3::hash(&wasm).as_bytes();
+    let target = SyntheticSnp::new();
+    let deployment = unbound_with_executables(
+        console,
+        target.policy(Sha256::digest(IMAGE).into()),
+        target.collateral(),
+        NOW,
+        vec![wasm],
+    );
+    let binding = binding_request(&owner(), &deployment.status());
+    deployment
+        .core
+        .bind_owner(serde_json::from_value(binding).unwrap())
+        .unwrap();
+    (deployment, hash)
+}
+
 async fn attempting(
     chain: &Arc<Chain>,
     attempts: Vec<Attempt>,
@@ -3810,13 +4505,12 @@ const CRITICAL_NITRO_CHANGE: &str = "a critical nitro change has passed since th
 
 #[tokio::test(start_paused = true)]
 async fn a_critical_nitro_change_ends_the_module_once_it_passes_after_the_start() {
-    let deployment = module(state(vec![]));
+    let (deployment, code_hash) = critical_module(state(vec![]), 150);
     let chain = Chain::new(vec![]);
     {
         let mut snapshot = chain.snapshot.lock().unwrap();
         snapshot.block_time = 100;
-        // D1: before the start, at the start, and later than it.
-        snapshot.critical_nitro = vec![50, 100, 150];
+        snapshot.nitro_selection = Some(code_hash);
     }
     let inputs = chain_inputs();
     let read = || deployment.process_chain(&chain, &inputs);
@@ -3828,7 +4522,7 @@ async fn a_critical_nitro_change_ends_the_module_once_it_passes_after_the_start(
 }
 
 /// A WASM whose one data segment holds the `tee.policy.v1` record of `json`.
-fn verifier_executable(json: &str) -> Vec<u8> {
+pub(super) fn verifier_executable(json: &str) -> Vec<u8> {
     let mut record = b"tee.policy.v1\0".to_vec();
     record.extend((json.len() as u32).to_le_bytes());
     record.extend(json.as_bytes());
@@ -3927,12 +4621,19 @@ fn k4_a_packaged_executable_without_its_opening_is_refused() {
 #[tokio::test(start_paused = true)]
 async fn a_critical_nitro_change_followed_during_an_attempt_ends_the_module_at_once() {
     let chain = Arc::new(Chain::new(vec![order(1)]));
-    let (_, _, worker) = attempting(&chain, vec![Attempt::Success]).await;
+    let console = state(vec![Attempt::Success]);
+    console.lock().unwrap().deployment_delay = Some(Duration::from_secs(3600));
+    let (deployment, code_hash) =
+        critical_module(console.clone(), crate::orders::INGRESS_LIFETIME_S + 10);
+    prime_live(&deployment, &chain).await;
+    let worker = tokio::spawn(deployment.run_orders(chain.clone(), chain_inputs()));
+    settle().await;
+    assert_eq!(console.lock().unwrap().plans.len(), 1);
     {
         let mut snapshot = chain.snapshot.lock().unwrap();
         // Later than the module's start, the default first view's block time.
         snapshot.block_time = crate::orders::INGRESS_LIFETIME_S + 10;
-        snapshot.critical_nitro = vec![crate::orders::INGRESS_LIFETIME_S + 10];
+        snapshot.nitro_selection = Some(code_hash);
     }
     chain.event.notify_one();
     let ended = tokio::time::timeout(Duration::from_secs(1), worker).await;
@@ -3944,7 +4645,7 @@ async fn a_critical_nitro_change_followed_during_an_attempt_ends_the_module_at_o
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_event_view_is_followed_during_an_attempt_and_its_orders_run_next() {
+async fn the_event_view_is_followed_during_an_attempt_and_its_orders_run() {
     let chain = Arc::new(Chain::new(vec![order(1)]));
     chain.snapshot.lock().unwrap().challenge_s = Some(10);
     let (deployment, console, worker) =
@@ -3962,36 +4663,43 @@ async fn the_event_view_is_followed_during_an_attempt_and_its_orders_run_next() 
     chain.event.notify_one();
     settle().await;
     assert!(is_fresh());
-    assert_eq!(console.lock().unwrap().plans.len(), 1);
+    assert_eq!(
+        console.lock().unwrap().plans.len(),
+        2,
+        "order 2 starts at once"
+    );
     tokio::time::advance(Duration::from_secs(3600)).await;
     settle().await;
     worker.abort();
     let answered: Vec<_> = chain.decoded().iter().map(|answer| answer.order).collect();
-    assert_eq!(answered, [1, 2]);
-    assert_eq!(console.lock().unwrap().max_active, 1);
+    assert_eq!(answered, [2, 1], "the delayed first attempt holds nothing");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_recheck_during_an_attempt_is_sent_once_after_it() {
     for follows_an_event in [false, true] {
         let chain = Arc::new(Chain::new(vec![order(1)]));
-        let (deployment, _, worker) = attempting(&chain, vec![Attempt::Success]).await;
+        let (deployment, console, worker) = attempting(&chain, vec![Attempt::Success]).await;
         let machine = Machine {
             machine_id: "124".into(),
             address: MACHINE_ADDRESS.into(),
             running: true,
             image_id: Some("457".into()),
+            launch_sha256: None,
         };
+        let address = given(&console);
         let certified = deployment
             .certify(
                 "dummy",
                 &crate::tests::support::unused_session(),
                 machine,
+                address.port(),
                 None,
             )
             .await;
         let queued = certified.and_then(|certified| {
-            deployment.queue_recheck([0x3a; 64], &certified, "124".into(), "457".into())
+            let (machine, image) = ("124".into(), "457".into());
+            deployment.queue_recheck([0x3a; 64], &certified, address, machine, image)
         });
         assert!(queued.is_ok());
         if follows_an_event {
@@ -4011,12 +4719,18 @@ async fn a_recheck_during_an_attempt_is_sent_once_after_it() {
         assert_eq!(answered(), [1, 0]);
         tokio::time::advance(RETRY).await;
         settle().await;
-        worker.abort();
         assert_eq!(
             answered(),
             [1, 0],
             "neither answer is resent on silence (D2, D3)"
         );
+        // T §22.6: "A recheck answer is sent once": of two refused sends only the order's goes again.
+        let refusals = vec![(1, NOT_ACTIVE), (2, NOT_ACTIVE)];
+        chain.snapshot.lock().unwrap().answer_refusals = refusals;
+        chain.event.notify_one();
+        settle().await;
+        worker.abort();
+        assert_eq!(answered(), [1, 0, 1]);
     }
 }
 
@@ -4028,7 +4742,7 @@ async fn recheck_lineage_is_unique_after_deduplicating_identical_successes() {
     step(&m, &c).await;
     c.acknowledge();
     step(&m, &c).await;
-    assert_eq!(m.delivered_to("dummy", "124"), Some([0x39; 64]));
+    assert_eq!(m.delivered_to("dummy", "124"), Some((1, [0x39; 64])));
     assert_eq!(m.delivered_to("dummy", "125"), None);
     // An identical order event and success result are one lineage.
     {
@@ -4038,7 +4752,7 @@ async fn recheck_lineage_is_unique_after_deduplicating_identical_successes() {
         snapshot.orders.push(order(1));
     }
     step(&m, &c).await;
-    assert_eq!(m.delivered_to("dummy", "124"), Some([0x39; 64]));
+    assert_eq!(m.delivered_to("dummy", "124"), Some((1, [0x39; 64])));
     // A second paid order with a success for the same machine makes the lineage ambiguous.
     {
         let mut snapshot = c.snapshot.lock().unwrap();
@@ -4052,6 +4766,240 @@ async fn recheck_lineage_is_unique_after_deduplicating_identical_successes() {
     }
     step(&m, &c).await;
     assert_eq!(m.delivered_to("dummy", "124"), None);
+}
+
+/// W6, D3: only a wallet that still waits for its newest miner order, ran a transaction after the
+/// success of that order and now pays its storage rent is answered again. A wallet that waits no
+/// longer is not read again; a failed read shows nothing.
+#[tokio::test]
+async fn only_a_waiting_wallet_that_pays_its_rent_again_is_answered_again() {
+    use tee_market_api::{Address, PendingDeployment, WalletState};
+    let contract = order_contract();
+    let mut snapshot = ChainSnapshot {
+        orders: vec![order(1), order(2)],
+        block_time: 1_000,
+        ..Default::default()
+    };
+    snapshot.succeeded_at.insert((OPERATOR, 1), 100);
+    snapshot.succeeded_at.insert((OPERATOR, 2), 500);
+    let waiting = |destination, order| {
+        let vector = [7; 352];
+        let state = WalletState {
+            shared: tee_market_api::k1::shared_from_init(&[1; 32], &vector).unwrap(),
+            key: [2; 32],
+            nonce: 3,
+            registration: None,
+            machine: None,
+            proven_hw: None,
+            module: None,
+            boosts_at: 0,
+            boosts_portions: [0; 3],
+            boosts_epoch: 0,
+            boosts_offers: 0,
+            boosts_deals: 0,
+            boosts_counts_due: false,
+            boosts_purchase_receipts: 0,
+            pending_deployment: Some(PendingDeployment {
+                nonce: 3,
+                destination: Address(destination),
+                order,
+                early: None,
+                conflict: false,
+            }),
+            paid_deployment: None,
+            migrate_boosts: false,
+        };
+        Some(crate::tests::support::wallet_state(&state))
+    };
+    let rent = tee_seller::sandbox::Rent {
+        last_paid: 900,
+        due: 0,
+        bytes: 100,
+        frozen: false,
+    };
+    // 100 bytes for 1000 + 300 - 900 seconds.
+    let owed = rent.owed(1_300).unwrap();
+    let funds = Some((owed, rent));
+    let changed = |last_paid, due, frozen| {
+        let rent = tee_seller::sandbox::Rent {
+            last_paid,
+            due,
+            frozen,
+            ..rent
+        };
+        Some((owed, rent))
+    };
+    let own = waiting(contract, Some(2));
+    // The state and the funds of the wallet, whether it is answered again and received.
+    let cases = [
+        ("answered again", own.clone(), funds, true, false),
+        ("no rent", own.clone(), Some((owed - 1, rent)), false, false),
+        ("a debt", own.clone(), changed(900, 1, false), false, false),
+        ("frozen", own.clone(), changed(900, 0, true), false, false),
+        (
+            "nothing ran since",
+            own.clone(),
+            changed(500, 0, false),
+            false,
+            false,
+        ),
+        ("no funds read", own, None, false, false),
+        ("no state read", None, funds, false, false),
+        (
+            "no number yet",
+            waiting(contract, None),
+            funds,
+            false,
+            false,
+        ),
+        (
+            "another order",
+            waiting(contract, Some(3)),
+            funds,
+            false,
+            true,
+        ),
+        (
+            "another module",
+            waiting([5; 64], Some(2)),
+            funds,
+            false,
+            true,
+        ),
+        ("no wallet state", Some(vec![1]), funds, false, true),
+    ];
+    for (name, data, funds, again, done) in cases {
+        let mut received = std::collections::BTreeSet::new();
+        for _ in 0..2 {
+            let reads = AtomicBool::new(false);
+            let data = |wallet| {
+                assert_eq!(wallet, order(1).wallet);
+                reads.store(true, Ordering::Relaxed);
+                std::future::ready(data.clone())
+            };
+            let read = !received.contains(&2);
+            let found = crate::orders::unreceived(
+                &snapshot,
+                OPERATOR,
+                &contract,
+                &mut received,
+                data,
+                |_| std::future::ready(funds),
+            )
+            .await;
+            assert_eq!(found.contains(&2), again, "{name}");
+            assert!(!found.contains(&1), "{name}");
+            assert_eq!(received.contains(&2), done, "{name}");
+            assert_eq!(reads.into_inner(), read, "{name}");
+        }
+    }
+}
+
+/// The chain view says whether the wallet of order 1 still waits for the success that it never ran
+/// and can run it now (W6).
+fn waits_again(chain: &Chain, waits: bool) {
+    let orders = if waits { vec![1] } else { vec![] };
+    chain.snapshot.lock().unwrap().unreceived = orders.into_iter().collect();
+}
+
+/// W6, D3: a wallet without SHELL for its storage rent never ran the success of its order. The
+/// module does not repeat it on silence. Once the wallet pays its rent again, the module certifies
+/// the delivered machine again and answers the same order: no new machine, one answer for each
+/// time that the wallet can run it, also after a restart.
+#[tokio::test(start_paused = true)]
+async fn a_success_that_its_wallet_never_ran_is_answered_again_under_the_same_order() {
+    let console = state(vec![Attempt::Success]);
+    let mut deployment = module(console.clone());
+    let chain = Arc::new(Chain::new(vec![order(1)]));
+    step(&deployment, &chain).await;
+    chain.acknowledge();
+    let delivered = |answer: &answer::Answer| match &answer.body {
+        AnswerBody::Success {
+            machine_id,
+            image_id,
+            ..
+        } => (machine_id.clone(), image_id.clone()),
+        body => panic!("{body:?}"),
+    };
+    for sent in [2, 3] {
+        for _ in 0..2 {
+            tokio::time::advance(RETRY).await;
+            step(&deployment, &chain).await;
+        }
+        assert_eq!(chain.decoded().len(), sent - 1, "no answer on silence");
+        waits_again(&chain, true);
+        let worker = tokio::spawn(deployment.clone().run_orders(chain.clone(), chain_inputs()));
+        settle().await;
+        let reads = chain.snapshot_count.load(Ordering::Relaxed);
+        for _ in 0..2 {
+            tokio::time::advance(RETRY).await;
+            settle().await;
+        }
+        worker.abort();
+        assert_eq!(
+            chain.snapshot_count.load(Ordering::Relaxed),
+            reads,
+            "an answer on its way waits for the chain"
+        );
+        let answers = chain.decoded();
+        assert_eq!(answers.len(), sent);
+        let again = &answers[sent - 1];
+        assert_eq!(
+            (again.order, again.wallet, again.attempt),
+            (1, order(1).wallet, sent as u32)
+        );
+        assert_eq!(again.module_pubkey, deployment.core.signing_pubkey());
+        assert_eq!(delivered(again), delivered(&answers[0]));
+        // The network accepted it, and the wallet ran it or lost it as the one before.
+        chain.acknowledge();
+        waits_again(&chain, false);
+        step(&deployment, &chain).await;
+        let wallet = deployment.delivered_to("dummy", &delivered(again).0);
+        assert_eq!(wallet, Some((1, order(1).wallet)), "one paid order");
+        // The next start of the module has another key.
+        deployment = module(console.clone());
+    }
+    let console = console.lock().unwrap();
+    assert_eq!(console.plans.len(), 1, "one machine for one payment");
+    assert!(!console.calls.iter().any(|call| call.starts_with("delete-")));
+}
+
+/// W6: a delivered machine that the console does not name, that does not attest, or that
+/// runs another image than the success named gets no new answer. The module tries again after
+/// a growing pause, and an answer that the network refused goes again as a new one.
+#[tokio::test(start_paused = true)]
+async fn a_delivered_machine_that_is_not_certified_again_is_tried_after_a_pause() {
+    let faults: [fn(&mut State, bool); 4] = [
+        |console, fault| console.fail_find = fault,
+        |console, fault| console.target_case = fault.then_some(ReportCase::WrongNonce),
+        |console, fault| console.target_panics = fault,
+        |console, fault| console.stored_images = fault.then(|| vec!["another".into()]),
+    ];
+    for (index, fault) in faults.into_iter().enumerate() {
+        let console = state(vec![Attempt::Success]);
+        let deployment = module(console.clone());
+        let chain = Chain::new(vec![order(1)]);
+        step(&deployment, &chain).await;
+        chain.acknowledge();
+        waits_again(&chain, true);
+        fault(&mut console.lock().unwrap(), true);
+        step(&deployment, &chain).await;
+        let calls = console.lock().unwrap().calls.len();
+        step(&deployment, &chain).await;
+        assert_eq!(console.lock().unwrap().calls.len(), calls, "fault {index}");
+        assert_eq!(chain.decoded().len(), 1, "fault {index}");
+        fault(&mut console.lock().unwrap(), false);
+        let refused = crate::orders::SendFailure::NotExecuted("QUEUE_OVERFLOW".into());
+        *chain.send_failure.lock().unwrap() = Some(refused);
+        for attempts in [&[1, 2][..], &[1, 2, 2], &[1, 2, 2]] {
+            tokio::time::advance(RETRY).await;
+            for _ in 0..2 {
+                step(&deployment, &chain).await;
+            }
+            let sent: Vec<_> = chain.decoded().iter().map(|sent| sent.attempt).collect();
+            assert_eq!(sent, attempts, "fault {index}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -4125,11 +5073,18 @@ async fn a_read_with_fewer_events_keeps_the_accepted_view_for_outstanding_work()
     );
 }
 
-/// M D4: only a proved `not_active` refusal lets the same answer go again; `unauthorized`,
-/// `malformed` and `bad_answer` (V12) are never sent again by waiting.
+/// M D4, G6: only a proved `not_active` refusal lets the same answer go again; `unauthorized`,
+/// `malformed`, `bad_answer` (V12) and a receiver reserve that was too small are never sent again
+/// by waiting.
 #[tokio::test(start_paused = true)]
-async fn only_a_not_active_refusal_lets_the_same_answer_go_again() {
-    for (status, expected) in [(NOT_ACTIVE, 2), (1001, 1), (1002, 1), (1103, 1)] {
+async fn only_not_active_lets_the_same_answer_go_again() {
+    for (status, expected) in [
+        (NOT_ACTIVE, 2),
+        (OUT_OF_FUEL, 1),
+        (1001, 1),
+        (1002, 1),
+        (1103, 1),
+    ] {
         let deployment = module(state(vec![Attempt::Success]));
         let chain = Chain::new(vec![order(1)]);
         step(&deployment, &chain).await;
@@ -4174,15 +5129,13 @@ async fn a_restart_keeps_an_order_pending_while_an_earlier_answer_is_unknown() {
     let chain = Chain::recovery(vec![order(1)]);
     let earlier = PriorSend {
         operator: OPERATOR,
-        order: 1,
-        wallet: order(1).wallet,
-        answer_sha256: [0x4b; 32],
+        answer: None,
         refusal: None,
     };
     {
         let mut snapshot = chain.snapshot.lock().unwrap();
         snapshot.block_time = 1_000;
-        snapshot.prior_module_wallets = vec![(earlier_wallet(), OPERATOR)];
+        snapshot.prior_module_wallets = vec![(earlier_wallet(), OPERATOR, [0x61; 32])];
         snapshot.prior_sends = None;
     }
     // The history of the earlier wallet is not established.
@@ -4195,7 +5148,7 @@ async fn a_restart_keeps_an_order_pending_while_an_earlier_answer_is_unknown() {
         chain.sent.lock().unwrap().is_empty(),
         "the earlier answer is unknown"
     );
-    // Its proved refusal resolves it; only then the restart answer goes.
+    // Its refusal resolves it; only then the restart answer goes.
     chain.snapshot.lock().unwrap().prior_sends = Some(vec![PriorSend {
         refusal: Some(1103),
         ..earlier
@@ -4255,119 +5208,83 @@ async fn a_restart_without_coverage_keeps_the_interrupted_order_pending() {
 async fn an_earlier_module_wallet_of_another_operator_does_not_hold_the_order() {
     let deployment = module(state(vec![]));
     let chain = Chain::recovery(vec![order(1)]);
-    chain.snapshot.lock().unwrap().prior_module_wallets = vec![(earlier_wallet(), [0x44; 32])];
+    chain.snapshot.lock().unwrap().prior_module_wallets =
+        vec![(earlier_wallet(), [0x44; 32], [0x61; 32])];
     step(&deployment, &chain).await;
     assert_eq!(chain.sent.lock().unwrap().len(), 1);
 }
 
-/// M D3: the exact `deploy_answer` of a proved earlier W1 input (`prove_event_message`) and the
-/// refusal with its nonce; another target, method or emitter is not such an answer.
+/// M D3: the `deploy_answer` send of an earlier wallet's `tee.wallet.sent` with the refusal of its
+/// nonce; the digest of its body names the accepted answer and the relay mode that it carries.
+/// Another target, method or emitter is not such an answer.
 #[test]
-fn an_earlier_send_is_read_from_its_proved_w1_input() {
+fn an_earlier_send_is_read_from_its_wallet_event() {
+    use crate::daughter::RelayMode;
+    use crate::local_stand::tests::{event, Field, EXTERNAL};
+    use crate::orders::sent_body;
     use crate::tests::daughter_answer::{daughter, success};
     let nitro = chain_inputs().nitro_verifier;
     let wallet = earlier_wallet();
-    let bytes = answer::encode(&answer::Answer {
-        module_pubkey: [0x61; 32],
-        module_release_id: [0x62; 32],
-        wallet: order(1).wallet,
-        order: 1,
-        attempt: 2,
-        delete_failures: vec![],
-        body: AnswerBody::Failure {
-            code: "restarted".into(),
-            step: Step::Request,
-            machine_id: String::new(),
-            image_id: String::new(),
-        },
-    })
-    .unwrap();
-    let envelope = DeployAnswer {
+    let receipt = [0x61; 32];
+    let answer = answer::encode_daughter(&success(), &daughter(0)).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&answer).into();
+    let accepted = DeployAnswer {
         nitro_verifier: nitro,
-        answer: bytes.clone(),
+        answer,
         answer_sig: [0x63; 64],
         relay: None,
     };
-    // The native body is the ABI length and the wallet arguments, as the module signs it.
-    let native = |envelope: &DeployAnswer, to: &[u8; 64], method: &str| {
-        let arguments = crate::local_stand::send_args(to, method, 0, 7, &envelope.body());
-        [&(arguments.len() as u32).to_le_bytes()[..], &arguments].concat()
+    let relayed = |mode: RelayMode| DeployAnswer {
+        relay: Some((mode.name(), receipt, [0x33; 64])),
+        ..accepted.clone()
     };
-    let input_of = |body: Vec<u8>| tee_event_proof::Inbound {
-        hash: [0; 32],
-        source: None,
-        destination: (
-            wallet[..32].try_into().unwrap(),
-            wallet[32..].try_into().unwrap(),
-        ),
-        signer: Some([0x61; 32]),
-        method_id: 0,
-        deploy: false,
-        body,
-        event_index: 0,
-    };
-    let input = |to: &[u8; 64], method: &str| input_of(native(&envelope, to, method));
-    let event = |emitter: &[u8; 64]| tee_event_proof::Event {
-        block_id: String::new(),
-        src_dapp_id: hex::encode(&emitter[..32]),
-        src_account: hex::encode(&emitter[32..]),
-        tx_hash: String::new(),
-        lt: "1".into(),
-        time: 0,
-        seq: 0,
-        kind: "external".into(),
-        event_class: String::new(),
-        event_name: "tee.wallet.sent".into(),
-        topics: vec![],
-        fields: vec![tee_event_proof::EventField {
-            name: "nonce".into(),
-            kind: "u64".into(),
-            value: Some("77".into()),
-        }],
-    };
-    let read = |event, inbound| {
+    let known = std::iter::once(sent_body(&accepted, None))
+        .chain(
+            RelayMode::ALL
+                .into_iter()
+                .map(|mode| sent_body(&relayed(mode), Some(mode))),
+        )
+        .collect();
+    let read = |emitter: [u8; 64], to: [u8; 64], method: &str, body: &DeployAnswer| {
+        let fields = [
+            ("body_sha256", Field::Data(&Sha256::digest(body.body()))),
+            ("method", Field::Number(tee_seller::method_id(method))),
+            ("nonce", Field::Number(77)),
+            ("to", Field::Address(to)),
+            ("value", Field::Wide(1)),
+        ];
+        let sent = event(emitter, EXTERNAL, "tee.wallet.sent", &fields);
         prior_send(
-            &event,
-            &inbound,
+            &sent,
             &wallet,
             &nitro,
             OPERATOR,
             &[(76, 1), (77, 1003)],
+            &known,
         )
     };
-    assert_eq!(
-        read(event(&wallet), input(&nitro, "tee.deploy_answer")),
-        Some(PriorSend {
-            operator: OPERATOR,
-            order: 1,
-            wallet: order(1).wallet,
-            answer_sha256: Sha256::digest(&bytes).into(),
-            refusal: Some(1003),
-        })
-    );
-    assert_eq!(
-        read(event(&wallet), input(&[0x70; 64], "tee.deploy_answer")),
-        None
-    );
-    assert_eq!(read(event(&wallet), input(&nitro, "sell")), None);
-    // A daughter's delivery (TDA2 mode 0) is such an answer; its recheck (mode 1) is not.
-    for mode in [0, 1] {
-        let bytes = answer::encode_daughter(&success(), &daughter(mode)).unwrap();
-        let envelope = DeployAnswer {
-            answer: bytes.clone(),
-            ..envelope.clone()
-        };
-        let inbound = input_of(native(&envelope, &nitro, "tee.deploy_answer"));
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let send = |answer| PriorSend {
+        operator: OPERATOR,
+        answer,
+        refusal: Some(1003),
+    };
+    let method = "tee.deploy_answer_v2";
+    let original = Some((digest, None));
+    assert_eq!(read(wallet, nitro, method, &accepted), Some(send(original)));
+    for mode in RelayMode::ALL {
+        let relay = Some((digest, Some(mode)));
         assert_eq!(
-            read(event(&wallet), inbound).map(|send| (send.order, send.answer_sha256)),
-            (mode == 0).then_some((7, digest))
+            read(wallet, nitro, method, &relayed(mode)),
+            Some(send(relay))
         );
     }
-    assert_eq!(
-        read(event(&[0x71; 64]), input(&nitro, "tee.deploy_answer")),
-        None
-    );
+    // No accepted answer has this body.
+    let mut unknown = accepted.clone();
+    unknown.answer_sig = [0x64; 64];
+    assert_eq!(read(wallet, nitro, method, &unknown), Some(send(None)));
+    assert_eq!(read(wallet, [0x70; 64], method, &accepted), None);
+    assert_eq!(read(wallet, nitro, "sell", &accepted), None);
+    assert_eq!(read([0x71; 64], nitro, method, &accepted), None);
 }
 
 /// M D3 (revised): the native history of the earlier wallets, complete with no unresolved
@@ -4379,7 +5296,7 @@ async fn a_read_native_history_decides_the_restart_without_a_timer() {
     {
         let mut snapshot = chain.snapshot.lock().unwrap();
         snapshot.block_time = 900;
-        snapshot.prior_module_wallets = vec![(earlier_wallet(), OPERATOR)];
+        snapshot.prior_module_wallets = vec![(earlier_wallet(), OPERATOR, [0x61; 32])];
         snapshot.prior_sends = Some(vec![]);
     }
     step(&deployment, &chain).await;
@@ -4396,12 +5313,10 @@ async fn an_earlier_answer_in_internal_delivery_stays_pending_after_the_ingress_
     {
         let mut snapshot = chain.snapshot.lock().unwrap();
         snapshot.block_time = 100_000;
-        snapshot.prior_module_wallets = vec![(earlier_wallet(), OPERATOR)];
+        snapshot.prior_module_wallets = vec![(earlier_wallet(), OPERATOR, [0x61; 32])];
         snapshot.prior_sends = Some(vec![PriorSend {
             operator: OPERATOR,
-            order: 1,
-            wallet: order(1).wallet,
-            answer_sha256: [0x4b; 32],
+            answer: None,
             refusal: None,
         }]);
     }
@@ -4410,7 +5325,7 @@ async fn an_earlier_answer_in_internal_delivery_stays_pending_after_the_ingress_
 }
 
 /// Market D3/D4: a due discovery retry whose provider has no active session waits for the
-/// next `DEPLOY_RETRY` interval; the worker does not read the chain without pause.
+/// next pause; the worker does not read the chain without pause.
 #[tokio::test(start_paused = true)]
 async fn a_due_discovery_retry_without_credentials_waits_for_the_d3_interval() {
     let s = state(vec![]);
@@ -4434,49 +5349,38 @@ async fn a_due_discovery_retry_without_credentials_waits_for_the_d3_interval() {
     assert!(after <= before + 1, "{before} -> {after} chain reads");
 }
 
-/// Test builds: an open order of a release that this module does not package gets its one
-/// failure answer. It takes no interval of the machine, so a later order deploys at once, and its
-/// failed listing does not shorten the interval of that order.
+/// Test builds: an order of a miner release that the image does not have takes the interval of the
+/// pinned machine like any other, and the next order waits for it.
 #[cfg(feature = "test-certificates")]
 #[tokio::test(start_paused = true)]
-async fn an_order_of_an_unpackaged_release_takes_no_interval_and_is_answered_once() {
+async fn an_order_of_an_absent_miner_release_takes_its_interval_of_the_machine() {
     use crate::orders::MACHINE_INTERVAL;
     let s = state(vec![Attempt::Success; 2]);
     let m = pinned_module(s.clone());
     m.on_network.store(true, Ordering::Relaxed);
-    let unpackaged = DeployOrder {
+    let c = Chain::new(vec![DeployOrder {
         release_id: [0x99; 32],
         ..order(1)
-    };
-    let c = Chain::new(vec![unpackaged]);
+    }]);
     step(&m, &c).await;
-    let decoded = c.decoded();
-    assert_eq!((decoded.len(), decoded[0].order), (1, 1));
-    assert!(matches!(&decoded[0].body, AnswerBody::Failure { code, .. } if code == "not_found"));
     c.acknowledge();
-    for _ in 0..2 {
-        tokio::time::advance(MACHINE_INTERVAL * 2 / 3).await;
-        step(&m, &c).await;
-    }
     c.snapshot.lock().unwrap().orders.push(order(2));
-    step(&m, &c).await;
-    assert_eq!(s.lock().unwrap().plans, [json!({"server_id":123})]);
-    assert!(matches!(c.decoded()[1].body, AnswerBody::Success { .. }));
-    c.acknowledge();
-    c.snapshot.lock().unwrap().orders.push(order(3));
-    for (fails, deployed) in [(true, 1), (false, 1), (false, 2)] {
-        s.lock().unwrap().fail_find = fails;
-        tokio::time::advance(MACHINE_INTERVAL / 3).await;
+    for deployed in [1, 1, 2] {
         step(&m, &c).await;
         assert_eq!(s.lock().unwrap().plans.len(), deployed);
+        tokio::time::advance(MACHINE_INTERVAL / 2).await;
     }
-    c.acknowledge();
-    for _ in 0..12 {
-        tokio::time::advance(MACHINE_INTERVAL / 3).await;
-        step(&m, &c).await;
-    }
-    let orders: Vec<_> = c.decoded().iter().map(|answer| answer.order).collect();
-    assert_eq!(orders, [1, 2, 3]);
+    let delivered: Vec<_> = c
+        .decoded()
+        .iter()
+        .map(|answer| {
+            (
+                answer.order,
+                matches!(answer.body, AnswerBody::Success { .. }),
+            )
+        })
+        .collect();
+    assert_eq!(delivered, [(1, true), (2, true)]);
 }
 
 /// A delivery that the network did not execute is sent again while no order of another provider
@@ -4530,30 +5434,595 @@ async fn an_order_onto_a_pinned_machine_deletes_no_image_of_another_provider() {
     assert_eq!(deleted, ["delete-image:123-1"]);
 }
 
-/// Replay the module's proved frames into an empty view, including after a restart.
+/// `module_with` whose image has these two miner releases, the current one last.
+fn two_releases(
+    state: &Arc<Mutex<State>>,
+    policy: tee_miner_verifier::VerificationPolicy,
+    images: [&[u8]; 2],
+) -> Arc<Deployment> {
+    let target = SyntheticSnp::new();
+    let origins = json!({"api":"https://dummy.invalid"});
+    let params = json!({"plan":{"name":"packaged-default"}});
+    let profile = json!({"plugin":"dummy","origins":origins,"params":params});
+    let deployment = Deployment::new_for_test(
+        DeploymentInputs {
+            profiles_json: serde_json::to_vec(&json!({"v":1,"profiles":{"dummy":profile}}))
+                .unwrap(),
+            releases: images
+                .map(|image| Release {
+                    release_id: Sha256::digest(image).into(),
+                    image: image.to_vec(),
+                })
+                .into(),
+            daughters: vec![],
+            policy,
+            collateral: vec![target.collateral()],
+            module_release_id: [0x71; 32],
+            verifier_executables: vec![],
+        },
+        vec![Box::new(DummyConsole(state.clone()))],
+        Arc::new(FixtureAttestor::default()),
+        Arc::new(Target(Arc::new(target), state.clone())),
+        Origins::new,
+        TestOptions {
+            origins_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            nonces: vec![[0x55; 32]; 64],
+            now_seconds: NOW,
+            poll_interval: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    *deployment.providers["dummy"].session.write().unwrap() = Some(Arc::new(Session {
+        key_origin: KeyOrigin::Operator,
+        key_id: None,
+        state: Box::new(Zeroizing::new(TOKEN.as_bytes().to_vec())),
+    }));
+    let binding = binding_request(&owner(), &deployment.status());
+    deployment
+        .core
+        .bind_owner(serde_json::from_value(binding).unwrap())
+        .unwrap();
+    deployment
+}
+
+/// GOSH TEE Market M: the module gives an order of an absent release its last packaged one.
+#[tokio::test(start_paused = true)]
+async fn of_two_packaged_miner_releases_an_absent_one_gets_the_last() {
+    const NEXT: &[u8] = b"MZ a later miner image";
+    let (first, last): ([u8; 32], [u8; 32]) =
+        (Sha256::digest(IMAGE).into(), Sha256::digest(NEXT).into());
+    for (ordered, installed, other) in [([0x89; 32], last, first), (first, first, last)] {
+        let s = state(vec![Attempt::Success]);
+        let target = SyntheticSnp::new();
+        // The machine attests the release that it must run.
+        let mut policy = target.policy(installed);
+        policy.releases.push(tee_miner_verifier::ReleasePolicy {
+            release_id: other,
+            os_images: vec![],
+        });
+        let m = two_releases(&s, policy, [IMAGE, NEXT]);
+        let c = Chain::new(vec![DeployOrder {
+            release_id: ordered,
+            ..order(1)
+        }]);
+        step(&m, &c).await;
+        assert_eq!(s.lock().unwrap().given_images, [installed]);
+        // Only the installed release has the measurement of the machine, so it is certified.
+        let body = &c.decoded()[0].body;
+        assert!(matches!(body, AnswerBody::Success { .. }), "{body:?}");
+    }
+}
+
+/// T §22.6, Restart: of three labelled machines `restarted` names only the one that no answer
+/// named; the one of `failed_ids` is deleted and never used again.
+#[tokio::test(start_paused = true)]
+async fn a_restart_names_only_the_labelled_machine_that_no_answer_named() {
+    for listed in [["77", "78", "79"], ["79", "78", "77"], ["78", "79", "77"]] {
+        let previous = module(state(vec![]));
+        let bytes = answer::encode(&answer::Answer {
+            module_pubkey: previous.core.signing_pubkey(),
+            module_release_id: [0x71; 32],
+            wallet: order(1).wallet,
+            order: 1,
+            attempt: 1,
+            delete_failures: vec![DeleteFailure {
+                resource: Resource::Machine,
+                resource_id: "78".into(),
+            }],
+            body: AnswerBody::Failure {
+                code: "provider_error".into(),
+                step: Step::Start,
+                machine_id: "77".into(),
+                image_id: String::new(),
+            },
+        })
+        .unwrap();
+        let signature = previous.core.sign_digest(&Sha256::digest(&bytes).into());
+        let sent = DeployAnswer {
+            nitro_verifier: chain_inputs().nitro_verifier,
+            answer: bytes,
+            answer_sig: hex::decode(signature).unwrap().try_into().unwrap(),
+            relay: None,
+        };
+        let s = state(vec![Attempt::Success]);
+        s.lock().unwrap().machines = listed.map(str::to_owned).to_vec();
+        let m = module(s.clone());
+        let c = Chain::recovery(vec![order(1)]);
+        c.snapshot.lock().unwrap().results =
+            vec![DeployResult::from_answer(&sent, OPERATOR).unwrap()];
+        // D4: the pause after the first failure also goes before the answer about the restart.
+        step(&m, &c).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        step(&m, &c).await;
+        let restarted = c.decoded().pop().unwrap();
+        assert_eq!(restarted.attempt, 2);
+        assert!(
+            matches!(&restarted.body, AnswerBody::Failure { code, machine_id, .. } if code == "restarted" && machine_id == "79"),
+            "{listed:?}: {:?}",
+            restarted.body
+        );
+        c.acknowledge();
+        tokio::time::advance(RETRY).await;
+        step(&m, &c).await;
+        let calls = &s.lock().unwrap().calls;
+        assert!(calls.contains(&"delete-machine:78".into()), "{calls:?}");
+        assert!(!calls.contains(&"reuse:78".into()), "{calls:?}");
+        assert!(c.decoded()[1..].iter().all(
+            |later| !matches!(&later.body, AnswerBody::Success { machine_id, .. } if machine_id == "78")
+        ));
+    }
+}
+
+/// T §22.6: a refusal before any console work has step 0 and names no machine and no image.
+#[tokio::test(start_paused = true)]
+async fn an_absent_release_is_refused_at_step_request_without_ids() {
+    let s = state(vec![]);
+    let mut m = module(s.clone());
+    Arc::get_mut(&mut m).unwrap().releases.clear();
+    let c = Chain::new(vec![order(1)]);
+    step(&m, &c).await;
+    let AnswerBody::Failure {
+        code,
+        step: at,
+        machine_id,
+        image_id,
+    } = &c.decoded()[0].body
+    else {
+        panic!("a failure answer")
+    };
+    assert_eq!((code.as_str(), *at as u8), ("not_found", 0));
+    assert_eq!((machine_id.as_str(), image_id.as_str()), ("", ""));
+    let state = s.lock().unwrap();
+    assert!(state.plans.is_empty() && state.machines.is_empty() && state.images.is_empty());
+}
+
+/// T §22.6: a summary with another digest leaves the answer pending, the exact one settles it,
+/// and only then the next attempt follows.
+#[tokio::test(start_paused = true)]
+async fn the_exact_summary_after_a_wrong_one_settles_the_answer() {
+    let m = module(state(vec![
+        Attempt::Fail(DeployStep::Order, None, None),
+        Attempt::Success,
+    ]));
+    let c = Chain::new(vec![order(1)]);
+    step(&m, &c).await;
+    let sent = c.sent.lock().unwrap()[0].clone();
+    let exact = DeployResult::from_answer(&sent, OPERATOR).unwrap();
+    assert_eq!(exact.kind, 1);
+    let mut wrong = exact.clone();
+    wrong.answer_sha256[0] ^= 1;
+    for (summary, attempts) in [(wrong, vec![1, 1]), (exact, vec![1, 1, 2])] {
+        c.snapshot.lock().unwrap().results = vec![summary];
+        // D3: a resend follows a proved refusal of the pending answer (G11).
+        c.snapshot.lock().unwrap().answer_refusals = (1..attempts.len() as u64)
+            .map(|n| (n, NOT_ACTIVE))
+            .collect();
+        step(&m, &c).await;
+        tokio::time::advance(RETRY).await;
+        step(&m, &c).await;
+        let answers = c.decoded();
+        let sent: Vec<_> = answers.iter().map(|answer| answer.attempt).collect();
+        assert_eq!(sent, attempts);
+    }
+}
+
+/// Read the same GET handler while the worker is in an error or recovering.
+#[cfg(feature = "test-certificates")]
+async fn public_worker_status(deployment: &Arc<Deployment>) -> Value {
+    let get = axum::http::Request::builder()
+        .method("GET")
+        .uri("/v1/status")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(1),
+        crate::status(axum::extract::State(deployment.clone()), get),
+    )
+    .await
+    .unwrap();
+    let Ok(axum::Json(status)) = answer else {
+        panic!("status unavailable while processing orders")
+    };
+    let wire = serde_json::to_string(&status).unwrap();
+    for forbidden in [
+        "sentinel-secret",
+        TOKEN,
+        &hex::encode(TOKEN),
+        &"17".repeat(32),
+    ] {
+        assert!(!wire.contains(forbidden));
+    }
+    assert_eq!(status["key_manifest"]["sign"].as_str().unwrap().len(), 64);
+    status
+}
+
+#[tokio::test(start_paused = true)]
+async fn five_orders_survive_a_short_replay_and_only_a_sixth_order_is_new() {
+    let console = state((0..6).map(|_| Attempt::Success).collect());
+    let deployment = module(console.clone());
+    let chain = Chain::new((1..=5).map(order).collect());
+    chain.snapshot.lock().unwrap().event_count = 5;
+    step(&deployment, &chain).await;
+    assert_eq!(console.lock().unwrap().plans.len(), 5);
+    assert_eq!(chain.sent.lock().unwrap().len(), 5);
+    let initial = chain.snapshot.lock().unwrap().orders.clone();
+    {
+        let mut view = chain.snapshot.lock().unwrap();
+        view.event_count = 2;
+        view.orders.truncate(2);
+    }
+    step(&deployment, &chain).await;
+    assert_eq!(console.lock().unwrap().plans.len(), 5);
+    assert_eq!(chain.sent.lock().unwrap().len(), 5);
+    {
+        let mut view = chain.snapshot.lock().unwrap();
+        view.orders = initial;
+        view.orders.push(order(6));
+        view.event_count = 6;
+    }
+    step(&deployment, &chain).await;
+    assert_eq!(console.lock().unwrap().plans.len(), 6);
+    let sent = chain.decoded();
+    assert_eq!(sent.len(), 6);
+    let mut ids = sent.iter().map(|result| result.order).collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+}
+
+/// Replay the module's events into an empty view, including after a restart.
 #[test]
 fn the_bridge_upgrade_keeps_order_53_visible() {
-    use tee_seller::network::{EventProof, Start};
-    let path = std::path::Path::new("../../shellnet/network");
-    let facts = include_bytes!("../../../../shellnet/network/network.json");
     let read = |file: &str| {
-        serde_json::from_slice::<serde_json::Value>(
-            &std::fs::read(format!("../tee-event-proof/tests/fixtures/{file}.json")).unwrap(),
+        serde_json::from_slice::<tee_seller::avm_events::Event>(
+            &std::fs::read(format!(
+                "../tee-seller/tests/fixtures/shellnet-events/{file}.json"
+            ))
+            .unwrap(),
         )
         .unwrap()
     };
     for _ in 0..2 {
-        let start = Start::read(facts, path, path).unwrap();
         let mut view = ChainSnapshot::default();
         for i in [1, 2, 5, 11] {
-            let block = read(&format!("block{i}"));
-            let row = read(&format!("row{i}"));
-            let record = start.proof.record(&row, &block).unwrap();
-            crate::events::decode_event(&record, &chain_inputs(), None, &mut view).unwrap();
+            let event = read(&format!("row{i}"));
+            crate::events::decode_event(&event, &chain_inputs(), None, &mut view).unwrap();
         }
         assert!(view.orders.iter().any(|order| order.order == 53));
     }
 }
+
+use tee_miner_verifier as verifier;
+#[allow(
+    dead_code,
+    clippy::duplicate_mod,
+    reason = "the shared synthetic daughter fixture builds on the synthetic SNP report builder"
+)]
+#[path = "../../../../tests/sandbox/synthetic_daughter.rs"]
+mod synthetic;
+
+// Cancellation tests for the purchasing profile. The guest is never contacted.
+mod paid_cleanup {
+    use super::*;
+    use crate::{
+        daughter::{BuyerOrder, Facts},
+        DaughterRelease,
+    };
+    use sandbox_records::{DaughterOrder, HostingProfile, Route};
+
+    const DAUGHTER_IMAGE: &[u8] = b"MZ\0test-only synthetic daughter UKI";
+    const TENANT: [u8; 32] = [0x7e; 32];
+    const GENERATION: u64 = 2;
+    const MODULE_RELEASE: [u8; 32] = [0x71; 32];
+    const NETWORK: [u8; 32] = [0x4e; 32];
+
+    fn daughter_release() -> [u8; 32] {
+        Sha256::digest(DAUGHTER_IMAGE).into()
+    }
+    fn hosting_profile(provider: &str, route: Route) -> HostingProfile {
+        HostingProfile {
+            provider_id: provider.into(),
+            route,
+            platform: "snp".into(),
+            launch: "uki".into(),
+            adapter_release_id: Sha256::digest(b"console double").into(),
+            artifact_release_ids: vec![daughter_release()],
+            api_manifest_sha256: [0x61; 32],
+        }
+    }
+    fn daughter_event() -> DeployOrder {
+        DeployOrder {
+            release_id: daughter_release(),
+            ..order(1)
+        }
+    }
+
+    fn facts() -> Facts {
+        let event = daughter_event();
+        Facts {
+            order: DaughterOrder {
+                network: NETWORK,
+                order_contract: event.order_contract,
+                order: event.order,
+                service: [0x51; 64],
+                lease: [0x52; 64],
+                lease_owner: [0x53; 32],
+                lease_nonce: [0x54; 32],
+                lease_init_hash: [0x55; 32],
+                ordering_wallet: event.wallet,
+                provider: 3,
+                provider_name: event.provider,
+                hosting_profile_sha256: [0x58; 32],
+                tenant_sha256: TENANT,
+                release_id: event.release_id,
+                module_release_id: MODULE_RELEASE,
+                module_generation: GENERATION,
+                price: 10,
+            },
+            ordered_at: 0,
+            seller_wallet: [0x57; 64],
+            serving: Some((MODULE_RELEASE, GENERATION)),
+            retired: false,
+            admitted: true,
+            buyer: BuyerOrder::Pending {
+                order: [0x52; 64],
+                customer_pubkey: [0x53; 32],
+                nonce: [0x54; 32],
+                init_hash: [0x55; 32],
+                seller_wallet: [0x57; 64],
+                seconds: 14_400,
+                paid_at: 0,
+                rent: 10,
+            },
+            recorded: None,
+            delivery: None,
+            delete: None,
+            undelivered: vec![],
+            deleted: false,
+            relay: None,
+        }
+    }
+
+    fn worker(state: Arc<Mutex<State>>) -> Arc<Deployment> {
+        let daughter = DaughterRelease {
+            release_id: daughter_release(),
+            platform: verifier::Platform::Snp,
+            measurements: synthetic::measurements(daughter_release()),
+            image: DAUGHTER_IMAGE.to_vec(),
+            hosting_profiles: vec![
+                hosting_profile("dummy", Route::Module),
+                hosting_profile("dummy-sandbox", Route::Module),
+            ],
+        };
+        let miner = Sha256::digest(IMAGE).into();
+        let mut policy = synthetic::trust();
+        policy.snp.uki = SyntheticSnp::new().policy(miner).snp.uki;
+        let collateral: verifier::Collateral =
+            serde_json::from_slice(&synthetic::collateral()).unwrap();
+        let profiles = json!({"v":1,"profiles":{
+            "dummy":{"plugin":"dummy","origins":{"api":"https://dummy.invalid"},
+                 "params":{"plan":{"name":"packaged-default"}}},
+            "dummy-sandbox":{"plugin":"dummy","origins":{"api":"https://dummy.invalid"},
+                 "params":{"plan":{"name":"daughter-default"}}}
+        }});
+        let deployment = Deployment::new_for_test(
+            DeploymentInputs {
+                profiles_json: serde_json::to_vec(&profiles).unwrap(),
+                releases: vec![Release {
+                    release_id: miner,
+                    image: IMAGE.to_vec(),
+                }],
+                daughters: vec![daughter],
+                policy,
+                collateral: vec![collateral],
+                module_release_id: MODULE_RELEASE,
+                verifier_executables: vec![],
+            },
+            vec![Box::new(DummyConsole(state.clone()))],
+            Arc::new(FixtureAttestor::default()),
+            Arc::new(Target(Arc::new(SyntheticSnp::new()), state.clone())),
+            Origins::new,
+            TestOptions {
+                origins_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                nonces: vec![[0x55; 32]; 64],
+                now_seconds: synthetic::NOW,
+                poll_interval: Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+        let binding = binding_request(&owner(), &deployment.status());
+        deployment
+            .core
+            .bind_owner(serde_json::from_value(binding).unwrap())
+            .unwrap();
+        for provider in deployment.providers.values() {
+            let session = Arc::new(Session {
+                key_origin: KeyOrigin::Operator,
+                key_id: None,
+                state: Box::new(Zeroizing::new(TOKEN.as_bytes().to_vec())),
+            });
+            *provider.session.write().unwrap() = Some(session.clone());
+            *provider.tenant.write().unwrap() = Some((session, TENANT));
+        }
+        #[cfg(feature = "test-certificates")]
+        deployment.on_network.store(true, Ordering::Relaxed);
+        deployment
+    }
+
+    #[cfg(feature = "test-certificates")]
+    fn queue_second(c: &Chain, provider: &str) {
+        let mut next = facts();
+        next.order.order = 2;
+        next.order.provider_name = provider.into();
+        next.order.lease = [0x62; 64];
+        if let BuyerOrder::Pending { order, .. } = &mut next.buyer {
+            *order = next.order.lease;
+        }
+        let mut view = c.snapshot.lock().unwrap();
+        view.orders.push(DeployOrder {
+            order: 2,
+            provider: next.order.provider_name.clone(),
+            ..daughter_event()
+        });
+        view.daughters.push(next);
+        view.undisposed.insert(2, false);
+        c.event.notify_one();
+    }
+
+    #[cfg(feature = "test-certificates")]
+    fn labels() -> [String; 2] {
+        [1, 2].map(|id| crate::orders::order_label(&order_contract(), id))
+    }
+
+    fn chain() -> Arc<Chain> {
+        let chain = Chain::new(vec![daughter_event()]);
+        {
+            let mut view = chain.snapshot.lock().unwrap();
+            view.daughters.push(facts());
+            #[cfg(feature = "test-certificates")]
+            view.undisposed.insert(1, false);
+        }
+        Arc::new(chain)
+    }
+
+    #[cfg(feature = "test-certificates")]
+    async fn cancel_locked(
+        s: &Arc<Mutex<State>>,
+        c: &Arc<Chain>,
+    ) -> tokio::task::JoinHandle<Result<(), String>> {
+        {
+            let mut console = s.lock().unwrap();
+            console.selection_locked = true;
+            console.stored_images = Some(vec![]);
+        }
+        let mut m = worker(Arc::clone(s));
+        Arc::get_mut(&mut m)
+            .unwrap()
+            .providers
+            .get_mut("dummy")
+            .unwrap()
+            .profile
+            .params = json!({"plan":{"server_id":123}});
+        prime_live(&m, c).await;
+        let task = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+        tokio::time::sleep(Duration::from_secs(36)).await;
+        cancel(c, 0);
+        task
+    }
+
+    #[cfg(feature = "test-certificates")]
+    #[tokio::test(start_paused = true)]
+    async fn locked_selection_blocks_reuse_but_not_another_provider_or_its_answer() {
+        let s = state(vec![
+            Attempt::Selected,
+            Attempt::Fail(DeployStep::Request, None, None),
+        ]);
+        let c = chain();
+        let task = cancel_locked(&s, &c).await;
+        queue_second(&c, "dummy-sandbox");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(s.lock().unwrap().labels, labels());
+        let next = answer::decode_daughter(&c.sent.lock().unwrap()[0].answer)
+            .unwrap()
+            .0;
+        assert_eq!(next.order, 2);
+        assert!(matches!(
+            next.body,
+            AnswerBody::Failure {
+                step: Step::Request,
+                ..
+            }
+        ));
+        c.acknowledge();
+        cancel(&c, 1);
+        tokio::time::sleep(crate::orders::MACHINE_INTERVAL).await;
+        let (calls, signed) = history(&s, &c);
+        assert!(calls.contains(&"reuse:123".into()));
+        assert!(calls
+            .iter()
+            .all(|op| !op.starts_with("stop:") && !op.starts_with("delete-")));
+        assert_eq!(signed, [(2, 0)]);
+        s.lock().unwrap().selection_locked = false;
+        tokio::time::sleep(RETRY * 2).await;
+        task.abort();
+        let (calls, signed) = history(&s, &c);
+        assert!(calls.contains(&"stop:123".into()), "{calls:?} {signed:?}");
+        assert!(calls.contains(&"delete-image:image-0".into()));
+        assert!(!calls.iter().any(|op| op.starts_with("delete-machine:")));
+        assert_eq!(signed, [(2, 0), (1, 0)]);
+    }
+
+    fn cancel(c: &Chain, index: usize) {
+        let mut view = c.snapshot.lock().unwrap();
+        view.daughters[index].delete = Some([0; 32]);
+        view.daughters[index].buyer = BuyerOrder::Closed;
+        c.event.notify_one();
+    }
+
+    fn history(s: &Mutex<State>, c: &Chain) -> (Vec<String>, Vec<(u64, u8)>) {
+        let calls = s.lock().unwrap().calls.clone();
+        let signed = c
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|send| answer::decode_disposal(&send.answer).ok())
+            .map(|d| (d.order, d.outcome))
+            .collect();
+        (calls, signed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_after_the_last_console_call_disposes_only_the_finished_order() {
+        let s = state(vec![Attempt::Selected]);
+        let m = worker(s.clone());
+        let c = chain();
+        prime_live(&m, &c).await;
+        let task = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
+        tokio::time::sleep(Duration::from_secs(36)).await;
+        assert_eq!(
+            s.lock().unwrap().labels,
+            [crate::orders::order_label(&order_contract(), 1)]
+        );
+        cancel(&c, 0);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(history(&s, &c).1, [(1, 0)]);
+        for _ in 0..16 {
+            tokio::time::sleep(RETRY).await;
+            c.snapshot.lock().unwrap().block_time += 600;
+            c.event.notify_one();
+        }
+        task.abort();
+        let (calls, signed) = history(&s, &c);
+        assert!(
+            calls.contains(&"delete-machine:123".into()),
+            "{calls:?} {signed:?}"
+        );
+        assert!(calls.contains(&"delete-image:456".into()));
+        assert_eq!(signed, [(1, 0)]);
+    }
+}
+
 #[cfg(feature = "test-certificates")]
 #[tokio::test(start_paused = true)]
 async fn independent_providers_start_while_another_attempt_hangs() {
@@ -4586,8 +6055,7 @@ async fn independent_providers_start_while_another_attempt_hangs() {
     }
 }
 
-/// D4: the provider retry deadline belongs to the failed machine. Another
-/// machine stays in its first attempt across that deadline.
+/// D4: the failure pause expires even while another machine is booting.
 #[cfg(feature = "test-certificates")]
 #[tokio::test(start_paused = true)]
 async fn a_request_retry_runs_while_a_second_machine_is_still_booting() {
@@ -4606,16 +6074,16 @@ async fn a_request_retry_runs_while_a_second_machine_is_still_booting() {
     let worker = tokio::spawn(m.run_orders(c.clone(), chain_inputs()));
     settle().await;
     assert_eq!(c.decoded().len(), 1);
-    c.acknowledge();
     c.snapshot.lock().unwrap().orders.push(DeployOrder {
         provider: "sandbox".into(),
         ..order(2)
     });
     c.event.notify_one();
     settle().await;
-    tokio::time::advance(RETRY - Duration::from_secs(1)).await;
-    settle().await;
     assert_eq!(s.lock().unwrap().plans.len(), 2);
+    c.acknowledge();
+    c.event.notify_one();
+    settle().await;
     tokio::time::advance(Duration::from_secs(1)).await;
     settle().await;
     worker.abort();
@@ -4631,4 +6099,185 @@ async fn a_request_retry_runs_while_a_second_machine_is_still_booting() {
     assert_eq!(results.len(), 2);
     assert_eq!(results[1].order, 1);
     assert!(matches!(results[1].body, AnswerBody::Success { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_isolates_the_same_number_at_a_different_contract() {
+    let (c, _) = successful_result().await;
+    let s = state(vec![]);
+    let own_label = crate::orders::order_label(&order_contract(), 1);
+    let mut other = order_contract();
+    other[63] ^= 1;
+    let foreign_label = crate::orders::order_label(&other, 1);
+    assert_ne!(own_label, foreign_label);
+    {
+        let mut resources = s.lock().unwrap();
+        resources.labelled.insert(
+            own_label.clone(),
+            ConsoleResources {
+                machine_ids: vec!["123".into(), "unused-machine".into()],
+                image_ids: std::iter::once("456".into())
+                    .chain((0..20).map(|i| format!("debt-{i}")))
+                    .collect(),
+            },
+        );
+        resources.labelled.insert(
+            foreign_label.clone(),
+            ConsoleResources {
+                machine_ids: vec!["foreign-machine".into()],
+                image_ids: vec!["foreign-image".into()],
+            },
+        );
+        resources.fail_deletes = true;
+        resources.measure_delete_session = true;
+    }
+    let restarted = module(s.clone());
+    step(&restarted, &c).await;
+    s.lock().unwrap().fail_deletes = false;
+    *restarted.providers["dummy"].session.write().unwrap() = Some(Arc::new(Session {
+        key_origin: KeyOrigin::Operator,
+        key_id: None,
+        state: Box::new(Zeroizing::new(SECOND_TOKEN.as_bytes().to_vec())),
+    }));
+    tokio::time::advance(RETRY).await;
+    step(&restarted, &c).await;
+    let resources = s.lock().unwrap();
+    let own = &resources.labelled[&own_label];
+    assert!(resources.calls.contains(&format!("find:{own_label}")));
+    assert!(!resources.calls.contains(&"captured:false".into()));
+    assert_eq!(own.machine_ids, vec!["123"]);
+    assert_eq!(own.image_ids, vec!["456"]);
+    assert_eq!(
+        resources.labelled[&foreign_label].machine_ids,
+        vec!["foreign-machine"]
+    );
+    assert_eq!(
+        resources.labelled[&foreign_label].image_ids,
+        vec!["foreign-image"]
+    );
+    for i in 0..20 {
+        assert_eq!(
+            resources
+                .calls
+                .iter()
+                .filter(|call| *call == &format!("delete-image:debt-{i}"))
+                .count(),
+            2
+        );
+    }
+    assert!(!resources.calls.iter().any(|call| call == "deploy"
+        || call == "delete-machine:123"
+        || call == "delete-image:456"));
+    assert!(c.sent.lock().unwrap().is_empty());
+}
+
+/// `fail_selection_read`: the console does not answer the read.
+fn reuse_error(state: &State) -> PluginError {
+    if state.fail_selection_read {
+        PluginError::Timeout
+    } else {
+        PluginError::Provider(404)
+    }
+}
+
+/// Without an answer about the machine of the order, another one is neither bought nor is that
+/// one deleted: the next attempt waits until the console answers.
+#[tokio::test(start_paused = true)]
+async fn a_reuse_check_without_an_answer_keeps_the_machine_and_waits() {
+    let s = state(vec![
+        Attempt::Fail(DeployStep::Upload, Some("123"), None),
+        Attempt::Success,
+    ]);
+    let unanswered = |fails| {
+        let mut state = s.lock().unwrap();
+        state.refuse_reuse = fails;
+        state.fail_selection_read = fails;
+    };
+    unanswered(true);
+    let m = module(s.clone());
+    let c = Chain::new(vec![order(1)]);
+    s.lock().unwrap().fail_selection_read = false;
+    step(&m, &c).await;
+    s.lock().unwrap().fail_selection_read = true;
+    c.acknowledge();
+    for _ in 0..5 {
+        tokio::time::advance(RETRY).await;
+        step(&m, &c).await;
+        assert_eq!(s.lock().unwrap().plans.len(), 1);
+    }
+    unanswered(false);
+    tokio::time::advance(RETRY).await;
+    step(&m, &c).await;
+    let state = s.lock().unwrap();
+    assert_eq!(state.plans[1], json!({"server_id":123}));
+    assert!(!state.calls.contains(&"delete-machine:123".into()));
+    assert!(matches!(
+        c.decoded().last().unwrap().body,
+        AnswerBody::Success { .. }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn d4_miner_repeats_the_same_failure_until_success() {
+    let mut attempts = vec![Attempt::Fail(DeployStep::Order, None, None); 8];
+    attempts.push(Attempt::Success);
+    let s = state(attempts);
+    let m = module(s.clone());
+    let c = Chain::new(vec![order(1)]);
+    for n in 1..=8 {
+        step(&m, &c).await;
+        assert!(
+            matches!(&c.decoded().last().unwrap().body,AnswerBody::Failure{code,..} if code=="provider_error")
+        );
+        c.acknowledge();
+        step(&m, &c).await;
+        tokio::time::advance(Duration::from_secs(n) - Duration::from_millis(1)).await;
+        step(&m, &c).await;
+        assert_eq!(s.lock().unwrap().plans.len(), n as usize);
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    step(&m, &c).await;
+    assert!(matches!(&c.decoded()[8].body, AnswerBody::Success { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_failed_miner_waits_for_its_next_attempt() {
+    let s = state(vec![
+        Attempt::Fail(DeployStep::Order, None, None),
+        Attempt::Success,
+        Attempt::Success,
+    ]);
+    let m = module(s);
+    let c = Chain::new(vec![order(1)]);
+    step(&m, &c).await;
+    c.acknowledge();
+    c.snapshot.lock().unwrap().orders.push(order(2));
+    step(&m, &c).await;
+    assert_eq!(
+        c.decoded().iter().map(|a| a.order).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    step(&m, &c).await;
+    assert_eq!(c.decoded()[2].order, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_discovery_waits_one_then_two_seconds() {
+    let s = state(vec![Attempt::Success]);
+    let m = module(s.clone());
+    let c = Chain::new(vec![order(1)]);
+    s.lock().unwrap().fail_find = true;
+    step(&m, &c).await;
+    for seconds in 1..=2 {
+        let before = s.lock().unwrap().calls.len();
+        tokio::time::advance(Duration::from_secs(seconds) - Duration::from_millis(1)).await;
+        step(&m, &c).await;
+        assert_eq!(s.lock().unwrap().calls.len(), before);
+        s.lock().unwrap().fail_find = seconds == 1;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        step(&m, &c).await;
+        assert!(s.lock().unwrap().calls.len() > before);
+    }
+    assert_eq!(s.lock().unwrap().plans.len(), 1);
 }

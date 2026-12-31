@@ -74,6 +74,9 @@ impl Node {
 
 #[async_trait]
 impl Chain for Node {
+    async fn wallet_binding(&self, _: [u8; 64]) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        Ok((WALLET, Some(WALLET)))
+    }
     fn wallet_public_key(&self, wallet: &[u8]) -> Result<[u8; 32], String> {
         if wallet != b"LOCAL TEST-ONLY WALLET FORMAT" {
             return Err("bad test wallet".into());
@@ -97,12 +100,6 @@ impl Chain for Node {
     }
     async fn stream_balance(&self, stream: [u8; 64]) -> Option<u128> {
         self.balances.of(&stream)
-    }
-    async fn lookup_deal(&self, _: [u8; 64]) -> Result<ChainUpdate, String> {
-        Ok(ChainUpdate {
-            events: vec![],
-            block_time_ms: self.block_time_ms().await?,
-        })
     }
     async fn wallet_send(
         &self,
@@ -226,6 +223,7 @@ async fn infer(State(state): State<Arc<HeaderGatedMinerDouble>>) -> Response<Bod
 fn event(source: [u8; 64], name: &str, data: Value) -> Event {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     Event {
+        chain_order: String::new(),
         id: NEXT.fetch_add(1, Ordering::SeqCst).to_be_bytes().to_vec(),
         source,
         name: name.into(),
@@ -252,13 +250,14 @@ impl Drop for Harness {
     }
 }
 impl Harness {
-    async fn start(global_free: u32, profile_free: u32, idle_s: u64) -> Self {
-        Self::start_with(global_free, profile_free, idle_s, 0).await
+    /// `handed`: the deal has its handover, so a last bill can end it (P15).
+    async fn start(global_free: u32, profile_free: u32, handed: bool) -> Self {
+        Self::start_with(global_free, profile_free, handed, 0).await
     }
     async fn start_with(
         global_free: u32,
         profile_free: u32,
-        idle_s: u64,
+        handed: bool,
         offer_pad: usize,
     ) -> Self {
         let temporary = socket_directory();
@@ -338,7 +337,7 @@ impl Harness {
                     }
                     Response::builder()
                         .header("Miner-Seq", "1")
-                        .body(Body::from(b"LOCAL TEST-ONLY WALLET FORMAT".as_slice()))
+                        .body(Body::from([&WALLET[..],b"LOCAL TEST-ONLY WALLET FORMAT"].concat()))
                         .unwrap()
                 }),
             )
@@ -396,6 +395,7 @@ impl Harness {
                 "/v1/attest",
                 post(|| async { Json(json!({"evidence":"LOCAL DUMMY ONLY"})) }),
             )
+            .route("/v1/invoice", post(invoice_signer))
             .route("/v1/infer", post(infer))
             .with_state(miner.clone())
             .layer(axum::middleware::map_response(
@@ -444,20 +444,23 @@ impl Harness {
         reg["tls_spki_sha256"] = json!(hex::encode(hash));
         let mut deal = deal_fields(STREAM);
         deal["tls_spki_sha256"] = json!(hex::encode(hash));
-        deal["stream_idle_s"] = json!(idle_s);
         node.events.lock().unwrap().extend([
             event(PARAMETERS, "tee.params.tuning", json!({"tuning":tuning()})),
             event(PARAMETERS, "tee.params.market", json!({"market":market()})),
-            event(SELLER_WALLET, "tee.registration", reg),
+            event(SELLER_WALLET, "tee.registration_v2", reg),
             event(
                 BOOK,
                 "tee.book.created",
-                json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0}),
+                json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0,"model_name":MODEL}),
             ),
             event(BOOK, "tee.stream.deployed", pack(&deal)),
+            event(BOOK, "tee.stream.rates", rates(&deal)),
             event(STREAM, "tee.stream.funded", json!({"amount":211})),
-            event(STREAM, "tee.stream.handover", handover()),
         ]);
+        if handed {
+            let handover = event(STREAM, "tee.stream.handover", handover());
+            node.events.lock().unwrap().push(handover);
+        }
         let runtime = Runtime::new(
             seller,
             socket,
@@ -478,9 +481,7 @@ impl Harness {
             .https_only(true)
             .http1_only()
             .pool_max_idle_per_host(0)
-            .min_tls_version(reqwest::tls::Version::TLS_1_3)
-            .max_tls_version(reqwest::tls::Version::TLS_1_3)
-            .add_root_certificate(reqwest::Certificate::from_der(&cert).unwrap())
+            .use_preconfigured_tls(buyer_tls(&cert))
             .build()
             .unwrap();
         Self {
@@ -578,7 +579,7 @@ async fn background_is_parked(h: &Harness) {
     .await;
 }
 async fn stale_snapshot_case(headers_first: bool) {
-    let h = Arc::new(Harness::start(1, 1, 3600).await);
+    let h = Arc::new(Harness::start(1, 1, true).await);
     background_is_parked(&h).await;
     wait_for_call(&h.node, "sell", 1).await;
     let initial_sells = h
@@ -641,7 +642,7 @@ async fn stale_snapshot_case(headers_first: bool) {
 /// bytes is read and offered.
 #[tokio::test]
 async fn t17_an_offer_reply_longer_than_4096_bytes_is_offered() {
-    let h = Harness::start_with(1, 1, 3600, 4096 + 1).await;
+    let h = Harness::start_with(1, 1, true, 4096 + 1).await;
     wait_for_call(&h.node, "sell", 1).await;
 }
 
@@ -656,7 +657,7 @@ async fn p8_status_started_before_admission_cannot_replace_local_debit_before_he
 
 #[tokio::test]
 async fn p8_old_post_admission_snapshot_cannot_replace_newer_full_status() {
-    let h = Arc::new(Harness::start(1, 1, 3600).await);
+    let h = Arc::new(Harness::start(1, 1, true).await);
     background_is_parked(&h).await;
     wait_for_call(&h.node, "sell", 1).await;
     let initial_sells = h
@@ -743,7 +744,7 @@ async fn p8_old_post_admission_snapshot_cannot_replace_newer_full_status() {
 #[tokio::test]
 async fn p8_a_request_holds_its_slot_until_a_status_read_after_its_head_or_a_dropped_connection() {
     for drop_connection in [false, true] {
-        let h = Arc::new(Harness::start(1, 1, 3600).await);
+        let h = Arc::new(Harness::start(1, 1, true).await);
         background_is_parked(&h).await;
         wait_for_call(&h.node, "sell", 1).await;
         let sells = || {
@@ -788,41 +789,35 @@ async fn p8_a_request_holds_its_slot_until_a_status_read_after_its_head_or_a_dro
     }
 }
 
-/// P15: a deal idle for its `stream_idle_s` (2 s here) gets its `close` only
-/// once a chain read brings a block later than its last activity by that
-/// time, never by the guest clock alone: the event feed is parked, and the
-/// tool poll still wakes the dispatcher every second.
+/// P15: a deal without an answer gets its `close` only once a chain read brings a block more than
+/// 1,200 s after its seller's last message, never by the guest clock alone: the event feed is
+/// parked, and the tool poll still wakes the dispatcher every second.
 #[tokio::test]
-async fn p15_an_idle_deal_gets_its_close_only_after_a_chain_read_passes_its_idle_time() {
-    let h = Arc::new(Harness::start(1, 1, 2).await);
+async fn p15_a_silent_deal_is_closed_only_after_a_chain_read_passes_the_silence() {
+    let h = Arc::new(Harness::start(1, 1, true).await);
     background_is_parked(&h).await;
-    let closes = || {
-        h.node
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|call| call.method == "close")
-            .count()
-    };
+    let closes = || h.node.close_attempts.lock().unwrap().len();
+    h.node
+        .fixed_block_ms
+        .store((now() + 1210) * 1000, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(6)).await;
-    assert_eq!(closes(), 0, "no close by the guest clock alone");
+    assert_eq!(closes(), 0, "no close without a chain read");
     let _ = h.runtime.refresh().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(closes(), 1, "closed after the chain read");
     let _ = h.runtime.refresh().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(closes(), 1, "the idle deal is closed once");
+    assert_eq!(closes(), 1, "the silent deal is closed once");
 }
 
-/// P19: the wallet executed the idle close, but neither outcome arrived.
-/// Once the event view passes its expiry, the close stays in flight as
-/// unresolved, its identity is logged, and no other close goes out on that
-/// silence.
+/// P3, P19: the wallet executed the close of a deal of an earlier key, but neither outcome arrived.
+/// Once the event view passes its expiry, its identity is logged once and another close goes out,
+/// until the view shows the end of the deal (P15).
 #[tokio::test]
-async fn p19_a_close_without_an_outcome_stays_unresolved_and_is_not_sent_again() {
+async fn p15_a_close_without_an_outcome_is_sent_again_until_the_deal_ends() {
     const CHILD: &str = "TEE_SELLER_TEST_CLOSE_WITHOUT_OUTCOME_CHILD";
-    const TEST: &str = "p19_a_close_without_an_outcome_stays_unresolved_and_is_not_sent_again";
+    const TEST: &str = "p15_a_close_without_an_outcome_is_sent_again_until_the_deal_ends";
+    let other = stream_address(BOOK, 0x25);
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture", "--format", "terse"])
@@ -852,65 +847,68 @@ async fn p19_a_close_without_an_outcome_stays_unresolved_and_is_not_sent_again()
             reports,
             [
                 json!({"at_expire_at":true}),
-                json!({"call_unresolved":{"to":hex::encode(STREAM),"method":"close",
-                    "nonce":reports_nonce(&stdout)}}),
+                json!({"call_unresolved":{"to":hex::encode(other),"method":"close",
+                    "nonce":reports_nonce(&stdout),
+                    "action":"Check the destination state and wallet nonce if history is missing. No second payment."}}),
             ],
             "{stdout}"
         );
         return;
     }
 
-    let h = Harness::start(0, 0, 2).await;
+    let h = Harness::start(0, 0, true).await;
     background_is_parked(&h).await;
     let node = &h.node;
-    let handed_over = node
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|call| call.to == STREAM && call.method == "handover")
-        .expect("the seller hands over the deal at startup")
-        .body
-        .clone();
-    node.events
-        .lock()
-        .unwrap()
-        .push(event(STREAM, "tee.stream.handover", handed_over));
+    let mut deal = deal_fields(other);
+    deal["miner_pubkey"] = json!(hex::encode([0x99; 32]));
+    node.events.lock().unwrap().extend([
+        Event {
+            block_time: now() - 1_300,
+            ..event(BOOK, "tee.stream.deployed", pack(&deal))
+        },
+        event(BOOK, "tee.stream.rates", rates(&deal)),
+        event(other, "tee.stream.funded", json!({"amount":211})),
+    ]);
     node.fixed_block_ms
         .store((now() + 10) * 1000, Ordering::SeqCst);
     h.runtime.refresh().await.unwrap();
     let nonce = {
         let attempts = node.close_attempts.lock().unwrap();
-        let &[(nonce, STREAM)] = attempts.as_slice() else {
-            panic!("expected one idle close to the stream");
+        let &[(nonce, to)] = attempts.as_slice() else {
+            panic!("expected one close");
         };
+        assert_eq!(to, other);
         nonce
     };
     let expire_at = nonce.div_ceil(1000) + 300;
     node.events.lock().unwrap().push(Event {
+        chain_order: String::new(),
         block_time: nonce.div_ceil(1000),
         ..event(
             SELLER_WALLET,
             "tee.wallet.sent",
-            json!({"nonce":nonce,"to":hex::encode(STREAM),"value":"0"}),
+            json!({"nonce":nonce,"to":hex::encode(other),"value":"0"}),
         )
     });
-    node.unpaid.store(true, Ordering::SeqCst);
     node.fixed_block_ms
         .store(expire_at * 1000, Ordering::SeqCst);
     h.runtime.refresh().await.unwrap();
     assert_eq!(node.close_attempts.lock().unwrap().len(), 1);
-    assert_eq!(node.unpaid_sends.load(Ordering::SeqCst), 0);
     println!("{}", json!({"at_expire_at":true}));
 
     node.fixed_block_ms
         .store((expire_at + 1) * 1000, Ordering::SeqCst);
     h.runtime.refresh().await.unwrap();
+    assert_eq!(node.close_attempts.lock().unwrap().len(), 2);
+    let ended = json!({"stream":hex::encode(other),"seller_wallet":hex::encode(SELLER_WALLET)});
+    node.events
+        .lock()
+        .unwrap()
+        .push(event(BOOK, "tee.stream.ended", ended));
     node.fixed_block_ms
         .store((expire_at + 600) * 1000, Ordering::SeqCst);
     h.runtime.refresh().await.unwrap();
-    assert_eq!(node.close_attempts.lock().unwrap().len(), 1);
-    assert_eq!(node.unpaid_sends.load(Ordering::SeqCst), 0);
+    assert_eq!(node.close_attempts.lock().unwrap().len(), 2);
 }
 
 /// The nonce of the `call_unresolved` line of the child's output.
@@ -922,29 +920,31 @@ fn reports_nonce(stdout: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// P19: of two idle deals, the unpaid first `close` stays first and is the
+/// P19: of two deals with a silent seller, the unpaid first `close` stays first and is the
 /// only call tried, once at each newer block; both go out once when the
 /// wallet is funded.
 #[tokio::test]
 async fn p19_an_unpaid_close_goes_out_once_the_wallet_is_funded() {
-    let h = Arc::new(Harness::start(1, 1, 2).await);
+    let h = Arc::new(Harness::start(1, 1, false).await);
     background_is_parked(&h).await;
     let other = stream_address(BOOK, 0x25);
     let mut deal = deal_fields(other);
     deal["tls_spki_sha256"] = json!(hex::encode(h.tls_hash));
-    deal["stream_idle_s"] = json!(2);
     h.node.events.lock().unwrap().extend([
         event(BOOK, "tee.stream.deployed", pack(&deal)),
+        event(BOOK, "tee.stream.rates", rates(&deal)),
         event(other, "tee.stream.funded", json!({"amount":211})),
-        event(other, "tee.stream.handover", handover()),
     ]);
     let closes = || {
         let calls = h.node.calls.lock().unwrap();
         calls.iter().filter(|call| call.method == "close").count()
     };
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    let silent_s = now() + 1210;
     h.node.unpaid.store(true, Ordering::SeqCst);
     for tries in 1..=2 {
+        h.node
+            .fixed_block_ms
+            .store((silent_s + tries as u64) * 1000, Ordering::SeqCst);
         let _ = h.runtime.refresh().await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(closes(), 0);
@@ -952,7 +952,87 @@ async fn p19_an_unpaid_close_goes_out_once_the_wallet_is_funded() {
         assert_eq!(sends, tries, "once at each newer block");
     }
     h.node.unpaid.store(false, Ordering::SeqCst);
+    h.node
+        .fixed_block_ms
+        .store((silent_s + 3) * 1000, Ordering::SeqCst);
     let _ = h.runtime.refresh().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(closes(), 2);
+}
+
+/// T §16, item 2: "statuses and error codes ... the public account, method, nonce, status and
+/// amount and the network node's error text": the whole output of a run with an offer, a deal, a
+/// refused call and an unpaid wallet is these lines and no other field.
+#[tokio::test]
+async fn t16_2_the_whole_output_of_a_run_has_only_the_allowed_fields() {
+    const CHILD: &str = "TEE_SELLER_TEST_WHOLE_OUTPUT_CHILD";
+    const TEST: &str = "t16_2_the_whole_output_of_a_run_has_only_the_allowed_fields";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--format", "terse"])
+            .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        // The other lines are the test harness's own.
+        let own = |line: &&str| {
+            !matches!(*line, "" | "running 1 test" | ".")
+                && !line.starts_with("test result: ok. 1 passed; ")
+        };
+        let lines: Vec<Value> = stdout
+            .lines()
+            .filter(own)
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|_| json!(line)))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                json!({"call_refused":{"to":hex::encode(STREAM),"method":"close","status":1001}}),
+                // The first handover, whose execution this double never shows.
+                json!({"call_unexecuted":{"to":hex::encode(STREAM),"method":"handover"}}),
+                json!({"wallet_unpaid":{"error":"cannot pay the external: InsufficientBalance",
+                    "fund":"seller wallet (G6)"}}),
+            ]
+        );
+        return;
+    }
+
+    let h = Harness::start(4, 4, false).await;
+    background_is_parked(&h).await;
+    let node = &h.node;
+    // The offer is on the Book, and the deal is closed once its seller was silent long enough.
+    bounded(async {
+        while node.stored_offer.lock().unwrap().is_none() {
+            h.runtime.refresh().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let at_s = now() + 1210;
+    node.fixed_block_ms.store(at_s * 1000, Ordering::SeqCst);
+    h.runtime.refresh().await.unwrap();
+    let (nonce, _) = node.close_attempts.lock().unwrap()[0];
+    let sent = json!({"nonce":nonce,"to":hex::encode(STREAM),"value":"0"});
+    let refused = json!({"to":hex::encode(STREAM),"nonce":nonce,"status":1001});
+    let other = stream_address(BOOK, 0x25);
+    let mut deal = deal_fields(other);
+    deal["tls_spki_sha256"] = json!(hex::encode(h.tls_hash));
+    node.events.lock().unwrap().extend([
+        event(SELLER_WALLET, "tee.wallet.sent", sent),
+        event(SELLER_WALLET, "tee.call.failed", refused),
+        event(BOOK, "tee.stream.deployed", pack(&deal)),
+        event(BOOK, "tee.stream.rates", rates(&deal)),
+        event(other, "tee.stream.funded", json!({"amount":211})),
+    ]);
+    node.unpaid.store(true, Ordering::SeqCst);
+    for later in 1..=3 {
+        node.fixed_block_ms
+            .store((at_s + 10 * later) * 1000, Ordering::SeqCst);
+        let _ = h.runtime.refresh().await;
+    }
+    assert!(node.unpaid_sends.load(Ordering::SeqCst) > 0);
 }

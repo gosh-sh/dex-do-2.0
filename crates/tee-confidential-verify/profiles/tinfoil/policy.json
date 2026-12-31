@@ -1,7 +1,5 @@
 {
   "repository": "tinfoilsh/confidential-model-router",
-  "artifact_sha256": "6b25ed9c0d992f7f61a825a50c1b122573bfebf96aad26e457f2816409ea5792",
-  "model_project": "tinfoil-inference/gpt-oss-120b",
   "snp": {
     "releases": [],
     "tdx": {

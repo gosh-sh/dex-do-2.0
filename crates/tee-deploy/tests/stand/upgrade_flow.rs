@@ -22,24 +22,18 @@ fn initialize_public_fixture(stand: &Stand) {
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(bundle.join("BUILD-MANIFEST.json")).unwrap())
             .unwrap();
-    assert_eq!(manifest["bundle_version"], "0.7.2");
-    assert_eq!(
-        manifest["sdk_commit"],
-        "5f7d218ca7d947fb60c00ca772c006674ea427f7"
-    );
-    assert_eq!(
-        manifest["ackinacki_commit"],
-        "8fd9a745b2cd7c3b817c2f16842c915bcbd259c9"
-    );
+    let pin: Value =
+        serde_json::from_str(include_str!("../../../../contracts/avm-sdk.json")).unwrap();
+    for name in ["bundle_version", "sdk_commit", "ackinacki_commit"] {
+        assert_eq!(manifest[name], pin[name]);
+    }
+    let files = &pin["files_sha256"];
     assert_eq!(
         fixture_sha256(&bundle.join("bin/avm-local-stand")),
-        "1a5c48ea1927ce07a8ad4a0b1079f5306296d32286dc23250de306ecbb4085b0"
+        files["bin/avm-local-stand"]
     );
     let profile_hash = fixture_sha256(&stand.profile);
-    assert_eq!(
-        profile_hash,
-        "0e36e6ce01596e053766ce7ab04f3bdb0fdbb05f96db3da3ed6326be4422ae68"
-    );
+    assert_eq!(profile_hash, files["profiles/wasmtime-release-profile.v1"]);
 
     let mut lease_name = stand.state.file_name().unwrap().to_os_string();
     lease_name.push(".lock");
@@ -50,7 +44,7 @@ fn initialize_public_fixture(stand: &Stand) {
             _ => panic!("fixture state and lease must be new and absent"),
         }
     }
-    // SDK 0.7.2 init draws the stand's own DApp id, which no deploy uses (K1).
+    // The SDK's init draws the stand's own DApp id, which no deploy uses (K1).
     let args: [String; 0] = [];
     let mut commands = OpenOptions::new()
         .create(true)
@@ -69,6 +63,7 @@ fn initialize_public_fixture(stand: &Stand) {
         .arg(&stand.state)
         .arg("--wasmtime-profile")
         .arg(&stand.profile)
+        .args(["--avm-version", "1.2"])
         .args(&args)
         .stdout(Stdio::null())
         .output()
@@ -420,7 +415,7 @@ fn publish_schema_selection(
         std::fs::copy(artifacts.join(file), output.join(file)).unwrap();
     }
     let mut descriptor = std::fs::read(output.join("contract.descriptor")).unwrap();
-    // SDK 0.7.2 canonical descriptor: execution_mode:u8, state_schema_id:[u8;32].
+    // Canonical descriptor: execution_mode:u8, state_schema_id:[u8;32].
     // The payload is deliberately identical: this qualifies selection migration,
     // not semantic compatibility with a different verifier policy or program.
     assert!(descriptor.len() >= 33);
@@ -519,7 +514,7 @@ fn publish_committed_selection(
     body.extend_from_slice(&signature.to_bytes());
     assert!(body.len() <= 65_536);
 
-    stand.fund(&destination, 10_000_000);
+    stand.fund(&destination, DEPLOY_FUNDING);
     stand.call(
         owner,
         "stand.deploy",
@@ -565,7 +560,7 @@ fn publish_selection(
     );
     assert_eq!(required["error"], "funding_required", "{required}");
     let address = required["address"].as_str().expect("publication address");
-    stand.fund(address, 10_000_000);
+    stand.fund(address, DEPLOY_FUNDING);
     stand.ok("publish-version", &args);
     let result = inspect(stand, address);
     let selection = result["selected_code_id"]
@@ -630,11 +625,12 @@ fn check_owner_upgrades(allow_subset: bool) {
         } else {
             "tee.set_times"
         };
-        let normal_body = if *name == "order" {
+        let mut normal_body = if *name == "order" {
             json!({"hosting":[{"number":7,"name":"dummy","price":100}]})
         } else {
             json!({"challenge_s":600,"registration_s":86400})
         };
+        normal_body.sort_all_objects();
         stand.relay(&owner, &address, normal_method, &normal_body, 0);
         if *name != "order" {
             stand.fund_verifier_calls(&other, 1);

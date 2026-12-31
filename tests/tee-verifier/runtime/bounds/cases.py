@@ -9,19 +9,32 @@ import base64
 import copy
 import hashlib
 import importlib.util
+import itertools
 import json
 from pathlib import Path
 import re
+import string
 import struct
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[4]
 MEASUREMENT = ROOT / "bench/verifier/bounds-measurement.json"
-PROFILE_SHA256 = "0e36e6ce01596e053766ce7ab04f3bdb0fdbb05f96db3da3ed6326be4422ae68"
+# The pinned SDK bundle that builds and measures the cases.
+SDK = json.loads((ROOT / "contracts/avm-sdk.json").read_text())
+PROFILE_SHA256 = SDK["files_sha256"]["profiles/wasmtime-release-profile.v1"]
 NOW = 1_800_000_000
-BUILDER_SHA256 = "c7e97d5a0387df19e378a820d72ea15f3b99c153084ab076a3a2e92e7b6457b1"
+BUILDER_SHA256 = SDK["files_sha256"]["bin/avm-contract-build"]
 ENTRIES = {"verify": 0x62358d14c7b359ea, "prepare-collateral": 0xcf292f9224e5d70c,
            "verify-cached": 0xb2b281ac4aab23c3}
+# Nitro has only `verify`: its document carries the whole certificate chain.
+CALLS = [(platform, entry) for platform in ("snp", "tdx") for entry in ENTRIES] + [("nitro", "verify")]
+# The frozen Nitro documents at and over each bound of the format.
+NITRO = ROOT / "tests/tee-verifier/fixtures/aws-nitro-2026-11-07"
+NITRO_BOUNDS = {
+    "document": ("MAX_NITRO_DOCUMENT_BYTES", "genuine-padded-to-bound", "genuine-padded-over-bound"),
+    "certificates": ("MAX_NITRO_CERTIFICATES", "test-root-eight-certificates", "test-root-nine-certificates"),
+    "certificate": ("MAX_NITRO_CERT_BYTES", "test-root-certificate-at-bound", "test-root-certificate-over-bound"),
+}
 
 
 def compact(value):
@@ -78,6 +91,9 @@ def source_hashes():
 
 
 def variants(platform, entry):
+    if platform == "nitro":
+        return {"wire": "MAX_WIRE_BYTES", "manifest": "MAX_MANIFEST_BYTES", "policy-root": "MAX_CERT_BYTES",
+                **{field: bound for field, (bound, _, _) in NITRO_BOUNDS.items()}}
     result = {
         "wire": "MAX_WIRE_BYTES", "attestation": "MAX_ATTESTATION_BYTES",
         "manifest": "MAX_MANIFEST_BYTES", "quote": "MAX_QUOTE_BYTES",
@@ -107,12 +123,11 @@ def variants(platform, entry):
 
 
 def required_names():
-    for platform in ("snp", "tdx"):
-        for entry in ENTRIES:
-            yield f"{platform}/{entry}/baseline"
-            for field in variants(platform, entry):
-                for boundary in ("at", "over"):
-                    yield f"{platform}/{entry}/{field}/{boundary}"
+    for platform, entry in CALLS:
+        yield f"{platform}/{entry}/baseline"
+        for field in variants(platform, entry):
+            for boundary in ("at", "over"):
+                yield f"{platform}/{entry}/{field}/{boundary}"
 
 
 def fixture_module():
@@ -123,7 +138,28 @@ def fixture_module():
     return module
 
 
-def frame(payload, entry):
+def nitro_call(name):
+    """The call and the chain time of one frozen case, as the core's vector test builds them."""
+    vectors = json.loads((NITRO / "vectors.json").read_text())
+    case = next(case for case in vectors["cases"] if case["name"] == name)
+    policy = {"releases": [], "tdx": {"root_ca_der": "", "modules": [], "xfam": [], "mr_config_ids": [],
+                                      "mr_owners": [], "mr_owner_configs": []},
+              "snp": {"platforms": []}, "tcb": {"rules": []}, "provider": {"level": "a"}, "nitro": case["policy"]}
+    evidence = {"v": 1, "nonce": case["nonce"], "key_manifest": vectors["manifests"][case["manifest"]],
+                "attestation": (NITRO / case["document"]).read_bytes().hex()}
+    submission = {"v": 1, "evidence": evidence, "collateral": {"kind": "nitro", "data": {}}}
+    call = {"v": 1, "submission": submission, "policy": policy, "expected_nonce": case["expected_nonce"]}
+    return call, case["now"]
+
+
+def nitro_size(call, field):
+    """The document, its number of certificates and its largest one, each a CBOR byte string of a DER sequence."""
+    document = bytes.fromhex(evidence_of(call)["attestation"])
+    certificates = [int.from_bytes(size, "big") for size in re.findall(rb"\x59(..)\x30\x82", document, re.S)]
+    return {"document": len(document), "certificates": len(certificates), "certificate": max(certificates)}[field]
+
+
+def frame(payload, entry, now=NOW):
     """SDK ACMI/internal-message codec, deliberately unwrapped (no ingress).
 
     Oversize application JSON must reach the core, even above the SDK 0.6.8
@@ -134,8 +170,8 @@ def frame(payload, entry):
     body = struct.pack("<I", len(payload)) + payload
     source, destination = bytes([0x21]) * 64, bytes([0x11]) * 64
     message = (struct.pack("<BBHIQ", 0, 0, 0, len(body), ENTRIES[entry]) + bytes(16)
-               + struct.pack("<QI", 1, NOW) + bytes(4) + source + destination + body)
-    context = struct.pack("<QII", 2, NOW, 1) + bytes(32)
+               + struct.pack("<QI", 1, now) + bytes(4) + source + destination + body)
+    context = struct.pack("<QII", 2, now, 1) + bytes(32)
     return (b"ACMI" + context + bytes(8) + source + bytes(32) + destination + bytes([0x41]) * 32
             + bytes(8) + bytes(2) + bytes(4) + struct.pack("<I", len(message)) + message + bytes(4))
 
@@ -156,12 +192,27 @@ def collateral_size(collateral):
                for key, value in data.items() if isinstance(value, str))
 
 
+def with_most_tools(manifest, n):
+    """The canonical manifest of `n` bytes with the most tools: its bytes are the only bound of their number (T 10.5)."""
+    letters, others = string.ascii_lowercase, string.digits + string.ascii_lowercase
+    names = map("".join, itertools.chain(*(itertools.product(letters, *[others] * longer) for longer in range(3))))
+    tools = {}
+    room = n + 1 - len(compact(manifest | {"tools": tools}))  # The last tool has no comma.
+    name = next(names)
+    while room >= 2 * len(f'"{name}":{{}},'):
+        tools[name] = {}
+        room -= len(f'"{name}":{{}},')
+        name = next(names)
+    tools[name + "0" * (room - len(f'"{name}":{{}},'))] = {}
+    return compact(manifest | {"tools": tools})
+
+
 def mutate(call, platform, field, n, codec):
     """Return the independently decoded target field length after mutation."""
     evidence = evidence_of(call)
     b64 = lambda data: base64.b64encode(data).decode()
     if field == "manifest":
-        evidence["key_manifest"] = b64(b"{}" + b" " * (n - 2))
+        evidence["key_manifest"] = b64(with_most_tools(json.loads(base64.b64decode(evidence["key_manifest"])), n))
         return len(base64.b64decode(evidence["key_manifest"]))
     if field == "policy-root":
         call["policy"]["tdx"]["root_ca_der"] = b64(bytes(n))
@@ -252,38 +303,44 @@ def generate(baselines, output):
     codec, bounds = fixture_module(), bound_values()
     output.mkdir(parents=True, exist_ok=True)
     all_cases = []
-    for platform in ("snp", "tdx"):
-        for entry in ENTRIES:
-            original = json.loads((baselines / f"{platform}-{entry}.json").read_text())
-            targets = [(None, None, "baseline", None)]
-            targets += [(field, bound, boundary, bounds[bound] + (boundary == "over"))
-                        for field, bound in variants(platform, entry).items() for boundary in ("at", "over")]
-            for field, bound, boundary, n in targets:
-                call, size = copy.deepcopy(original), None
-                if field not in (None, "wire"):
-                    size = mutate(call, platform, field, n, codec)
-                    assert size == n, (field, size, n)
-                payload = compact(call)
-                if field == "wire":
-                    payload += b" " * (n - len(payload))
-                    size = len(payload)
-                    assert size == n
-                assert len(payload) <= bounds["MAX_WIRE_BYTES"] + (field == "wire" and boundary == "over")
-                name = f"{platform}/{entry}/" + ("baseline" if field is None else f"{field}/{boundary}")
-                encoded = frame(payload, entry)
-                filename = name.replace("/", "-") + ".acmi"
-                (output / filename).write_bytes(encoded)
-                evidence = evidence_of(call)
-                data = call.get("submission", {}).get("collateral")
-                all_cases.append({"name": name, "platform": platform, "entry": entry, "boundary": boundary,
-                                  "bound": bound, "field_size": size, "input_file": filename,
-                                  "input_sha256": sha(encoded), "input_bytes": len(encoded),
-                                  "wire_bytes": len(payload), "attestation_bytes": len(bytes.fromhex(evidence["attestation"])),
-                                  "manifest_bytes": len(base64.b64decode(evidence["key_manifest"])),
-                                  "collateral_json_bytes": len(compact(data)) if data else 0,
-                                  "collateral_field_bytes": collateral_size(data),
-                                  "cache_bytes": len(base64.b64decode(call.get("cache", "")))})
+    for platform, entry in CALLS:
+        if platform == "nitro":
+            original, now = nitro_call("genuine-prod-n1")
+        else:
+            original, now = json.loads((baselines / f"{platform}-{entry}.json").read_text()), NOW
+        targets = [(None, None, "baseline", None)]
+        targets += [(field, bound, boundary, bounds[bound] + (boundary == "over"))
+                    for field, bound in variants(platform, entry).items() for boundary in ("at", "over")]
+        for field, bound, boundary, n in targets:
+            call, size = copy.deepcopy(original), None
+            if platform == "nitro" and field in NITRO_BOUNDS:
+                call, now = nitro_call(NITRO_BOUNDS[field][1 + (boundary == "over")])
+                size = nitro_size(call, field)
+                assert size == n, (field, size, n)
+            elif field not in (None, "wire"):
+                size = mutate(call, platform, field, n, codec)
+                assert size == n, (field, size, n)
+            payload = compact(call)
+            if field == "wire":
+                payload += b" " * (n - len(payload))
+                size = len(payload)
+                assert size == n
+            assert len(payload) <= bounds["MAX_WIRE_BYTES"] + (field == "wire" and boundary == "over")
+            name = f"{platform}/{entry}/" + ("baseline" if field is None else f"{field}/{boundary}")
+            encoded = frame(payload, entry, now)
+            filename = name.replace("/", "-") + ".acmi"
+            (output / filename).write_bytes(encoded)
+            evidence = evidence_of(call)
+            data = call.get("submission", {}).get("collateral")
+            all_cases.append({"name": name, "platform": platform, "entry": entry, "boundary": boundary,
+                              "bound": bound, "field_size": size, "input_file": filename,
+                              "input_sha256": sha(encoded), "input_bytes": len(encoded),
+                              "wire_bytes": len(payload), "attestation_bytes": len(bytes.fromhex(evidence["attestation"])),
+                              "manifest_bytes": len(base64.b64decode(evidence["key_manifest"])),
+                              "collateral_json_bytes": len(compact(data)) if data else 0,
+                              "collateral_field_bytes": collateral_size(data),
+                              "cache_bytes": len(base64.b64decode(call.get("cache", "")))})
     assert {row["name"] for row in all_cases} == set(required_names())
-    for platform in ("snp", "tdx"):
+    for platform in ("snp", "tdx", "nitro"):
         (output / f"{platform}-cases.json").write_bytes(compact([r for r in all_cases if r["platform"] == platform]))
     return all_cases

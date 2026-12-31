@@ -6,13 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-# Technical section 8.1, "Test builds": the module trusts only the test CA of
-# the miner's test builds and allows the live harness's existing-machine
-# default plan. Never enabled in a release.
+# Technical section 8.1, "Test builds": diagnostics and the live harness's
+# existing-machine default plan. Never enabled in a release.
 test-certificates = ["tee-miner/test-certificates", "tee-deploy-vpsbg/test-existing-machine", "tee-deploy-vpsbg/test-purchase-guard", "test-stand"]
 # The module in a test process on the local stand (`Deployment::on_stand`). Never enabled in a
 # release.
-test-stand = ["tee-miner/test-signing-key"]
+test-stand = ["tee-miner/test-signing-key", "tee-seller/test-certificates"]
 
 [dependencies]
 tee-miner = { path = "../tee-miner" }
@@ -20,7 +19,6 @@ tee-miner-provider-api = { path = "../tee-miner-provider-api" }
 tee-miner-verifier = { path = "../tee-miner-verifier", features = ["nitro"] }
 tee-deploy-vpsbg = { path = "../tee-deploy-vpsbg" }
 # M D3: the original W1 inputs of earlier module wallets, from proved events.
-tee-event-proof = { path = "../tee-event-proof" }
 # The daughter Boot record and REPORT_DATA (GOSH Sandbox §4).
 sandbox-records = { path = "../sandbox-records", features = ["std"] }
 # D1: the seller program's network inputs and its proved Block Manager reader.
@@ -33,7 +31,6 @@ avm-config = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f
 avm-message-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
 async-trait.workspace = true
 blake3 = "1"
-capnp = { version = "=0.27.0", features = ["unaligned"] }
 notify = { version = "8", default-features = false }
 futures-util.workspace = true
 http.workspace = true
@@ -58,8 +55,17 @@ serde_bytes = "0.11"
 tokio-vsock = { version = "=0.7.2", features = ["axum08"] }
 
 [dev-dependencies]
+# The contracts' own code answers the module in the tests of the refused notifications, in blocks
+# that the AVM's encoders build.
+avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
+code-store = { path = "../../contracts/code-store" }
+common = { path = "../../contracts/common", features = ["testing"] }
+tee-verifier-contract = { path = "../../contracts/tee-verifier", features = ["nitro", "test-policy"] }
+wallet = { path = "../../contracts/wallet" }
+capnp = { version = "=0.27.0", features = ["unaligned"] }
 # Use a fixed test key for the SDK wallet deploy vector.
 tee-miner = { path = "../tee-miner", features = ["test-signing-key"] }
+tee-seller = { path = "../tee-seller", features = ["test-certificates"] }
 tokio = { version = "1", features = ["test-util"] }
 # The tests do not wait minutes for the real console inspection waits.
 tee-deploy-vpsbg = { path = "../tee-deploy-vpsbg", features = ["test-fast-inspection"] }

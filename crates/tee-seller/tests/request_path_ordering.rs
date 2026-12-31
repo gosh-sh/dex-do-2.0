@@ -1,10 +1,12 @@
 //! Production-runtime bounds isolated with a test-only, controlled Unix miner.
 //! The real-miner/HTTPS-provider path is independently exercised in tee-miner.
+#[path = "request_path_ordering/refusal_after_answer.rs"]
+mod refusal_after_answer;
 mod support;
 use async_trait::async_trait;
 use axum::{
     body::{Body, Bytes},
-    extract::State,
+    extract::{RawQuery, State},
     http::Response,
     response::IntoResponse,
     routing::{get, post, put},
@@ -44,13 +46,21 @@ struct Node {
     balances: NativeBalances,
     /// The streams whose balance was read, in order.
     balance_reads: Mutex<Vec<[u8; 64]>>,
-    /// P10: the events that a deal lookup finds; none when empty.
-    lookups: Mutex<Vec<Event>>,
+    /// Each balance read of these streams waits for `release_balances`.
+    held_balances: Mutex<Vec<[u8; 64]>>,
+    release_balances: Notify,
+    /// The balance reads that wait now.
+    waiting_balances: AtomicUsize,
+    blocked: Notify,
+    silent: AtomicBool,
+    answer: Notify,
     events: Mutex<Vec<Event>>,
     calls: Mutex<Vec<WalletCall>>,
     skew: AtomicI64,
     block_reads: AtomicUsize,
     stall: AtomicBool,
+    /// While set, a read of the event view that brings events does not end.
+    hold_events: AtomicBool,
     resume: Notify,
     /// The tool states saved so far when each call was sent.
     saved_before: Mutex<Vec<(String, usize)>>,
@@ -59,6 +69,12 @@ struct Node {
     invoices_sent: Arc<AtomicUsize>,
 }
 impl Node {
+    async fn answered(&self) {
+        if self.silent.load(Ordering::SeqCst) {
+            self.blocked.notify_one();
+            self.answer.notified().await;
+        }
+    }
     async fn block_time_ms(&self) -> Result<u64, String> {
         // P13: each read shows a newer block; its milliseconds count the reads.
         let reads = self.block_reads.fetch_add(1, Ordering::SeqCst) as u64;
@@ -71,6 +87,9 @@ impl Node {
 
 #[async_trait]
 impl Chain for Node {
+    async fn wallet_binding(&self, _: [u8; 64]) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        Ok((WALLET, Some(WALLET)))
+    }
     fn wallet_public_key(&self, wallet: &[u8]) -> Result<[u8; 32], String> {
         if wallet != b"LOCAL TEST-ONLY WALLET FORMAT" {
             return Err("bad test wallet".into());
@@ -78,9 +97,13 @@ impl Chain for Node {
         Ok(WALLET)
     }
     async fn next_events(&self) -> Result<ChainUpdate, String> {
+        self.answered().await;
         let events = std::mem::take(&mut *self.events.lock().unwrap());
         let events = next_block(events).await;
         self.balances.apply(&events);
+        while !events.is_empty() && self.hold_events.load(Ordering::SeqCst) {
+            self.resume.notified().await;
+        }
         Ok(ChainUpdate {
             events,
             block_time_ms: self.block_time_ms().await?,
@@ -88,26 +111,18 @@ impl Chain for Node {
     }
     async fn stream_balance(&self, stream: [u8; 64]) -> Option<u128> {
         self.balance_reads.lock().unwrap().push(stream);
-        self.balances.of(&stream)
-    }
-    async fn lookup_deal(&self, _: [u8; 64]) -> Result<ChainUpdate, String> {
-        let events = self.lookups.lock().unwrap().clone();
-        if !events.is_empty() {
-            // A deal lookup does not wait for the stalled event view.
-            return Ok(ChainUpdate {
-                events,
-                block_time_ms: now() * 1000,
-            });
+        let release = self.release_balances.notified();
+        if self.held_balances.lock().unwrap().contains(&stream) {
+            self.waiting_balances.fetch_add(1, Ordering::SeqCst);
+            release.await;
+            self.waiting_balances.fetch_sub(1, Ordering::SeqCst);
         }
-        Ok(ChainUpdate {
-            events: vec![],
-            block_time_ms: self.block_time_ms().await?,
-        })
+        self.balances.of(&stream)
     }
     async fn wallet_send(
         &self,
         wallet: &[u8],
-        _nonce: u64,
+        nonce: u64,
         call: WalletCall,
     ) -> Result<(), tee_seller::SendError> {
         assert_eq!(wallet, b"LOCAL TEST-ONLY WALLET FORMAT");
@@ -117,7 +132,19 @@ impl Chain for Node {
             .unwrap()
             .push((call.method.clone(), saved));
         if call.method == "invoice" {
+            self.events.lock().unwrap().push(event(
+                SELLER_WALLET,
+                "tee.wallet.sent",
+                json!({"nonce":nonce,"to":hex::encode(call.to),"value":call.value.to_string()}),
+            ));
             self.invoices_sent.fetch_add(1, Ordering::SeqCst);
+        }
+        if call.body["provider"] == SECOND_PROVIDER {
+            // W1: the wallet's native record of the executed call, which a later read shows.
+            let sent =
+                json!({"nonce":nonce,"to":hex::encode(call.to),"value":call.value.to_string()});
+            let sent = event(SELLER_WALLET, "tee.wallet.sent", sent);
+            self.events.lock().unwrap().push(sent);
         }
         self.calls.lock().unwrap().push(call);
         Ok(())
@@ -142,6 +169,7 @@ struct MinerDouble {
     states: Arc<Mutex<Vec<Vec<u8>>>>,
     /// T §10.12, §6.1: a status other than 0 fails `PUT /v1/tool/state`
     /// with it, `500 internal` or `413 too_large`; `refused` keeps those bodies.
+    fits: AtomicUsize,
     refuse_state: AtomicU16,
     refused: Mutex<Vec<Vec<u8>>>,
     /// The next stored `PUT /v1/tool/state` keeps its answer until `release_state`.
@@ -149,6 +177,13 @@ struct MinerDouble {
     release_state: Notify,
     /// `POST /v1/infer` calls.
     infers: AtomicUsize,
+    /// The query of each of them.
+    queries: Mutex<Vec<String>>,
+    /// The next `POST /v1/infer` breaks its connection without an answer.
+    reject_once: AtomicBool,
+    lose_reply: AtomicBool,
+    end_queries: Mutex<Vec<String>>,
+    accept_end: AtomicBool,
     /// A status other than 0: the provider's own error answer that the miner
     /// passes on (T §10.6, step 7).
     provider_status: AtomicU16,
@@ -157,9 +192,81 @@ struct MinerDouble {
     invoices_sent: Arc<AtomicUsize>,
     /// At each receipt `DELETE`: the tool states stored and the invoices sent.
     deleted_at: Mutex<Vec<(usize, usize)>>,
+    /// The `config` has a second pair, the evidence of whose provider does not come.
+    second_pair: tokio::sync::watch::Sender<bool>,
+    /// The requests for an offer of that pair, which get no answer.
+    silent_offers: AtomicUsize,
+    /// The next request of this method and path prefix goes without its answer.
+    fault: Mutex<Option<(&'static str, Fault)>>,
 }
-async fn infer(State(state): State<Arc<MinerDouble>>) -> Response<Body> {
+
+/// How a request goes without its answer.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// A front answers with this status.
+    Status(u16),
+    /// The connection breaks before the miner has the request.
+    Broken,
+    /// The connection breaks after the miner did it.
+    Lost,
+    /// This request and all others get a 502 until this time.
+    Outage(tokio::time::Instant),
+}
+
+async fn faults(
+    State(miner): State<Arc<MinerDouble>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response<Body> {
+    let call = format!("{} {}", request.method(), request.uri().path());
+    let fault = {
+        let mut fault = miner.fault.lock().unwrap();
+        match *fault {
+            Some((_, Fault::Outage(end))) => {
+                (tokio::time::Instant::now() < end).then_some(Fault::Status(502))
+            }
+            Some((of, _)) if call.starts_with(of) => fault.take().map(|(_, fault)| fault),
+            _ => None,
+        }
+    };
+    match fault {
+        None => return next.run(request).await,
+        Some(Fault::Status(status)) => {
+            let page = Response::builder().status(status);
+            return page.body(Body::from("<html>front</html>")).unwrap();
+        }
+        Some(Fault::Lost) => drop(next.run(request).await),
+        Some(_) => {}
+    }
+    // The server drops the connection of a handler that panics.
+    panic!("the connection breaks off");
+}
+async fn end_infer(
+    State(state): State<Arc<MinerDouble>>,
+    RawQuery(query): RawQuery,
+) -> axum::http::StatusCode {
+    state.end_queries.lock().unwrap().push(query.unwrap());
+    if state.accept_end.load(Ordering::SeqCst) {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+async fn infer(State(state): State<Arc<MinerDouble>>, RawQuery(query): RawQuery) -> Response<Body> {
     state.infers.fetch_add(1, Ordering::SeqCst);
+    state.queries.lock().unwrap().extend(query);
+    if state.reject_once.swap(false, Ordering::SeqCst) {
+        return Response::builder()
+            .status(503)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"error":{"code":"not_ready","message":"not ready"}}"#,
+            ))
+            .unwrap();
+    }
+    let lost = state.lose_reply.swap(false, Ordering::SeqCst);
+    assert!(!lost, "local test-only lost reply");
     if state.watch_start.load(Ordering::SeqCst) {
         // The old ordering gets a free snapshot here. The corrected ordering
         // cannot read until this POST has acquired the last slot and answered.
@@ -239,7 +346,7 @@ fn receipt(n: u64, cert: Value) -> Value {
         json!({"v":1,"type":"receipt","signer":hex::encode(miner_key()),
         "request_id":hex::encode([0x71;16]),"tool":"seller","context":hex::encode(context(STREAM,n)),
         "profile":PROVIDER,"model":MODEL,"model_reported":"provider/model","upstream_id":"fixture",
-        "http_status":200,"stream":true,"complete":true,"stalled":false,"certified":true,
+        "http_status":200,"stream":true,"complete":true,"ended_by_seller":false,"certified":true,
         "input_tokens":10,"cached_tokens":0,"output_tokens":5,"usage":null,"provenance":null,
         "request_sha256":hex::encode([0;32]),"response_sha256":hex::encode([0;32]),
         "started_at":now()*1000,"first_token_at":now()*1000,"finished_at":now()*1000,
@@ -255,6 +362,7 @@ fn envelope(payload: Value) -> Value {
 fn event(source: [u8; 64], name: &str, data: Value) -> Event {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     Event {
+        chain_order: String::new(),
         id: NEXT.fetch_add(1, Ordering::SeqCst).to_be_bytes().to_vec(),
         source,
         name: name.into(),
@@ -317,16 +425,25 @@ impl Harness {
             premature_reads: AtomicUsize::new(0),
             pre_read: Notify::new(),
             states: states.clone(),
+            fits: AtomicUsize::new(usize::MAX),
             refuse_state: AtomicU16::new(0),
             refused: Mutex::new(Vec::new()),
             hold_state: AtomicBool::new(false),
             release_state: Notify::new(),
             infers: AtomicUsize::new(0),
+            queries: Mutex::default(),
+            reject_once: AtomicBool::new(false),
+            lose_reply: AtomicBool::new(false),
+            end_queries: Mutex::new(Vec::new()),
+            accept_end: AtomicBool::new(false),
             provider_status: AtomicU16::new(0),
             provider_body: Mutex::new(br#"{"error":{"message":"mock status"}}"#.to_vec()),
             provider_content_type: Mutex::new("application/json"),
             invoices_sent: invoices_sent.clone(),
             deleted_at: Mutex::new(Vec::new()),
+            second_pair: tokio::sync::watch::channel(false).0,
+            silent_offers: AtomicUsize::new(0),
+            fault: Mutex::new(None),
         });
         let router = Router::new()
             .route(
@@ -347,19 +464,33 @@ impl Harness {
                     wait_for_newer(&headers, 1).await;
                     Response::builder()
                         .header("Miner-Seq", "1")
-                        .body(Body::from(b"LOCAL TEST-ONLY WALLET FORMAT".as_slice()))
+                        .body(Body::from(
+                            [&WALLET[..], b"LOCAL TEST-ONLY WALLET FORMAT"].concat(),
+                        ))
                         .unwrap()
                 }),
             )
             .route(
                 "/v1/tool/data/config",
-                get(|headers: http::HeaderMap| async move {
-                    wait_for_newer(&headers, 2).await;
-                    Response::builder()
-                        .header("Miner-Seq", "2")
-                        .body(Body::from(serde_json::to_vec(&config()).unwrap()))
-                        .unwrap()
-                }),
+                get(
+                    |State(s): State<Arc<MinerDouble>>, headers: http::HeaderMap| async move {
+                        let mut second = s.second_pair.subscribe();
+                        let seq = 2 + u64::from(*second.borrow());
+                        tokio::select! {
+                            () = wait_for_newer(&headers, seq) => {}
+                            _ = second.changed() => {}
+                        }
+                        let (mut config, second) = (config(), *second.borrow());
+                        if second {
+                            let pairs = &mut config["models"][MODEL];
+                            pairs[SECOND_PROVIDER] = pairs[PROVIDER].clone();
+                        }
+                        Response::builder()
+                            .header("Miner-Seq", (2 + u64::from(second)).to_string())
+                            .body(Body::from(serde_json::to_vec(&config).unwrap()))
+                            .unwrap()
+                    },
+                ),
             )
             .route(
                 "/v1/tool/keys/{purpose}",
@@ -382,7 +513,19 @@ impl Harness {
                 "/v1/tool/state",
                 put(
                     |State(s): State<Arc<MinerDouble>>, body: Bytes| async move {
-                        let refuse = s.refuse_state.load(Ordering::SeqCst);
+                        let refuse = match s.refuse_state.load(Ordering::SeqCst) {
+                            _ if body.len() > s.fits.load(Ordering::SeqCst) => 413,
+                            status
+                                if keeps_first(&body)
+                                    || s.status.lock().unwrap()["sealed"] == true
+                                        && serde_json::from_slice::<Value>(&body).unwrap()
+                                            ["admissions"]
+                                            .is_array() =>
+                            {
+                                status
+                            }
+                            _ => 0,
+                        };
                         if refuse != 0 {
                             s.refused.lock().unwrap().push(body.to_vec());
                             let code = if refuse == 413 {
@@ -407,16 +550,26 @@ impl Harness {
             )
             .route(
                 "/v1/offer",
-                post(|| async { Json(json!({"signed_at":now(),"offer_sig":hex::encode([0;64])})) }),
+                post(
+                    |State(s): State<Arc<MinerDouble>>, Json(body): Json<Value>| async move {
+                        if body["provider"] == SECOND_PROVIDER {
+                            s.silent_offers.fetch_add(1, Ordering::SeqCst);
+                            std::future::pending::<()>().await;
+                        }
+                        Json(json!({"signed_at":now(),"offer_sig":hex::encode([0;64])}))
+                    },
+                ),
             )
             .route("/v1/handover", post(|| async { Json(handover()) }))
             .route(
                 "/v1/attest",
                 post(|| async { Json(json!({"evidence":"LOCAL DUMMY ONLY"})) }),
             )
-            .route("/v1/infer", post(infer))
+            .route("/v1/invoice", post(invoice_signer))
+            .route("/v1/infer", post(infer).delete(end_infer))
             .route("/v1/receipts/{id}", get(get_receipt).delete(delete_receipt))
             .with_state(miner.clone())
+            .layer(axum::middleware::from_fn_with_state(miner.clone(), faults))
             .layer(axum::middleware::map_response(
                 |mut response: Response<Body>| async move {
                     // No pooled Unix connection survives setup: aborting the listener
@@ -469,14 +622,15 @@ impl Harness {
         deal["tls_spki_sha256"] = json!(hex::encode(hash));
         node.events.lock().unwrap().extend([
             event(PARAMETERS, "tee.params.tuning", json!({"tuning":tuning()})),
-            event(PARAMETERS, "tee.params.market", json!({"market":market()})),
-            event(SELLER_WALLET, "tee.registration", reg),
+            event(PARAMETERS, "tee.params.market", {let mut period=market();period["invoice_s"]=json!(1);json!({"market":period})}),
+            event(SELLER_WALLET, "tee.registration_v2", reg),
             event(
                 BOOK,
                 "tee.book.created",
-                json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0}),
+                json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0,"model_name":MODEL}),
             ),
             event(BOOK, "tee.stream.deployed", pack(&deal)),
+            event(BOOK, "tee.stream.rates", rates(&deal)),
             event(STREAM, "tee.stream.funded", json!({"amount":211})),
             event(STREAM, "tee.stream.handover", handover()),
         ]);
@@ -493,9 +647,7 @@ impl Harness {
             .no_proxy()
             .https_only(true)
             .http1_only()
-            .min_tls_version(reqwest::tls::Version::TLS_1_3)
-            .max_tls_version(reqwest::tls::Version::TLS_1_3)
-            .add_root_certificate(reqwest::Certificate::from_der(&cert).unwrap())
+            .use_preconfigured_tls(buyer_tls(&cert))
             .build()
             .unwrap();
         Self {
@@ -537,8 +689,31 @@ impl Harness {
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.method == "invoice")
+            .filter(|c| c.method == "invoice" && !is_refusal_list(c))
             .count()
+    }
+    /// The deal holds the only slot and has free money for two requests of 204 (G3, G8).
+    async fn one_slot_for_two(&self) {
+        for (name, count) in [("max", 1), ("busy", 0), ("free", 1)] {
+            let mut status = self.miner.status.lock().unwrap();
+            status["slots"][name] = json!(count);
+            status["profiles"][PROVIDER]["slots"][name] = json!(count);
+        }
+        let more = event(STREAM, "tee.stream.funded", json!({"amount":204}));
+        self.node.events.lock().unwrap().push(more);
+        self.runtime.refresh().await.unwrap();
+        self.reads(2).await;
+    }
+    /// Waits until the slot of the deal takes request `n`.
+    async fn free_slot(&self, n: u64, case: &str) {
+        for _ in 0..500 {
+            match self.request(n).await.status().as_u16() {
+                200 => return,
+                status => assert!([429, 503].contains(&status), "{case}: {status}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{case}: the slot stays taken");
     }
     /// Request 1 is answered and its answer read to the end.
     async fn finish_first(&self) {
@@ -647,9 +822,35 @@ async fn p8_start_snapshot_follows_post_headers_and_withdraws_during_open_body()
     assert_eq!(h.miner.receipt_reads.load(Ordering::SeqCst), 0);
 }
 
+/// P18: a finished request is invoiced while an offer waits for the evidence of its provider.
+#[tokio::test]
+async fn p18_an_offer_without_its_evidence_does_not_hold_the_invoice() {
+    let h = Harness::start(200).await;
+    {
+        let mut status = h.miner.status.lock().unwrap();
+        status["profiles"][SECOND_PROVIDER] = status["profiles"][PROVIDER].clone();
+        (status["slots"]["free"], status["slots"]["busy"]) = (json!(4), json!(252));
+    }
+    h.miner.second_pair.send_replace(true);
+    let asked = async {
+        while h.miner.silent_offers.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
+    asked.expect("the offer asks for its signature");
+    h.finish_first().await;
+    h.first_invoice().await;
+}
+
 #[tokio::test]
 async fn p10_known_deal_transport_failure_returns_before_stalled_chain_and_releases_reserve() {
     let h = Harness::start(200).await;
+    // The miner has already granted a reservation when the transport fails.
+    h.miner.reject_once.store(true, Ordering::SeqCst);
+    assert_eq!(h.request(1).await.status(), 503);
+    assert_eq!(h.miner.infers.load(Ordering::SeqCst), 1);
+    h.reads(2).await;
     h.tasks[0].abort();
     h.node.stall.store(true, Ordering::SeqCst);
     let response = tokio::time::timeout(Duration::from_secs(2), h.request(1))
@@ -676,108 +877,149 @@ async fn p10_known_deal_transport_failure_returns_before_stalled_chain_and_relea
     );
 }
 
-/// M P10, G8, P14: a request for a deal first seen on the request path reads only the deal,
-/// never its balance: it is answered `402 not_covered` until a background read brings the
-/// balance, and then admitted.
+/// Sends request 1 of `stream` and leaves it open.
+fn open(h: &Arc<Harness>, stream: [u8; 64]) -> JoinHandle<reqwest::Response> {
+    let h = h.clone();
+    tokio::spawn(async move { h.request_to(stream, 1).await })
+}
+
+/// P10: the current read cannot decide a miss. All waiting buyers share the following one.
 #[tokio::test(flavor = "multi_thread")]
-async fn p10_a_deal_first_seen_on_the_request_path_reads_no_balance() {
+async fn p10_unknown_deals_share_the_next_view_while_known_deals_run() {
+    const OTHER: [u8; 64] = stream_address(BOOK, 0x2b);
+    let h = Arc::new(Harness::start(200).await);
+    h.node.silent.store(true, Ordering::SeqCst);
+    h.node.blocked.notified().await;
+    let strangers: Vec<_> = (0..20)
+        .map(|i| open(&h, stream_address(BOOK, 0x40 + i)))
+        .collect();
+    let waiting = open(&h, OTHER);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut other = deal_fields(OTHER);
+    other["tls_spki_sha256"] = json!(hex::encode(h.tls_spki_sha256));
+    other["order_counter"] = json!(2);
+    h.node.events.lock().unwrap().extend([
+        event(BOOK, "tee.stream.deployed", pack(&other)),
+        event(BOOK, "tee.stream.rates", rates(&other)),
+        event(OTHER, "tee.stream.funded", json!({"amount":211})),
+        event(OTHER, "tee.stream.handover", handover()),
+    ]);
+    assert_eq!(h.request(1).await.status(), 200);
+    h.node.answer.notify_one();
+    h.node.blocked.notified().await;
+    assert!(!waiting.is_finished());
+    for stranger in &strangers {
+        assert!(!stranger.is_finished());
+    }
+    h.node.answer.notify_one();
+    let served = tokio::time::timeout(Duration::from_secs(10), waiting);
+    let served = served.await.expect("the view brings the handover");
+    assert_eq!(served.unwrap().status(), 200);
+    for stranger in strangers {
+        assert_eq!(stranger.await.unwrap().status(), 401);
+    }
+}
+
+/// P16, G8, X1: a new deal's handover waits for no balance read, and the balances of all deals are
+/// read together. The deal serves nothing before its balance is read, nor with a balance below the
+/// cost of a request; it serves once a read balance covers one.
+#[tokio::test(flavor = "multi_thread")]
+async fn g8_a_handed_over_deal_serves_nothing_until_a_read_balance_covers_it() {
     const OTHER: [u8; 64] = stream_address(BOOK, 0x2b);
     let h = Harness::start(200).await;
     let mut other = deal_fields(OTHER);
     other["tls_spki_sha256"] = json!(hex::encode(h.tls_spki_sha256));
     other["order_counter"] = json!(2);
-    // The chain holds the deal, its handover and its funding; the event view has not read them.
-    h.node.lookups.lock().unwrap().extend([
-        event(BOOK, "tee.stream.deployed", pack(&other)),
-        event(OTHER, "tee.stream.handover", handover()),
-    ]);
-    h.node
-        .balances
-        .apply(&[event(OTHER, "tee.stream.funded", json!({"amount":211}))]);
-    // The event view stops inside its next read, before it reads balances.
-    h.node.stall.store(true, Ordering::SeqCst);
-    h.reads(1).await;
-    let refused = h.request_to(OTHER, 1).await;
-    assert_eq!(refused.status(), 402);
-    assert_eq!(
-        refused.json::<Value>().await.unwrap()["error"]["code"],
-        "not_covered"
-    );
-    let reads_of_other = || {
-        h.node
-            .balance_reads
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|stream| **stream == OTHER)
-            .count()
+    let deployed = event(BOOK, "tee.stream.deployed", pack(&other));
+    let rates = event(BOOK, "tee.stream.rates", rates(&other));
+    let not_covered = async || {
+        let refused = h.request_to(OTHER, 1).await;
+        assert_eq!(refused.status(), 402);
+        let body: Value = refused.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "not_covered");
+        assert_eq!(h.miner.infers.load(Ordering::SeqCst), 0);
     };
-    assert_eq!(reads_of_other(), 0, "a balance read on the request path");
-    assert_eq!(h.miner.infers.load(Ordering::SeqCst), 0);
-    assert_eq!(h.invoices(), 0);
-    // The background read brings the balance; the deal's request is then admitted.
-    h.node.lookups.lock().unwrap().clear();
-    h.node.stall.store(false, Ordering::SeqCst);
-    h.node.resume.notify_waiters();
-    h.reads(2).await;
-    assert!(reads_of_other() > 0);
-    let admitted = h.request_to(OTHER, 1).await;
-    assert_eq!(admitted.status(), 200);
+    let until = async |what: &str, seen: &(dyn Fn() -> bool + Sync)| {
+        let within = Duration::from_secs(10);
+        tokio::time::timeout(within, async {
+            while !seen() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    };
+    // The view brings the handover of the deal, whose balance read does not end.
+    let handed_over = event(OTHER, "tee.stream.handover", handover());
+    *h.node.held_balances.lock().unwrap() = vec![OTHER];
+    // The sends of the reads before end while the view still reads the block of the new deal, so
+    // only the end of that read brings its handover.
+    h.node.hold_events.store(true, Ordering::SeqCst);
+    let few = event(OTHER, "tee.stream.funded", json!({"amount":203}));
+    let new = [deployed, rates, few, handed_over];
+    h.node.events.lock().unwrap().extend(new);
+    until("the view reads the deal", &|| {
+        h.node.events.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.node.hold_events.store(false, Ordering::SeqCst);
+    h.node.resume.notify_one();
+    let handed_over = || {
+        let calls = h.node.calls.lock().unwrap();
+        calls
+            .iter()
+            .any(|c| c.method == "handover" && c.to == OTHER)
+    };
+    until("the handover", &handed_over).await;
+    let waiting = |count| h.node.waiting_balances.load(Ordering::SeqCst) == count;
+    until("the held balance read", &|| waiting(1)).await;
+    not_covered().await;
+    // The read balance is one short of the request's cost, and both deals are read at once.
+    *h.node.held_balances.lock().unwrap() = vec![STREAM, OTHER];
+    h.node.release_balances.notify_waiters();
+    until("two balance reads at once", &|| waiting(2)).await;
+    not_covered().await;
+    h.node.held_balances.lock().unwrap().clear();
+    h.node.release_balances.notify_waiters();
+    let more = event(OTHER, "tee.stream.funded", json!({"amount":1}));
+    h.node.events.lock().unwrap().push(more);
+    h.reads(3).await;
+    assert_eq!(h.request_to(OTHER, 1).await.status(), 200);
 }
 
-/// M P10 (test specification M09): for a deal the event view has not read,
-/// each fact the request-path lookup misses is refused on its own: no
-/// deployed event is `401 unknown_deal`, a handover without its deployed
-/// event too, and a deployed event without a handover is `410 closed`; a
-/// later request of that deal looks the handover up again and passes on to
-/// the funds check (`402 not_covered`, its balance not yet read). The miner
+/// M P10 (test specification M09): each missing fact is refused on its own. A deal that the event
+/// view has not read is `401 unknown_deal`; a deal without a handover is `410 closed`; once the
+/// view brings the handover, a request passes on to the funds check (`402 not_covered`). The miner
 /// gets no request.
 #[tokio::test(flavor = "multi_thread")]
-async fn p10_each_fact_missing_from_the_request_path_lookup_is_refused_on_its_own() {
+async fn p10_each_fact_missing_from_the_request_path_is_refused_on_its_own() {
+    const OTHER: [u8; 64] = stream_address(BOOK, 0x2c);
     let h = Harness::start(200).await;
-    let deal = |byte: u8, counter: u64| {
-        let address = stream_address(BOOK, byte);
-        let mut fields = deal_fields(address);
-        fields["tls_spki_sha256"] = json!(hex::encode(h.tls_spki_sha256));
-        fields["order_counter"] = json!(counter);
-        (address, event(BOOK, "tee.stream.deployed", pack(&fields)))
-    };
-    let code = |response: reqwest::Response| async move {
+    let mut fields = deal_fields(OTHER);
+    fields["tls_spki_sha256"] = json!(hex::encode(h.tls_spki_sha256));
+    fields["order_counter"] = json!(2);
+    let deployed = event(BOOK, "tee.stream.deployed", pack(&fields));
+    let rates = event(BOOK, "tee.stream.rates", rates(&fields));
+    let handed_over = event(OTHER, "tee.stream.handover", handover());
+    let refused = async || {
+        let response = h.request_to(OTHER, 1).await;
         let status = response.status().as_u16();
         let body: Value = response.json().await.unwrap();
         (status, body["error"]["code"].as_str().unwrap().to_string())
     };
-    let set = |events: Vec<Event>| *h.node.lookups.lock().unwrap() = events;
-    // Neither fact.
-    let (none, _) = deal(0x2c, 2);
-    set(vec![]);
-    assert_eq!(
-        code(h.request_to(none, 1).await).await,
-        (401, "unknown_deal".into())
-    );
-    // The handover alone.
-    let (no_deployed, _) = deal(0x2d, 3);
-    set(vec![event(no_deployed, "tee.stream.handover", handover())]);
-    assert_eq!(
-        code(h.request_to(no_deployed, 1).await).await,
-        (401, "unknown_deal".into())
-    );
-    // The deployed event alone.
-    let (no_handover, deployed) = deal(0x2e, 4);
-    set(vec![deployed.clone()]);
-    assert_eq!(
-        code(h.request_to(no_handover, 1).await).await,
-        (410, "closed".into())
-    );
-    // The handover appears: the next request looks it up again.
-    set(vec![
-        deployed,
-        event(no_handover, "tee.stream.handover", handover()),
-    ]);
-    assert_eq!(
-        code(h.request_to(no_handover, 1).await).await,
-        (402, "not_covered".into())
-    );
+    assert_eq!(refused().await, (401, "unknown_deal".into()));
+    let funded = event(OTHER, "tee.stream.funded", json!({"amount":1}));
+    h.node
+        .events
+        .lock()
+        .unwrap()
+        .extend([deployed, rates, funded]);
+    h.reads(2).await;
+    assert_eq!(refused().await, (410, "closed".into()));
+    h.node.events.lock().unwrap().push(handed_over);
+    h.reads(2).await;
+    assert_eq!(refused().await, (402, "not_covered".into()));
     assert_eq!(h.miner.infers.load(Ordering::SeqCst), 0);
     assert_eq!(h.invoices(), 0);
 }
@@ -802,6 +1044,73 @@ async fn p10_an_unreadable_receipt_keeps_the_claim_and_its_exposure() {
     let second = h.request(2).await;
     assert_eq!(second.status(), 402);
     assert_eq!(h.invoices(), 0);
+}
+
+/// T §10.6, §10.7, M P8, P10: a request holds the slot of its deal only while the miner runs it. The
+/// slot is free for the next request once the answer is delivered or the miner answers the receipt
+/// read: also after the buyer left or the answer broke, and also when the receipt gives no outcome,
+/// which leaves the money of the request claimed.
+#[tokio::test(flavor = "multi_thread")]
+async fn p10_a_request_with_an_unknown_outcome_leaves_the_slot_of_its_deal() {
+    for readable in [true, false] {
+        for end in ["read", "left", "cut"] {
+            let h = Harness::start(200).await;
+            h.one_slot_for_two().await;
+            if !readable {
+                *h.miner.receipt.lock().unwrap() = json!({"payload":"","sig":hex::encode([0; 64])});
+            }
+            let mut response = Some(h.request(1).await);
+            assert_eq!(response.as_ref().unwrap().status(), 200);
+            assert_eq!(h.request(2).await.status(), 429, "request 1 runs");
+            let sender = h.miner.sender.lock().unwrap().take().unwrap();
+            if end == "left" {
+                response = None;
+                // The seller program sees at a later chunk that the buyer left.
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let chunk = Bytes::from_static(b"data: {}\n\n");
+                    sender.send(Ok(chunk)).await.unwrap();
+                }
+            } else if end == "cut" {
+                let cut = std::io::Error::other("local test-only cut");
+                sender.send(Err(cut)).await.unwrap();
+            }
+            drop(sender);
+            if let Some(response) = response {
+                assert_eq!(response.bytes().await.is_ok(), end == "read");
+            }
+            h.free_slot(2, &format!("{end}, readable receipt: {readable}"))
+                .await;
+            if !readable {
+                assert_eq!(h.request(3).await.status(), 402, "{end}");
+            }
+        }
+    }
+}
+
+/// T §10.6, M P8, P10: only the miner's confirmation releases the slot after a lost reply.
+/// The claim stays even when the request ends.
+#[tokio::test]
+async fn p10_a_lost_reply_keeps_the_slot_until_the_miner_confirms_the_end() {
+    let h = Harness::start(200).await;
+    h.one_slot_for_two().await;
+    h.miner.lose_reply.store(true, Ordering::SeqCst);
+    assert_eq!(h.request(1).await.status(), 503);
+    assert_eq!(h.miner.infers.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.request(2).await.status(), 429, "request 1 may still run");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(600)).await;
+    tokio::time::resume();
+    assert_eq!(h.request(2).await.status(), 429);
+    let expected = format!("context={}", hex::encode(context(STREAM, 1)));
+    {
+        let queries = h.miner.end_queries.lock().unwrap();
+        assert!(!queries.is_empty() && queries.iter().all(|query| query == &expected));
+    }
+    h.miner.accept_end.store(true, Ordering::SeqCst);
+    h.free_slot(2, "after the miner confirms the end").await;
+    assert_eq!(h.request(3).await.status(), 402);
 }
 
 /// T §12.1 (TM-17): a receipt whose signed payload was changed after signing, that another key
@@ -1088,7 +1397,7 @@ async fn p12_a_cut_receipt_read_is_read_again_and_invoiced_once() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.method == "invoice")
+            .filter(|c| c.method == "invoice" && !is_refusal_list(c))
             .count()
     };
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1109,13 +1418,74 @@ async fn p12_a_cut_receipt_read_is_read_again_and_invoiced_once() {
     .unwrap();
     assert_eq!(invoices(), 1);
     assert_eq!(h.miner.receipt_reads.load(Ordering::SeqCst), 2);
+    finalize_first(&h).await;
     assert_eq!(h.miner.receipt_deletes.load(Ordering::SeqCst), 1);
+}
+
+/// T §10.6, §10.7, §10.12, M P3, P10, P12: whichever request to the miner gets no answer while a
+/// buyer's request is served and settled, its invoice goes out once and its receipt is deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn p10_a_served_request_is_invoiced_despite_each_miner_request_without_an_answer() {
+    let mut cycles = tokio::task::JoinSet::new();
+    for call in [
+        "GET /v1/receipts/",
+        "DELETE /v1/receipts/",
+        "PUT /v1/tool/state",
+        "GET /v1/status",
+        "PUT /v1/tool/admitted",
+        "POST /v1/offer",
+        "outage",
+    ] {
+        for fault in [
+            Fault::Status(502),
+            Fault::Status(500),
+            Fault::Status(429),
+            Fault::Broken,
+            Fault::Lost,
+        ] {
+            cycles.spawn(async move {
+                let h = Harness::start(200).await;
+                let response = h.request(1).await;
+                assert_eq!(response.status(), 200);
+                let mut body = response.bytes_stream();
+                body.next().await.unwrap().unwrap();
+                *h.miner.fault.lock().unwrap() = Some(match call {
+                    "outage" => {
+                        let end = tokio::time::Instant::now() + Duration::from_secs(3);
+                        (call, Fault::Outage(end))
+                    }
+                    _ => (call, fault),
+                });
+                *h.miner.sender.lock().unwrap() = None;
+                while body.next().await.is_some() {}
+                let settled = tokio::time::timeout(Duration::from_secs(20), async {
+                    while h.invoices() == 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    let closed = event(BOOK, "tee.request.closed", closed(STREAM, 1, 1, 10));
+                    h.node.events.lock().unwrap().push(closed);
+                    while h.miner.receipt_deletes.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                });
+                let settled = settled.await.is_ok();
+                assert!(settled, "{call} {fault:?}: {} invoices", h.invoices());
+                h.reads(2).await;
+                assert_eq!(h.invoices(), 1, "{call} {fault:?}");
+            });
+        }
+    }
+    let mut failed = 0;
+    while let Some(cycle) = cycles.join_next().await {
+        failed += usize::from(cycle.is_err());
+    }
+    assert_eq!(failed, 0, "requests that were not settled");
 }
 
 /// P3, T §10.12, §15: an invoice is sent only after a tool state that keeps
 /// its certificate was stored, and its receipt is deleted in the miner only
-/// after that send (§10.7). While the miner fails the `PUT`, both wait; a
-/// dispatch after a stored `PUT` sends the invoice once and then deletes.
+/// after finalized use (§10.7). While the miner fails the `PUT`, both wait; a
+/// dispatch after a stored `PUT` sends once and keeps the receipt until settlement.
 #[tokio::test(flavor = "multi_thread")]
 async fn p3_an_invoice_waits_while_its_tool_state_is_not_stored() {
     let h = Harness::start(200).await;
@@ -1153,12 +1523,40 @@ async fn p3_an_invoice_waits_while_its_tool_state_is_not_stored() {
     h.reads(2).await;
     assert_eq!(h.invoices(), 1);
     assert_eq!(h.miner.infers.load(Ordering::SeqCst), 1);
+    finalize_first(&h).await;
     let deleted = h.miner.deleted_at.lock().unwrap().clone();
     assert_eq!(deleted.len(), 1);
     assert!(
         first < deleted[0].0 && deleted[0].1 == 1,
         "deleted after the stored state and the invoice: {deleted:?}"
     );
+}
+
+/// T §15: a `PUT` of the tool state that fails otherwise than with `413` stops admission too:
+/// request 2 is refused before any provider work, and is served once a store succeeded.
+#[tokio::test(flavor = "multi_thread")]
+async fn t15_a_failed_state_write_stops_admission_until_a_store_succeeds() {
+    let h = Harness::start(200).await;
+    let funded = event(STREAM, "tee.stream.funded", json!({"amount":800}));
+    h.node.events.lock().unwrap().push(funded);
+    h.reads(2).await;
+    h.miner.refuse_state.store(500, Ordering::SeqCst);
+    h.finish_first().await;
+    h.refused_first().await;
+    h.reads(2).await;
+    let refused = h.request(2).await;
+    assert_eq!(refused.status(), 503);
+    assert_eq!(
+        refused.json::<Value>().await.unwrap()["error"]["code"],
+        "not_ready"
+    );
+    assert_eq!(h.miner.infers.load(Ordering::SeqCst), 1);
+    assert_eq!(h.invoices(), 0);
+    // The invoice of request 1 goes out only after its certificate was stored.
+    h.miner.refuse_state.store(0, Ordering::SeqCst);
+    h.first_invoice().await;
+    assert_eq!(h.request(2).await.status(), 200);
+    assert_eq!(h.miner.infers.load(Ordering::SeqCst), 2);
 }
 
 /// T §15, §6.1: a `PUT` refused with `413 too_large` keeps the earlier
@@ -1185,6 +1583,17 @@ async fn p3_a_tool_state_put_refused_as_too_large_does_not_hold_the_invoice() {
         .any(|s| keeps_first(s)));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_sealed_admission_never_reaches_inference() {
+    let h = Harness::start(200).await;
+    h.miner.status.lock().unwrap()["sealed"] = json!(true);
+    h.runtime.refresh().await.unwrap();
+    h.miner.refuse_state.store(413, Ordering::SeqCst);
+    assert_eq!(h.request(1).await.status(), 503);
+    assert_eq!(h.miner.infers.load(Ordering::SeqCst), 0);
+    assert_eq!(h.invoices(), 0);
+}
+
 /// M P10, T §10.7: on a sealing miner a `413 too_large` withholds the invoice and keeps its
 /// receipt; once a store fits, the stored record keeps the certificate and the ingress nonce of
 /// the send, and the invoice goes out exactly once.
@@ -1193,8 +1602,13 @@ async fn p10_a_sealing_miner_withholds_the_invoice_after_413_until_its_record_is
     let h = Harness::start(200).await;
     h.miner.status.lock().unwrap()["sealed"] = json!(true);
     h.runtime.refresh().await.unwrap();
+    let response = h.request(1).await;
+    assert_eq!(response.status(), 200);
     h.miner.refuse_state.store(413, Ordering::SeqCst);
-    h.finish_first().await;
+    let mut body = response.bytes_stream();
+    body.next().await.unwrap().unwrap();
+    *h.miner.sender.lock().unwrap() = None;
+    while body.next().await.is_some() {}
     h.refused_first().await;
     h.reads(3).await;
     assert_eq!(h.invoices(), 0, "an invoice sent without a stored record");
@@ -1225,6 +1639,42 @@ async fn p10_a_sealing_miner_withholds_the_invoice_after_413_until_its_record_is
     assert!(record["nonce"].as_u64().is_some(), "{record}");
 }
 
+/// M P11 (T §10.12): each call names the long cache time in the rates of its own deal, also 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn p11_each_call_names_the_long_cache_time_of_its_deal() {
+    const OTHER: [u8; 64] = stream_address(BOOK, 0x2d);
+    let h = Harness::start(200).await;
+    let mut other = deal_fields(OTHER);
+    other["tls_spki_sha256"] = json!(hex::encode(h.tls_spki_sha256));
+    other["order_counter"] = json!(2);
+    // G12: the text of the price list states the long cache time, here 43,200 s.
+    let mut stated = rates(&other);
+    stated["rates"] = json!(chat_rates(
+        [0, 43_200],
+        &[(100, [1_000_000, 250_000, 1_000_000, 1_000_000, 2_000_000])]
+    ));
+    let [(_, mut stored), (_, list)] = listed_offer(&stated["rates"], [0, 43_200]);
+    stored["list"] = list["data"].clone();
+    let stored = event(BOOK, "tee.offer.stored", stored);
+    h.node.events.lock().unwrap().extend([
+        stored,
+        event(BOOK, "tee.stream.deployed", pack(&other)),
+        event(BOOK, "tee.stream.rates", stated),
+        event(OTHER, "tee.stream.funded", json!({"amount":211})),
+        event(OTHER, "tee.stream.handover", handover()),
+    ]);
+    h.reads(2).await;
+    for (stream, seconds) in [(OTHER, "43200"), (STREAM, "0")] {
+        assert_eq!(h.request_to(stream, 1).await.status(), 200);
+        let query = h.miner.queries.lock().unwrap().pop().unwrap();
+        let named: Vec<_> = query
+            .split('&')
+            .filter_map(|pair| pair.strip_prefix("cache_long_s="))
+            .collect();
+        assert_eq!(named, [seconds], "{query}");
+    }
+}
+
 /// T §15, P10, P14: while the miner refuses the tool state with `413 too_large`, the seller
 /// program still sends each certificate, which lives only in its memory, and answers every new
 /// request of every deal `503 not_ready`. It tries a store only when its state shrinks, never when
@@ -1240,6 +1690,7 @@ async fn t15_a_state_refused_as_too_large_stops_admission_until_a_store_succeeds
     other["order_counter"] = json!(2);
     h.node.events.lock().unwrap().extend([
         event(BOOK, "tee.stream.deployed", pack(&other)),
+        event(BOOK, "tee.stream.rates", rates(&other)),
         event(OTHER, "tee.stream.funded", json!({"amount":211})),
         event(OTHER, "tee.stream.handover", handover()),
         event(STREAM, "tee.stream.funded", json!({"amount":800})),
@@ -1389,6 +1840,72 @@ async fn t15_a_certificate_finished_while_the_refusal_ends_is_stored_next() {
     .expect("the certificate of request 2 is stored");
 }
 
+/// M P10, T §6.1: the certificate of an admitted request always fits the
+/// miner's state, however little room the miner's other items leave, and a
+/// request without that room gets `503 not_ready` with its number free.
+#[tokio::test(flavor = "multi_thread")]
+async fn p10_a_request_is_admitted_only_with_real_room_for_its_certificate() {
+    let h = Harness::start(200).await;
+    h.node
+        .events
+        .lock()
+        .unwrap()
+        .push(event(STREAM, "tee.stream.funded", json!({"amount":800})));
+    h.reads(2).await;
+    // The miner has room for the seller key alone.
+    h.miner.fits.store(100, Ordering::SeqCst);
+    let refused = h.request(1).await;
+    assert_eq!(refused.status(), 503);
+    assert_eq!(
+        refused.json::<Value>().await.unwrap()["error"]["code"],
+        "not_ready"
+    );
+    assert_eq!(h.miner.refused.lock().unwrap().len(), 1);
+    assert_eq!(h.miner.infers.load(Ordering::SeqCst), 0);
+    // Exactly the measured room for one record.
+    let actual = h.miner.refused.lock().unwrap().last().unwrap().len();
+    h.miner.fits.store(actual, Ordering::SeqCst);
+    let first = h.request(1).await;
+    assert_eq!(first.status(), 200);
+    assert_eq!(h.request(2).await.status(), 503);
+    assert_eq!(h.miner.infers.load(Ordering::SeqCst), 1);
+    h.miner.refused.lock().unwrap().clear();
+    let mut body = first.bytes_stream();
+    body.next().await.unwrap().unwrap();
+    *h.miner.sender.lock().unwrap() = None;
+    while body.next().await.is_some() {}
+    h.first_invoice().await;
+    assert!(keeps_first(h.miner.states.lock().unwrap().last().unwrap()));
+    assert!(h.miner.refused.lock().unwrap().is_empty());
+    // B6: only settlement frees the space. The rejected number was not consumed.
+    h.node.events.lock().unwrap().push(event(
+        BOOK,
+        "tee.request.closed",
+        closed(STREAM, 1, 1, 200),
+    ));
+    h.runtime.refresh().await.unwrap();
+    h.reads(2).await;
+    assert_eq!(h.request(2).await.status(), 200);
+}
+
+/// M P10: requests that come together all get their room.
+#[tokio::test(flavor = "multi_thread")]
+async fn p10_requests_that_come_together_all_get_their_room() {
+    let h = Harness::start(200).await;
+    h.node
+        .events
+        .lock()
+        .unwrap()
+        .push(event(STREAM, "tee.stream.funded", json!({"amount":800})));
+    h.reads(2).await;
+    let answers = futures_util::future::join_all((1..=3).map(|n| h.request(n))).await;
+    let answers: Vec<_> = answers
+        .iter()
+        .map(|answer| answer.status().as_u16())
+        .collect();
+    assert_eq!(answers, [200; 3]);
+}
+
 /// T §10.7: a 413 still lets the invoice go out, but its receipt waits
 /// until the miner stores a state with the certificate or the stream records it.
 async fn invoice_with_a_memory_only_certificate(h: &Harness) {
@@ -1431,17 +1948,9 @@ async fn t10_7_after_413_the_receipt_waits_for_a_stored_certificate() {
     *h.miner.sender.lock().unwrap() = None;
     while second.next().await.is_some() {}
     drop(second);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while h.miner.receipt_deletes.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the stored refusal's receipt is deleted");
+    h.reads(3).await;
     assert!(h.runtime.kept_receipt(&STREAM, 2).is_some());
-    // The mock reuses its receipt ID. Count deletes for request 1 from here.
-    h.miner.deleted_at.lock().unwrap().clear();
-    h.miner.receipt_deletes.store(0, Ordering::SeqCst);
+    assert_eq!(h.miner.receipt_deletes.load(Ordering::SeqCst), 0);
     *h.miner.receipt.lock().unwrap() = receipt(1, certificate(STREAM, 1, 1));
 
     invoice_with_a_memory_only_certificate(&h).await;
@@ -1459,24 +1968,24 @@ async fn t10_7_after_413_the_receipt_waits_for_a_stored_certificate() {
         .push(event(BOOK, "tee.request.closed", closed(STREAM, 2, 5, 0)));
     h.runtime.refresh().await.unwrap();
 
+    assert!(h.runtime.kept_receipt(&STREAM, 1).is_some());
     let states = h.miner.states.lock().unwrap();
     let deleted = h.miner.deleted_at.lock().unwrap();
     assert_eq!(deleted.len(), 1);
     assert!(keeps_first(&states[deleted[0].0 - 1]));
     assert!(!keeps(&states[deleted[0].0 - 1], 2));
-    assert_eq!(deleted[0].1, 1);
+    assert_eq!(deleted[0].1, 2, "both queues became due together");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn t10_7_after_413_the_receipt_can_be_deleted_when_the_stream_records_it() {
     let h = Harness::start(200).await;
     invoice_with_a_memory_only_certificate(&h).await;
-    h.node.events.lock().unwrap().push(event(
-        BOOK,
-        "tee.request.closed",
-        json!({"stream":hex::encode(STREAM),"seller_wallet":hex::encode(SELLER_WALLET),
-            "n":1,"status":1,"amount":"10"}),
-    ));
+    h.node
+        .events
+        .lock()
+        .unwrap()
+        .push(event(BOOK, "tee.request.closed", closed(STREAM, 1, 1, 10)));
     h.reads(2).await;
     h.runtime.refresh().await.unwrap();
 
@@ -1545,11 +2054,12 @@ async fn p12_an_inference_answer_cut_after_its_head_is_invoiced_once_from_its_re
     assert_eq!(h.invoices(), 1);
     assert_eq!(h.miner.infers.load(Ordering::SeqCst), 1);
     assert_eq!(h.miner.receipt_reads.load(Ordering::SeqCst), 1);
+    finalize_first(&h).await;
     assert_eq!(h.miner.receipt_deletes.load(Ordering::SeqCst), 1);
 }
 
 /// M P14, T §10.6 step 7, §8.2: the provider's own `429` to an admitted attempt
-/// reaches the buyer with that status and the TMU3 refusal certificate of its
+/// reaches the buyer with that status and the TMU5 refusal certificate of its
 /// receipt in `error.metadata.certificate`, as C5 reads it; P12 sends the
 /// same certificate as the request's refusal.
 #[tokio::test(flavor = "multi_thread")]
@@ -1559,7 +2069,7 @@ async fn p14_a_provider_refusal_of_an_admitted_attempt_carries_its_certificate()
     // The certificate of status 4 with the provider's status as its code (T §12.3).
     let mut preimage =
         hex::decode(certificate(STREAM, 1, 4)["preimage"].as_str().unwrap()).unwrap();
-    preimage[121..123].copy_from_slice(&429u16.to_be_bytes());
+    preimage[109..111].copy_from_slice(&429u16.to_be_bytes());
     let sig = SigningKey::from_bytes(&MINER_SEED).sign(&Sha256::digest(&preimage));
     let cert = json!({"preimage":hex::encode(&preimage),"sig":hex::encode(sig.to_bytes())});
     let signed = receipt(1, cert.clone());
@@ -1576,7 +2086,7 @@ async fn p14_a_provider_refusal_of_an_admitted_attempt_carries_its_certificate()
     assert_eq!(response.status(), 429);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"]["metadata"]["certificate"], cert, "{body}");
-    assert_eq!(preimage[120], 4);
+    assert_eq!(preimage[108], 4);
     assert_eq!(body["error"]["metadata"]["provider_code"], 429);
     assert!(body["error"]["metadata"]["raw"]
         .as_str()
@@ -1587,7 +2097,7 @@ async fn p14_a_provider_refusal_of_an_admitted_attempt_carries_its_certificate()
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.method == "refusal")
+            .filter(|c| is_refusal_list(c))
             .count()
     };
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1601,7 +2111,7 @@ async fn p14_a_provider_refusal_of_an_admitted_attempt_carries_its_certificate()
 }
 
 /// An admitted provider response may contain a field named certificate. Only
-/// a valid TMU3 refusal for the original admission can bypass receipt opening.
+/// a valid TMU5 refusal for the original admission can bypass receipt opening.
 #[tokio::test(flavor = "multi_thread")]
 async fn p14_provider_cannot_supply_a_fake_refusal_certificate() {
     let h = Harness::start(200).await;
@@ -1614,7 +2124,7 @@ async fn p14_provider_cannot_supply_a_fake_refusal_certificate() {
     .unwrap();
     let mut preimage =
         hex::decode(certificate(STREAM, 1, 4)["preimage"].as_str().unwrap()).unwrap();
-    preimage[121..123].copy_from_slice(&502u16.to_be_bytes());
+    preimage[109..111].copy_from_slice(&502u16.to_be_bytes());
     let sig = SigningKey::from_bytes(&MINER_SEED).sign(&Sha256::digest(&preimage));
     let cert = json!({"preimage":hex::encode(&preimage),"sig":hex::encode(sig.to_bytes())});
     let signed = receipt(1, cert.clone());
@@ -1640,7 +2150,7 @@ async fn p14_provider_cannot_supply_a_fake_refusal_certificate() {
 fn provider_refusal(status: u16, refused: bool) -> (Value, Value) {
     let mut preimage =
         hex::decode(certificate(STREAM, 1, 4)["preimage"].as_str().unwrap()).unwrap();
-    preimage[121..123].copy_from_slice(&status.to_be_bytes());
+    preimage[109..111].copy_from_slice(&status.to_be_bytes());
     let sig = SigningKey::from_bytes(&MINER_SEED).sign(&Sha256::digest(&preimage));
     let cert = json!({"preimage":hex::encode(&preimage),"sig":hex::encode(sig.to_bytes())});
     let signed = receipt(1, cert.clone());
@@ -1684,7 +2194,7 @@ async fn p14_a_failed_receipt_read_does_not_hold_the_answer_for_the_event_view()
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.method == "refusal")
+            .filter(|c| is_refusal_list(c))
             .count()
     };
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1735,7 +2245,7 @@ async fn p14_unavailable_receipt_fails_delivery_and_preserves_the_original() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.method == "refusal")
+            .filter(|c| is_refusal_list(c))
             .count()
     };
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1777,7 +2287,7 @@ async fn p14_a_receipt_without_a_refusal_certificate_is_not_a_complete_answer() 
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.method == "refusal")
+            .filter(|c| is_refusal_list(c))
             .count(),
         0
     );
@@ -1821,4 +2331,96 @@ async fn p14_a_large_provider_refusal_keeps_its_certificate_within_the_buffer() 
     assert!(body["error"]["metadata"]["raw"]
         .as_str()
         .is_some_and(|raw| raw.len() == 1024 && raw.bytes().all(|b| b == b'"')));
+}
+
+/// T §10.7: "A receipt read that ends without a complete answer is read again at the next read of
+/// the event view, and its request gets one invoice": while the event view stalls nothing is read
+/// or invoiced; its next read brings one more read and one invoice.
+#[tokio::test(flavor = "multi_thread")]
+async fn t10_7_a_cut_receipt_read_waits_for_the_next_read_of_the_event_view() {
+    let h = Harness::start(200).await;
+    h.miner.receipt_cuts.store(1, Ordering::SeqCst);
+    let response = h.request(1).await;
+    assert_eq!(response.status(), 200);
+    let mut body = response.bytes_stream();
+    body.next().await.unwrap().unwrap();
+    h.node.stall.store(true, Ordering::SeqCst);
+    // The event view stands: no read is counted any more.
+    let mut views = usize::MAX;
+    while views != h.node.block_reads.load(Ordering::SeqCst) {
+        views = h.node.block_reads.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    *h.miner.sender.lock().unwrap() = None;
+    while body.next().await.is_some() {}
+    drop(body);
+    let reads = || h.miner.receipt_reads.load(Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while reads() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the receipt is read after the answer");
+    // The test's observation window; the seller program has no timer here.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!((reads(), h.invoices()), (1, 0));
+    h.node.stall.store(false, Ordering::SeqCst);
+    h.node.resume.notify_waiters();
+    let after = h.node.block_reads.load(Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while h.invoices() == 0 || h.node.block_reads.load(Ordering::SeqCst) < after + 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the next read of the event view repeats the receipt read");
+    assert_eq!((reads(), h.invoices()), (2, 1));
+}
+
+// P12, T 10.7. Wallet admission does not finalize any covered number.
+#[tokio::test(flavor = "multi_thread")]
+async fn invoice_receipt_waits_for_finalized_use() {
+    let h = Harness::start(200).await;
+    h.finish_first().await;
+    h.first_invoice().await;
+    h.reads(2).await;
+    assert_eq!(h.miner.receipt_deletes.load(Ordering::SeqCst), 0);
+    finalize_first(&h).await;
+    assert_eq!(h.miner.receipt_deletes.load(Ordering::SeqCst), 1);
+}
+
+async fn finalize_first(h: &Harness) {
+    assert_eq!(h.miner.receipt_deletes.load(Ordering::SeqCst), 0);
+    h.node
+        .events
+        .lock()
+        .unwrap()
+        .push(event(BOOK, "tee.request.closed", closed(STREAM, 1, 1, 10)));
+    h.runtime.refresh().await.unwrap();
+    h.reads(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_list_uses_the_miner_socket_and_one_wallet_ingress() {
+    let h = Harness::start(200).await;
+    h.finish_first().await;
+    h.first_invoice().await;
+    let calls = h.node.calls.lock().unwrap();
+    let call = calls.iter().find(|call| call.method == "invoice").unwrap();
+    let list = hex::decode(call.body["list"].as_str().expect("signed G12 list")).unwrap();
+    assert_eq!(
+        list.len(),
+        2 + 8 + (tee_market_api::InvoiceRow::MIN_LEN - 8) + 2 * 6
+    );
+    assert_eq!(&list[..2], &1u16.to_le_bytes());
+    assert_eq!(&list[2..10], &1u64.to_le_bytes());
+    // G8, S3: the deal pays for the Book's report, so the seller attaches nothing.
+    assert_eq!(call.value, 0);
+    assert_eq!(
+        hex::decode(call.body["sig"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        64
+    );
 }

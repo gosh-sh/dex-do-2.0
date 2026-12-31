@@ -27,8 +27,9 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{atomic::Ordering, Arc},
-    time::{Duration, Instant},
 };
+use tee_miner_provider_api::attested_tls::{client_config, spki_sha256};
+use tee_miner_provider_api::room::{collect, Room};
 use tee_miner_verifier::{
     verify_attestation, Collateral, EvidenceEnvelope, OsImagePolicy, Platform, ReleasePolicy,
     SnpUkiEntry, VerificationContext, VerificationPolicy,
@@ -44,16 +45,24 @@ use zeroize::Zeroizing;
 const RELEASE_POLICY: Option<(&str, u64)> = None;
 /// The SNP live qualification's image (`qualification-policy`, never a
 /// release) holds the platform policy of the qualified provider's machines
-/// and the historical baseline `policy_critical_at` 0; the admitted releases
+/// and the initial `policy_critical_at` 0; the admitted releases
 /// and their measurements come from the body of section 10.13.
 #[cfg(feature = "qualification-policy")]
 const RELEASE_POLICY: Option<(&str, u64)> = Some((include_str!("../qualification-policy.json"), 0));
 
 const INFO: &[u8] = b"tee-miner/v1/handoff";
-/// B's nonce of `POST /v1/import/start`, with A's nonce, when it was given,
-/// the number of the latest accepted body of section 10.13 then, and B's own
-/// public opening from that start with B's fresh evidence for A's nonce.
-pub(crate) type Imports = BTreeMap<[u8; 32], ([u8; 32], Instant, u64, Box<Own>)>;
+/// Only the latest start on B can finish.
+pub(crate) type Imports = Option<Import>;
+
+/// B's nonce of `POST /v1/import/start`, with A's nonce, the number of the
+/// latest accepted body of section 10.13 then, B's own public opening from
+/// that start with B's fresh evidence for A's nonce.
+pub(crate) struct Import {
+    nonce: [u8; 32],
+    peer_nonce: [u8; 32],
+    phase: u64,
+    own: Box<Own>,
+}
 
 /// One end's own public opening and its fresh evidence (section 6.2).
 pub(crate) struct Own {
@@ -93,8 +102,6 @@ impl LocalOpening {
     }
 }
 
-/// A nonce of `POST /v1/import/start` is single-use and valid for 60 s.
-const NONCE_LIFETIME: Duration = Duration::from_secs(60);
 /// The body of `POST /v1/import/finish` is at most 2 MiB (section 17).
 pub(crate) const FINISH_BODY: usize = 2 << 20;
 
@@ -118,7 +125,7 @@ impl Policy {
             verification: serde_json::from_str(verification)
                 .map_err(|_| "invalid compiled policy")?,
             critical_at,
-            client: client(crate::tls::miner_certificate_roots())?,
+            client: client(None)?,
             #[cfg(test)]
             port: 8700,
         })))
@@ -128,33 +135,21 @@ impl Policy {
     pub(crate) fn new_for_test(
         verification: VerificationPolicy,
         critical_at: u64,
-        root: &[u8],
         port: u16,
     ) -> Arc<Self> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(root.to_vec().into()).unwrap();
         Arc::new(Self {
             verification,
             critical_at,
-            client: client(roots).unwrap(),
+            client: client(None).unwrap(),
             port,
         })
     }
 }
 
-/// HTTPS validated for the target's host with the miner certificate roots
-/// (section 8.1), as an operator client connects (section 14, step 3).
-fn client(roots: rustls::RootCertStore) -> Result<reqwest::Client, String> {
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|_| "cannot configure handoff TLS")?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    reqwest::Client::builder()
-        .use_preconfigured_tls(tls)
+/// T section 6.2: only the initial attestation exchange precedes pinning.
+pub(crate) fn client(pin: Option<[u8; 32]>) -> Result<reqwest::Client, String> {
+    tee_miner_provider_api::watched_client()
+        .use_preconfigured_tls(client_config(pin)?)
         .tls_info(true)
         .https_only(true)
         .http1_only()
@@ -317,13 +312,6 @@ fn manifest_key(manifest: &Value, name: &str) -> Result<[u8; 32], ApiError> {
     decode_hex::<32>(key).map_err(|_| rejected())
 }
 
-fn spki_sha256(certificate: &[u8]) -> Option<[u8; 32]> {
-    match x509_parser::parse_x509_certificate(certificate) {
-        Ok(([], leaf)) => Some(Sha256::digest(leaf.public_key().raw).into()),
-        _ => None,
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
@@ -382,8 +370,12 @@ pub(crate) async fn import_start(
     let phase = miner.view_seq();
     {
         let mut imports = miner.imports.lock().unwrap_or_else(|e| e.into_inner());
-        imports.retain(|_, (_, at, _, _)| at.elapsed() < NONCE_LIFETIME);
-        imports.insert(own, (nonce, Instant::now(), phase, appraised));
+        *imports = Some(Import {
+            nonce: own,
+            peer_nonce: nonce,
+            phase,
+            own: appraised,
+        });
     }
     // Section 10.13: the commit needs a body accepted after the import began.
     miner.fresh_view(phase).await?;
@@ -430,12 +422,10 @@ pub(crate) fn check_finish(miner: &Miner, body: &[u8]) -> Result<Box<seal::State
     let nonce = input.evidence.nonce;
     let (peer_nonce, phase, own) = {
         let mut imports = miner.imports.lock().unwrap_or_else(|e| e.into_inner());
-        match imports.remove(&nonce) {
-            Some((peer_nonce, at, phase, own)) if at.elapsed() < NONCE_LIFETIME => {
-                (peer_nonce, phase, own)
-            }
-            _ => return Err(ApiError::new(StatusCode::CONFLICT, "stale_nonce")),
-        }
+        let import = imports
+            .take_if(|import| import.nonce == nonce)
+            .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "stale_nonce"))?;
+        (import.peer_nonce, import.phase, import.own)
     };
     let (policy, admitted) = with_admitted(miner, phase, |policy, body| {
         Ok((policy.clone(), body.clone()))
@@ -448,7 +438,7 @@ pub(crate) fn check_finish(miner: &Miner, body: &[u8]) -> Result<Box<seal::State
         .open(INFO, &[peer_nonce, nonce].concat(), &enc, &ct)
         .map_err(|_| ApiError::bad_secret())?;
     let moved = Moved::decode(&plaintext).ok_or_else(ApiError::bad_secret)?;
-    let [_, kem, tls, acme] = seal::miner_secrets(miner);
+    let [_, kem, tls] = seal::miner_secrets(miner);
     let keys = crypto::Keys::from_bytes(&moved.sign, &kem).ok_or_else(ApiError::bad_secret)?;
     if keys.sign_public != sign || moved.sign_mark != admitted.critical_at {
         return Err(rejected());
@@ -470,7 +460,6 @@ pub(crate) fn check_finish(miner: &Miner, body: &[u8]) -> Result<Box<seal::State
         sign: moved.sign,
         kem,
         tls,
-        acme,
         sign_mark: moved.sign_mark,
         keys_left: Default::default(),
         identity: Identity {
@@ -652,10 +641,13 @@ struct Started {
 /// answer.
 async fn send(
     policy: &Policy,
+    client: &reqwest::Client,
     target: &str,
     path: &str,
     body: Option<&Value>,
 ) -> Result<(StatusCode, bytes::Bytes, Vec<u8>), ()> {
+    #[cfg(not(test))]
+    let _ = policy;
     #[cfg(test)]
     let target = &format!(
         "{}:{}",
@@ -664,8 +656,8 @@ async fn send(
     );
     let url = format!("https://{target}{path}");
     let request = match body {
-        Some(body) => policy.client.post(url).json(body),
-        None => policy.client.get(url),
+        Some(body) => client.post(url).json(body),
+        None => client.get(url),
     };
     let response = request.send().await.map_err(|_| ())?;
     let leaf = response
@@ -675,7 +667,9 @@ async fn send(
         .map(<[u8]>::to_vec)
         .ok_or(())?;
     let status = response.status();
-    let body = response.bytes().await.map_err(|_| ())?;
+    let body = collect(response.bytes_stream(), Room::default())
+        .await
+        .ok_or(())?;
     Ok((status, body, leaf))
 }
 
@@ -735,14 +729,34 @@ pub(crate) async fn export(
     {
         let _ = changed.changed().await;
     }
+    // Probe admission closed under the same lock. Wait only for signatures
+    // still owed, never for deletion of a retained probe receipt.
+    let pending: Vec<_> = miner
+        .records
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .values()
+        .filter(|record| record.result.borrow().is_none())
+        .map(|record| record.result.clone())
+        .collect();
+    for mut result in pending {
+        let _ = result.wait_for(Option::is_some).await;
+    }
     let mut nonce = [0; 32];
     OsRng.fill_bytes(&mut nonce);
     let own = miner.keys.sign_public;
     let start = json!({"nonce":hex::encode(nonce),"sign":hex::encode(own),
         "measurements":secret.measurements,"collateral":secret.collateral});
-    let (status, body, leaf) = send(&policy, &input.target, "/v1/import/start", Some(&start))
-        .await
-        .map_err(|_| peer_error())?;
+    let (status, body, leaf) = send(
+        &policy,
+        &policy.client,
+        &input.target,
+        "/v1/import/start",
+        Some(&start),
+    )
+    .await
+    .map_err(|_| peer_error())?;
     let started = serde_json::from_slice::<Started>(&body)
         .ok()
         .filter(|_| status == StatusCode::OK)
@@ -818,6 +832,9 @@ pub(crate) async fn export(
                 finish,
             ))
         })?;
+    // T section 6.2: authenticate every new connection before sending the
+    // ciphertext or asking for status. Only start discovers the attested key.
+    let pinned = client(Some(tls)).map_err(|_| peer_error())?;
     if let Some(finish) = finish {
         let newly_possible = freeze.seal(tls, Mark::BeforeFinish).await?;
         // The admitted view and the chain time may have moved while the disk
@@ -841,7 +858,15 @@ pub(crate) async fn export(
             }
             return Err(error);
         }
-        match send(&policy, &input.target, "/v1/import/finish", Some(&finish)).await {
+        match send(
+            &policy,
+            &pinned,
+            &input.target,
+            "/v1/import/finish",
+            Some(&finish),
+        )
+        .await
+        {
             Ok((status, body, leaf)) if spki_sha256(&leaf) == Some(tls) => {
                 if status != StatusCode::OK {
                     // A pre-write refusal does not resolve an earlier attempt to B.
@@ -860,7 +885,7 @@ pub(crate) async fn export(
             let identity = miner.identity.read().unwrap_or_else(|e| e.into_inner());
             serde_json::to_value(&identity.owner_binding).map_err(|_| ApiError::internal())?
         };
-        let (status, body, leaf) = send(&policy, &input.target, "/v1/status", None)
+        let (status, body, leaf) = send(&policy, &pinned, &input.target, "/v1/status", None)
             .await
             .map_err(|_| peer_error())?;
         let held = serde_json::from_slice::<Value>(&body)
@@ -873,9 +898,13 @@ pub(crate) async fn export(
         // A slot from before the freeze was persisted may still reach done.
         freeze.seal(tls, Mark::AlreadyTaken).await?;
     }
-    // Step 5: A seals nothing more, and answers 200 only with both slots
-    // erased.
+    // The verified peer has taken over. No new TLS handshake may sign
+    // during erase. The existing connection can carry the final answer.
+    miner.tls_identity.transferred();
+    // Step 5: A seals nothing more, also no new keys of a later view, and
+    // answers 200 only with both slots erased.
     if let Some(disk) = &miner.disk {
+        disk.stop();
         if !disk.erase().await {
             return Err(ApiError::internal());
         }

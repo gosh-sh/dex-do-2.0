@@ -27,10 +27,65 @@ fn assert_rfc8785(bytes: &[u8]) {
     );
 }
 
+/// The members a record may lack: the ModuleEvidence and wallet Init of a DeliveryEvidence, the
+/// recheck of a RekeyAuthorization and the designated miner release of a UKI launch.
+const OPTIONAL: [&str; 4] = [
+    "buyer_wallet_init",
+    "module",
+    "recheck",
+    "vlek_miner_release",
+];
+
+/// The JSON pointer of every object in `v`.
+fn objects(v: &serde_json::Value, at: String, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(members) => {
+            for (name, v) in members {
+                objects(v, format!("{at}/{name}"), out);
+            }
+            out.push(at);
+        }
+        serde_json::Value::Array(items) => {
+            for (n, v) in items.iter().enumerate() {
+                objects(v, format!("{at}/{n}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// GOSH Sandbox §4 "exact fields": the canonical bytes `b` of a `T` with one more member, or
+/// without one that is not optional, in the record or any object inside it are malformed.
+fn exact_members<T: Record>(b: &[u8]) {
+    let v: serde_json::Value = serde_json::from_slice(b).unwrap();
+    let mut paths = Vec::new();
+    objects(&v, String::new(), &mut paths);
+    let refused = |v: &serde_json::Value| {
+        let bytes = serde_json::to_vec(v).unwrap();
+        matches!(T::from_canonical(&bytes), Err(Error::Malformed))
+    };
+    for path in &paths {
+        let mut more = v.clone();
+        let object = more.pointer_mut(path).unwrap().as_object_mut().unwrap();
+        object.insert("zzzz".into(), "1".into());
+        assert!(refused(&more), "one more member in {path:?}");
+        for name in v.pointer(path).unwrap().as_object().unwrap().keys() {
+            let mut less = v.clone();
+            let object = less.pointer_mut(path).unwrap().as_object_mut().unwrap();
+            object.remove(name);
+            assert!(
+                refused(&less) || OPTIONAL.contains(&name.as_str()),
+                "without {path}/{name}"
+            );
+        }
+    }
+}
+
 fn roundtrip<T: Record + PartialEq + std::fmt::Debug>(v: &T) -> Vec<u8> {
     let b = v.to_canonical();
     assert_rfc8785(&b);
     assert_eq!(&T::from_canonical(&b).unwrap(), v);
+    exact_members::<T>(&b);
     b
 }
 
@@ -46,8 +101,8 @@ fn terms() -> Terms {
     Terms {
         customer_pubkey: key(1),
         profile: profile(),
-        minutes: 60,
-        price_per_minute: 5,
+        seconds: 60,
+        price_per_second: 5,
         access_key: key(2),
         byop: false,
         seller_wallet: [6; 64],
@@ -108,7 +163,7 @@ fn session() -> Session {
         },
         accounting_pubkey: key(3),
         tls_spki_sha256: [13; 32],
-        endpoint: origin("https://203.0.113.7:8700"),
+        endpoint: [0xa7; 66],
         inference: None,
     }
 }
@@ -135,6 +190,7 @@ fn boot(module: bool) -> Boot {
         profile: profile(),
         tls_spki_sha256: [6; 32],
         endpoint: origin("https://[2001:db8::1]:8700"),
+        nonce: [0x34; 32],
         key: if module {
             BootKey::MachineIdSha256([7; 32])
         } else {
@@ -163,7 +219,7 @@ fn every_base_record_round_trips_canonically() {
     roundtrip(&SandboxConfigure {
         enabled: true,
         profile: profile(),
-        min_price_per_minute: u128::MAX,
+        min_price_per_second: u128::MAX,
         slots: u64::MAX,
     });
     roundtrip(&SandboxReleaseDaughter {
@@ -173,14 +229,13 @@ fn every_base_record_round_trips_canonically() {
     roundtrip(&ServiceBinding {
         service_package: [1; 32],
         order_package: [2; 32],
-        sponsor: [0; 64],
     });
     let t = terms();
     roundtrip(&t);
     assert!(t.inference.is_none());
     roundtrip(&OrderInit {
         network: [1; 32],
-        market_package_vector: [2; sbc3::VECTOR_LEN],
+        market_package_vector: [2; sbc3::VECTOR_LEN].into(),
         terms: t,
     });
     roundtrip(&DaughterOrder {
@@ -214,12 +269,12 @@ fn every_base_record_round_trips_canonically() {
         terms_sha256: [3; 32],
         challenge: [4; 32],
         seller_wallet: [5; 64],
-        parent_addresses: Vec::new(),
+        parent_addresses_sha256: sandbox_records::parent_addresses_sha256(&[], &[0; 32]),
     });
     roundtrip(&session());
     let mut inf = session();
     inf.inference = Some(SessionInference {
-        buyer_wallet_pubkey: key(9),
+        buyer_wallet: sandbox_records::BuyerWalletIdentity::LegacyPublicKey(key(9)),
         recovery_capsule_sha256: [1; 32],
         inference_policy_sha256: [2; 32],
     });
@@ -292,7 +347,7 @@ fn every_base_record_round_trips_canonically() {
                 terms_sha256: [1; 32],
                 challenge: [1; 32],
                 seller_wallet: [1; 64],
-                parent_addresses: Vec::new(),
+                parent_addresses_sha256: sandbox_records::parent_addresses_sha256(&[], &[0; 32]),
             }
             .to_canonical(),
         )
@@ -386,10 +441,9 @@ fn every_base_record_round_trips_canonically() {
     });
     let nr = NetworkRelease {
         network: [1; 32],
-        market_package_vector: [2; sbc3::VECTOR_LEN],
+        market_package_vector: [2; sbc3::VECTOR_LEN].into(),
         service_package: [3; 32],
         order_package: [4; 32],
-        sponsor: [0; 64],
         order_selected_code_id: [5; 32],
         order_code_hash: [6; 32],
         order_descriptor_hash: [7; 32],
@@ -523,6 +577,9 @@ fn hosting_profiles_are_exact_and_name_their_release() {
     ] {
         assert_eq!(e, Err(Error::Malformed));
     }
+    let mut longest = module.clone();
+    longest.provider_id = "sixteen-bytes-xy".into();
+    roundtrip(&longest);
     let mut tdx = module.clone();
     tdx.platform = "tdx".into();
     tdx.launch = "dstack".into();
@@ -535,6 +592,16 @@ fn hosting_profiles_are_exact_and_name_their_release() {
         Err(Error::Malformed)
     );
     let without = text(&direct).replacen(&format!(r#","csp_id":"{}""#, hex(b"cloud")), "", 1);
+    assert_eq!(
+        HostingProfile::from_canonical(without.as_bytes()),
+        Err(Error::Malformed)
+    );
+    let without = text(&direct).replacen(
+        &format!(r#","vlek_miner_release":"{}""#, "02".repeat(32)),
+        "",
+        1,
+    );
+    assert_ne!(without, text(&direct));
     assert_eq!(
         HostingProfile::from_canonical(without.as_bytes()),
         Err(Error::Malformed)
@@ -553,7 +620,6 @@ fn hosting_profiles_are_exact_and_name_their_release() {
         service_binding: ServiceBinding {
             service_package: [3; 32],
             order_package: [4; 32],
-            sponsor: [0; 64],
         },
         source: Source {
             snapshot_hash: [3; 32],
@@ -655,13 +721,13 @@ fn noncanonical_inputs_are_refused() {
     let c = SandboxConfigure {
         enabled: false,
         profile: p,
-        min_price_per_minute: 1,
+        min_price_per_second: 1,
         slots: 3,
     };
     let u128_over = edit(
         &c,
-        r#""min_price_per_minute":"1""#,
-        r#""min_price_per_minute":"340282366920938463463374607431768211456""#,
+        r#""min_price_per_second":"1""#,
+        r#""min_price_per_second":"340282366920938463463374607431768211456""#,
     );
     assert_eq!(
         SandboxConfigure::from_canonical(&u128_over),
@@ -669,13 +735,13 @@ fn noncanonical_inputs_are_refused() {
     );
     let max = edit(
         &c,
-        r#""min_price_per_minute":"1""#,
-        r#""min_price_per_minute":"340282366920938463463374607431768211455""#,
+        r#""min_price_per_second":"1""#,
+        r#""min_price_per_second":"340282366920938463463374607431768211455""#,
     );
     assert_eq!(
         SandboxConfigure::from_canonical(&max)
             .unwrap()
-            .min_price_per_minute,
+            .min_price_per_second,
         u128::MAX
     );
     assert_eq!(
@@ -742,16 +808,38 @@ fn strings_take_only_rfc8785_escapes() {
 fn origins_have_one_canonical_spelling() {
     for good in [
         "https://203.0.113.7:8700",
+        "https://203.0.113.7:8701",
+        "https://203.0.113.7:1024",
+        "https://203.0.113.7:65535",
         "https://[2001:db8::1]:8700",
+        "https://[2001:db8::1]:1024",
+        "https://[2001:db8::1]:65535",
         "https://[2001:db8:0:1:1:1:1:1]:8700",
         "https://[::1]:8700",
     ] {
         assert_eq!(origin(good).text(), good);
     }
+    assert_eq!(
+        origin("https://203.0.113.7:40123"),
+        Origin("203.0.113.7".parse().unwrap(), 40123)
+    );
     for bad in [
         "https://203.0.113.07:8700",
-        "https://203.0.113.7:8701",
+        "https://203.0.113.7:0",
+        "https://203.0.113.7:443",
+        "https://203.0.113.7:1023",
+        "https://203.0.113.7:65536",
+        "https://203.0.113.7:08700",
+        "https://203.0.113.7:+8700",
+        "https://203.0.113.7:",
+        "https://[2001:db8::1]",
+        "https://[2001:db8::1]:80",
+        "https://[fe80::1%1]:8700",
+        "https://[2001:db8::1]:1023",
         "https://203.0.113.7:8700/",
+        "https://203.0.113.7:8700/v1",
+        "https://203.0.113.7:8700?x=1",
+        "https://203.0.113.7:8700#x",
         "http://203.0.113.7:8700",
         "https://203.0.113.7",
         "https://user@203.0.113.7:8700",
@@ -801,17 +889,17 @@ fn terms_economics_and_optional_features() {
     assert_eq!(t.rent(), Ok(300));
     let refused = |from: &str, to: &str| Terms::from_canonical(&edit(&t, from, to));
     assert_eq!(
-        refused(r#""minutes":"60""#, r#""minutes":"0""#),
+        refused(r#""seconds":"60""#, r#""seconds":"0""#),
         Err(Error::Malformed)
     );
     assert_eq!(
-        refused(r#""price_per_minute":"5""#, r#""price_per_minute":"0""#),
+        refused(r#""price_per_second":"5""#, r#""price_per_second":"0""#),
         Err(Error::Malformed)
     );
     assert_eq!(
         refused(
-            r#""price_per_minute":"5""#,
-            r#""price_per_minute":"340282366920938463463374607431768211455""#
+            r#""price_per_second":"5""#,
+            r#""price_per_second":"340282366920938463463374607431768211455""#
         ),
         Err(Error::Overflow)
     );
@@ -881,7 +969,7 @@ fn inference_terms_add_exactly_the_recovery_key_and_policy() {
     );
     assert!(
         s.ends_with(&format!(
-            r#""recovery_key":"{}","referral_policy":{{"covered":true}},"seller_wallet":"{}"}}"#,
+            r#""recovery_key":"{}","referral_policy":{{"covered":true}},"seconds":"60","seller_wallet":"{}"}}"#,
             hex(&[9; 32]),
             hex(&[6; 64])
         )),
@@ -1027,19 +1115,40 @@ fn terms_bind_one_seller_and_no_software_module() {
     let seller = format!(r#","seller_wallet":"{}""#, hex(&[6; 64]));
     assert_eq!(refused(&seller, ""), Err(Error::Malformed));
     assert_eq!(
-        refused(r#""minutes":"60","#, r#""minutes":"60","modules":[],"#),
+        refused(r#""seconds":"60","#, r#""seconds":"60","modules":[],"#),
         Err(Error::Malformed)
     );
     let c = SandboxConfigure {
         enabled: true,
         profile: profile(),
-        min_price_per_minute: 1,
+        min_price_per_second: 1,
         slots: 1,
     };
     assert!(!String::from_utf8(roundtrip(&c)).unwrap().contains("module"));
     assert!(!String::from_utf8(roundtrip(&session()))
         .unwrap()
         .contains("module"));
+}
+
+/// Interfaces §2 Session: `endpoint` is the 66-byte address box in lowercase hex and nothing else,
+/// so no canonical Session holds an address.
+#[test]
+fn a_session_holds_an_address_box_and_no_address() {
+    let mut s = session();
+    s.endpoint = core::array::from_fn(|at| at as u8 | 0x80);
+    let text = String::from_utf8(roundtrip(&s)).unwrap();
+    assert!(text.contains(&format!(r#""endpoint":"{}","#, hex(&s.endpoint))));
+    let own = format!(r#""{}""#, hex(&s.endpoint));
+    for other in [
+        r#""https://203.0.113.7:8700""#.to_owned(),
+        r#""""#.to_owned(),
+        format!(r#""{}""#, hex(&s.endpoint[1..])),
+        format!(r#""{}00""#, hex(&s.endpoint)),
+        own.to_uppercase(),
+    ] {
+        let read = Session::from_canonical(&edit(&s, &own, &other));
+        assert_eq!(read, Err(Error::Malformed), "{other}");
+    }
 }
 
 #[test]
@@ -1052,7 +1161,7 @@ fn boot_and_session_member_sets_follow_their_route() {
     );
     let mut s = session();
     s.inference = Some(SessionInference {
-        buyer_wallet_pubkey: key(9),
+        buyer_wallet: sandbox_records::BuyerWalletIdentity::LegacyPublicKey(key(9)),
         recovery_capsule_sha256: [1; 32],
         inference_policy_sha256: [2; 32],
     });
@@ -1153,7 +1262,7 @@ fn boot_and_session_member_sets_follow_their_route() {
                 terms_sha256: [1; 32],
                 challenge: [1; 32],
                 seller_wallet: [1; 64],
-                parent_addresses: Vec::new(),
+                parent_addresses_sha256: sandbox_records::parent_addresses_sha256(&[], &[0; 32]),
             },
             parent_signature: [1; 64],
             assignment_signature: [2; 64],
@@ -1175,7 +1284,7 @@ fn boot_and_session_member_sets_follow_their_route() {
         );
         let mut inference = evidence.clone();
         inference.session.record.inference = Some(SessionInference {
-            buyer_wallet_pubkey: key(9),
+            buyer_wallet: sandbox_records::BuyerWalletIdentity::LegacyPublicKey(key(9)),
             recovery_capsule_sha256: [1; 32],
             inference_policy_sha256: [2; 32],
         });
@@ -1326,8 +1435,11 @@ fn sbc3_layout_signature_and_carrier() {
     let p = pre.to_bytes();
     assert_eq!(p.len(), 123);
     assert_eq!(&p[..5], b"SBC3\x01");
+    assert_eq!(&p[5..37], &sha(&expect));
     assert_eq!(&p[37..45], &[0; 8]);
     assert_eq!(&p[45..53], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(&p[53..85], &sha(&opening));
+    assert_eq!(&p[85..117], &key(5));
     assert_eq!(&p[117..], &[0; 6]);
     let cert = Certificate {
         preimage: pre,
@@ -1404,7 +1516,7 @@ fn identities_and_report_data() {
     // The hash form of the K1 account id equals the market's K1.
     let init = OrderInit {
         network: [1; 32],
-        market_package_vector: [2; sbc3::VECTOR_LEN],
+        market_package_vector: [2; sbc3::VECTOR_LEN].into(),
         terms: terms(),
     }
     .to_canonical();
@@ -1423,10 +1535,9 @@ fn identities_and_report_data() {
     vector[288..].fill(10);
     let nr = NetworkRelease {
         network: [1; 32],
-        market_package_vector: vector,
+        market_package_vector: vector.into(),
         service_package: [0; 32],
         order_package: [0; 32],
-        sponsor: [0; 64],
         order_selected_code_id: [0; 32],
         order_code_hash: [0; 32],
         order_descriptor_hash: [0; 32],
@@ -1440,13 +1551,12 @@ fn identities_and_report_data() {
 #[test]
 fn service_init_layout_and_k1_address() {
     use sandbox_records::sbc3::ServiceInit;
-    let vector: sbc3::Vector = core::array::from_fn(|i| 1 + (i / 32) as u8);
+    let vector = sbc3::Vector::fresh(core::array::from_fn(|i| 1 + (i / 32) as u8));
     let init = ServiceInit {
         network: [0x11; 32],
         vector,
         seller_key: [0x5a; 32],
         order_package: [0x44; 32],
-        sponsor: [0; 64],
     };
     let bytes = init.to_bytes();
     assert_eq!(&bytes[..32], &bytes[32..64]);
@@ -1455,13 +1565,25 @@ fn service_init_layout_and_k1_address() {
         &[0x5a; 32]
     );
     assert_eq!(ServiceInit::parse(&bytes).unwrap(), init);
-    let mut split = bytes;
+    let mut split = bytes.clone();
     split[40] ^= 1;
     assert!(ServiceInit::parse(&split).is_err());
-    // GOSH Sandbox §4: reserved[64]=zero; any sponsor byte is refused.
-    let mut sponsored = bytes;
-    sponsored[sbc3::SERVICE_INIT_LEN - 1] = 1;
-    assert!(ServiceInit::parse(&sponsored).is_err());
+    assert_eq!(bytes.len(), 480);
+    let mut anchored = vector.to_vec();
+    anchored.extend_from_slice(b"ROOT");
+    anchored.extend_from_slice(&[42; 32]);
+    let retained = ServiceInit {
+        vector: sbc3::Vector::parse(&anchored).unwrap(),
+        ..init
+    };
+    let encoded = retained.to_bytes();
+    assert_eq!(&encoded[64..64 + anchored.len()], anchored);
+    assert_eq!(ServiceInit::parse(&encoded).unwrap(), retained);
+    assert_ne!(retained.address(&[0x33; 32]), init.address(&[0x33; 32]));
+    assert_ne!(retained.seller_wallet(), init.seller_wallet());
+    let mut old = bytes.to_vec();
+    old.extend_from_slice(&[0; 64]);
+    assert!(ServiceInit::parse(&old).is_err());
     assert!(ServiceInit::parse(&bytes[..sbc3::SERVICE_INIT_LEN - 1]).is_err());
     let wallet = sbc3::wallet(&[0x11; 32], &vector, &[0x5a; 32]).unwrap();
     assert_eq!(init.seller_wallet().unwrap(), wallet);
@@ -1483,33 +1605,40 @@ fn recovery_aad_is_domain_network_and_order() {
     assert_eq!(sbc3::CAPSULE_LEN, 32 + 48);
 }
 
-/// GOSH Sandbox §4: ServiceBinding retains `sponsor` as exactly 64 zero bytes, never a sponsor;
-/// a ServiceBinding or a NetworkRelease naming any other sponsor is malformed.
+/// ServiceBinding and NetworkRelease reject the removed sponsor field.
 #[test]
-fn a_nonzero_sponsor_is_malformed() {
+fn a_sponsor_field_is_malformed() {
     let binding = ServiceBinding {
         service_package: [1; 32],
         order_package: [2; 32],
-        sponsor: [3; 64],
     };
+    let text = String::from_utf8(binding.to_canonical()).unwrap();
+    let old = format!(
+        "{},\"sponsor\":\"{}\"}}",
+        &text[..text.len() - 1],
+        "00".repeat(64)
+    );
     assert_eq!(
-        ServiceBinding::from_canonical(&binding.to_canonical()),
+        ServiceBinding::from_canonical(old.as_bytes()),
         Err(Error::Malformed)
     );
     let release = NetworkRelease {
         network: [1; 32],
-        market_package_vector: [2; sbc3::VECTOR_LEN],
+        market_package_vector: [2; sbc3::VECTOR_LEN].into(),
         service_package: [3; 32],
         order_package: [4; 32],
-        sponsor: [0; 64],
         order_selected_code_id: [5; 32],
         order_code_hash: [6; 32],
         order_descriptor_hash: [7; 32],
     };
-    let mut sponsored = release;
-    sponsored.sponsor[63] = 1;
+    let text = String::from_utf8(release.to_canonical()).unwrap();
+    let old = format!(
+        "{},\"sponsor\":\"{}\"}}",
+        &text[..text.len() - 1],
+        "00".repeat(64)
+    );
     assert_eq!(
-        NetworkRelease::from_canonical(&sponsored.to_canonical()),
+        NetworkRelease::from_canonical(old.as_bytes()),
         Err(Error::Malformed)
     );
     assert_eq!(
@@ -1541,6 +1670,17 @@ fn a_daughter_order_without_its_hosting_profile_is_malformed() {
         price: 5,
     };
     let canonical = String::from_utf8(order.to_canonical()).unwrap();
+    let v2 = DaughterOrderV2 {
+        order: order.clone(),
+        ordering_wallet_id: [0xA2; 32],
+        seller_generation: 1,
+        seller_wallet_id: [0xA1; 32],
+    };
+    assert_eq!(
+        DaughterOrderV2::from_canonical(&v2.to_canonical()).unwrap(),
+        v2
+    );
+    assert_ne!(v2.sha256(), order.sha256());
     let field = format!(r#""hosting_profile_sha256":"{}","#, "0c".repeat(32));
     assert!(canonical.contains(&field), "{canonical}");
     let stripped = canonical.replace(&field, "");
@@ -1581,5 +1721,276 @@ fn placement_binds_the_hosting_profile() {
             Placement::from_canonical(without.as_bytes()),
             Err(Error::Malformed)
         );
+    }
+}
+
+/// GOSH Sandbox §4 "exact fields" for the two records of the parent and its typed signer that no
+/// other record holds.
+#[test]
+fn the_rekey_trigger_and_the_order_decision_are_exact() {
+    roundtrip(&RekeyStart {
+        network: [1; 32],
+        lease: [2; 64],
+        previous_binding_sha256: [3; 32],
+        challenge: [4; 32],
+    });
+    roundtrip(&Decision {
+        block_id: [1; 32],
+        order_init_hash: [2; 32],
+        terms_sha256: [3; 32],
+        checkpoint_time: 1,
+        authority_until: u64::MAX,
+        registration: [4; sbc3::REGISTRATION_LEN],
+    });
+}
+
+/// Interfaces §1: every member of a Profile is positive.
+#[test]
+fn a_profile_takes_one_and_refuses_zero_in_each_member() {
+    let with = |vcpu: u64, ram: u64, disk: u64| {
+        let text = format!(r#"{{"disk_mib":"{disk}","ram_mib":"{ram}","vcpu":"{vcpu}"}}"#);
+        Profile::from_canonical(text.as_bytes())
+    };
+    let least = Profile {
+        vcpu: 1,
+        ram_mib: 1,
+        disk_mib: 1,
+    };
+    assert_eq!(with(1, 1, 1).unwrap(), least);
+    for (vcpu, ram, disk) in [(0, 1, 1), (1, 0, 1), (1, 1, 0)] {
+        assert!(with(vcpu, ram, disk).is_err(), "{vcpu} {ram} {disk}");
+    }
+}
+
+/// Extensions X6: the signed Qualification has exactly its fourteen members, in the canonical
+/// order, each a different value here and the text written out; a missing, unknown, doubled or
+/// moved member is refused.
+#[test]
+fn the_qualification_is_its_exact_canonical_text() {
+    use sandbox_records::protected::{Qualification, QualificationAnswer};
+    let qualification = Qualification {
+        network: [1; 32],
+        deal: [2; 64],
+        book: [3; 64],
+        seller_wallet: [4; 64],
+        provider: "https://api.example.com/v1".into(),
+        model: "vendor/model-1".into(),
+        registration_sha256: [5; 32],
+        seller_tls_spki_sha256: [6; 32],
+        seller_connection_sha256: [7; 32],
+        tee_profile_sha256: [8; 32],
+        upstream_session_sha256: [9; 32],
+        evidence_sha256: [0x0a; 32],
+        challenge: [0x0b; 32],
+    };
+    let x32 = |byte: &str| byte.repeat(32);
+    let a64 = |byte: &str| byte.repeat(64);
+    let members = [
+        format!(r#""book":"{}""#, a64("03")),
+        format!(r#""challenge":"{}""#, x32("0b")),
+        format!(r#""deal":"{}""#, a64("02")),
+        r#""domain":"gosh-sandbox/inference-qualification""#.to_owned(),
+        format!(r#""evidence_sha256":"{}""#, x32("0a")),
+        r#""model":"vendor/model-1""#.to_owned(),
+        format!(r#""network":"{}""#, x32("01")),
+        r#""provider":"https://api.example.com/v1""#.to_owned(),
+        format!(r#""registration_sha256":"{}""#, x32("05")),
+        format!(r#""seller_connection_sha256":"{}""#, x32("07")),
+        format!(r#""seller_tls_spki_sha256":"{}""#, x32("06")),
+        format!(r#""seller_wallet":"{}""#, a64("04")),
+        format!(r#""tee_profile_sha256":"{}""#, x32("08")),
+        format!(r#""upstream_session_sha256":"{}""#, x32("09")),
+    ];
+    let text = |members: &[String]| format!("{{{}}}", members.join(","));
+    assert_eq!(qualification.canonical().unwrap(), text(&members));
+    let open = |members: &[String]| {
+        let answer = format!(
+            r#"{{"binding":{},"evidence":"00","signature":"{}"}}"#,
+            text(members),
+            "00".repeat(64)
+        );
+        QualificationAnswer::open(answer.as_bytes(), 1 << 20).map(|answer| answer.binding)
+    };
+    assert_eq!(open(&members).unwrap(), qualification);
+    for at in 0..members.len() {
+        let mut missing = members.to_vec();
+        missing.remove(at);
+        assert!(open(&missing).is_err(), "without {}", members[at]);
+        let mut doubled = members.to_vec();
+        doubled.insert(at, members[at].clone());
+        assert!(open(&doubled).is_err(), "twice {}", members[at]);
+    }
+    let mut unknown = members.to_vec();
+    unknown.push(r#""zone":"x""#.into());
+    assert!(open(&unknown).is_err());
+    let mut moved = members.to_vec();
+    moved.swap(0, 1);
+    assert!(open(&moved).is_err());
+}
+
+/// Extensions X6: the digest of an evidence read is SHA-256 of these literal bytes, for both paths:
+/// the domain, NUL, the deal, the seller's key hash, "POST", one length byte, the path, the body
+/// hash and the exporter.
+#[test]
+fn the_evidence_read_digest_is_that_of_its_exact_preimage() {
+    use sha2::{Digest, Sha256};
+    for (length, path) in [(0x13, "/v1/sandbox/qualify"), (0x13, "/v1/sandbox/receipt")] {
+        let mut preimage = b"tee-market/v1/evidence-read\x00".to_vec();
+        preimage.extend([0xd1; 64]);
+        preimage.extend([0xd2; 32]);
+        preimage.extend(b"POST");
+        preimage.push(length);
+        preimage.extend(path.as_bytes());
+        preimage.extend([0xd3; 32]);
+        preimage.extend([0xd4; 32]);
+        assert_eq!(preimage.len(), 28 + 64 + 32 + 4 + 1 + 19 + 64);
+        let digest = protected::evidence_read_digest(
+            &[0xd1; 64],
+            &[0xd2; 32],
+            path,
+            &[0xd3; 32],
+            &[0xd4; 32],
+        );
+        assert_eq!(digest[..], Sha256::digest(&preimage)[..]);
+    }
+}
+
+/// The public Session carries only a canonical fixed-size box; its contents
+/// are authenticated by the record digest but interpreted only by the buyer.
+#[test]
+fn session_address_boxes_are_opaque_and_exactly_66_bytes() {
+    for endpoint in [[0; 66], [0xff; 66], [0xa7; 66]] {
+        let mut value = session();
+        value.endpoint = endpoint;
+        let encoded = value.to_canonical();
+        assert_eq!(Session::from_canonical(&encoded).unwrap(), value);
+        assert!(String::from_utf8(encoded)
+            .unwrap()
+            .contains(&format!("\"endpoint\":\"{}\"", hex(&endpoint))));
+    }
+    let value = session();
+    let encoded = String::from_utf8(value.to_canonical()).unwrap();
+    let field = format!("\"endpoint\":\"{}\"", hex(&value.endpoint));
+    for invalid in [
+        hex(&[0xa7; 65]),
+        hex(&[0xa7; 67]),
+        hex(&value.endpoint).to_uppercase(),
+    ] {
+        let wrong = encoded.replace(&field, &format!("\"endpoint\":\"{invalid}\""));
+        assert_ne!(wrong, encoded);
+        assert_eq!(
+            Session::from_canonical(wrong.as_bytes()),
+            Err(Error::Malformed)
+        );
+    }
+    let mut changed = value.clone();
+    changed.endpoint[65] ^= 1;
+    assert_ne!(changed.sha256(), value.sha256());
+}
+
+/// The private Boot still names the actual endpoint. Its fresh nonce is
+/// canonical record data and changes the public commitment to that Boot.
+#[test]
+fn boot_nonce_is_required_and_committed() {
+    for module in [false, true] {
+        let first = boot(module);
+        let mut second = first.clone();
+        second.nonce[0] ^= 1;
+        assert_ne!(first.sha256(), second.sha256());
+        assert_eq!(
+            Boot::from_canonical(&second.to_canonical()).unwrap(),
+            second
+        );
+        let encoded = String::from_utf8(first.to_canonical()).unwrap();
+        let field = format!(",\"nonce\":\"{}\"", hex(&first.nonce));
+        let missing = encoded.replace(&field, "");
+        assert_ne!(missing, encoded);
+        assert_eq!(
+            Boot::from_canonical(missing.as_bytes()),
+            Err(Error::Malformed)
+        );
+    }
+}
+
+#[test]
+fn configured_root_vector_roundtrips_exact_signed_records_and_addresses() {
+    use sandbox_records::sbc3::{ServiceInit, Vector};
+    use tee_market_api::k1;
+    let raw = [2; sbc3::VECTOR_LEN];
+    let mut configured = raw.to_vec();
+    configured.extend_from_slice(b"ROOT");
+    configured.extend_from_slice(&[0x91; 32]);
+    let anchor = Vector::parse(&configured).unwrap();
+    let legacy = Vector::parse(&raw).unwrap();
+    assert_eq!(anchor.as_slice(), configured);
+    assert_eq!(legacy.as_slice(), raw);
+    let shared = sbc3::shared(&[1; 32], &anchor).unwrap();
+    assert_eq!(k1::shared_init(&shared), configured);
+    assert_eq!(
+        k1::mining_root(&shared).0,
+        [[1; 32], [0x91; 32]].concat().as_slice()
+    );
+    assert_ne!(
+        sbc3::wallet(&[1; 32], &legacy, &key(3)).unwrap(),
+        sbc3::wallet(&[1; 32], &anchor, &key(3)).unwrap()
+    );
+    assert_ne!(
+        sbc3::operator_order(&[1; 32], &legacy, &[4; 32]).unwrap(),
+        sbc3::operator_order(&[1; 32], &anchor, &[4; 32]).unwrap()
+    );
+    let release = NetworkRelease {
+        network: [1; 32],
+        market_package_vector: anchor,
+        service_package: [3; 32],
+        order_package: [4; 32],
+        order_selected_code_id: [5; 32],
+        order_code_hash: [6; 32],
+        order_descriptor_hash: [7; 32],
+    };
+    assert_eq!(
+        NetworkRelease::from_canonical(&release.to_canonical()).unwrap(),
+        release
+    );
+    let init = OrderInit {
+        network: [1; 32],
+        market_package_vector: anchor,
+        terms: terms(),
+    };
+    assert_eq!(
+        OrderInit::from_canonical(&init.to_canonical()).unwrap(),
+        init
+    );
+    let service = ServiceInit {
+        network: [1; 32],
+        vector: anchor,
+        seller_key: key(3),
+        order_package: [4; 32],
+    };
+    let bytes = service.to_bytes();
+    assert_eq!(bytes.len(), sbc3::CONFIGURED_SERVICE_INIT_LEN);
+    assert_eq!(ServiceInit::parse(&bytes).unwrap(), service);
+    let old = ServiceInit {
+        vector: legacy,
+        ..service
+    };
+    assert_ne!(
+        old.address(&release.service_package).unwrap(),
+        service.address(&release.service_package).unwrap()
+    );
+    for bad in [
+        configured[..387].to_vec(),
+        [configured.as_slice(), &[0]].concat(),
+        {
+            let mut v = configured.clone();
+            v[352] ^= 1;
+            v
+        },
+        {
+            let mut v = configured;
+            v[356..].fill(0);
+            v
+        },
+    ] {
+        assert!(Vector::parse(&bad).is_err());
     }
 }

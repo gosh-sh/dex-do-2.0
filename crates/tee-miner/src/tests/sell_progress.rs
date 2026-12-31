@@ -11,6 +11,7 @@ enum History {
     Open,
     Closing,
     Frozen,
+    MissingBalance,
     MissingEnd,
 }
 
@@ -41,6 +42,7 @@ fn seller() -> Seller {
 fn replay(s: &mut Seller, old_wallet: bool, history: History) {
     let emit = |s: &mut Seller, source, name: &str, data| {
         s.observe(Event {
+            chain_order: String::new(),
             id: name.as_bytes().to_vec(),
             source,
             name: name.into(),
@@ -53,7 +55,7 @@ fn replay(s: &mut Seller, old_wallet: bool, history: History) {
         emit(
             s,
             SELLER_WALLET,
-            "tee.registration",
+            "tee.registration_v2",
             registration(NOW - 100, NOW + 1000),
         );
     }
@@ -61,7 +63,7 @@ fn replay(s: &mut Seller, old_wallet: bool, history: History) {
         s,
         BOOK,
         "tee.book.created",
-        json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0}),
+        json!({"model_name":MODEL,"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0}),
     );
     if history != History::Empty {
         let mut fields = deal_fields(STREAM);
@@ -69,6 +71,7 @@ fn replay(s: &mut Seller, old_wallet: bool, history: History) {
             fields["miner_pubkey"] = json!(hex::encode([0x79; 32]));
         }
         emit(s, BOOK, "tee.stream.deployed", pack(&fields));
+        emit(s, BOOK, "tee.stream.rates", rates(&fields));
         emit(s, STREAM, "tee.stream.funded", json!({"amount":1000}));
         if !old_wallet {
             emit(s, STREAM, "tee.stream.handover", handover());
@@ -79,14 +82,14 @@ fn replay(s: &mut Seller, old_wallet: bool, history: History) {
             s,
             STREAM,
             "tee.stream.closing",
-            json!({"ends_at": NOW + 1200}),
+            json!({"requested_at":NOW + 1200}),
         );
     }
     if !old_wallet {
         emit(
             s,
             SELLER_WALLET,
-            "tee.registration",
+            "tee.registration_v2",
             registration(NOW, NOW + 1000),
         );
     }
@@ -96,7 +99,7 @@ fn replay(s: &mut Seller, old_wallet: bool, history: History) {
             &tee_seller::WalletCall {
                 to: STREAM,
                 method: "close".into(),
-                body: json!({"reason":1}),
+                body: json!({}),
                 value: 0,
             },
             nonce,
@@ -114,11 +117,11 @@ fn replay(s: &mut Seller, old_wallet: bool, history: History) {
             json!({"nonce":nonce,"to":hex::encode(STREAM),"status":12}),
         );
     }
-    // A frozen account and an ended account without the Book event supply
-    // no release fact. Neither a missing balance nor zero releases the slot.
+    // Only the native refusal of close suspends a deal (P8, P15).
+    // An absent balance or zero alone proves no such refusal.
     let balance = match history {
         History::Empty => return,
-        History::Frozen => None,
+        History::Frozen | History::MissingBalance => None,
         History::MissingEnd => Some(0),
         _ => Some(keep() + 1000),
     };
@@ -184,7 +187,7 @@ async fn check(
     assert_eq!(models["other"][SECOND_PROVIDER]["reserved"], 0);
     let live = matches!(
         history,
-        History::Open | History::Frozen | History::MissingEnd
+        History::Open | History::MissingBalance | History::MissingEnd
     );
     let total: u64 = models
         .as_object()
@@ -210,6 +213,7 @@ async fn sell_progress_history_product() {
         History::Open,
         History::Closing,
         History::Frozen,
+        History::MissingBalance,
         History::MissingEnd,
     ] {
         for mask in 0u8..32 {
@@ -219,7 +223,7 @@ async fn sell_progress_history_product() {
             }
         }
     }
-    assert_eq!(rejected, 0, "rejected seller observations out of 160");
+    assert_eq!(rejected, 0, "rejected seller observations out of 192");
 }
 
 async fn report(h: &super::seller_endpoints::Endpoints, body: &serde_json::Value) -> u16 {
@@ -288,12 +292,13 @@ fn prepared(registered: bool) -> Seller {
         (PARAMETERS, "tee.params.market", json!({"market":market()})),
         (
             SELLER_WALLET,
-            "tee.registration",
+            "tee.registration_v2",
             registration(NOW, NOW + 86400),
         ),
     ] {
         if registered || source != SELLER_WALLET {
             s.observe(Event {
+                chain_order: String::new(),
                 id: name.as_bytes().to_vec(),
                 source,
                 name: name.into(),
@@ -319,14 +324,7 @@ async fn sale_blocked_product() {
     for mask in 0..128 {
         let mut s = prepared(mask & 2 == 0);
         if mask & 64 != 0 {
-            s.observe(Event {
-                id: b"book".to_vec(),
-                source: BOOK,
-                name: "tee.book.created".into(),
-                data: json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0}),
-                block_time: NOW,
-            })
-            .unwrap();
+            s.observe(Event {chain_order:String::new(),id:b"book".to_vec(),source:BOOK,name:"tee.book.created".into(),data: json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0,"model_name":MODEL}),block_time:NOW}).unwrap();
             withdrawn(&mut s, BOOK);
             s.update_status(status(256, 4, true)).unwrap();
             for action in s.tick() {
@@ -344,6 +342,7 @@ async fn sale_blocked_product() {
             }) {
                 s.flight_sent(&call, NOW * 1000);
                 s.observe(Event {
+                    chain_order: String::new(),
                     id: b"stored".to_vec(),
                     source: BOOK,
                     name: "tee.offer.stored".into(),

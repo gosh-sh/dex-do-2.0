@@ -43,7 +43,15 @@ name = "mining_root.tap_reward"
 input_type_id = 5
 
 [[abi.methods]]
+name = "mining_root.prepare_epoch"
+input_type_id = 5
+
+[[abi.methods]]
 name = "mining_root.level_transition"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.initial_join"
 input_type_id = 5
 
 [[abi.methods]]
@@ -56,6 +64,10 @@ input_type_id = 5
 
 [[abi.methods]]
 name = "mining_root.vote_decided"
+input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.vote_early_decided"
 input_type_id = 5
 
 [[abi.methods]]
@@ -77,6 +89,34 @@ input_type_id = 5
 [[abi.methods]]
 name = "mining_root.set_boost_public_key"
 input_type_id = 5
+
+[[abi.methods]]
+name = "mining_root.activate_market"
+input_type_id = 5
+
+[[abi.events]]
+name = "tee.mining_root.total_locked"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "total_locked"
+
+[[abi.events]]
+name = "tee.mining_root.reward_ready"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "configured"
+
+[[abi.events]]
+name = "tee.mining_root.epoch_prepared"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "epochs"
 
 [[abi.events]]
 name = "tee.mining_root.reward"
@@ -442,12 +482,38 @@ type_id = 5
 name = "codes"
 
 [[abi.events]]
+name = "tee.mining_root.boosts_code_approval"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "approvals"
+
+[[abi.events]]
 name = "tee.mining_root.boost_public_key"
 
 [[abi.events.fields]]
 id = 1
 type_id = 5
 name = "public_key"
+
+[[abi.events]]
+name = "tee.mining_root.market_activated"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "cutover_epoch"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "fresh_ids_hash"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "retired_level0"
 
 [[abi.events]]
 name = "tee.call.failed"

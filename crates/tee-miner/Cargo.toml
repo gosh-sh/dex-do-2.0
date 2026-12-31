@@ -6,11 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-# Technical section 8.1, "Test builds": the miner signs its IP certificate with
-# the committed test CA (test-ca/) instead of using ACME, and the miner
-# certificate roots are only that CA; the tests' seller's client trusts only
-# that CA too. Never enabled in a release.
-test-certificates = ["tee-seller-client/test-certificates", "dep:tee-miner-provider-openrouter", "test-signing-key"]
+# Technical section 8.1, "Test builds": the test profile file with its plugin,
+# test keys and diagnostics. Never enabled in a release.
+test-certificates = ["dep:tee-miner-provider-openrouter", "test-signing-key"]
 # The signing key of a fixed seed, for the module of the local stand. Never enabled in a release.
 test-signing-key = []
 # Explicit local binary qualification; excluded from default release builds.
@@ -20,6 +18,7 @@ test-market = ["test-certificates"]
 qualification-policy = ["test-certificates"]
 
 [dependencies]
+tee-market-api = { path = "../tee-market-api" }
 tee-miner-provider-api = { path = "../tee-miner-provider-api" }
 # Technical section 4: the historical plugin of the test profile file, only in test builds.
 tee-miner-provider-openrouter = { path = "../tee-miner-provider-openrouter", optional = true }
@@ -57,13 +56,9 @@ p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-webpki-roots = "1"
-x509-parser = "0.16"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
-httpdate = "1"
-pem = "3"
-time = { version = "0.3", features = ["parsing"] }
+tokio-util = { version = "0.7", features = ["io"] }
 # The verification core of a handoff's peer (technical section 6.2).
 tee-miner-verifier = { path = "../tee-miner-verifier", default-features = false, features = ["snp"] }
 # The canonical GOSH Sandbox records (GOSH Sandbox Interfaces §§1-2).
@@ -76,8 +71,11 @@ tee-seller = { path = "../tee-seller", features = ["test-certificates"] }
 tee-seller-client = { path = "../tee-seller-client" }
 # The test buyer client of market 5.9 (C0-C11).
 tee-buyer = { path = "../tee-buyer", features = ["test-access"] }
-tee-market-api = { path = "../tee-market-api" }
 sandbox-client = { path = "../sandbox-client" }
+# The stream contract itself answers both programs in the test of a closing deal.
+avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
+common = { path = "../../contracts/common", features = ["testing"] }
+stream = { path = "../../contracts/stream" }
 # GOSH Sandbox in the market run: the hosting route of real supervisors with synthetic reports.
 sandbox-hosting-double = { path = "../sandbox-hosting-double" }
 # M K4, GOSH Sandbox S3: the daughter's own refusal of new work after a verifier upgrade.
@@ -85,7 +83,6 @@ sandbox-supervisor = { path = "../sandbox-supervisor" }
 blake3 = "1"
 # The local time in the buyer example that the tests include.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-tee-event-proof = { path = "../tee-event-proof" }
 tee-miner-provider-fixture = { path = "../../tests/provider-fixture" }
 tee-miner-provider-openrouter = { path = "../tee-miner-provider-openrouter" }
 rcgen = "0.13"
@@ -94,7 +91,7 @@ libc = "=0.2.191"
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 rmp-serde = "1.3"
-x509-cert = "=0.2.5"
+x509-parser = "0.16"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tempfile = "3"
 eventsource-stream.workspace = true

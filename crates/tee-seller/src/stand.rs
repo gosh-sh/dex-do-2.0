@@ -8,20 +8,21 @@
 //! normal build has no stand path.
 
 use crate::{
-    event_log_capnp,
+    avm_events, event_log_capnp,
     event_log_capnp::event_value,
-    k1, mining,
+    k1,
     network::{field_form, Form},
-    state::{decode_hex, strict_json, Terms},
+    state::{decode_hex, strict_json},
     stream_opening::{ExtendedStream, S1_FIELD},
-    BookAccount, Chain, ChainUpdate, Event, Fees, Identities, NativeAccount, Runtime, Seller,
-    SendError, SystemClock, WalletCall,
+    BookAccount, Chain, ChainUpdate, Event, Fees, Funds, Identities, NativeAccount, Runtime,
+    Seller, SendError, SystemClock, WalletCall,
 };
 use async_trait::async_trait;
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use tee_market_api::{external_fuel, wallet_send_fuel, DEPLOY_FUEL};
 use tokio::sync::Mutex;
 
 /// The seller program of a `test-certificates` image. Its argv comes from the
@@ -56,6 +57,7 @@ async fn start(arguments: Vec<String>) -> Result<(), String> {
         .next()
         .filter(|e| e.starts_with("http://"))
         .ok_or("invalid stand endpoint")?;
+    let mut wallet_id = None;
     let (mut wallet, mut parameters, mut verifier, mut releases, mut platform) =
         (None, None, None, None, None);
     let mut fees = BTreeMap::new();
@@ -65,6 +67,10 @@ async fn start(arguments: Vec<String>) -> Result<(), String> {
         let value = args.next().ok_or("missing stand argument")?;
         let slot = match flag.as_str() {
             "--wallet" => &mut wallet,
+            "--wallet-id" if wallet_id.is_none() => {
+                wallet_id = Some(decode_hex::<32>(&value).map_err(|_| "invalid Wallet ID")?);
+                continue;
+            }
             "--parameters" => &mut parameters,
             "--verifier" => &mut verifier,
             "--releases" => &mut releases,
@@ -105,8 +111,16 @@ async fn start(arguments: Vec<String>) -> Result<(), String> {
     let (rent_per_day, payout) = (fee("--rent-per-day")?, fee("--payout")?);
     let (work, deploy) = (fee("--work")?, fee("--deploy")?);
     // M K1: the stand's books of its models; no other model has one.
-    let book: crate::BookOf = Arc::new(move |model_hash: &[u8; 32]| books.get(model_hash).copied());
+    let book: crate::BookOf = Arc::new(move |model: &str, _| {
+        books
+            .get(&<[u8; 32]>::from(Sha256::digest(model.as_bytes())))
+            .copied()
+    });
+    let wallet_id = wallet_id.ok_or_else(missing)?;
     let seller = |tls_spki_sha256, wallet, miner| {
+        if wallet != wallet_id {
+            return Err("stand Wallet ID mismatch".into());
+        }
         Seller::new(
             Identities {
                 wallet,
@@ -122,7 +136,7 @@ async fn start(arguments: Vec<String>) -> Result<(), String> {
             Fees {
                 rent_per_day,
                 payout,
-                invoice_report: Fees::MARKET.invoice_report,
+                invoice_report: Fees::market().invoice_report,
                 work,
                 deploy,
             },
@@ -130,9 +144,6 @@ async fn start(arguments: Vec<String>) -> Result<(), String> {
     };
     let chain = Arc::new(StandChain::new(endpoint, wallet_address)?);
     let socket = PathBuf::from("/run/miner/seller/miner.sock");
-    let mut listener = tokio::net::TcpListener::bind("0.0.0.0:8701")
-        .await
-        .map_err(|_| "cannot listen on the buyer port")?;
     // P1, P17: a fresh start of the miner ends the serving; start again.
     loop {
         let runtime = Runtime::start(
@@ -142,7 +153,7 @@ async fn start(arguments: Vec<String>) -> Result<(), String> {
             Arc::new(SystemClock),
         )
         .await?;
-        listener = runtime.serve(listener).await?;
+        runtime.serve(None).await?;
     }
 }
 
@@ -154,11 +165,20 @@ pub struct StandChain {
     wallet_address: [u8; 64],
     /// The bridge's state version of the last `events` command.
     version: Mutex<String>,
+    /// The rent state read last of each account and the account hash that has it: only the slow
+    /// `inspect` of the whole stand gives it.
+    rents: Mutex<BTreeMap<[u8; 64], (Value, crate::sandbox::Rent)>>,
     books: Option<BookCode>,
-    seller_sandbox:
-        std::sync::OnceLock<(Box<StandProofs>, sandbox_records::NetworkRelease, [u8; 64])>,
-    /// The traced executions that `account_events` read.
-    proofs: std::sync::OnceLock<Box<StandProofs>>,
+    seller_sandbox: std::sync::OnceLock<(Box<StandEvents>, sandbox_records::NetworkRelease)>,
+}
+
+/// The SHELL in the stand's answer about one account.
+fn shell(account: &Value) -> Option<u128> {
+    let shell = tee_market_api::SHELL_CURRENCY_ID.to_string();
+    match account["balances"].as_object()?.get(&shell) {
+        Some(amount) => amount.as_str()?.parse().ok(),
+        None => Some(0),
+    }
 }
 
 /// K1, K2: what the deploy of a book names.
@@ -170,6 +190,31 @@ pub struct BookCode {
 }
 
 impl StandChain {
+    async fn wallet_state(
+        &self,
+        address: [u8; 64],
+    ) -> Result<
+        (
+            Box<tee_market_api::WalletState>,
+            tee_market_api::wallet_account::MultisigAuthority,
+        ),
+        String,
+    > {
+        use tee_market_api::{wallet_account::WalletAccount, Decode as _};
+        let native = self
+            .account_data(address)
+            .await?
+            .ok_or("stand Wallet not initialized")?;
+        let Ok(WalletAccount::MultisigWallet(state, auth)) = WalletAccount::from_bytes(&native)
+        else {
+            return Err("invalid stand Wallet".into());
+        };
+        if tee_market_api::k1::wallet(&state.shared, &state.key).0 != address {
+            return Err("stand Wallet identity mismatch".into());
+        }
+        Ok((state, auth))
+    }
+
     /// The chain whose program deploys the books that are missing (P7).
     pub fn with_books(mut self, books: BookCode) -> Self {
         self.books = Some(books);
@@ -185,9 +230,9 @@ impl StandChain {
             endpoint,
             wallet_address,
             version: Mutex::new(String::new()),
+            rents: Mutex::default(),
             books: None,
             seller_sandbox: std::sync::OnceLock::new(),
-            proofs: std::sync::OnceLock::new(),
         })
     }
 
@@ -210,12 +255,19 @@ impl StandChain {
         refused(self.answer(name, args, None).await?)
     }
 
-    /// P10: the newest answer of the read `name`, which the bridge gives without
-    /// waiting for a running command, as a node answers from the newest state
-    /// that it has.
-    async fn latest(&self, name: &str) -> Result<Value, String> {
-        let command = json!({"command":name,"args":[],"latest":true});
-        refused(self.post(command).await?)
+    /// The money, the storage rent and the data of the account `account`.
+    async fn account_state(
+        &self,
+        account: &[u8; 64],
+    ) -> Option<(u128, crate::sandbox::Rent, Vec<u8>)> {
+        let reply = self.inspect_account(account).await.ok()??;
+        let last = self.rents.lock().await.get(account).cloned();
+        let rent = match last.filter(|(hash, _)| *hash == reply["account_hash"]) {
+            Some((_, rent)) => rent,
+            None => self.rent(account).await.ok()??,
+        };
+        let data = hex::decode(reply["raw_state"].as_str()?).ok()?;
+        Some((shell(&reply)?, rent, data))
     }
 
     async fn inspect_account(&self, account: &[u8; 64]) -> Result<Option<Value>, String> {
@@ -235,20 +287,14 @@ impl StandChain {
 
     /// X1, G8: the actual SHELL balance in the stand's committed account image.
     pub async fn account_balance(&self, account: &[u8; 64]) -> Option<u128> {
-        let reply = self.inspect_account(account).await.ok()??;
-        let balances = reply["balances"].as_object()?;
-        let shell = tee_market_api::SHELL_CURRENCY_ID.to_string();
-        match balances.get(&shell) {
-            Some(amount) => amount.as_str()?.parse().ok(),
-            None => Some(0),
-        }
+        shell(&self.inspect_account(account).await.ok()??)
     }
 
     /// GOSH Sandbox S8.4: the storage rent state of `account` in the stand's committed state.
-    async fn rent(&self, account: &[u8; 64]) -> Result<Option<crate::sandbox::Rent>, String> {
+    async fn rent(&self, id: &[u8; 64]) -> Result<Option<crate::sandbox::Rent>, String> {
         let state = self.command("inspect", vec![]).await?;
         let accounts = state["accounts"].as_array();
-        let account = address(account);
+        let account = address(id);
         let accounts = accounts.ok_or("invalid stand accounts")?;
         let Some(info) = accounts.iter().find(|a| a["address"] == account) else {
             return Ok(None);
@@ -257,7 +303,7 @@ impl StandChain {
         let due = info["storage_due_payment"].as_str();
         let unpaid = info["storage_unpaid_tx_count"].as_u64();
         let limit = &state["local_config"]["storage_unpaid_tx_freeze_threshold"];
-        Ok(Some(crate::sandbox::Rent {
+        let rent = crate::sandbox::Rent {
             last_paid: number(&info["storage_last_paid"]).ok_or("invalid stand account time")?,
             due: due
                 .and_then(|due| due.parse().ok())
@@ -266,7 +312,10 @@ impl StandChain {
             frozen: unpaid
                 .zip(limit.as_u64())
                 .is_some_and(|(unpaid, limit)| unpaid >= limit),
-        }))
+        };
+        let read = (info["account_hash"].clone(), rent);
+        self.rents.lock().await.insert(*id, read);
+        Ok(Some(rent))
     }
 
     async fn account_data(&self, account: [u8; 64]) -> Result<Option<Vec<u8>>, String> {
@@ -320,25 +369,17 @@ impl StandChain {
             .map_err(|_| "invalid stand JSON".into())
     }
 
-    /// The stand's chain time, its fuel fee and its identities. The stand has no
+    /// The stand's chain time and its identities. The stand has no
     /// wall clock: its chain time is the latest storage time of its accounts,
-    /// as the deployment module's `local_stand` reads it; `inspect` also gives
-    /// the stand's fuel limit and price.
-    async fn inspect(&self) -> Result<(u64, u64, Value), String> {
+    /// as the deployment module's `local_stand` reads it.
+    async fn inspect(&self) -> Result<(u64, Value), String> {
         let mut state = self.command("inspect", vec![]).await?;
         let time = chain_time(&state)?;
-        let fuel = state["local_config"]["max_message_execution_fuel"]
-            .as_u64()
-            .ok_or("invalid stand fuel limit")?;
-        let per_shell = state["local_config"]["fuel_per_shell"]
-            .as_u64()
-            .filter(|value| *value > 0)
-            .ok_or("invalid stand fuel price")?;
-        Ok((time, fuel.div_ceil(per_shell), state["identities"].take()))
+        Ok((time, state["identities"].take()))
     }
 
-    /// An external message that the stand identity with the wallet's key signs, with its fuel
-    /// fee, which `args` gets with the identity. It runs at the stand's time, or at `made`, the
+    /// An external message that the stand identity with the wallet's key signs, with the
+    /// FUEL reserve `fuel`. It runs at the stand's time, or at `made`, the
     /// second of the call's nonce, when that is later: as on the network, no block is older than
     /// a message that it runs, so the message's accept event ends it. A call's message is signed
     /// in the second of its nonce and expires 300 s after it, so it never runs after the call's
@@ -348,12 +389,22 @@ impl StandChain {
         command: &str,
         wallet: &[u8],
         nonce_ms: Option<u64>,
-        args: impl Fn(&str, u64) -> Result<Vec<String>, String>,
+        fuel: u128,
+        args: impl Fn(&str) -> Result<Vec<String>, String>,
     ) -> Result<Value, SendError> {
         let made = nonce_ms.map(|nonce| nonce / 1000);
         loop {
             // Nothing is sent before the stand's answer is asked for.
-            let (time, fee, identities) = self.inspect().await.map_err(SendError::Refused)?;
+            let (time, identities) = self.inspect().await.map_err(SendError::Refused)?;
+            let (_, active) = self
+                .wallet_binding(self.wallet_address)
+                .await
+                .map_err(SendError::Refused)?;
+            if active.as_ref().map(|key| key.as_slice()) != Some(wallet) {
+                return Err(SendError::Refused(
+                    "stand signer is no longer operational".into(),
+                ));
+            }
             let key = json!(hex::encode(wallet));
             let identity = ["developer", "package_owner", "user"]
                 .into_iter()
@@ -361,14 +412,14 @@ impl StandChain {
                 .ok_or_else(|| {
                     SendError::Refused("the stand has no identity of this wallet".into())
                 })?;
-            let mut args = args(&identity.replace('_', "-"), fee).map_err(SendError::Refused)?;
+            let mut args = args(&identity.replace('_', "-")).map_err(SendError::Refused)?;
             let block = time.max(made.unwrap_or(0));
             let created = made.unwrap_or(block);
             for (name, value) in [
                 ("--block-time", block),
                 ("--created-at", created),
                 ("--expire-at", created + crate::state::EXTERNAL_EXPIRE_S),
-                ("--fuel-fee-shells", fee),
+                ("--fuel-fee-shells", fuel as u64),
             ] {
                 args.extend([name.into(), value.to_string()]);
             }
@@ -391,7 +442,7 @@ impl StandChain {
     }
 
     async fn update(&self, events: Vec<Event>) -> Result<ChainUpdate, String> {
-        let (time, _, _) = self.inspect().await?;
+        let (time, _) = self.inspect().await?;
         Ok(ChainUpdate {
             events,
             block_time_ms: time * 1000,
@@ -403,6 +454,34 @@ impl StandChain {
 impl Chain for StandChain {
     /// The stand signs with its own identities, so the wallet data of the stand
     /// is the wallet's 32-byte Ed25519 public key itself.
+    async fn wallet_binding(
+        &self,
+        address: [u8; 64],
+    ) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        let (state, auth) = self.wallet_state(address).await?;
+        Ok((
+            state.key,
+            (auth.operational_key != [0; 32]).then_some(auth.operational_key),
+        ))
+    }
+
+    async fn working_balance(&self) -> Result<Option<String>, String> {
+        let wallet = self.wallet_address;
+        let (state, _) = self.wallet_state(wallet).await?;
+        let address = tee_market_api::k1::boosts(&state.shared, &tee_market_api::Address(wallet)).0;
+        let native = self
+            .native_account(address)
+            .await?
+            .ok_or("Boosts not initialized")?;
+        let rent = self.rent(&address).await?.ok_or("missing Boosts rent")?;
+        crate::mining::Boosts::read(&native.data)
+            .map_err(|_| "invalid Boosts state")?
+            .working_balance(native.shell, rent.due)
+    }
+
+    fn wallet_address(&self, _: &[u8; 32]) -> Option<[u8; 64]> {
+        Some(self.wallet_address)
+    }
     fn wallet_public_key(&self, wallet: &[u8]) -> Result<[u8; 32], String> {
         wallet
             .try_into()
@@ -414,16 +493,12 @@ impl Chain for StandChain {
         key: &[u8; 32],
         release: Option<&sandbox_records::NetworkRelease>,
     ) {
-        if let Some((release, service)) = release.and_then(|release| {
-            crate::sandbox::service_address(release, key)
-                .ok()
-                .map(|service| (release, service))
-        }) {
+        if let Some(release) =
+            release.filter(|release| crate::sandbox::service_address(release, key).is_ok())
+        {
             if wallet == self.wallet_address {
-                let proofs = StandProofs::new(self.endpoint.clone()).expect("stand proof reader");
-                let _ = self
-                    .seller_sandbox
-                    .set((Box::new(proofs), *release, service));
+                let events = StandEvents::new(self.endpoint.clone()).expect("stand event reader");
+                let _ = self.seller_sandbox.set((Box::new(events), *release));
             }
         }
     }
@@ -457,125 +532,61 @@ impl Chain for StandChain {
         {
             self.open_extended(event).await?;
         }
-        if let Some((proofs, release, service)) = self.seller_sandbox.get() {
-            let nonces = wallet_nonces(&value, &self.wallet_address)?;
-            let mut opened = Vec::with_capacity(events.len());
-            for (mut owned, frame) in events.into_iter().zip(value["events"].as_array().unwrap()) {
-                let event = &mut owned;
-                let tx = event.id[..32].try_into().unwrap();
-                if event.source == self.wallet_address
-                    && event.name == "tee.wallet.sent"
-                    && event.data["to"] == hex::encode(service)
-                {
-                    let input = proofs.inbound(&tx).await?;
-                    crate::sandbox::open_wallet_send(event, &input.body)?;
+        if let Some((orders, release)) = self.seller_sandbox.get() {
+            // As on a network, an order gives no event before it is verified, thus funded; the next
+            // read has all of them again.
+            let mut unverified = Vec::new();
+            let created = events.iter_mut();
+            for event in created.filter(|event| event.name == crate::sandbox::ORDER_CREATED) {
+                let (rows, _) = orders
+                    .account_events(Some(&event.source), None, None)
+                    .await?;
+                let mut rows = rows;
+                let (bindings, _) = orders
+                    .account_events(
+                        None,
+                        Some(tee_market_api::wallet_account::OPERATIONAL_KEY_EVENT),
+                        None,
+                    )
+                    .await?;
+                rows.extend(bindings);
+                match crate::sandbox::verify(&rows, release) {
+                    Ok(order) => crate::sandbox::open_created(event, &order),
+                    Err(_) => unverified.push(event.source),
                 }
-                if event.name == crate::sandbox::ORDER_CREATED {
-                    let frame = hex::decode(frame.as_str().unwrap())
-                        .map_err(|_| "invalid stand event hex")?;
-                    let created = proofs
-                        .network
-                        .event_of_frame(&[0; 32], &frame)
-                        .map_err(|_| "invalid stand event frame")?;
-                    if let Ok(order) =
-                        crate::sandbox::verify(&created, &proofs.inbound(&tx).await?, release)
-                    {
-                        crate::sandbox::open_created(event, &order);
-                    }
-                }
-                if event.source == *service && event.name == crate::sandbox::CONFIGURED {
-                    // S2, M G11: as on the network, only the seller wallet's own
-                    // `sandbox.configure` causes a configuration, and the native callback handler
-                    // of that inbound message, the wallet's ingress nonce, names its send. The
-                    // stand assigns that nonce, so it maps to the caller's like the wallet's
-                    // `tee.wallet.sent`.
-                    let (input, handler) = proofs.inbound_with_handler(&tx).await?;
-                    let wallet = (
-                        self.wallet_address[..32].try_into().unwrap(),
-                        self.wallet_address[32..].try_into().unwrap(),
-                    );
-                    if input.source != Some(wallet)
-                        || input.method_id != crate::method_id("sandbox.configure")
-                    {
-                        continue;
-                    }
-                    if let Value::Object(data) = &mut event.data {
-                        // This is adapter evidence, not a value supplied by an event row.
-                        data.remove("sandbox_nonce");
-                        if let Some(nonce) = handler.and_then(|native| nonces.get(&native)) {
-                            data.insert("sandbox_nonce".into(), json!(nonce));
-                        }
-                    }
-                }
-                opened.push(owned);
             }
-            events = opened;
+            events.retain(|event| !unverified.contains(&event.source));
         }
         let update = self.update(events).await?;
         *self.version.lock().await = version.into();
         Ok(update)
     }
-    /// P10: the deal's deployment and handover, from the bridge's newest
-    /// answers of `events` and `inspect`. P13: these are of different reads,
-    /// so the time of the read's newest block is the later of the stand time
-    /// and the newest block time of the events.
-    async fn lookup_deal(&self, deal: [u8; 64]) -> Result<ChainUpdate, String> {
-        let value = self.latest("events").await?;
-        let events = decode_events(&value, &self.wallet_address)?;
-        let newest = events.iter().map(|e| e.block_time).max().unwrap_or(0);
-        let mut found = Vec::new();
-        for mut event in events {
-            if event.source == deal && event.name == "tee.stream.handover"
-                || event.name == "tee.stream.deployed"
-                    && Terms::from_event(&event).is_ok_and(|terms| terms.stream == deal)
-                || event.name == "tee.stream.extended"
-                    && ExtendedStream::from_event(event.source, &event.data)
-                        .is_some_and(|opening| opening.stream == deal)
-                    && self.open_extended(&mut event).await?
-            {
-                found.push(event);
-            }
-        }
-        let time = chain_time(&self.latest("inspect").await?)?.max(newest);
-        Ok(ChainUpdate {
-            events: found,
-            block_time_ms: time * 1000,
-        })
-    }
     async fn stream_balance(&self, stream: [u8; 64]) -> Option<u128> {
         self.account_balance(&stream).await
     }
-    async fn frozen(&self, account: [u8; 64]) -> Option<bool> {
-        Some(self.rent(&account).await.ok()??.frozen)
+    async fn funds(&self, account: [u8; 64]) -> Option<Funds> {
+        let (shell, rent, data) = self.account_state(&account).await?;
+        Some(Funds::new(shell, rent, &data))
     }
 
-    async fn idle_boost_eligible(&self, endpoint: [u8; 32], from: u64, through: u64) -> bool {
-        let Some(root) = self
-            .books
-            .as_ref()
-            .and_then(|code| k1::mining_root(&code.packages, &code.gosh))
-        else {
-            return false;
-        };
-        self.account_data(root).await.is_ok_and(|state| {
-            state
-                .is_some_and(|state| mining::covers_idle_interval(&state, &endpoint, from, through))
-        })
+    async fn close_funding(&self, stream: [u8; 64], now: u64) -> Option<u128> {
+        let (shell, rent, data) = self.account_state(&stream).await?;
+        crate::stream_opening::close_funding(&data, shell, &rent, now)
     }
+
     /// W1: the wallet's `send`, signed by the stand identity with the
     /// wallet's key in the second of its nonce and run at the stand's time or
-    /// in that second; the stand's own fuel fee is also the reserve of the
-    /// message that the wallet sends.
+    /// in that second.
     async fn wallet_send(
         &self,
         wallet: &[u8],
         nonce_ms: u64,
         call: WalletCall,
     ) -> Result<(), SendError> {
-        let args = |identity: &str, fee: u64| {
-            let body = call
-                .send_body(fee.into())
-                .map_err(|_| "invalid wallet call")?;
+        let (body, _) = call
+            .funded_send()
+            .map_err(|_| SendError::Refused("invalid wallet call".into()))?;
+        let args = |identity: &str| {
             Ok(vec![
                 "--address".into(),
                 address(&self.wallet_address),
@@ -588,20 +599,71 @@ impl Chain for StandChain {
                 identity.into(),
             ])
         };
-        let reply = self.submit("call", wallet, Some(nonce_ms), args).await?;
+        let reply = self
+            .submit(
+                "call",
+                wallet,
+                Some(nonce_ms),
+                wallet_send_fuel(&body[4..]),
+                args,
+            )
+            .await?;
         // P19: the stand ran the message.
         decode_events(&reply, &self.wallet_address)
             .map(|_| ())
             .map_err(|_| SendError::unknown())
     }
+    /// K4: the stand signs the wallet's own upgrade with a command of its own.
+    async fn code_upgrade(
+        &self,
+        wallet: &[u8],
+        nonce_ms: u64,
+        to: [u8; 64],
+        code: &tee_market_api::StreamCode,
+    ) -> Result<(), SendError> {
+        let own = to == self.wallet_address;
+        let (_, body) =
+            crate::update::upgrade_call(&self.wallet_address, &to, code, tee_market_api::FUEL);
+        let args = |identity: &str| {
+            let selected = hex::encode(code.selected_code_id);
+            let call = match own {
+                true => [
+                    "--selected-code-id",
+                    &selected,
+                    "--migration-payload-hex",
+                    "",
+                ],
+                // The stand adds the length of the body (G12).
+                false => [
+                    "--method",
+                    "wallet.send",
+                    "--args-json",
+                    &json!(format!("0x{}", hex::encode(&body[4..]))).to_string(),
+                ],
+            };
+            let from = ["--address", &address(&self.wallet_address)];
+            let signer = ["--identity", identity];
+            let args = from.into_iter().chain(call).chain(signer);
+            Ok(args.map(str::to_owned).collect())
+        };
+        let (command, nonce) = match own {
+            true => ("upgrade", None),
+            false => ("call", Some(nonce_ms)),
+        };
+        self.submit(command, wallet, nonce, external_fuel(body.len()), args)
+            .await
+            .map(|_| ())
+    }
     /// P7: the account at the model's book address, as the stand shows it.
-    async fn book_account(&self, model: &str) -> Result<BookAccount, String> {
+    async fn book_account(&self, model: &str, method: u64) -> Result<BookAccount, String> {
         let book = self.books.as_ref().ok_or("no code of the book")?;
-        let address = k1::book(&book.packages, &book.gosh, model);
-        Ok(match self.account_code(&address).await? {
+        let address = k1::book(&book.packages, &book.gosh, model, method);
+        Ok(match self.inspect_account(&address).await? {
             None => BookAccount::Absent,
-            Some(false) => BookAccount::Uninitialized,
-            Some(true) => BookAccount::Initialized,
+            Some(account) if has_code(&account) => BookAccount::Initialized,
+            Some(account) => BookAccount::Uninitialized {
+                shell: shell(&account).ok_or("no SHELL balance of the book")?,
+            },
         })
     }
     fn market(&self) -> Option<tee_market_api::Shared> {
@@ -622,7 +684,16 @@ impl Chain for StandChain {
             None => Some(0),
         };
         let data = reply["raw_state"].as_str().map(hex::decode);
+        // The registry entry of a selection: its id and its package, code and descriptor hashes.
+        let selected = reply["selected_code_id"].as_str().ok_or_else(invalid)?;
+        let state = self.command("inspect", vec![]).await?;
+        let mut entries = state["registry_entries"].as_array().into_iter().flatten();
+        let entry = entries.find(|entry| entry["key"] == format!("02{selected}"));
+        let code = entry.and_then(|entry| entry["value"].as_str()?.get(128..192));
         Ok(Some(NativeAccount {
+            code: code
+                .and_then(|hash| decode_hex(hash).ok())
+                .ok_or_else(invalid)?,
             shell: balance(tee_market_api::SHELL_CURRENCY_ID).ok_or_else(invalid)?,
             nackl: balance(tee_market_api::NACKL_CURRENCY_ID).ok_or_else(invalid)?,
             data: data.and_then(Result::ok).ok_or_else(invalid)?,
@@ -630,8 +701,7 @@ impl Chain for StandChain {
         }))
     }
 
-    /// The stand proves an event with its execution trace; its wallet's handlers map to the
-    /// caller's nonces like the wallet's `tee.wallet.sent`.
+    /// The nonces of the stand's wallet map to the caller's like the wallet's `tee.wallet.sent`.
     async fn account_events(
         &self,
         account: [u8; 64],
@@ -639,29 +709,17 @@ impl Chain for StandChain {
         from: u64,
         nonce: Option<u64>,
     ) -> Result<Vec<Event>, String> {
-        if self.proofs.get().is_none() {
-            let _ = self
-                .proofs
-                .set(Box::new(StandProofs::new(self.endpoint.clone())?));
-        }
-        let proofs = self.proofs.get().expect("set above");
         let reply = self.command("events", vec![]).await?;
         let nonces = wallet_nonces(&reply, &self.wallet_address)?;
-        let mut events = Vec::new();
-        for event in decode_events(&reply, &self.wallet_address)? {
-            if event.source != account || event.name != name || event.block_time < from {
-                continue;
-            }
-            if nonce.is_some() {
-                let tx = event.id[..32].try_into().expect("a transaction hash");
-                let (_, handler) = proofs.inbound_with_handler(&tx).await?;
-                let handler = handler.map(|native| nonces.get(&native).copied().unwrap_or(native));
-                if handler != nonce {
-                    continue;
-                }
-            }
-            events.push(event);
-        }
+        let mut events = decode_events(&reply, &self.wallet_address)?;
+        events.retain(|event| {
+            let native = event.data["nonce"].as_u64();
+            let of = native.map(|native| nonces.get(&native).copied().unwrap_or(native));
+            event.source == account
+                && event.name == name
+                && event.block_time >= from
+                && (nonce.is_none() || nonce == of)
+        });
         Ok(events)
     }
 
@@ -682,10 +740,10 @@ impl Chain for StandChain {
         Ok(tee_market_api::BOOK_START)
     }
     /// The stand signs each deploy with its developer identity and names the published code.
-    async fn deploy_book(&self, wallet: &[u8], model: &str) -> Result<(), SendError> {
+    async fn deploy_book(&self, wallet: &[u8], model: &str, method: u64) -> Result<(), SendError> {
         let no_code = || SendError::Refused("no code of the book".into());
         let book = self.books.as_ref().ok_or_else(no_code)?;
-        let args = |identity: &str, _| {
+        let args = |identity: &str| {
             if identity != "developer" {
                 return Err("the stand signs no deploy with this wallet".into());
             }
@@ -693,14 +751,16 @@ impl Chain for StandChain {
                 "--selected-code-id".into(),
                 hex::encode(book.selected_code_id),
                 "--salt-hex".into(),
-                hex::encode(k1::book_salt(model)),
+                hex::encode(k1::book_salt(model, method)),
                 "--init-json".into(),
                 json!(format!("0x{}", hex::encode(book.packages))).to_string(),
                 "--owner-id".into(),
                 hex::encode(book.gosh),
             ])
         };
-        self.submit("deploy", wallet, None, args).await.map(|_| ())
+        self.submit("deploy", wallet, None, DEPLOY_FUEL, args)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -716,7 +776,7 @@ impl StandChain {
         init: &[u8],
         owner: [u8; 32],
     ) -> Result<(), SendError> {
-        let args = |identity: &str, _| {
+        let args = |identity: &str| {
             if identity != "developer" {
                 return Err("the stand signs no deploy with this wallet".into());
             }
@@ -731,7 +791,9 @@ impl StandChain {
                 hex::encode(owner),
             ])
         };
-        self.submit("deploy", wallet, None, args).await.map(|_| ())
+        self.submit("deploy", wallet, None, DEPLOY_FUEL, args)
+            .await
+            .map(|_| ())
     }
 
     /// The account at `account`: `None` when the stand has none, else whether it has code. A
@@ -748,29 +810,24 @@ fn has_code(account: &Value) -> bool {
 }
 
 /// P19: the stand's text of a refused command, such as an unpaid wallet's.
-/// GOSH Sandbox §§2, 5 on the stand: the events of an emitter, each with the inbound message of
-/// its transaction. The stand has no blocks to prove an event from, so the bridge gives the
-/// event frames of `events` and the inputs of its execution trace; an event's `tx_hash` is the
-/// hash of the inbound message of its execution (`tee_event_proof::Network::inbound`). The
-/// cursor is the count of the stand's events read.
-pub struct StandProofs {
+/// GOSH Sandbox §§2, 5 on the stand: the events of an emitter with their parts, from the event
+/// frames of the bridge's `events`. The cursor is the count of the stand's events read.
+pub struct StandEvents {
     stand: StandChain,
-    network: tee_event_proof::Network,
-    /// The traced executions read and the inbound message of each hash among them.
-    inbound: Mutex<(usize, BTreeMap<[u8; 32], Traced>)>,
 }
 
-/// A traced inbound message and its native callback request handler.
-type Traced = (tee_event_proof::Inbound, Option<u64>);
-
-impl StandProofs {
+impl StandEvents {
     pub fn new(endpoint: String) -> Result<Self, String> {
         Ok(Self {
             stand: StandChain::new(endpoint, [0; 64])?,
-            network: tee_event_proof::Network::new(None, &[])
-                .map_err(|_| "invalid stand network config")?,
-            inbound: Mutex::default(),
         })
+    }
+
+    /// The events over the caller's connection to the bridge.
+    pub fn through(client: reqwest::Client, endpoint: String) -> Result<Self, String> {
+        let mut events = Self::new(endpoint)?;
+        events.stand.client = client;
+        Ok(events)
     }
 
     /// 3.1 on the stand: the time of its newest block, the stand's chain time.
@@ -793,52 +850,33 @@ impl StandProofs {
         self.stand.rent(account).await
     }
 
-    /// M C2, S1: the successful Stream Init emitted its first funding in the same execution.
-    /// Read the package and original terms from that event's inbound deploy message.
+    /// M C2, S1: the package and the original terms of the Stream that `book` deployed with
+    /// `counter`, from the Stream's `avm.account.init` and its state.
     pub async fn initialized_stream(
         &self,
         book: [u8; 64],
         stream: [u8; 64],
         counter: u64,
     ) -> Option<([u8; 32], Vec<u8>)> {
-        let book = tee_market_api::Address(book);
-        let stream = tee_market_api::Address(stream);
-        let (fundings, _) = self
-            .proved(Some(&stream.0), Some("tee.stream.funded"), None)
-            .await
-            .ok()?;
-        fundings.into_iter().find_map(|(event, input)| {
-            let [amount] = event.fields.as_slice() else {
-                return None;
-            };
-            if event.kind != "EXTERNAL"
-                || amount.name != "amount"
-                || amount.kind != "u128"
-                || !input.deploy
-                || input.source != Some((book.dapp_id(), book.account_id()))
-                || input.destination != (stream.dapp_id(), stream.account_id())
-            {
-                return None;
-            }
-            crate::sandbox::child_init(&input.body, &book.account_id(), &counter.to_le_bytes())
-        })
+        let name = Some(crate::daughter_chain::ACCOUNT_INIT);
+        let (events, _) = self.account_events(Some(&stream), name, None).await.ok()?;
+        let owner = book[32..].try_into().ok()?;
+        let (package, hash) = events
+            .iter()
+            .find_map(|event| crate::stream_opening::stream_package(event, &owner, counter))?;
+        let init = ExtendedStream::committed_init(&self.stand.account_data(stream).await.ok()??)?;
+        (tee_market_api::blake3::hash(&init) == hash).then_some((package, init))
     }
 
     /// The events of `source` (any emitter if `None`) named `name` (any if `None`) after the
-    /// cursor `after`, each with its inbound message, and the cursor after the last row read.
+    /// cursor `after` with their parts, and the cursor after the last row read.
     /// An exact `tee.call.failed` read for a wallet uses the same nonce mapping as its caller.
-    pub async fn proved(
+    pub async fn account_events(
         &self,
         source: Option<&[u8; 64]>,
         name: Option<&str>,
         after: Option<String>,
-    ) -> Result<
-        (
-            Vec<(tee_event_proof::Event, tee_event_proof::Inbound)>,
-            Option<String>,
-        ),
-        String,
-    > {
+    ) -> Result<(Vec<avm_events::Event>, Option<String>), String> {
         let from = match after.as_deref() {
             None => 0,
             Some(after) => after.parse::<usize>().map_err(|_| "invalid stand cursor")?,
@@ -849,26 +887,14 @@ impl StandProofs {
             _ => BTreeMap::new(),
         };
         let frames = reply["events"].as_array().ok_or("invalid stand events")?;
-        let mut rows = Vec::new();
-        for frame in frames.iter().skip(from) {
-            let bytes = hex::decode(frame.as_str().ok_or("invalid stand event")?)
-                .map_err(|_| "invalid stand event hex")?;
-            let mut event = self
-                .network
-                .event_of_frame(&[0; 32], &bytes)
-                .map_err(|_| "invalid stand event frame")?;
-            let emitter = [
-                decode_hex::<32>(&event.src_dapp_id).map_err(|_| "invalid emitter")?,
-                decode_hex::<32>(&event.src_account).map_err(|_| "invalid emitter")?,
-            ]
-            .concat();
-            if source.is_some_and(|source| emitter != source[..])
+        let mut events = Vec::new();
+        for mut event in events_of(frames.get(from..).unwrap_or(&[]))? {
+            let emitter = [&event.src_dapp_id[..], &event.src_account[..]].concat();
+            if source.is_some_and(|source| emitter != hex::encode(source))
                 || name.is_some_and(|name| event.event_name != name)
             {
                 continue;
             }
-            let tx = decode_hex::<32>(&event.tx_hash).map_err(|_| "invalid event tx_hash")?;
-            let inbound = self.inbound(&tx).await?;
             if let Some(nonce) = event.fields.iter_mut().find(|field| field.name == "nonce") {
                 if let Some(mapped) = nonce
                     .value
@@ -879,87 +905,105 @@ impl StandProofs {
                     nonce.value = Some(mapped.to_string());
                 }
             }
-            rows.push((event, inbound));
+            events.push(event);
         }
-        Ok((rows, Some(from.max(frames.len()).to_string())))
-    }
-
-    /// The inbound message whose hash is `tx`, from the bridge's execution trace.
-    async fn inbound(&self, tx: &[u8; 32]) -> Result<tee_event_proof::Inbound, String> {
-        Ok(self.inbound_with_handler(tx).await?.0)
-    }
-
-    /// The inbound message whose hash is `tx` and its native callback request handler.
-    async fn inbound_with_handler(&self, tx: &[u8; 32]) -> Result<Traced, String> {
-        let mut known = self.inbound.lock().await;
-        if let Some(inbound) = known.1.get(tx) {
-            return Ok(inbound.clone());
-        }
-        let reply: Value = self
-            .stand
-            .client
-            .get(format!(
-                "{}/executions?after={}",
-                self.stand.endpoint, known.0
-            ))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| "cannot read the stand executions")?
-            .json()
-            .await
-            .map_err(|_| "invalid stand executions")?;
-        for input in reply["inputs"]
-            .as_array()
-            .ok_or("invalid stand executions")?
-        {
-            let input = hex::decode(input.as_str().unwrap_or_default()).unwrap_or_default();
-            if let Some(message) = execution_message(&input) {
-                if let Ok(inbound) = self.network.inbound_with_handler(message) {
-                    known.1.insert(inbound.0.hash, inbound);
-                }
-            }
-        }
-        known.0 = reply["next"]
-            .as_u64()
-            .and_then(|next| usize::try_from(next).ok())
-            .ok_or("invalid stand executions")?;
-        known
-            .1
-            .get(tx)
-            .cloned()
-            .ok_or_else(|| "no inbound message of the event on the stand".to_owned())
+        Ok((events, Some(from.max(frames.len()).to_string())))
     }
 }
 
-/// The canonical message of one traced execution's `ACMI` input (the stand's execution trace,
-/// as `contracts/test_market_stand.py` `execution_message` reads it); none for another input.
-fn execution_message(input: &[u8]) -> Option<&[u8]> {
-    let u16_at = |at: usize| {
-        input
-            .get(at..at + 2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-    };
-    let u32_at = |at: usize| {
-        input
-            .get(at..at + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
-    };
-    if input.get(..4)? != b"ACMI" {
-        return None;
+/// The events of the canonical `frames` of a stand reply with their parts.
+pub fn events_of(frames: &[Value]) -> Result<Vec<avm_events::Event>, String> {
+    let rows = frames.iter().map(|frame| {
+        let bytes = hex::decode(frame.as_str().ok_or("invalid stand event")?)
+            .map_err(|_| "invalid stand event hex")?;
+        event_row(&bytes).map_err(|_| "invalid stand event frame")
+    });
+    let rows = rows.collect::<Result<_, _>>()?;
+    let events = avm_events::with_parts(rows, Vec::new()).0.into_iter();
+    let event = |row| serde_json::from_value(row).map_err(|_| "invalid stand event".into());
+    events.map(event).collect()
+}
+
+/// One canonical event frame of the stand in the form of an `avm_events` row. The stand has no
+/// blocks, so the block id is zero.
+pub fn event_row(bytes: &[u8]) -> Result<Value, Box<dyn std::error::Error>> {
+    use event_value::{Address, BoolValue, DataValue, I64Value, NullValue, TextValue};
+    use event_value::{I128Value, U128Value, U64Value};
+    let segments = [bytes];
+    let reader = event_reader(&segments)?;
+    let event = reader.get_root::<event_log_capnp::avm_event::Reader<'_>>()?;
+    let mut fields = Vec::new();
+    for field in event.get_fields()?.iter() {
+        let (kind, value) = match field.get_value()?.which()? {
+            NullValue(()) => ("null", None),
+            BoolValue(v) => ("bool", Some(v.to_string())),
+            U64Value(v) => ("u64", Some(v.to_string())),
+            I64Value(v) => ("i64", Some(v.to_string())),
+            U128Value(v) => {
+                let v = v?;
+                let value = u128::from(v.get_hi()) << 64 | u128::from(v.get_lo());
+                ("u128", Some(value.to_string()))
+            }
+            I128Value(v) => {
+                let v = v?;
+                let value = i128::from(v.get_hi()) << 64 | i128::from(v.get_lo());
+                ("i128", Some(value.to_string()))
+            }
+            TextValue(v) => ("text", Some(v?.to_str()?.to_owned())),
+            DataValue(v) => ("data", Some(hex::encode(v?))),
+            Address(v) => {
+                let v = v?;
+                let (dapp, account) = (v.get_dapp_id()?, v.get_account_id()?);
+                let value = format!("{}:{}", hex::encode(dapp), hex::encode(account));
+                ("address", Some(value))
+            }
+        };
+        fields.push(json!({"name": field.get_name()?.to_str()?, "type": kind, "value": value}));
     }
-    let mut at = 4 + 48 + 8 + 64 + 32 + 64 + 32 + 8;
-    at += 2 + 20 * usize::from(u16_at(at)?);
-    at += 4 + usize::try_from(u32_at(at)?).ok()?;
-    let len = usize::try_from(u32_at(at)?).ok()?;
-    input.get(at + 4..at.checked_add(4 + len)?)
+    let topics: Vec<_> = event.get_topics()?.iter().collect::<Result<_, _>>()?;
+    Ok(json!({
+        "block_id": "00".repeat(32),
+        "src_dapp_id": hex::encode(event.get_src_dapp()?),
+        "src_account": hex::encode(event.get_src_account()?),
+        "tx_hash": hex::encode(event.get_tx_hash()?),
+        "lt": event.get_lt().to_string(),
+        "time": event.get_time(),
+        "seq": event.get_seq(),
+        "kind": match event.get_kind()? {
+            event_log_capnp::EventKind::External => "EXTERNAL",
+            event_log_capnp::EventKind::Internal => "INTERNAL",
+        },
+        "event_class": event.get_event_class().to_string(),
+        "event_name": event.get_event_name()?.to_str()?,
+        "topics": topics.iter().map(hex::encode).collect::<Vec<_>>(),
+        "fields": fields,
+    }))
+}
+
+/// The reader of one canonical event frame.
+fn event_reader<'a>(
+    segments: &'a [&'a [u8]; 1],
+) -> Result<Reader<SegmentArray<'a>>, Box<dyn std::error::Error>> {
+    let bytes = segments[0];
+    if bytes.is_empty() || !bytes.len().is_multiple_of(8) || bytes.len() > 8 * 1024 * 1024 {
+        return Err("invalid event size".into());
+    }
+    let options = ReaderOptions {
+        traversal_limit_in_words: Some(1024 * 1024),
+        nesting_limit: 64,
+    };
+    let reader = Reader::new(SegmentArray::new(segments), options);
+    if !reader.is_canonical()? {
+        return Err("noncanonical event".into());
+    }
+    Ok(reader)
 }
 
 /// GOSH Sandbox §§2-5 on the stand: the chain, the seller wallet and the measured signer of the
 /// seller program's Sandbox run, as `network::SandboxMarket` reaches them on a network. The
 /// block production time is the stand's block interval, which its runner sets.
 pub struct StandSandboxMarket {
-    pub proofs: StandProofs,
+    pub events: StandEvents,
     pub release: sandbox_records::NetworkRelease,
     pub runtime: Arc<Runtime>,
     pub signer: reqwest::Client,
@@ -978,74 +1022,87 @@ impl StandSandboxMarket {
 
 #[async_trait]
 impl crate::sandbox_run::Market for StandSandboxMarket {
+    fn assignments(&self) -> &crate::sandbox_run::Assignments {
+        self.runtime.assignments()
+    }
+    async fn save_assignments(&self) -> bool {
+        self.runtime.save_assignments().await
+    }
+
     async fn orders(
         &self,
         after: Option<String>,
     ) -> Result<(Vec<crate::sandbox::VerifiedOrder>, Option<String>), String> {
         let (rows, after) = self
-            .proofs
-            .proved(None, Some(crate::sandbox::ORDER_CREATED), after)
+            .events
+            .account_events(None, Some(crate::sandbox::ORDER_FUNDED), after)
             .await?;
-        let orders = rows
-            .iter()
-            .filter_map(|(event, inbound)| {
-                crate::sandbox::verify(event, inbound, &self.release).ok()
-            })
-            .collect();
+        let mut orders = Vec::new();
+        for event in rows {
+            let (Some(order), Some(payer)) = (
+                crate::sandbox::funded_address(&event),
+                crate::sandbox::funding_payer(&event),
+            ) else {
+                continue;
+            };
+            let (mut rows, _) = self.events.account_events(Some(&order), None, None).await?;
+            rows.extend(
+                self.events
+                    .account_events(Some(&payer), None, None)
+                    .await?
+                    .0,
+            );
+            if let Ok(verified) = crate::sandbox::verify(&rows, &self.release) {
+                if verified.order == order && verified.payer == payer {
+                    orders.push(verified)
+                }
+            }
+        }
         Ok((orders, after))
     }
     async fn order_events(
         &self,
         order: &[u8; 64],
         after: Option<String>,
-    ) -> Result<(Vec<tee_event_proof::Event>, Option<String>), String> {
-        let (rows, after) = self.proofs.proved(Some(order), None, after).await?;
-        Ok((rows.into_iter().map(|(event, _)| event).collect(), after))
+    ) -> Result<(Vec<avm_events::Event>, Option<String>), String> {
+        self.events.account_events(Some(order), None, after).await
     }
     async fn call_failures(
         &self,
         wallet: &[u8; 64],
         after: Option<String>,
-    ) -> Result<(Vec<tee_event_proof::Event>, Option<String>), String> {
-        let (rows, after) = self
-            .proofs
-            .proved(Some(wallet), Some(crate::sandbox::CALL_FAILED), after)
-            .await?;
-        Ok((rows.into_iter().map(|(event, _)| event).collect(), after))
+    ) -> Result<(Vec<avm_events::Event>, Option<String>), String> {
+        self.events
+            .account_events(Some(wallet), Some(crate::sandbox::CALL_FAILED), after)
+            .await
     }
     async fn configured(
         &self,
         service: &[u8; 64],
         after: Option<String>,
-    ) -> Result<(Vec<tee_event_proof::Event>, Option<String>), String> {
-        let (rows, after) = self
-            .proofs
-            .proved(Some(service), Some(crate::sandbox::CONFIGURED), after)
-            .await?;
-        Ok((rows.into_iter().map(|(event, _)| event).collect(), after))
+    ) -> Result<(Vec<avm_events::Event>, Option<String>), String> {
+        self.events
+            .account_events(Some(service), Some(crate::sandbox::CONFIGURED), after)
+            .await
     }
     async fn registration(&self, wallet: &[u8; 64]) -> Option<crate::sandbox::Registered> {
-        // Security Protocol S4: the newest proved `tee.registration` of this seller wallet.
+        // Security Protocol S4: the newest `tee.registration_v2` of this seller wallet.
         let rows = self
-            .proofs
-            .proved(Some(wallet), Some(crate::sandbox::REGISTRATION), None)
+            .events
+            .account_events(Some(wallet), Some(crate::sandbox::REGISTRATION), None)
             .await
             .ok()?
             .0;
         rows.iter()
             .rev()
-            .find_map(|(event, _)| crate::sandbox::registration(event, wallet))
+            .find_map(|event| crate::sandbox::registration(event, wallet))
     }
     async fn buyer_wallet_init(&self, key: &[u8; 32]) -> Option<sandbox_records::Checkpoint> {
         let (network, vector) = (&self.release.network, &self.release.market_package_vector);
         let wallet = sandbox_records::sbc3::wallet(network, vector, key).ok()?;
         let (rows, _) = self
-            .proofs
-            .proved(
-                Some(&wallet),
-                Some(crate::daughter_chain::ACCOUNT_INIT),
-                None,
-            )
+            .events
+            .account_events(Some(&wallet), None, None)
             .await
             .ok()?;
         crate::daughter_chain::buyer_wallet_init(&self.release, key, &rows)
@@ -1053,12 +1110,12 @@ impl crate::sandbox_run::Market for StandSandboxMarket {
     async fn current_nitro_epoch(&self) -> Option<u64> {
         use crate::daughter_chain as dc;
         let nitro = dc::verifier(&self.release, "nitro")?;
-        let now = self.proofs.newest_block_time().await.ok()?;
+        let now = self.events.newest_block_time().await.ok()?;
         let mut rows = Vec::new();
         for name in [dc::ACCOUNT_INIT, dc::CODE_SELECTED] {
             rows.extend(
-                self.proofs
-                    .proved(Some(&nitro), Some(name), None)
+                self.events
+                    .account_events(Some(&nitro), Some(name), None)
                     .await
                     .ok()?
                     .0,
@@ -1071,28 +1128,43 @@ impl crate::sandbox_run::Market for StandSandboxMarket {
         self.runtime.sandbox_send(call).await
     }
     /// The stand's answer holds all events of the run.
+    async fn funded_before(
+        &self,
+        wallet: &[u8; 64],
+        to: &[u8; 64],
+        since: u64,
+    ) -> Result<bool, String> {
+        let reply = self.events.stand.command("events", vec![]).await?;
+        let rows = decode_events(&reply, wallet)?;
+        Ok(rows.iter().any(|e| {
+            e.block_time >= since
+                && e.source == *wallet
+                && e.name == "tee.wallet.sent"
+                && e.data["to"] == hex::encode(to)
+        }))
+    }
     async fn executed(
         &self,
         wallet: &[u8; 64],
         (nonce, _): (u64, &[u8; 64]),
         _from: u64,
     ) -> Result<Option<bool>, String> {
-        let reply = self.proofs.stand.command("events", vec![]).await?;
+        let reply = self.events.stand.command("events", vec![]).await?;
         let executed: Vec<_> = wallet_nonces(&reply, wallet)?.into_values().collect();
         let own = executed.contains(&nonce);
         Ok((own || executed.iter().any(|later| *later > nonce)).then_some(own))
     }
     async fn rent(&self, account: &[u8; 64]) -> Result<Option<crate::sandbox::Rent>, String> {
-        self.proofs.rent(account).await
+        self.events.rent(account).await
     }
     async fn funds(
         &self,
         order: &[u8; 64],
     ) -> Result<Option<(u128, crate::sandbox::Rent)>, String> {
-        self.proofs.funds(order).await
+        self.events.funds(order).await
     }
     async fn newest_block_time(&self) -> Result<u64, String> {
-        self.proofs.newest_block_time().await
+        self.events.newest_block_time().await
     }
     async fn sign(&self, request: Vec<u8>) -> Option<Vec<u8>> {
         let response = self
@@ -1186,10 +1258,26 @@ fn chain_time(state: &Value) -> Result<u64, String> {
 fn decode_events(reply: &Value, wallet: &[u8; 64]) -> Result<Vec<Event>, String> {
     let mut events = Vec::new();
     let nonces = wallet_nonces(reply, wallet)?;
+    let mut rows = Vec::new();
     for encoded in reply["events"].as_array().ok_or("invalid stand events")? {
         let frame = encoded.as_str().ok_or("invalid stand event")?;
         let bytes = hex::decode(frame).map_err(|_| "invalid stand event hex")?;
+        let mut row = event_row(&bytes).map_err(|_| "invalid stand event frame")?;
+        row["frame"] = json!(frame);
+        rows.push(row);
+    }
+    for row in avm_events::with_parts(rows, Vec::new()).0 {
+        let frame = row["frame"].as_str().ok_or("invalid stand event")?;
+        let bytes = hex::decode(frame).map_err(|_| "invalid stand event hex")?;
         let mut event = decode_event(&bytes).map_err(|_| "invalid stand event frame")?;
+        if let Value::Object(data) = &mut event.data {
+            let row = serde_json::from_value(row.clone()).map_err(|_| "invalid stand event")?;
+            crate::network::joined_fields(&row, data);
+        }
+        // K4, Extensions X12: the Init of the verifier is its first code selection.
+        if event.name == crate::daughter_chain::ACCOUNT_INIT && event.data.is_object() {
+            event.data["selected_code_id"] = event.data["selected_code"].clone();
+        }
         // The bridge records the original send's frame before replying (P19, W1).
         // A later failure of that send carries the same native nonce.
         if event.source == *wallet && event.data["nonce"].is_u64() {
@@ -1202,19 +1290,6 @@ fn decode_events(reply: &Value, wallet: &[u8; 64]) -> Result<Vec<Event>, String>
             };
             if let Some(nonce) = nonce {
                 event.data["nonce"] = json!(nonce);
-            }
-        }
-        // M K3: the `code_store.add` input of an admitted release, which the bridge recorded for
-        // the frame of its event, opens its exact `measurements`; B2, C1: the original `sell` of a
-        // stored offer opens its exact endpoint and signed fields.
-        if matches!(
-            event.name.as_str(),
-            "tee.release.admitted" | "tee.release.added" | "tee.offer.stored"
-        ) {
-            if let (Some(input), Value::Object(data)) =
-                (reply["_linked_inputs"][frame].as_str(), &mut event.data)
-            {
-                data.insert("input".into(), json!(input));
             }
         }
         events.push(event);
@@ -1248,18 +1323,8 @@ fn wallet_nonces(reply: &Value, wallet: &[u8; 64]) -> Result<BTreeMap<u64, u64>,
 /// of another form than its rule fixes has null data, which the seller program
 /// refuses as malformed; the other events still apply (P10).
 fn decode_event(bytes: &[u8]) -> Result<Event, Box<dyn std::error::Error>> {
-    if bytes.is_empty() || !bytes.len().is_multiple_of(8) || bytes.len() > 8 * 1024 * 1024 {
-        return Err("invalid event size".into());
-    }
     let segments = [bytes];
-    let options = ReaderOptions {
-        traversal_limit_in_words: Some(1024 * 1024),
-        nesting_limit: 64,
-    };
-    let reader = Reader::new(SegmentArray::new(&segments), options);
-    if !reader.is_canonical()? {
-        return Err("noncanonical event".into());
-    }
+    let reader = event_reader(&segments)?;
     let event = reader.get_root::<event_log_capnp::avm_event::Reader<'_>>()?;
     let dapp: [u8; 32] = event.get_src_dapp()?.try_into()?;
     let account: [u8; 32] = event.get_src_account()?.try_into()?;
@@ -1282,6 +1347,7 @@ fn decode_event(bytes: &[u8]) -> Result<Event, Box<dyn std::error::Error>> {
         }
     }
     Ok(Event {
+        chain_order: String::new(),
         id: [tx.as_slice(), &event.get_seq().to_be_bytes()].concat(),
         source: [dapp, account].concat().try_into().expect("64 bytes"),
         name: event_name.to_owned(),
@@ -1309,7 +1375,6 @@ fn decode_field(
             .filter(|v| v.is_ascii())
             .map(|v| json!(v)),
         (Some(Form::Json), DataValue(v)) => strict_json(v?).ok(),
-        (Some(Form::Byte), DataValue(Ok([byte]))) => Some(json!(byte)),
         (None, U64Value(v)) => Some(json!(v)),
         (Some(Form::Amount) | None, U128Value(v)) => {
             let v = v?;
@@ -1433,6 +1498,10 @@ mod tests {
             "tee.book.created",
             &[
                 ("flags", Field::U64(0)),
+                (
+                    "model_name",
+                    Field::Data(support::MODEL.as_bytes().to_vec()),
+                ),
                 ("market", market),
                 (
                     "model_hash",
@@ -1441,52 +1510,74 @@ mod tests {
             ],
         )
     }
-    /// K3: an admitted release opens with the exact `code_store.add` input that the bridge
-    /// recorded for the frame of its event, and only a release event takes one.
+    /// K3, B2: an event of the stand comes with the values of its parts, which are no events of
+    /// their own; one without all its parts lacks the value.
     #[test]
-    fn k3_a_release_event_takes_its_recorded_linked_input() {
-        let release = |at, name| {
-            frame(
-                support::RELEASES,
-                at,
-                name,
-                &[
-                    ("measurements_sha256", Field::Data(vec![0; 32])),
-                    ("platform", data("snp")),
-                    ("release_id", Field::Data(vec![9; 32])),
-                ],
-            )
+    fn k3_b2_an_event_of_the_stand_takes_the_values_of_its_parts() {
+        let body = |seq, part, bytes: &[u8]| {
+            let fields = [
+                ("data", Field::Data(bytes.to_vec())),
+                ("part", Field::U64(part)),
+                ("parts", Field::U64(2)),
+            ];
+            frame_of(support::RELEASES, seq, [1; 32], "tee.release.body", &fields)
         };
-        let pair = release(1, "tee.release.admitted");
-        let unlinked = release(2, "tee.release.admitted");
-        let tuning = frame(
-            support::PARAMETERS,
-            3,
-            "tee.params.tuning",
-            &[("tuning", data("{}"))],
-        );
-        let reply = json!({"events":[pair, unlinked, tuning],
-            "_linked_inputs":{(pair.clone()):"0100000061",(tuning.clone()):"0100000061"}});
-        let events = decode_events(&reply, &[9; 64]).unwrap();
-        assert_eq!(events[0].data["input"], "0100000061");
-        assert!(events[1].data.get("input").is_none());
-        assert_eq!(events[2].data, json!({"tuning":{}}));
-        let events = decode_events(&json!({"events":[pair]}), &[9; 64]).unwrap();
-        assert!(events[0].data.get("input").is_none());
+        let release = [("release_id", Field::Data(vec![9; 32]))];
+        let release = |tx| frame_of(support::RELEASES, 1, tx, "tee.release.admitted", &release);
+        let stored = [("seller_wallet", Field::Data(vec![7; 64]))];
+        let stored = frame_of(support::BOOK, 5, [3; 32], "tee.offer.stored", &stored);
+        let endpoint = [("endpoint", data("https://seller.example"))];
+        let endpoint = frame_of(support::BOOK, 6, [3; 32], "tee.offer.endpoint", &endpoint);
+        let list = [
+            ("part", Field::U64(1)),
+            ("parts", Field::U64(1)),
+            ("data", Field::Data(vec![0xab])),
+        ];
+        let list = frame_of(support::BOOK, 7, [3; 32], "tee.offer.list", &list);
+        let rows_of = |seq, part, bytes: &[u8]| {
+            let fields = [
+                ("part", Field::U64(part)),
+                ("parts", Field::U64(2)),
+                ("rows", Field::Data(bytes.to_vec())),
+            ];
+            frame_of(support::BOOK, seq, [4; 32], "tee.request.rows", &fields)
+        };
+        let closed = [("seller_wallet", Field::Data(vec![7; 64]))];
+        let closed = frame_of(support::BOOK, 7, [4; 32], "tee.request.closed", &closed);
+        let rows = [
+            release([1; 32]),
+            body(2, 1, b"{\"a\""),
+            body(3, 2, b":1}"),
+            release([2; 32]),
+            stored,
+            endpoint,
+            list,
+            closed,
+            rows_of(8, 1, b"first "),
+            rows_of(9, 2, b"second"),
+        ];
+        let events = decode_events(&json!({"events": rows}), &[9; 64]).unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].data["body"], hex::encode(b"{\"a\":1}"));
+        assert!(events[1].data.get("body").is_none());
+        assert_eq!(events[2].data["endpoint"], "https://seller.example");
+        assert_eq!(events[2].data["list"], "ab");
+        assert_eq!(events[3].data["rows"], hex::encode(b"first second"));
     }
-    /// B2, C1: a stored offer opens with the exact original `sell` input that the bridge recorded
-    /// for the frame of its event.
+    /// K4, Extensions X12: the Init of the verifier in the stand is its first code selection.
     #[test]
-    fn c1_a_stored_offer_takes_its_recorded_linked_sell() {
-        let stored = frame(
-            support::BOOK,
-            1,
-            "tee.offer.stored",
-            &[("seller_wallet", Field::Data(vec![7; 64]))],
-        );
-        let reply = json!({"events":[stored], "_linked_inputs":{(stored.clone()):"0100000061"}});
-        let events = decode_events(&reply, &[9; 64]).unwrap();
-        assert_eq!(events[0].data["input"], "0100000061");
+    fn x12_the_init_of_the_verifier_selects_its_first_code() {
+        let init = [
+            ("package", Field::Data(vec![1; 32])),
+            ("selected_code", Field::Data(vec![2; 32])),
+        ];
+        let name = crate::daughter_chain::ACCOUNT_INIT;
+        let rows = [frame(support::VERIFIER, 1, name, &init)];
+        let mut events = decode_events(&json!({"events": rows}), &[9; 64]).unwrap();
+        let event = events.remove(0);
+        assert_eq!(event.data["selected_code_id"], "02".repeat(32));
+        assert_eq!(event.data["selected_code"], "02".repeat(32));
+        test_seller().observe(event).unwrap();
     }
     /// N2: the starting tuning values.
     #[test]
@@ -1497,7 +1588,7 @@ mod tests {
             &[(
                 "tuning",
                 data(
-                    r#"{"pause_threshold":{"min_requests":10,"ratio_percent":200,"margin_points":5},"recovery_share_percent":5,"deal_ahead":10,"rank_window_s":1800}"#,
+                    r#"{"pause_threshold":{"min_requests":10,"ratio_percent":200,"margin_points":5},"recovery_share_percent":5,"rank_window_s":1800}"#,
                 ),
             )],
         );
@@ -1505,7 +1596,7 @@ mod tests {
         test_seller().observe(event).unwrap();
     }
     /// N2: the starting values of the books.
-    const MARKET: &str = r#"{"offer_lifetime_s":300,"closing_s":1200,"stream_idle_s":3600,"book_keep":0,"top_up":0,"commission_bp":50,"referral_bp":0}"#;
+    const MARKET: &str = r#"{"offer_lifetime_s":300,"invoice_s":60,"book_keep":0,"top_up":0,"commission_bp":50,"referral_bp":0}"#;
     #[test]
     fn n5_params_market_reads_its_object() {
         let event = decoded(
@@ -1583,8 +1674,7 @@ mod tests {
             ("tee.verify.result", support::VERIFIER),
             ("tee.verified", support::VERIFIER),
             ("tee.machine", support::SELLER_WALLET),
-            ("tee.policy", support::VERIFIER),
-            ("tee.registration", support::SELLER_WALLET),
+            ("tee.registration_v2", support::SELLER_WALLET),
             ("tee.book.created", support::BOOK),
             ("tee.offer.stored", support::BOOK),
             ("tee.offer.deleted", support::BOOK),
@@ -1594,6 +1684,7 @@ mod tests {
             ("tee.stream.funded", support::STREAM),
             ("tee.request.closed", support::BOOK),
             ("tee.stream.closing", support::STREAM),
+            ("tee.stream.empty_invoice", support::STREAM),
             ("tee.stream.ended", support::BOOK),
             ("tee.params.tuning", support::PARAMETERS),
             ("tee.params.market", support::PARAMETERS),
@@ -1607,7 +1698,7 @@ mod tests {
                 let mut seller = test_seller();
                 if known {
                     observe_deal(&mut seller);
-                    let closing = [("ends_at", Field::U64(support::NOW))];
+                    let closing = [("requested_at", Field::U64(1))];
                     let mut event = decoded(support::STREAM, "tee.stream.closing", &closing);
                     event.id = vec![2];
                     seller.observe(event).unwrap();
@@ -1639,7 +1730,8 @@ mod tests {
             seller
                 .restore_state(
                     &json!({"unsent":[{"stream":hex::encode(support::STREAM),"n":1,
-                    "method":"invoice","cert":{},"cost":"1"}]}),
+                    "method":"invoice","cert":support::certificate(support::STREAM,1,1),"cost":"1",
+                    "due":false,"completed_ms":0,"sequence":1,"settled":false}]}),
                 )
                 .unwrap();
             assert_eq!(
@@ -1652,6 +1744,7 @@ mod tests {
     fn observe_deal(seller: &mut crate::Seller) {
         seller
             .observe(Event {
+                chain_order: String::new(),
                 id: vec![1],
                 source: support::BOOK,
                 name: "tee.stream.deployed".into(),
@@ -1697,22 +1790,23 @@ mod tests {
         let mut seller = test_seller();
         observe_deal(&mut seller);
         let mut closed = |n: u64| {
+            let report = support::report(support::STREAM, n, 1, 1);
             let mut event = decoded(
                 support::BOOK,
                 "tee.request.closed",
                 &[
                     ("amount", Field::U128(1 << 127)),
                     ("commission", Field::U128(39)),
-                    ("input", Field::U128(9)),
-                    ("n", Field::U64(n)),
+                    ("report_hash", Field::Data(report.report_hash.to_vec())),
+                    ("count", Field::U64(1)),
                     (
                         "seller_wallet",
                         Field::Data(support::SELLER_WALLET.to_vec()),
                     ),
-                    ("status", Field::U64(1)),
                     ("stream", Field::Data(support::STREAM.to_vec())),
                 ],
             );
+            event.data["rows"] = json!(support::rows(&report.list));
             assert_eq!(event.data["commission"], "39");
             event.id = vec![10 + n as u8];
             seller.observe(event)
@@ -1755,18 +1849,24 @@ mod tests {
                 bytes(),
                 hexes.clone(),
             ),
-            ("tee.code.selected", "code_hash", bytes(), hexes.clone()),
-            ("tee.policy", "scope", data("snp:*"), json!("snp:*")),
-            ("tee.policy", "effective_at", number(), json!(7)),
-            ("tee.policy", "critical", Field::Data(vec![1]), json!(1)),
-            ("tee.registration", "issued_at", number(), json!(7)),
-            ("tee.registration", "expires_at", number(), json!(7)),
-            ("tee.registration", "miner_pubkey", bytes(), hexes.clone()),
-            ("tee.registration", "release_id", bytes(), hexes.clone()),
-            ("tee.registration", "platform", data("snp"), json!("736e70")),
-            ("tee.registration", "wallet_pubkey", bytes(), hexes.clone()),
+            ("tee.registration_v2", "issued_at", number(), json!(7)),
+            ("tee.registration_v2", "expires_at", number(), json!(7)),
             (
-                "tee.registration",
+                "tee.registration_v2",
+                "miner_pubkey",
+                bytes(),
+                hexes.clone(),
+            ),
+            ("tee.registration_v2", "release_id", bytes(), hexes.clone()),
+            (
+                "tee.registration_v2",
+                "platform",
+                data("snp"),
+                json!("736e70"),
+            ),
+            ("tee.registration_v2", "wallet_id", bytes(), hexes.clone()),
+            (
+                "tee.registration_v2",
                 "tls_spki_sha256",
                 bytes(),
                 hexes.clone(),
@@ -1783,6 +1883,13 @@ mod tests {
             ("tee.verify.result", "code", number(), json!(7)),
             ("tee.wallet.sent", "nonce", number(), json!(7)),
             (
+                "tee.wallet.sent",
+                "to",
+                Field::Address([[1; 32], [2; 32]]),
+                json!("01".repeat(32) + &"02".repeat(32)),
+            ),
+            ("tee.wallet.sent", "value", Field::U128(7), json!("7")),
+            (
                 "tee.call.failed",
                 "to",
                 Field::Address([[1; 32], [2; 32]]),
@@ -1791,14 +1898,26 @@ mod tests {
             ("tee.call.failed", "nonce", number(), json!(7)),
             ("tee.call.failed", "status", number(), json!(7)),
             ("tee.book.created", "model_hash", bytes(), hexes.clone()),
+            (
+                "tee.book.created",
+                "model_name",
+                data("Org/Model"),
+                json!("Org/Model"),
+            ),
+            ("tee.book.created", "flags", number(), json!(7)),
             ("tee.offer.stored", "seller_wallet", bytes(), hexes.clone()),
             ("tee.offer.stored", "miner_pubkey", bytes(), hexes.clone()),
             ("tee.offer.stored", "signed_at", number(), json!(7)),
+            ("tee.offer.stored", "expires_at", number(), json!(7)),
             ("tee.offer.stored", "provider", data("a"), json!("61")),
             ("tee.offer.deleted", "seller_wallet", bytes(), hexes.clone()),
             ("tee.offer.deleted", "provider", data("a"), json!("61")),
             ("tee.offer.deleted", "signed_at", number(), json!(7)),
             ("tee.stream.deployed", "terms", bytes(), hexes.clone()),
+            ("tee.stream.rates", "rates", bytes(), hexes.clone()),
+            ("tee.stream.rates", "stream", bytes(), hexes.clone()),
+            ("tee.offer.stored", "rates_sha256", bytes(), hexes.clone()),
+            ("tee.offer.list", "data", bytes(), hexes.clone()),
             ("tee.stream.extended", "counter", number(), json!(7)),
             (
                 "tee.stream.extended",
@@ -1814,7 +1933,12 @@ mod tests {
                 json!("01".repeat(32) + &"02".repeat(32)),
             ),
             ("tee.stream.funded", "amount", Field::U128(7), json!("7")),
-            ("tee.stream.closing", "ends_at", number(), json!(7)),
+            (
+                "tee.stream.empty_invoice",
+                "last_activity",
+                number(),
+                json!(7),
+            ),
             ("tee.request.closed", "stream", bytes(), hexes.clone()),
             (
                 "tee.request.closed",
@@ -1822,9 +1946,7 @@ mod tests {
                 bytes(),
                 hexes.clone(),
             ),
-            ("tee.request.closed", "n", number(), json!(7)),
-            ("tee.request.closed", "status", number(), json!(7)),
-            ("tee.request.closed", "amount", Field::U128(7), json!("7")),
+            ("tee.request.closed", "count", number(), json!(7)),
             ("tee.stream.ended", "stream", bytes(), hexes.clone()),
             ("tee.stream.ended", "seller_wallet", bytes(), hexes.clone()),
             ("tee.stream.failed", "stream", bytes(), hexes.clone()),
@@ -1842,10 +1964,18 @@ mod tests {
         let mut read = std::collections::BTreeSet::new();
         for (text, first) in [
             (
+                between(state, "pub(crate) fn created_book(", "#[test]"),
+                "tee.book.created",
+            ),
+            (
                 between(state, "fn apply(&mut self, event: &Event)", "fn resume("),
                 "",
             ),
             (between(state, "fn apply_event(&self", "fn deployed("), ""),
+            (
+                between(state, "fn report_numbers(", "pub(crate) fn amount("),
+                "tee.request.closed",
+            ),
             (
                 between(state, "fn deployed(&self", "fn deal_or_keep("),
                 "tee.stream.deployed",
@@ -1871,7 +2001,13 @@ mod tests {
                 }
                 for mark in ["data, \"", "data[\"", "data.get(\""] {
                     for rest in line.split(mark).skip(1) {
-                        read.insert((event, rest.split('"').next().unwrap()));
+                        let key = rest.split('"').next().unwrap();
+                        // The rows and the price list come in the parts of the event.
+                        match (event, key) {
+                            ("tee.request.closed", "rows") => continue,
+                            ("tee.offer.stored", "list") => read.insert(("tee.offer.list", "data")),
+                            field => read.insert(field),
+                        };
                     }
                 }
             }
@@ -1954,7 +2090,7 @@ mod tests {
         ] {
             let event = decoded(
                 support::SELLER_WALLET,
-                "tee.registration",
+                "tee.registration_v2",
                 &[("issued_at", value)],
             );
             assert_eq!(event.data, json!({ "issued_at": read }));
@@ -1962,8 +2098,6 @@ mod tests {
         }
         for (name, source, field) in [
             ("tee.release.admitted", support::RELEASES, "platform"),
-            ("tee.policy", support::VERIFIER, "scope"),
-            ("tee.policy", support::VERIFIER, "critical"),
             ("tee.verified", support::VERIFIER, "hw_identity"),
             ("tee.request.closed", support::BOOK, "amount"),
         ] {
@@ -1971,21 +2105,52 @@ mod tests {
                 refused(decoded(source, name, &[(field, value)]));
             }
         }
-        refused(decoded(
-            support::VERIFIER,
-            "tee.policy",
-            &[("critical", Field::U64(1))],
-        ));
-        refused(decoded(
-            support::VERIFIER,
-            "tee.policy",
-            &[("critical", Field::Data(vec![0, 1]))],
-        ));
-        refused(decoded(
-            support::VERIFIER,
-            "tee.policy",
-            &[("scope", Field::Data(vec![0xc3, 0xa9]))],
-        ));
+    }
+
+    /// W1: a stand account with an owner and a separately installed test identity.
+    fn authorized(public: u8) -> ([u8; 64], Value) {
+        use tee_market_api::{
+            wallet_account::{multisig_wallet, MultisigAuthority, WalletAccount},
+            Address, Encode,
+        };
+        let state = tee_market_api::WalletState {
+            shared: tee_market_api::k1::shared_from_init(&[1; 32], &[2; 352]).unwrap(),
+            key: [0; 32],
+            nonce: 0,
+            registration: None,
+            machine: None,
+            proven_hw: None,
+            module: None,
+            boosts_at: 0,
+            boosts_portions: [0; 3],
+            boosts_epoch: 0,
+            boosts_offers: 0,
+            boosts_deals: 0,
+            boosts_counts_due: false,
+            boosts_purchase_receipts: 0,
+            pending_deployment: None,
+            paid_deployment: None,
+            migrate_boosts: false,
+        };
+        let owner = Address([public; 64]);
+        let address = multisig_wallet(&state.shared, owner, &[5; 32], false).0;
+        let data = WalletAccount::MultisigWallet(
+            Box::new(state),
+            MultisigAuthority {
+                owner,
+                deployment_nonce: [5; 32],
+                operational_key: [public; 32],
+                registration_current: false,
+                key_generation: 1,
+                module_current: false,
+            },
+        )
+        .to_bytes();
+
+        (
+            address,
+            json!({"status":"ok","raw_state":hex::encode(data)}),
+        )
     }
 
     type Seen = Arc<StdMutex<Vec<Value>>>;
@@ -2012,6 +2177,12 @@ mod tests {
                 post(move |State(seen): State<Seen>, Json(body): Json<Value>| {
                     let (events, caused, accounts) = (events.clone(), caused.clone(), accounts.clone());
                     async move {
+                        if body["command"]=="inspect" && body["args"][0]=="--account"{
+                            for signer in [6,7]{
+                                let (id,account)=authorized(signer);
+                                if body["args"][1]==address(&id) {return Json(account)}
+                            }
+                        }
                         seen.lock().unwrap().push(body.clone());
                         Json(match body["command"].as_str() {
                             Some("events") => {
@@ -2038,8 +2209,7 @@ mod tests {
                             Some("inspect") => json!({"status":"ok",
                                 "identities":{"package_owner":"06".repeat(32),"developer":"07".repeat(32)},
                                 "accounts":[{"address":address(&[3; 64]),"storage_last_paid":1_000},
-                                    {"address":address(&[4; 64]),"storage_last_paid":1_234}],
-                                "local_config":{"max_message_execution_fuel":10_000,"fuel_per_shell":3}}),
+                                    {"address":address(&[4; 64]),"storage_last_paid":1_234}]}),
                             _ => json!({"status":"ok","events":caused}),
                         })
                     }
@@ -2084,11 +2254,10 @@ mod tests {
             frame(
                 verifier,
                 2,
-                "tee.policy",
+                "tee.code.selected",
                 &[
-                    ("critical", Field::Data(vec![1])),
-                    ("effective_at", Field::U64(900)),
-                    ("scope", Field::Data(b"snp:*:*".to_vec())),
+                    ("code_hash", Field::Data(vec![1; 32])),
+                    ("selected_code_id", Field::Data(vec![2; 32])),
                 ],
             ),
         ];
@@ -2109,11 +2278,11 @@ mod tests {
         );
         assert_eq!(
             (policy.source, policy.name.as_str()),
-            (verifier, "tee.policy")
+            (verifier, "tee.code.selected")
         );
         assert_eq!(
             policy.data,
-            json!({"critical":1,"effective_at":900,"scope":"snp:*:*"})
+            json!({"code_hash":"01".repeat(32),"selected_code_id":"02".repeat(32)})
         );
         assert_ne!(release.id, policy.id);
         let again = chain.next_events().await.unwrap();
@@ -2137,65 +2306,18 @@ mod tests {
         server.abort();
     }
 
-    /// P10: the read of a deal on a request path takes the bridge's newest
-    /// answers of `events` and `inspect`, which wait for no running command,
-    /// and keeps that deal's deployment and handover.
+    /// X11.1: a covered deploy on the stand is opened from its exact v8 Stream state.
     #[tokio::test]
-    async fn a_deal_is_read_from_the_newest_answers_of_the_stand() {
-        let (deal, other) = (
-            support::stream_address(support::BOOK, 5),
-            support::stream_address(support::BOOK, 6),
-        );
-        let deployed = |stream: [u8; 64], seq| {
-            let terms = Field::Data(
-                hex::decode(support::deployed(stream)["terms"].as_str().unwrap()).unwrap(),
-            );
-            frame(
-                support::BOOK,
-                seq,
-                "tee.stream.deployed",
-                &[("terms", terms)],
-            )
-        };
-        let handover = |stream, seq| {
-            let enc = Field::Data(vec![1; 32]);
-            frame(stream, seq, "tee.stream.handover", &[("enc", enc)])
-        };
-        let events = vec![
-            deployed(deal, 1),
-            handover(deal, 2),
-            deployed(other, 3),
-            handover(other, 4),
-        ];
-        let (endpoint, seen, server) = bridge(events, Vec::new()).await;
-        let chain = StandChain::new(endpoint, [9; 64]).unwrap();
-        let update = chain.lookup_deal(deal).await.unwrap();
-        assert_eq!(update.block_time_ms, 1_234_000);
-        let read: Vec<_> = update
-            .events
-            .iter()
-            .map(|e| (e.source, e.name.as_str()))
-            .collect();
-        assert_eq!(
-            read,
-            [
-                (support::BOOK, "tee.stream.deployed"),
-                (deal, "tee.stream.handover")
-            ]
-        );
-        let latest = |name: &str| json!({"command":name,"args":[],"latest":true});
-        assert_eq!(*seen.lock().unwrap(), [latest("events"), latest("inspect")]);
-        server.abort();
-    }
-
-    /// X11.1 and P10: a covered deploy on the stand is opened from its exact v8 Stream state.
-    #[tokio::test]
-    async fn a_covered_deal_is_opened_in_the_stand_view_and_lookup() {
-        use tee_market_api::{Address, CoveredTerms, Encode, Prices, StreamState, StreamTerms};
+    async fn a_covered_deal_is_opened_in_the_stand_view() {
+        use crate::stream_opening::stream_state;
+        use tee_market_api::provider_minutes::MinuteBuckets;
+        use tee_market_api::{Address, CoveredTerms, Encode, StreamState, StreamTerms};
 
         let stream = support::STREAM;
         let s1 = StreamTerms {
+            flags: 0,
             model_hash: Sha256::digest(support::MODEL).into(),
+            model_name: tee_market_api::ModelName::new(b"canonical").unwrap(),
             buyer_wallet: Address(support::BUYER_WALLET),
             buyer_pubkey: support::buyer().verifying_key().to_bytes(),
             buyer_box_pubkey: support::BUYER_BOX,
@@ -2203,16 +2325,12 @@ mod tests {
                 wallet: Address(support::SELLER_WALLET),
                 miner_pubkey: support::miner_key(),
                 tls_spki_sha256: support::TLS,
-                prices: Prices {
-                    input: 1_000_000,
-                    cached: 250_000,
-                    output: 2_000_000,
-                },
-                context_length: 100,
+                rates: support::read_rates(&json!(support::one_row(
+                    &json!([1_000_000, 250_000, 2_000_000]),
+                    100
+                ))),
                 provider: support::PROVIDER.as_bytes().to_vec(),
             },
-            closing_s: 1200,
-            stream_idle_s: 3600,
             commission_bp: 50,
             deal_money: 1_000_000,
             handover_backing: support::DEAL_NETWORK_FEE,
@@ -2239,7 +2357,20 @@ mod tests {
             window: [0; tee_market_api::WINDOW_BYTES],
             remaining_allocations: None,
         };
-        let raw_state = [&[tee_market_api::ROLE_STREAM], state.to_bytes().as_slice()].concat();
+        // B §5: the Stream keeps the minutes of its mining report after S1.
+        let account = |minutes: MinuteBuckets| {
+            let state = [&[tee_market_api::ROLE_STREAM], state.to_bytes().as_slice()].concat();
+            [state, b"MINS".to_vec(), minutes.to_bytes()].concat()
+        };
+        let raw_state = account(MinuteBuckets::default());
+        assert!(stream_state(&raw_state).is_some_and(|read| read == state));
+        assert!(stream_state(&raw_state[..raw_state.len() - 1]).is_none());
+        let mut more = MinuteBuckets::default();
+        more.0[0].amount = 1;
+        assert!(
+            stream_state(&account(more)).is_none(),
+            "not the report's total"
+        );
         let extended = |seq, mask| {
             frame(
                 support::BOOK,
@@ -2271,17 +2402,22 @@ mod tests {
         .await;
         let chain = StandChain::new(endpoint, support::SELLER_WALLET).unwrap();
         let view = chain.next_events().await.unwrap();
-        let lookup = chain.lookup_deal(stream).await.unwrap();
-        let [event] = lookup.events.as_slice() else {
-            panic!("the deal lookup requires the one matching S1 opening");
+        let openings: Vec<_> = view
+            .events
+            .iter()
+            .filter(|e| e.data.get(S1_FIELD).is_some())
+            .collect();
+        let [event] = openings.as_slice() else {
+            panic!("the event view requires the one matching S1 opening");
         };
         assert_eq!(event.name, "tee.stream.extended");
         assert_eq!(event.data["s1"], hex::encode(init));
-        assert_eq!(event.id, view.events[0].id);
-        let mut seller = test_seller();
-        seller
-            .apply_read(lookup.block_time_ms, lookup.block_time_ms, lookup.events)
-            .unwrap();
+        let seller = test_seller();
+        let clock = support::FakeClock::default();
+        let applied = seller
+            .0
+            .apply_update(view.block_time_ms, view.events, &clock);
+        applied.unwrap();
         let (_, book, provider, model) = seller.0.deal_parties(&stream).expect("opened deal");
         assert_eq!(
             (book, provider.as_str(), model.as_str()),
@@ -2290,36 +2426,41 @@ mod tests {
         server.abort();
     }
 
-    /// P13: the newest answers of `events` and `inspect` are of different
-    /// reads, so a deal's read has the time of its newest block, also when
-    /// that is the block of an event newer than the stand time of `inspect`.
+    /// G6: the check of a report and of a signature needs more FUEL than an ordinary call.
     #[tokio::test]
-    async fn a_deal_read_has_the_time_of_its_newest_event() {
-        let deal = support::stream_address(support::BOOK, 5);
-        let terms =
-            Field::Data(hex::decode(support::deployed(deal)["terms"].as_str().unwrap()).unwrap());
-        let enc = Field::Data(vec![1; 32]);
-        let events = vec![
-            frame(support::BOOK, 1, "tee.stream.deployed", &[("terms", terms)]),
-            // At 1_235, after the stand time 1_234 of `inspect`.
-            frame(deal, 235, "tee.stream.handover", &[("enc", enc)]),
-        ];
-        let (endpoint, _, server) = bridge(events, Vec::new()).await;
-        let chain = StandChain::new(endpoint, [9; 64]).unwrap();
-        let update = chain.lookup_deal(deal).await.unwrap();
-        assert_eq!(update.events.len(), 2);
-        assert_eq!(update.block_time_ms, 1_235_000);
-        server.abort();
+    async fn a_verification_and_a_bill_carry_the_fuel_reserve_of_their_methods() {
+        for (method, body, fuel) in [
+            ("verify", json!({}), tee_market_api::VERIFIER_FUEL),
+            (
+                "bill",
+                json!({"last":true,"sig":"00".repeat(64)}),
+                tee_market_api::SIGNATURE_FUEL,
+            ),
+            ("close", json!({}), tee_market_api::FUEL),
+        ] {
+            let (endpoint, seen, server) = bridge(Vec::new(), Vec::new()).await;
+            let chain = StandChain::new(endpoint, authorized(6).0).unwrap();
+            let call = WalletCall {
+                to: [3; 64],
+                method: method.into(),
+                body,
+                value: 0,
+            };
+            let expected = hex::encode(&call.send_body(fuel).unwrap()[4..]);
+            chain.wallet_send(&[6; 32], 1_234_000, call).await.unwrap();
+            let sent = seen.lock().unwrap()[1]["args"][5].clone();
+            assert_eq!(sent, json!(format!("0x{expected}")).to_string(), "{method}");
+            server.abort();
+        }
     }
 
     /// W1, G12: a wallet call is the wallet's `send`, signed by the stand
     /// identity with the wallet's key, at the stand time of `inspect` and with
-    /// the stand's own fuel fee, which is also the fuel of the message.
+    /// the FUEL reserves of the market.
     #[tokio::test]
     async fn a_wallet_call_is_the_wallets_send() {
         let (endpoint, seen, server) = bridge(Vec::new(), Vec::new()).await;
-        let chain =
-            StandChain::new(endpoint, [[1; 32], [2; 32]].concat().try_into().unwrap()).unwrap();
+        let chain = StandChain::new(endpoint, authorized(6).0).unwrap();
         let call = WalletCall {
             to: [[3; 32], [4; 32]].concat().try_into().unwrap(),
             method: "withdraw".into(),
@@ -2334,9 +2475,9 @@ mod tests {
             &method.as_bytes()[..8],
             &1u32.to_le_bytes(),
             &2u32.to_le_bytes(),
-            // The carried 5 and the Book's tariff, once.
-            &(5 + tee_market_api::BOOK_FEE).to_le_bytes(),
-            &3_334u128.to_le_bytes(),
+            // The carried 5, the Book's tariff and the funding of its two answers, once.
+            &(5 + tee_market_api::BOOK_FEE + tee_market_api::BOOK_WITHDRAW_NATIVE).to_le_bytes(),
+            &tee_market_api::FUEL.to_le_bytes(),
             &40u32.to_le_bytes(),
             &36u32.to_le_bytes(),
             // M G12: `withdraw` names the endpoint by its SHA-256.
@@ -2347,12 +2488,12 @@ mod tests {
         assert_eq!(
             seen[1],
             json!({"command":"call","nonce":1_234_000,"args":[
-                "--address",format!("{}:{}", "01".repeat(32), "02".repeat(32)),
+                "--address",address(&authorized(6).0),
                 "--method","wallet.send",
-                "--args-json",json!(format!("0x{}", hex::encode(send))).to_string(),
+                "--args-json",json!(format!("0x{}", hex::encode(&send))).to_string(),
                 "--identity","package-owner",
                 "--block-time","1234","--created-at","1234","--expire-at","1534",
-                "--fuel-fee-shells","3334"]})
+                "--fuel-fee-shells",wallet_send_fuel(&send).to_string()]})
         );
         server.abort();
     }
@@ -2365,8 +2506,7 @@ mod tests {
     #[tokio::test]
     async fn p19_a_wallet_call_runs_in_no_block_older_than_its_nonce() {
         let (endpoint, seen, server) = bridge(Vec::new(), Vec::new()).await;
-        let chain =
-            StandChain::new(endpoint, [[1; 32], [2; 32]].concat().try_into().unwrap()).unwrap();
+        let chain = StandChain::new(endpoint, authorized(6).0).unwrap();
         let call = WalletCall {
             to: [[3; 32], [4; 32]].concat().try_into().unwrap(),
             method: "withdraw".into(),
@@ -2403,10 +2543,10 @@ mod tests {
                 "/command",
                 post(|State(ran): State<Seen>, Json(body): Json<Value>| async move {
                     if body["command"] == "inspect" {
+                        if body["args"][0]=="--account"{return Json(authorized(6).1)}
                         return Json(json!({"status":"ok",
                             "identities":{"package_owner":"06".repeat(32)},
-                            "accounts":[{"address":address(&[3; 64]),"storage_last_paid":2_000}],
-                            "local_config":{"max_message_execution_fuel":10_000,"fuel_per_shell":3}}));
+                            "accounts":[{"address":address(&[3; 64]),"storage_last_paid":2_000}]}));
                     }
                     let args = body["args"].as_array().unwrap().clone();
                     let at = |name: &str| {
@@ -2428,12 +2568,11 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let chain =
-            StandChain::new(endpoint, [[1; 32], [2; 32]].concat().try_into().unwrap()).unwrap();
+        let chain = StandChain::new(endpoint, authorized(6).0).unwrap();
         let call = WalletCall {
             to: support::STREAM,
             method: "close".into(),
-            body: json!({"reason":0}),
+            body: json!({}),
             value: 0,
         };
         // The call's `expire_at` is 1,300, the stand's time 2,000.
@@ -2451,9 +2590,11 @@ mod tests {
             "/command",
             post(|Json(body): Json<Value>| async move {
                 if body["command"] == "inspect" {
+                    if body["args"][0] == "--account" {
+                        return (axum::http::StatusCode::OK, Json(authorized(6).1));
+                    }
                     let state = json!({"status":"ok","identities":{"package_owner":"06".repeat(32)},
-                        "accounts":[{"address":address(&[3; 64]),"storage_last_paid":1_234}],
-                        "local_config":{"max_message_execution_fuel":10_000,"fuel_per_shell":3}});
+                        "accounts":[{"address":address(&[3; 64]),"storage_last_paid":1_234}]});
                     return (axum::http::StatusCode::OK, Json(state));
                 }
                 let error = format!(
@@ -2469,12 +2610,11 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let chain =
-            StandChain::new(endpoint, [[1; 32], [2; 32]].concat().try_into().unwrap()).unwrap();
+        let chain = StandChain::new(endpoint, authorized(6).0).unwrap();
         let call = WalletCall {
             to: support::STREAM,
             method: "close".into(),
-            body: json!({"reason":0}),
+            body: json!({}),
             value: 0,
         };
         let error = chain.wallet_send(&[6; 32], 99_000_000, call).await;
@@ -2492,9 +2632,9 @@ mod tests {
                 "/command",
                 post(|State(sent): State<Seen>, Json(body): Json<Value>| async move {
                     if body["command"] == "inspect" {
-                        let state = json!({"status":"ok","identities":{"package_owner":"06".repeat(32)},
-                            "accounts":[{"storage_last_paid":1_234}],
-                            "local_config":{"max_message_execution_fuel":10_000,"fuel_per_shell":3}});
+                        if body["args"][0]=="--account"{return (axum::http::StatusCode::OK, Json(authorized(6).1))}
+                    let state = json!({"status":"ok","identities":{"package_owner":"06".repeat(32)},
+                            "accounts":[{"storage_last_paid":1_234}]});
                         return (axum::http::StatusCode::OK, Json(state));
                     }
                     sent.lock().unwrap().push(body);
@@ -2506,11 +2646,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let chain = StandChain::new(endpoint, support::SELLER_WALLET).unwrap();
+        let chain = StandChain::new(endpoint, authorized(6).0).unwrap();
         let call = WalletCall {
             to: support::STREAM,
             method: "stream.close".into(),
-            body: json!({"reason":0}),
+            body: json!({}),
             value: 0,
         };
 
@@ -2536,7 +2676,7 @@ mod tests {
     /// `tee.wallet.sent{nonce u64, to address, value u128}` and
     /// `tee.call.failed{nonce u64, status u64, to address}`, of a `close`
     /// that its stream refused with `VM_ACCOUNT_FROZEN`: the close goes out
-    /// again at the first newer block after the stream's next event.
+    /// again at the first newer block after the stream can pay (P7).
     #[test]
     fn p19_the_wallets_events_in_its_contracts_form_send_a_refused_close_again() {
         let mut s = test_seller();
@@ -2546,7 +2686,7 @@ mod tests {
         let close = WalletCall {
             to: stream,
             method: "close".into(),
-            body: json!({"reason":0}),
+            body: json!({}),
             value: 0,
         };
         let nonce = block_ms + 1;
@@ -2575,7 +2715,6 @@ mod tests {
                     ("to", to()),
                 ],
             ),
-            (stream, "tee.unused", vec![]),
         ];
         let events = (1..).zip(events).map(|(seq, (source, name, fields))| {
             decode_event(&hex::decode(frame(source, seq, name, &fields)).unwrap()).unwrap()
@@ -2584,6 +2723,7 @@ mod tests {
         s.0.flight_sent(&close, nonce);
         s.0.apply_update(block_ms, events.collect(), &clock)
             .unwrap();
+        assert!(s.0.account_funds(&stream, &Funds::default()));
         let wallet = |s: &mut Seller| -> Vec<WalletCall> {
             let actions = s.tick().into_iter();
             actions
@@ -2606,27 +2746,27 @@ mod tests {
     #[tokio::test]
     async fn a_book_is_deployed_with_the_sellers_key() {
         let (endpoint, seen, server) = bridge(Vec::new(), Vec::new()).await;
-        let chain = StandChain::new(endpoint, [9; 64]).unwrap();
-        assert!(chain.deploy_book(&[7; 32], "canonical").await.is_err());
+        let chain = StandChain::new(endpoint, authorized(7).0).unwrap();
+        assert!(chain.deploy_book(&[7; 32], "canonical", 0).await.is_err());
         let chain = chain.with_books(BookCode {
             gosh: [0x0a; 32],
-            packages: k1::PackageIds::Legacy([0x0b; 320]),
+            packages: k1::PackageIds::fresh([0x0b; 352]),
             selected_code_id: [0x0c; 32],
         });
-        assert!(chain.deploy_book(&[6; 32], "canonical").await.is_err());
+        assert!(chain.deploy_book(&[6; 32], "canonical", 0).await.is_err());
         seen.lock().unwrap().clear();
-        chain.deploy_book(&[7; 32], "canonical").await.unwrap();
-        let salt = [&b"market.book"[..], &Sha256::digest("canonical"), &[0; 8]].concat();
+        chain.deploy_book(&[7; 32], "canonical", 0).await.unwrap();
+        let salt = [&b"market.book"[..], b"canonical", &[0; 8]].concat();
         let seen = seen.lock().unwrap().clone();
         assert_eq!(
             seen[1],
             json!({"command":"deploy","args":[
                 "--selected-code-id","0c".repeat(32),
                 "--salt-hex",hex::encode(salt),
-                "--init-json",json!(format!("0x{}", "0b".repeat(320))).to_string(),
+                "--init-json",json!(format!("0x{}", "0b".repeat(352))).to_string(),
                 "--owner-id","0a".repeat(32),
                 "--block-time","1234","--created-at","1234","--expire-at","1534",
-                "--fuel-fee-shells","3334"]})
+                "--fuel-fee-shells",DEPLOY_FUEL.to_string()]})
         );
         assert_eq!(seen.len(), 2);
         server.abort();
@@ -2662,7 +2802,7 @@ mod tests {
     /// program's own call the program reads the nonce that it gave the call.
     #[tokio::test]
     async fn the_sent_event_of_a_call_has_the_programs_nonce() {
-        let wallet = [9; 64];
+        let wallet = authorized(6).0;
         let sent = |source, seq, nonce| {
             frame(
                 source,
@@ -2691,12 +2831,12 @@ mod tests {
 
     #[tokio::test]
     async fn p19_stand_callback_resolves_the_call_after_its_http_reply_is_lost() {
-        let wallet = support::SELLER_WALLET;
+        let wallet = authorized(6).0;
         let nonce = 1_001_123;
         let call = WalletCall {
             to: support::STREAM,
             method: "close".into(),
-            body: json!({"reason": 0}),
+            body: json!({}),
             value: 0,
         };
         let to = Field::Address([
@@ -2733,11 +2873,13 @@ mod tests {
                 async move {
                     use axum::{body::Body, response::IntoResponse};
                     match request["command"].as_str().unwrap() {
+                        "inspect" if request["args"][0] == "--account" => {
+                            Json(authorized(6).1).into_response()
+                        }
                         "inspect" => Json(json!({
                             "status": "ok",
                             "identities": {"package_owner": "06".repeat(32)},
-                            "accounts": [{"storage_last_paid": 1_003}],
-                            "local_config": {"max_message_execution_fuel": 10_000, "fuel_per_shell": 3}
+                            "accounts": [{"storage_last_paid": 1_003}]
                         }))
                         .into_response(),
                         "call" => {
@@ -2771,6 +2913,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let mut seller = test_seller();
+        seller.0.identities.wallet_address = wallet;
         seller.flight_sent(&call, nonce);
         let chain = StandChain::new(endpoint, wallet).unwrap();
         assert_eq!(
@@ -2794,169 +2937,6 @@ mod tests {
             resolved,
             "the wallet's callback must resolve the original flight"
         );
-        server.abort();
-    }
-
-    /// GOSH Sandbox Security Protocol S2, M G11 and W1 on the stand: the bridge runs the
-    /// program's `sandbox.configure` send under the ordinary wallet's own rule
-    /// (`contracts/wallet` `send`: a native callback whose handler is the ingress nonce for
-    /// `miner.order.order`, `boosts.buy` or a nonzero signed `fuel`), with a stand-assigned
-    /// nonce. The Service's configured event names the caller's nonce from that native handler
-    /// of its inbound message, not from a value of the event row.
-    #[tokio::test]
-    async fn a_configured_event_names_the_configure_send_by_its_native_handler() {
-        type Trace = Arc<StdMutex<(Value, Vec<String>)>>;
-        let (key, wallet) = ([7; 32], [5; 64]);
-        let release = sandbox_records::NetworkRelease {
-            network: [1; 32],
-            market_package_vector: [2; sandbox_records::sbc3::VECTOR_LEN],
-            service_package: [3; 32],
-            order_package: [4; 32],
-            sponsor: [0; 64],
-            order_selected_code_id: [5; 32],
-            order_code_hash: [6; 32],
-            order_descriptor_hash: [7; 32],
-        };
-        let service = crate::sandbox::service_address(&release, &key).unwrap();
-        let seen: Seen = Arc::default();
-        let trace: Trace = Arc::new(StdMutex::new((json!({}), Vec::new())));
-        let commands = {
-            let (seen, trace) = (seen.clone(), trace.clone());
-            post(move |Json(body): Json<Value>| async move {
-                seen.lock().unwrap().push(body.clone());
-                Json(match body["command"].as_str() {
-                    Some("inspect") => json!({"status":"ok",
-                        "identities":{"developer":hex::encode(key)},
-                        "accounts":[{"address":address(&wallet),"storage_last_paid":1_234}],
-                        "local_config":{"max_message_execution_fuel":10_000,"fuel_per_shell":3}}),
-                    Some("events") => trace.lock().unwrap().0.clone(),
-                    _ => json!({"status":"ok","events":[]}),
-                })
-            })
-        };
-        let executions = {
-            let trace = trace.clone();
-            get(move |uri: Uri| async move {
-                let after: usize = uri.query().unwrap()["after=".len()..].parse().unwrap();
-                let inputs = trace.lock().unwrap().1.clone();
-                let rest = inputs[after.min(inputs.len())..].to_vec();
-                Json(json!({"inputs":rest,"next":inputs.len()}))
-            })
-        };
-        let app = Router::new()
-            .route("/command", commands)
-            .route("/executions", executions);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let chain = StandChain::new(endpoint, wallet).unwrap();
-        chain.observe_seller(wallet, &key, Some(&release));
-        let config = sandbox_records::SandboxConfigure {
-            enabled: true,
-            profile: sandbox_records::Profile {
-                vcpu: 2,
-                ram_mib: 4096,
-                disk_mib: 20480,
-            },
-            min_price_per_minute: 5,
-            slots: 1,
-        };
-        let call = crate::sandbox::configure_call(&release, &key, &config).unwrap();
-        let requested = 1_797_558_106_912;
-        chain.wallet_send(&key, requested, call).await.unwrap();
-
-        // The signed W1 send: to, method, no currency, fuel, then the forwarded body.
-        let sent = seen.lock().unwrap().clone();
-        let args = sent.iter().find(|c| c["command"] == "call").unwrap()["args"]
-            .as_array()
-            .unwrap()
-            .clone();
-        let at = args.iter().position(|a| a == "--args-json").unwrap();
-        let hex_body: String = serde_json::from_str(args[at + 1].as_str().unwrap()).unwrap();
-        let send = hex::decode(&hex_body[2..]).unwrap();
-        assert_eq!(&send[..64], &service[..]);
-        let method_id = u64::from_le_bytes(send[64..72].try_into().unwrap());
-        assert_eq!(method_id, crate::method_id("sandbox.configure"));
-        assert_eq!(send[72..76], [0; 4]);
-        let fuel = u128::from_le_bytes(send[76..92].try_into().unwrap());
-        // The ordinary wallet's rule for this method: only a nonzero signed fuel requests the
-        // native callback, whose handler is the ingress nonce that the stand assigns.
-        let native = 41;
-        let handler = (fuel != 0).then_some(native);
-        assert!(handler.is_some(), "the program signs a nonzero fuel");
-        let to = |a: &[u8; 64]| avm_types::AccountAddress {
-            dapp_id: a[..32].try_into().unwrap(),
-            account_id: a[32..].try_into().unwrap(),
-        };
-        let message = avm_message_codec::build_internal_message(
-            &avm_message_codec::OutboundIntentView {
-                input_index: 0,
-                is_deploy: false,
-                dst_account_address: to(&service),
-                fuel_fee_shells: fuel,
-                extra_currencies: avm_message_codec::ExtraCurrencyCollectionView {
-                    canonical_bytes: &[],
-                    count: 0,
-                    offset: 0,
-                },
-                internal_event_reads: avm_message_codec::InternalEventReadSectionView {
-                    canonical_bytes: &[],
-                    count: 0,
-                    offset: None,
-                },
-                method_id,
-                body: &sandbox_records::Record::to_canonical(&config),
-            },
-            &avm_message_codec::InternalMessageBuildContext {
-                source_account_address: to(&wallet),
-                created_lt: 1,
-                created_at: 1_234,
-                callback_header: None,
-            },
-            handler
-                .map(|handler_method_id| avm_message_codec::CallbackRequest { handler_method_id }),
-            &avm_config::network_execution_config([0; 32]),
-        )
-        .unwrap();
-        // One traced execution's ACMI input, in the layout that `execution_message` reads.
-        let mut input = b"ACMI".to_vec();
-        input.extend([0; 48 + 8 + 64 + 32 + 64 + 32 + 8 + 2 + 4]);
-        input.extend(u32::try_from(message.bytes.len()).unwrap().to_le_bytes());
-        input.extend(&message.bytes);
-        let sent_frame = frame(
-            wallet,
-            1,
-            "tee.wallet.sent",
-            &[("nonce", Field::U64(native))],
-        );
-        let configured = frame_of(
-            service,
-            2,
-            message.message_hash,
-            crate::sandbox::CONFIGURED,
-            &[("slots", Field::U64(1)), ("sandbox_nonce", Field::U64(7))],
-        );
-        *trace.lock().unwrap() = (
-            json!({"status":"ok","events":[configured],"_stand_version":"11".repeat(32),
-                "_wallet_nonces":{sent_frame:requested}}),
-            vec![hex::encode(input)],
-        );
-
-        let update = chain.next_events().await.unwrap();
-        let [event] = update.events.as_slice() else {
-            panic!("one configured event: {:?}", update.events)
-        };
-        assert_eq!(
-            (event.source, event.name.as_str()),
-            (service, crate::sandbox::CONFIGURED)
-        );
-        assert_eq!(event.data["sandbox_nonce"], json!(requested));
-        // The same message shows whether the event answers a call of the wallet.
-        for (nonce, events) in [(None, 1), (Some(requested), 1), (Some(native), 0)] {
-            let read = chain.account_events(service, crate::sandbox::CONFIGURED, 0, nonce);
-            assert_eq!(read.await.unwrap().len(), events, "{nonce:?}");
-        }
         server.abort();
     }
 }

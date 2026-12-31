@@ -183,7 +183,7 @@ async fn cancelled_selection_returns_before_the_first_locked_poll() {
         fn finish_requested(&self) -> bool {
             self.1.load(Ordering::Relaxed)
         }
-        fn accepted(&self) {
+        fn changing(&self) {
             self.1.store(true, Ordering::Relaxed);
         }
         fn finished(&self) {

@@ -20,23 +20,70 @@ pub mod json;
 
 pub mod k1;
 
+#[cfg(feature = "wallet-authority")]
+pub mod wallet_authority;
 pub mod wire;
 
 pub mod patch;
 
 pub type Result<T> = core::result::Result<T, u32>;
 
-/// Default prepaid receiver FUEL reserve in outbound intents, in SHELL
-/// base units. See the [SDK 0.7.2 runtime limits] and [fee rules].
-///
-/// [SDK 0.7.2 runtime limits]: https://github.com/gosh-sh/avm-sdk/blob/5f7d218ca7d947fb60c00ca772c006674ea427f7/docs/runtime-limits.md#fuel-and-failure-diagnostics
-/// [fee rules]: https://github.com/gosh-sh/avm-sdk/blob/5f7d218ca7d947fb60c00ca772c006674ea427f7/docs/fuel-and-fees.md#reserves-and-dapp-splits
-pub const FUEL: u128 = 10_000;
+/// Fixed ordinary Wallet receive / deal notification reserve in SHELL base
+/// units, measured under AVM 1.2. Larger receiver classes need their own
+/// measured reserve and matching funded route (never infer it from DApp ID).
+pub const FUEL: u128 = tee_market_api::WALLET_RECEIVER_FUEL;
 /// Delivery fee of a chargeable route under the pinned profile, in SHELL base units.
-pub const DELIVERY_FEE: u128 = 1;
+pub const DELIVERY_FEE: u128 = tee_market_api::DELIVERY_FEE;
 pub const EVENT_CLASS: u64 = 1300;
 
 pub const MAX_EVENT_BYTES: usize = 500;
+pub const MAX_EVENTS_PER_CALL: usize = 256;
+
+/// The capacity of a numbered event part, rounded down to whole records.
+pub fn part_capacity(
+    name: &str,
+    data_name: &str,
+    repeated: &[(&str, EventValue)],
+    record: usize,
+) -> usize {
+    let overhead = event_bytes(name, 1, repeated) + data_name.len() + 4 + 8 + 5 + 8;
+    (MAX_EVENT_BYTES.saturating_sub(overhead) / record) * record
+}
+
+/// Produce numbered events in the same execution. Repeated fields distinguish
+/// separate values emitted by one execution (e.g. multiple admitted releases).
+pub fn numbered_events(
+    name: &str,
+    class: u64,
+    topic: Address,
+    data_name: &str,
+    value: &[u8],
+    repeated: &[(&str, EventValue)],
+    record: usize,
+) -> Vec<EventIntent> {
+    let capacity = part_capacity(name, data_name, repeated, record);
+    assert!(capacity > 0 && value.len().is_multiple_of(record));
+    let parts = value.len().div_ceil(capacity).max(1);
+    (0..parts)
+        .map(|i| {
+            let mut fields = repeated.to_vec();
+            let start = i * capacity;
+            let end = (start + capacity).min(value.len());
+            fields.push((data_name, EventValue::Data(value[start..end].to_vec())));
+            fields.push(("part", EventValue::U64((i + 1) as u64)));
+            fields.push(("parts", EventValue::U64(parts as u64)));
+            fields.sort_by_key(|f| f.0);
+            EventIntent {
+                input_index: 0,
+                kind: EventKind::External,
+                event_class: class,
+                event_name: name.into(),
+                topics: alloc::vec![topic.0.to_vec()],
+                fields_binary: event_fields(&fields),
+            }
+        })
+        .collect()
+}
 
 pub struct Out {
     pub outbound: Vec<OutboundIntent>,
@@ -153,6 +200,23 @@ impl Out {
             topics: topics.iter().map(|a| a.0.to_vec()).collect(),
             fields_binary: event_fields(fields),
         });
+    }
+
+    pub fn numbered(
+        &mut self,
+        name: &str,
+        topic: Address,
+        data_name: &str,
+        value: &[u8],
+        repeated: &[(&str, EventValue)],
+        record: usize,
+    ) -> Result<()> {
+        let parts = numbered_events(name, EVENT_CLASS, topic, data_name, value, repeated, record);
+        if self.events.len() + parts.len() > MAX_EVENTS_PER_CALL {
+            return Err(tee_market_api::status::FULL);
+        }
+        self.events.extend(parts);
+        Ok(())
     }
 
     pub fn event_parts(&mut self, name: &str, topics: &[Address], fields: &[(&str, EventValue)]) {
@@ -582,6 +646,94 @@ mod output_tests {
     }
 
     #[test]
+    fn numbered_events_preserve_all_bytes_with_native_fields_at_exact_limits() {
+        let topic = Address([1; 64]);
+        for (name, data_name, repeated, record, len, expected_parts) in [
+            ("tee.offer.evidence", "data", vec![], 1, 65_536, 169),
+            ("tee.request.rows", "rows", vec![], 39, 39 * 1_024, 103),
+            ("tee.sandbox.terms", "data", vec![], 1, 65_536, 169),
+            ("tee.sandbox.delivery", "data", vec![], 1, 65_536, 170),
+            ("tee.sandbox.session", "data", vec![], 1, 65_536, 169),
+            (
+                "tee.release.body",
+                "data",
+                vec![
+                    ("admission", EventValue::U64(7)),
+                    ("release_id", EventValue::Data(vec![3; 32])),
+                ],
+                1,
+                65_536,
+                198,
+            ),
+            ("tee.daughter_release.body", "data", vec![], 1, 65_536, 172),
+            ("miner.order.hosting_list", "data", vec![], 1, 65_536, 172),
+            (
+                "deploy.answer",
+                "data",
+                vec![
+                    ("module_release_id", EventValue::Data(vec![4; 32])),
+                    ("nitro_epoch", EventValue::U64(8)),
+                    ("operator", EventValue::Data(vec![5; 32])),
+                ],
+                1,
+                5_292,
+                19,
+            ),
+        ] {
+            let data: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+            let events = numbered_events(
+                name,
+                EVENT_CLASS,
+                topic,
+                data_name,
+                &data,
+                &repeated,
+                record,
+            );
+            assert_eq!(events.len(), expected_parts, "{name}");
+            for e in &events {
+                assert_eq!(e.topics, [topic.0.to_vec()]);
+                assert!(testing::event_size(e) <= MAX_EVENT_BYTES);
+                let typed: Vec<_> = testing::fields(e)
+                    .into_iter()
+                    .map(|(name, raw)| {
+                        let value = if name == "part"
+                            || name == "parts"
+                            || repeated
+                                .iter()
+                                .any(|(n, v)| *n == name && matches!(v, EventValue::U64(_)))
+                        {
+                            EventValue::U64(u64::from_le_bytes(raw.try_into().unwrap()))
+                        } else {
+                            EventValue::Data(raw)
+                        };
+                        EventField { name, value }
+                    })
+                    .collect();
+                assert_eq!(encode_event_fields(&typed).unwrap(), e.fields_binary);
+                for (field, value) in &repeated {
+                    assert_eq!(
+                        &typed.iter().find(|f| f.name == *field).unwrap().value,
+                        value
+                    );
+                }
+            }
+            assert_eq!(testing::joined_numbered(&events, name, data_name), data);
+        }
+        let mut out = Out::new();
+        out.events.resize_with(255, || {
+            numbered_events("x", EVENT_CLASS, topic, "data", b"x", &[], 1)
+                .pop()
+                .unwrap()
+        });
+        assert_eq!(
+            out.numbered("tee.offer.evidence", topic, "data", &[0; 400], &[], 1),
+            Err(status::FULL)
+        );
+        assert_eq!(out.events.len(), 255);
+    }
+
+    #[test]
     fn network_count_boundaries_preserve_every_output_and_callback_index() {
         // Encoding is native SDK evidence only; runtime rejection of output
         // above the network caps belongs to the runtime qualification gate.
@@ -603,5 +755,34 @@ mod output_tests {
         assert_eq!(output.event_intents.len(), 256);
         assert_eq!(output.callback_intents.last().unwrap().outbound_index, 1023);
         assert!(encode_message_output(&output).is_ok());
+    }
+}
+
+/// V12 native callback handlers. The low 56 bits carry Nitro's unique
+/// notification sequence; the high byte identifies the outbound method.
+pub mod daughter_ticket {
+    pub const MAX_SEQUENCE: u64 = (1 << 56) - 1;
+    const DELIVER_TAG: u64 = 0x7d << 56;
+    const DELETE_TAG: u64 = 0x7e << 56;
+    pub const DELIVERED: u64 = 0xd7e09b9220966409;
+    pub const DELETED: u64 = 0x4e06aa1823e30638;
+
+    pub fn handler(sequence: u64, method: u64) -> Option<u64> {
+        let tag = match method {
+            DELIVERED => DELIVER_TAG,
+            DELETED => DELETE_TAG,
+            _ => return None,
+        };
+        (sequence != 0 && sequence <= MAX_SEQUENCE).then_some(tag | sequence)
+    }
+
+    pub fn decode(handler: u64) -> Option<(u64, u64)> {
+        let sequence = handler & MAX_SEQUENCE;
+        let method = match handler & !MAX_SEQUENCE {
+            DELIVER_TAG => DELIVERED,
+            DELETE_TAG => DELETED,
+            _ => return None,
+        };
+        (sequence != 0).then_some((sequence, method))
     }
 }

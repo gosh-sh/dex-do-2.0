@@ -227,7 +227,7 @@ def generate():
         files.append({"path": path.name, "bytes": path.stat().st_size, "sha256": sha(path.read_bytes()),
                       "origin": "hardware capture/KDS, byte-preserved" if path.name in listed else "independent test derivation"})
     write(UKI / "provenance.json", {"v": 1, "fixed_now_seconds": NOW, "source_head": corpus["source_head"],
-        "origin": "Owner-retained VPSBG CVM 212.73.134.32 captures, 2026-10-31; KVM/Proxmox; AMD EPYC Turin 26/2/1; 1 vCPU; Ubuntu 24.04; kernel 6.8.0-147-generic; SNP_GET_REPORT via /dev/sev-guest, sev 8.0.0 Firmware::get_ext_report, VMPL 0; no hypervisor certificates",
+        "origin": "Owner-retained VPSBG CVM captures, 2026-10-31; KVM/Proxmox; AMD EPYC Turin 26/2/1; 1 vCPU; Ubuntu 24.04; kernel 6.8.0-147-generic; SNP_GET_REPORT via /dev/sev-guest, sev 8.0.0 Firmware::get_ext_report, VMPL 0; no hypervisor certificates",
         "source_directory": "<scratch>/tee-verifier/hardware/2026-10-31-vpsbg-snp",
         "qualification": "5a/5b are genuine signed miner-REPORT_DATA-bound verification vectors, not evidence of a production miner UKI, provider ownership proof, reproducible release, or SDK/runtime qualification. Other three reports are measurement-stage fixtures with unrelated placeholder manifests, never full positives.",
         "full_binding_reports": REPORTS[:2], "measurement_stage_only": REPORTS[2:],

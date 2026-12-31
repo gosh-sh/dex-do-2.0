@@ -53,7 +53,7 @@ calls of the market's code contract and order contract.
 | 10. Daughter release | `sandbox_shellnet.py add-daughter` | owner |
 | 11. Its order contract | `sandbox_shellnet.py allow-order` | owner |
 | 12. Miner of step 4 through the module | an ordinary `miner.order.order` | seller's wallet: the price of the ordinary hosting entry |
-| 13. Seller's service contract | `sell_on_network CONFIG sandbox-service FUNDING` | seller's wallet: FUNDING |
+| 13. Seller's service contract | `sell_on_network CONFIG sandbox-service FUNDING` | seller's wallet: FUNDING, of which the network takes 10 SHELL for a new account; one call |
 | 14. The service's configuration | `sell_on_network CONFIG sandbox VCPU,RAM_MIB,DISK_MIB PRICE SLOTS` | seller's wallet: one call |
 | 15. A rental | `rent_on_network CONFIG run COMMAND` | customer's wallet: the rent and `native_fees` |
 

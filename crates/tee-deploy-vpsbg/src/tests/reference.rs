@@ -123,17 +123,20 @@ async fn repeated_page_fails_before_replaying_request() {
 
 // Reference case 6.
 #[tokio::test]
-async fn unique_infinite_pagination_has_a_fixed_page_bound() {
-    let replies = (1..=100)
+async fn a_listing_is_read_to_the_end_that_the_console_names() {
+    let mut replies: Vec<_> = (1..=150)
         .map(|page| {
             Reply::json(json!({"data":[],"links":{"next":format!("?per_page=50&page={}",page+1)}}))
         })
         .collect();
+    replies.push(Reply::json(
+        json!({"data":[{"id":7}],"links":{"next":null}}),
+    ));
     let dummy = Dummy::start(replies).await;
     let (net, session) = dummy.activate().await;
-    failed(Console::new(&net, &session).unwrap().servers().await);
-    assert_eq!(dummy.request_count(), 100);
-    assert_eq!(dummy.remaining_count(), 0);
+    let servers = Console::new(&net, &session).unwrap().servers().await;
+    assert_eq!(servers.unwrap(), [json!({"id":7})]);
+    assert_eq!(dummy.request_count(), 151);
 }
 
 // Reference case 7.
@@ -468,9 +471,15 @@ async fn select_polling_waits_until_the_selection_is_up_without_reissuing_mutati
     let dummy = Dummy::start(vec![
         Reply::json(server(111)),
         Reply::json(changed(server(456), "/locked", json!(true))),
-        Reply::json(changed(server(456), "/state/running", json!(false))),
+        Reply::json(changed(
+            changed(server(456), "/state/running", json!(false)),
+            "/locked",
+            json!(true),
+        )),
         Reply::Disconnect,
         Reply::json(changed(server(111), "/locked", json!(true))),
+        // Unlocked and running, but still booted from the old image.
+        Reply::json(server(111)),
         Reply::json(server(456)),
     ])
     .await;
@@ -478,7 +487,10 @@ async fn select_polling_waits_until_the_selection_is_up_without_reissuing_mutati
     select(&Console::new(&net, &session).unwrap())
         .await
         .unwrap();
-    assert_eq!(dummy.methods(), ["GET", "POST", "GET", "GET", "GET", "GET"]);
+    assert_eq!(
+        dummy.methods(),
+        ["GET", "POST", "GET", "GET", "GET", "GET", "GET"]
+    );
     assert_eq!(dummy.remaining_count(), 0);
 }
 
@@ -604,12 +616,12 @@ async fn identifiers_cannot_inject_paths_or_select_zero() {
     }
     failed(
         console
-            .select("0", IMAGE_ID, IP, crate::Inspections::NOW)
+            .select("0", IMAGE_ID, IP, crate::Inspections::ZERO)
             .await,
     );
     failed(
         console
-            .select(SERVER_ID, "0", IP, crate::Inspections::NOW)
+            .select(SERVER_ID, "0", IP, crate::Inspections::ZERO)
             .await,
     );
     assert_eq!(dummy.connection_count(), 0);
@@ -797,7 +809,7 @@ async fn selection_validates_expected_ip_before_egress() {
         failed(
             Console::new(&net, &session)
                 .unwrap()
-                .select(SERVER_ID, IMAGE_ID, ip, crate::Inspections::NOW)
+                .select(SERVER_ID, IMAGE_ID, ip, crate::Inspections::ZERO)
                 .await,
         );
     }
@@ -887,14 +899,27 @@ async fn activation_returns_the_commitment_of_the_authenticated_account() {
     assert_eq!(activate().await.unwrap().1, Some(tenant_sha256()));
     {
         let requests = dummy.account_requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "GET");
-        assert!(requests[0].body.is_empty());
-        assert_eq!(
-            requests[0].headers["authorization"],
-            format!("Bearer {TOKEN}")
-        );
+        let targets: Vec<_> = requests.iter().map(|r| r.target.as_str()).collect();
+        let listings = [
+            "/v1/servers?per_page=50",
+            "/v1/measured-boot-images?per_page=50",
+        ];
+        assert_eq!(targets, ["/v1/user", listings[0], listings[1]]);
+        for request in requests.iter() {
+            assert_eq!(request.method, "GET");
+            assert!(request.body.is_empty());
+            assert_eq!(request.headers["authorization"], format!("Bearer {TOKEN}"));
+        }
     }
+    // C5.11 "authority to see all daughter order resources": the account alone is no commitment.
+    // Each of the two listings alone is needed.
+    for status in [401, 403, 503] {
+        for answers in [[status, 200], [200, status]] {
+            *dummy.account_listing.lock().unwrap() = answers;
+            failed(activate().await);
+        }
+    }
+    *dummy.account_listing.lock().unwrap() = [200; 2];
     // Another account is another tenant.
     *dummy.account.lock().unwrap() = (200, json!({"id":4712}));
     assert_eq!(

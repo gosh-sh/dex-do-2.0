@@ -10,10 +10,11 @@ use crate::tests::chain_fixture::{
 use crate::{Deployment, DeploymentInputs, MinerAttestation, MinerTransport, Release, TestOptions};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256, Sha512};
 use std::{
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
@@ -25,7 +26,7 @@ use tee_miner_provider_api::{
     ConsolePlugin, DeployFailure, DeployStep, KeyOrigin, Machine, Origins, PluginError, Profile,
     Request, Session,
 };
-use tee_miner_verifier::{EvidenceEnvelope, VerificationCall};
+use tee_miner_verifier::EvidenceEnvelope;
 use tokio::{net::TcpListener, task::JoinHandle};
 use zeroize::Zeroizing;
 
@@ -42,6 +43,7 @@ enum Scenario {
     ConsoleFailure,
     NotReady,
     OtherRelease,
+    TwoReleases,
     InvalidSignature,
     WrongNonce,
     NoBootImage,
@@ -50,13 +52,17 @@ enum Scenario {
 struct HttpFixtureTransport {
     client: reqwest::Client,
     endpoint: String,
-    seen: Mutex<Vec<(String, [u8; 32])>>,
+    seen: Mutex<Vec<(SocketAddr, [u8; 32])>>,
 }
 
 #[async_trait]
 impl MinerTransport for HttpFixtureTransport {
-    async fn attest(&self, address: &str, nonce: [u8; 32]) -> Result<MinerAttestation, String> {
-        self.seen.lock().unwrap().push((address.to_owned(), nonce));
+    async fn attest(
+        &self,
+        address: SocketAddr,
+        nonce: [u8; 32],
+    ) -> Result<MinerAttestation, String> {
+        self.seen.lock().unwrap().push((address, nonce));
         let response = self
             .client
             .post(&self.endpoint)
@@ -82,7 +88,12 @@ impl MinerTransport for HttpFixtureTransport {
             peer_certificate,
         })
     }
-    async fn daughter_boot(&self, _: &str, _: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    async fn daughter_boot(
+        &self,
+        _: SocketAddr,
+        _: [u8; 32],
+        _: &SigningKey,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
         unreachable!("the module called a daughter")
     }
 }
@@ -139,17 +150,16 @@ fn options(client: reqwest::Client) -> TestOptions {
         origins_client: client,
         nonces: vec![[0x5a; 32], [0x5b; 32], [0x5a; 32], [0x5b; 32]],
         now_seconds: TARGET_NOW,
-        first_try: Duration::ZERO,
         poll_interval: Duration::from_millis(60),
     }
 }
 
 /// `options` for real-clock tests that never observe a second readiness
-/// round: there the round only bounds a hung miner, so a slow or loaded host
-/// cannot turn a prompt miner answer into a retry.
+/// round: a slow or loaded host cannot turn a prompt miner answer into a
+/// retry or an inspection.
 fn ready_options(client: reqwest::Client) -> TestOptions {
     TestOptions {
-        poll_interval: Duration::from_secs(30),
+        poll_interval: Duration::from_secs(10),
         ..options(client)
     }
 }
@@ -186,7 +196,17 @@ impl Harness {
         let selected = Arc::new(AtomicBool::new(false));
         let polls = Arc::new(AtomicUsize::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
+        // The server's name and launch data, as the console shows them.
+        let shown = Mutex::new((json!("test-miner"), json!({"exists":false})));
         let console = Peer::https(move |request| {
+            let server = |image_id, running, locked, status| {
+                let mut server = server(image_id, running, locked, status);
+                let (hostname, launch) = shown.lock().unwrap().clone();
+                server["hostname"] = hostname;
+                server["server_image"] = json!({"id":1});
+                server["startup_script"] = launch;
+                server
+            };
             assert_eq!(
                 request.headers.get("authorization").map(String::as_str),
                 Some(format!("Bearer {TOKEN}").as_str())
@@ -214,7 +234,16 @@ impl Harness {
                     assert_eq!(name.len(), 50);
                     assert!(name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()));
                     assert_eq!(body, json!({"name":name,"plan":"vps-test","billing_cycle":"1","image_id":1,"amd_sev_level":3}));
+                    shown.lock().unwrap().0 = json!(name);
                     Reply::json(202, json!({"data":[server(1, false, true, "processing")]}))
+                }
+                ("POST", "/v1/servers/123/reinstall") => {
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    let data = body["user_data"].as_str().unwrap();
+                    let digest = hex::encode(Sha256::digest(data));
+                    shown.lock().unwrap().1 = json!({"exists":true,"type":"cloud_init",
+                        "bytes":data.len(),"sha256":digest});
+                    Reply::json(202, server(1, false, true, "active"))
                 }
                 ("GET", "/v1/servers/123") if scenario == Scenario::NoBootImage => {
                     let mut machine = server(456, true, false, "active");
@@ -232,7 +261,7 @@ impl Harness {
                         Reply::json(200, server(456, !stopped.load(Ordering::SeqCst), false, "active"))
                     } else {
                         // The order is up at its first inspection: a processing
-                        // order is inspected again only after five minutes
+                        // order is inspected again only after an interval
                         // (technical section 22), which the plugin's own tests
                         // cover on a virtual clock.
                         Reply::json(200, server(1, true, false, "active"))
@@ -263,12 +292,16 @@ impl Harness {
             seen: Mutex::new(vec![]),
         });
         let mut inputs = inputs();
-        if scenario == Scenario::OtherRelease {
+        if matches!(scenario, Scenario::OtherRelease | Scenario::TwoReleases) {
             let image = b"MZ\0another test-only UKI".to_vec();
             let other_hash: [u8; 32] = Sha256::digest(&image).into();
             let mut requested_row = inputs.policy.snp.uki[0].clone();
             requested_row.measurement = [0x44; 48];
-            inputs.policy.snp.uki[0].release_id = other_hash;
+            if scenario == Scenario::OtherRelease {
+                inputs.policy.snp.uki[0].release_id = other_hash;
+            } else {
+                requested_row.release_id = other_hash;
+            }
             inputs.policy.snp.uki.push(requested_row);
             inputs.releases.push(Release {
                 release_id: other_hash,
@@ -288,12 +321,7 @@ impl Harness {
             attestor.clone(),
             transport.clone(),
             Origins::new,
-            // Only the miner that is never ready observes a second round.
-            if scenario == Scenario::NotReady {
-                options(kds.client_for_console(&console))
-            } else {
-                ready_options(kds.client_for_console(&console))
-            },
+            ready_options(kds.client_for_console(&console)),
         )
         .unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -463,6 +491,7 @@ async fn certification_refuses_a_console_machine_id_longer_than_an_answer_carrie
         address: MACHINE_ADDRESS.into(),
         running: true,
         image_id: None,
+        launch_sha256: None,
     };
     let error = harness
         .deployment
@@ -470,6 +499,7 @@ async fn certification_refuses_a_console_machine_id_longer_than_an_answer_carrie
             "vpsbg",
             &crate::tests::support::unused_session(),
             machine,
+            8700,
             None,
         )
         .await
@@ -705,7 +735,7 @@ async fn handoff_secret_is_unsupported_by_the_module() {
     // The §6.2 plaintext, padded with JSON whitespace to `len` bytes.
     let handoff = json!({"sign":"00".repeat(32),"measurements":"","collateral":""}).to_string();
     let plaintext = |len: usize| format!("{handoff:<len$}");
-    let (valid, wrong_port) = ("miner.example:8700", "miner.example:8701");
+    let (valid, wrong_port) = ("miner.example:8700", "miner.example:1023");
     let over = 40 * 1024 + 1;
     for (target, seq, key, len, answer, code) in [
         (wrong_port, 0, &foreign, over, 400, "malformed"),
@@ -868,6 +898,10 @@ async fn full_tcp_deployment_and_recheck_use_real_https_and_synthetic_v2_signed_
     .await;
     let answer = harness.deploy().await;
     let label = crate::orders::order_label(&order_contract(), answer.order);
+    let crate::answer::AnswerBody::Success { address, .. } = &answer.body else {
+        panic!("{answer:?}")
+    };
+    let opened_answer = opened(&answer.wallet, address).unwrap();
     let result = order_success(answer);
     assert_eq!(result["image_id"], "456");
     assert_eq!(result["machine_id"], MACHINE_ID);
@@ -1007,11 +1041,15 @@ async fn full_tcp_deployment_and_recheck_use_real_https_and_synthetic_v2_signed_
             .filter(|request| request.method == "POST")
             .count()
     );
+    // The recheck finds the port of the delivery from the digest of the launch data.
+    let port = opened_answer.port();
+    assert!(port >= 1024);
+    assert_eq!(opened_answer, machine_at(port));
     assert_eq!(
         harness.transport.seen.lock().unwrap().as_slice(),
         &[
-            (MACHINE_ADDRESS.to_owned(), [0x5a; 32]),
-            (MACHINE_ADDRESS.to_owned(), [0x5b; 32])
+            (machine_at(port), [0x5a; 32]),
+            (machine_at(port), [0x5b; 32])
         ]
     );
     assert_eq!(harness.miner.count(), 2);
@@ -1043,16 +1081,24 @@ async fn market_http_recheck_ends_with_502_when_the_console_reports_the_machine_
         "provider_error",
     )
     .await;
-    assert_eq!(harness.miner.count(), 1);
-    assert_eq!(harness.console.count(), 2);
+    assert!(harness.miner.count() >= 1);
+    assert_eq!(harness.console.count(), 3);
 }
 
 #[tokio::test]
 async fn miner_readiness_ends_only_when_the_console_reports_the_machine_stopped() {
     let harness = Harness::start(Scenario::NotReady).await;
     harness.activate().await;
-    order_failure(harness.deploy().await, "provider_error");
-    assert_eq!(harness.miner.count(), 1);
+    let stopped = harness.deploy().await;
+    assert!(matches!(
+        &stopped.body,
+        crate::answer::AnswerBody::Failure {
+            step: crate::answer::Step::Certify,
+            ..
+        }
+    ));
+    order_failure(stopped, "provider_error");
+    assert!(harness.miner.count() >= 1);
     assert_eq!(
         harness
             .console
@@ -1062,7 +1108,7 @@ async fn miner_readiness_ends_only_when_the_console_reports_the_machine_stopped(
             .iter()
             .filter(|request| request.method == "GET" && request.target == "/v1/servers/123")
             .count(),
-        2
+        3
     );
 }
 
@@ -1084,22 +1130,6 @@ async fn invalid_signature_or_unissued_nonce_never_produces_a_deploy_certificate
         order_failure(harness.deploy().await, "provider_error");
         assert!(harness.miner.count() >= 1);
     }
-}
-
-#[test]
-fn original_fixture_policy_still_authenticates_the_original_fixture_release() {
-    let corpus = corpus();
-    let call: VerificationCall = serde_json::from_value(corpus["base_call"].clone()).unwrap();
-    let verified = tee_miner_verifier::verify_call(&call, NOW).unwrap();
-    assert_eq!(
-        hex::encode(verified.release_id),
-        "2f68cdbd00774d814e5d5507145d5131352638665fac03e614a3581361f8da84"
-    );
-    assert_eq!(
-        serde_json::to_value(&verified).unwrap(),
-        corpus["cases"][0]["expected_verified"]
-    );
-    assert_ne!(verified.release_id, <[u8; 32]>::from(Sha256::digest(IMAGE)));
 }
 
 #[test]
@@ -1200,6 +1230,9 @@ impl ConsolePlugin for GuardPlugin {
         if credential.as_slice() == b"refused" {
             return Err(PluginError::BadCredential("refused".into()));
         }
+        if credential.as_slice() == b"silent" {
+            std::future::pending::<()>().await;
+        }
         let tenant = credential
             .starts_with(b"tenant:")
             .then(|| Sha256::digest(&credential[..]).into());
@@ -1266,6 +1299,7 @@ impl ConsolePlugin for GuardPlugin {
             address: MACHINE_ADDRESS.to_owned(),
             running: true,
             image_id: None,
+            launch_sha256: None,
         })
     }
     async fn check_reuse(&self, _: &Origins, _: &Session, _: &str) -> Result<(), PluginError> {
@@ -1712,5 +1746,57 @@ async fn status_reports_the_tenant_commitment_of_the_active_session_only() {
         status().await["providers"]["guard"]["tenant_sha256"],
         hex::encode(Sha256::digest(b"tenant:two"))
     );
+    // T section 9.4: a console that does not answer holds no later credential back.
+    let send = |seq, credential: &[u8]| {
+        let request = secret_request(
+            &owner(),
+            &current,
+            "provider_credential",
+            "guard",
+            seq,
+            credential,
+        );
+        client
+            .post(format!("{base}/v1/secrets"))
+            .json(&request)
+            .send()
+    };
+    let silent = tokio::spawn(send(4, b"silent"));
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let limit = std::time::Duration::from_secs(10);
+    let next = tokio::time::timeout(limit, send(5, b"tenant:three")).await;
+    let next = next.expect("a silent console held the next credential");
+    assert_eq!(next.unwrap().status(), 200);
+    let silent = tokio::time::timeout(limit, silent).await.unwrap();
+    assert_eq!(silent.unwrap().unwrap().status(), 409);
+    let last = status().await;
+    assert_eq!(last["last_seq"], 5);
+    assert_eq!(
+        last["providers"]["guard"]["tenant_sha256"],
+        hex::encode(Sha256::digest(b"tenant:three"))
+    );
     task.abort();
+}
+
+#[tokio::test]
+async fn the_credential_changes_readiness_but_neither_admitted_release() {
+    let harness = Harness::start(Scenario::TwoReleases).await;
+    let before = harness.status().await;
+    let after = harness.activate().await;
+    let releases = [
+        hex::encode(Sha256::digest(IMAGE)),
+        hex::encode(Sha256::digest(b"MZ\0another test-only UKI")),
+    ];
+    for (status, ready) in [(before, false), (after, true)] {
+        assert!(status.get("profiles").is_none());
+        let provider = &status["providers"]["vpsbg"];
+        assert_eq!(provider["ready"], ready);
+        assert_eq!(provider["release_ids"].as_array().unwrap().len(), 2);
+        for id in &releases {
+            assert!(provider["release_ids"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(id)));
+        }
+    }
 }

@@ -1,0 +1,16 @@
+{
+  "bundle_version": "0.8.0",
+  "sdk_commit": "a7b4d2fa7a6f673d45bff2b680284257a084ca36",
+  "ackinacki_commit": "6fb34e75d473ae647417127fa2d8bb545c3a2c57",
+  "release_tag": "avm-dev-6fb34e75d473-sdk-a7b4d2fa7a6f",
+  "archive_sha256": "f1d6fa3816affadc4c01b3163ff7f7606b5765981ef850fd5fb52d5d336315bf",
+  "checksum_sha256": "8974de851050830069f471f4ed284c5a9f90f7cffadb0f3fc83a9e4de53221a5",
+  "files_sha256": {
+    "bin/avm-contract-build": "8dd097a150c9ee8ab64f15033b0bee1b06e8092edc0f4f757bec32cb94cbecd1",
+    "bin/avm-local-stand": "c54b87c0956687d2d9ad3cd44a53bd48b8191444e2b7cd2d98db269c1af5a272",
+    "profiles/wasmtime-release-profile.v1": "3750bee71ddc0ecb2a42c28e342a11d2f7a800a31f50bd8023ca4afd08775dff",
+    "scripts/tests/collect_contract_tests.py": "b6f6a57187064e0531226f10add6eec6aba15b936a93f10c04799072f3be3ae4",
+    "scripts/tests/measure_contract_resources.py": "03e907fd2ac268c3a9c8a29c5f5dbc052babe9d07fd6f309027866652bf64f13",
+    "BUILD-MANIFEST.json": "5dc7c04e51beebf7ab46fe48d477ad1197ab2c53d6e672797303a96612922382"
+  }
+}

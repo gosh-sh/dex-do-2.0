@@ -61,8 +61,8 @@ context_identity() {
 from pathlib import Path
 import hashlib, sys
 root = Path(sys.argv[1])
-paths = [root / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'deploy/Dockerfile', 'deploy/Dockerfile.dockerignore', 'deploy/profiles.json', 'deploy/build.sh', 'deploy/builder.json', 'deploy/image_metadata.py')]
-for directory in ('crates', 'clients', 'contracts/common', 'contracts/mining_root', 'vendor/reqwest', 'vendor/sev-8.0.0', 'vendor/dcap-qvl-0.7.0', 'vendor/der-0.7.10', 'tests/provider-fixture'):
+paths = [root / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'deploy/Dockerfile', 'deploy/Dockerfile.dockerignore', 'deploy/build.sh', 'deploy/builder.json', 'deploy/image_metadata.py')]
+for directory in ('crates', 'clients', 'contracts/book', 'contracts/boosts', 'contracts/code-store', 'contracts/common', 'contracts/mamaboard-catalog', 'contracts/mining-vote', 'contracts/stream', 'contracts/mining_root', 'contracts/provider-eligibility', 'contracts/tee-verifier', 'contracts/wallet', 'vendor/reqwest', 'vendor/sev-8.0.0', 'vendor/dcap-qvl-0.7.0', 'vendor/der-0.7.10', 'tests/provider-fixture'):
     paths.extend(path for path in (root / directory).rglob('*') if path.is_file())
 hasher = hashlib.sha256()
 for path in sorted(paths):
@@ -81,4 +81,4 @@ docker buildx build --platform linux/amd64 --no-cache --provenance=false --sbom=
 if [[ $cargo_offline == 1 ]]; then
   [[ $(input_identity "$cargo_inputs") == "$cargo_inputs_hash" ]] || { echo 'offline Cargo inputs changed during build; repeat on stable inputs' >&2; exit 1; }
 fi
-python3 "$here/image_metadata.py" "$output" "$here/profiles.json" "$source_head" "$source_context" "$rust_image" "$SOURCE_DATE_EPOCH" "$cargo_inputs_hash" "$build_network" "$rust_toolchain" "$here/builder.json"
+python3 "$here/image_metadata.py" "$output" "$source_head" "$source_context" "$rust_image" "$SOURCE_DATE_EPOCH" "$cargo_inputs_hash" "$build_network" "$rust_toolchain" "$here/builder.json"

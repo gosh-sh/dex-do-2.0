@@ -268,7 +268,7 @@ struct Config {
     #[cfg(unix)]
     unix_socket: Option<Arc<std::path::Path>>,
     #[cfg(feature = "__rustls")]
-    transport_write_gate: Option<Arc<std::sync::RwLock<bool>>>,
+    transport_write_gate: Option<crate::connect::TransportGate>,
     #[cfg(target_os = "windows")]
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
 }
@@ -1804,8 +1804,25 @@ impl ClientBuilder {
     /// No other TLS backend, proxy or plaintext connection may use the gate.
     #[cfg(feature = "__rustls")]
     #[doc(hidden)]
-    pub fn transport_write_gate(mut self, gate: Arc<std::sync::RwLock<bool>>) -> ClientBuilder {
-        self.config.transport_write_gate = Some(gate);
+    pub fn transport_write_gate(
+        mut self,
+        writes: Arc<std::sync::RwLock<bool>>,
+        watch: impl Fn(&tokio::net::TcpStream, &str) -> std::io::Result<crate::connect::Watch>
+            + Send
+            + Sync
+            + 'static,
+    ) -> ClientBuilder {
+        self.config.transport_write_gate = Some(crate::connect::TransportGate {
+            writes,
+            watch: Arc::new(watch),
+        });
+        self.config.tcp_keepalive = None;
+        self.config.tcp_keepalive_interval = None;
+        self.config.tcp_keepalive_retries = None;
+        #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+        {
+            self.config.tcp_user_timeout = None;
+        }
         self
     }
 

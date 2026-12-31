@@ -48,6 +48,18 @@ def main():
     approved = production.read_bytes() if production.exists() else None
     approved_pin = production_digest.read_bytes() if production_digest.exists() else None
     check_build("approved-production-policy", None, success=True)
+    # K4: that build writes one canonical policy record, and its scope names every product and hosting.
+    command = ["cargo", "check", "--locked", "--offline", "--manifest-path", str(manifest), "--lib", "--release",
+               "--message-format=json"]
+    messages = map(json.loads, subprocess.run(command, capture_output=True, check=True).stdout.splitlines())
+    [built] = [message["out_dir"] for message in messages if message["reason"] == "build-script-executed"
+               and message["package_id"].split("#")[-1].startswith("tee-verifier-contract")]
+    record = Path(built, "verification-policy.record").read_bytes()
+    opening = json.loads(record[len(b"tee.policy.v1\0") + 4:])
+    canonical = json.dumps(opening, sort_keys=True, separators=(",", ":")).encode()
+    results.append({"case": "released-policy-record", "expected_success": True, "exit_code": 0, "command": command,
+                    "passed": record == b"tee.policy.v1\0" + len(canonical).to_bytes(4, "little") + canonical
+                    and opening["scope"] == args.platform + ":*:*" and opening["current"] == json.loads(approved)})
     try:
         production.unlink(missing_ok=True)
         production_digest.unlink(missing_ok=True)

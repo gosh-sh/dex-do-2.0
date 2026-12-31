@@ -6,7 +6,6 @@ use std::{
     fs::{self, File, OpenOptions},
     future::Future,
     io::{self, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Output, Stdio},
 };
@@ -16,6 +15,7 @@ use tokio::process::Command;
 use zeroize::Zeroizing;
 
 /// The statfs(2) `f_type` of tmpfs and of ramfs (`linux/magic.h`), the memory-only filesystems.
+#[cfg(target_os = "linux")]
 const MEMORY_ONLY: [u32; 2] = [0x0102_1994, 0x8584_58f6];
 
 /// Starts `command` with `--key <file>` appended; the returned call gives its output. The file
@@ -74,11 +74,11 @@ impl KeyFile {
         let mut name = [0; 16];
         OsRng.fill_bytes(&mut name);
         let path = dir.join(format!("key-{}", hex::encode(name)));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path)?;
         let mut key = Self { path, file };
         if !memory_only(&key.file)? {
             return Err(io::Error::new(
@@ -100,8 +100,17 @@ impl Drop for KeyFile {
     }
 }
 
+/// Whether the open `file` is on tmpfs or ramfs, which only Linux has: every other system refuses
+/// the call before the key is written.
+#[cfg(not(target_os = "linux"))]
+fn memory_only(_: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Whether the open `file` is on tmpfs or ramfs.
+#[cfg(target_os = "linux")]
 fn memory_only(file: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
     // SAFETY: an all-zero `statfs` is a valid value of this plain C struct.
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor stays open during the call and fstatfs(2) writes only into `stat`.

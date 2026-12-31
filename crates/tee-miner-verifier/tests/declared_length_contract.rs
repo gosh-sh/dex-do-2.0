@@ -13,8 +13,13 @@
 //! 262,144 B) its 524,288-character hex wire string: the largest allocation the
 //! `genuine_and_padded_inputs_stay_within_the_bound` tests measure. Every other
 //! bounded field holds at most 262,144 B, which hex or base64 encodes in no more.
+//!
+//! The same allocator shows that a call reads each input document once
+//! (section 20.4).
 #![cfg(any(feature = "nitro", feature = "snp", feature = "tdx"))]
 
+#[cfg(any(feature = "snp", feature = "tdx"))]
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -31,16 +36,18 @@ struct Largest;
 
 thread_local! {
     static LARGEST: Cell<usize> = const { Cell::new(0) };
+    /// A layout and the number of its allocations.
+    static COUNTED: Cell<(Layout, usize)> = const { Cell::new((Layout::new::<()>(), 0)) };
 }
 
 unsafe impl GlobalAlloc for Largest {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
+        record(layout);
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
+        record(layout);
         unsafe { System.alloc_zeroed(layout) }
     }
 
@@ -52,9 +59,13 @@ unsafe impl GlobalAlloc for Largest {
 #[global_allocator]
 static ALLOCATOR: Largest = Largest;
 
-fn record(size: usize) {
+fn record(layout: Layout) {
     // A thread in teardown has no record left to raise.
-    let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(size)));
+    let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(layout.size())));
+    let _ = COUNTED.try_with(|counted| {
+        let (wanted, times) = counted.get();
+        counted.set((wanted, times + usize::from(layout == wanted)));
+    });
 }
 
 /// A call's error, if any, and the largest single allocation made during it.
@@ -66,6 +77,13 @@ fn measured<T>(run: impl FnOnce() -> Result<T, VerifyError>) -> Outcome {
     (error, LARGEST.with(Cell::get))
 }
 
+/// How often `run` allocates room for exactly `places` values of the type `T`.
+fn allocations<T>(places: usize, run: impl FnOnce()) -> usize {
+    COUNTED.with(|counted| counted.set((Layout::array::<T>(places).unwrap(), 0)));
+    run();
+    COUNTED.with(Cell::get).1
+}
+
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -73,6 +91,17 @@ fn fixture(name: &str) -> Vec<u8> {
             .join(name),
     )
     .unwrap()
+}
+
+/// The recorded call `name` with a current manifest, which its genuine report does not name.
+#[cfg(any(feature = "snp", feature = "tdx"))]
+fn unbound(name: &str) -> Value {
+    let mut call: Value = serde_json::from_slice(&fixture(name)).unwrap();
+    let vectors = fixture("synthetic-https-v2/manifest_v2_vectors.json");
+    let vectors: Value = serde_json::from_slice(&vectors).unwrap();
+    let manifest = vectors["cases"][0]["manifest"].as_str().unwrap();
+    call["submission"]["evidence"]["key_manifest"] = STANDARD.encode(manifest).into();
+    call
 }
 
 /// A cold verification of the call's wire bytes, decoded as a contract decodes them.
@@ -87,6 +116,29 @@ fn prepare(call: &Value, now: u64) -> Outcome {
     measured(|| {
         tee_miner_verifier::decode_preparation_call(&bytes)
             .and_then(|call| tee_miner_verifier::prepare_call(&call, now))
+    })
+}
+
+/// The wire bytes of a verification of `call`'s evidence against the prepared collateral of `genuine`.
+#[cfg(any(feature = "snp", feature = "tdx"))]
+fn cached(genuine: &Value, call: &Value, now: u64) -> Vec<u8> {
+    let preparation = serde_json::to_vec(genuine).unwrap();
+    let preparation = tee_miner_verifier::decode_preparation_call(&preparation).unwrap();
+    let prepared = tee_miner_verifier::prepare_call(&preparation, now).unwrap();
+    let evidence = &call["submission"]["evidence"];
+    serde_json::to_vec(&serde_json::json!({
+        "v": 1, "evidence": evidence, "cache": STANDARD.encode(&prepared.cache),
+        "expected_cache_hash": hex::encode(prepared.cache_hash), "policy": call["policy"],
+        "expected_nonce": evidence["nonce"],
+    }))
+    .unwrap()
+}
+
+#[cfg(any(feature = "snp", feature = "tdx"))]
+fn verify_cached(cached: &[u8], now: u64) -> Outcome {
+    measured(|| {
+        tee_miner_verifier::decode_cached_call(cached)
+            .and_then(|call| tee_miner_verifier::verify_cached_call(&call, now))
     })
 }
 
@@ -206,6 +258,25 @@ mod nitro {
         assert_rejected(site, VerifyError::InvalidNitroEvidence, &outcomes);
     }
 
+    /// A parse copies the certificate's public key, an uncompressed point of P-384 (97 bytes).
+    #[test]
+    fn each_certificate_is_parsed_once() {
+        for (name, certificates) in [("genuine-prod-n1", 5), ("test-root-eight-certificates", 8)] {
+            let (call, now) = vector(name);
+            let keys = allocations::<u8>(97, || assert_eq!(verify(&call, now).0, None));
+            assert_eq!(keys, certificates, "{name}");
+        }
+    }
+
+    /// One function reads the document, its COSE structure and the CBOR payload in it. It collects the
+    /// certificates of the authorities into a list, which has four places for the four of this document.
+    #[test]
+    fn the_document_is_read_once() {
+        let (call, now) = vector("genuine-prod-n1");
+        let lists = allocations::<&[u8]>(4, || assert_eq!(verify(&call, now).0, None));
+        assert_eq!(lists, 1);
+    }
+
     #[test]
     fn genuine_and_padded_inputs_stay_within_the_bound() {
         for name in ["genuine-prod-n1", "genuine-padded-to-bound"] {
@@ -218,8 +289,10 @@ mod nitro {
 #[cfg(feature = "snp")]
 mod snp {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use tee_miner_verifier::MAX_ATTESTATION_BYTES;
+    use der::Decode;
+    use sev::{firmware::guest::AttestationReport, parser::ByteParser};
+    use tee_miner_verifier::{decode_preparation_call, prepare_call, MAX_ATTESTATION_BYTES};
+    use x509_cert::{crl::CertificateList, name::RelativeDistinguishedName, Certificate};
 
     const NOW: u64 = 1_793_318_400;
     /// AMD's productName, 1.3.6.1.4.1.3704.1.2, in the VEK: a 10-byte extension value.
@@ -228,7 +301,7 @@ mod snp {
     ];
 
     fn genuine() -> Value {
-        serde_json::from_slice(&fixture("cache_preparation_call.json")).unwrap()
+        unbound("cache_preparation_call.json")
     }
 
     fn with_base64(call: &Value, pointer: &str, change: impl FnOnce(&mut Vec<u8>)) -> Value {
@@ -289,6 +362,58 @@ mod snp {
         );
     }
 
+    /// A parse collects the six parts of each of AMD's names one by one, into a list that grows from
+    /// four places to eight. A copy of a certificate takes just the six places, so only a parse makes
+    /// the list of eight.
+    #[test]
+    fn each_certificate_and_revocation_list_is_parsed_once() {
+        let lists = |run: &dyn Fn()| allocations::<RelativeDistinguishedName>(8, run);
+        let mut call = genuine();
+        // Its report does not reach this least TCB, so a verification ends right after the chain.
+        call["policy"]["snp"]["platforms"][0]["min_reported_tcb"]["snp"] = 255.into();
+        let data = &call["submission"]["collateral"]["data"];
+        let der = |field: &Value| STANDARD.decode(field.as_str().unwrap()).unwrap();
+        let crl = der(&data["crls_der"][0]);
+        let mut once = lists(&|| drop(CertificateList::from_der(&crl).unwrap()));
+        assert_eq!(once, 1);
+        for name in ["ark_der", "intermediate_der", "vek_der"] {
+            let raw = der(&data[name]);
+            let certificate = Certificate::from_der(&raw).unwrap();
+            assert_eq!(lists(&|| drop(certificate.clone())), 0, "{name}");
+            once += lists(&|| drop(Certificate::from_der(&raw).unwrap()));
+        }
+        assert_eq!(once, 7);
+        let preparation = decode_preparation_call(&serde_json::to_vec(&call).unwrap()).unwrap();
+        call["expected_nonce"] = call["submission"]["evidence"]["nonce"].clone();
+        let verification = decode_call(&serde_json::to_vec(&call).unwrap()).unwrap();
+        let prepared = lists(&|| assert!(prepare_call(&preparation, NOW).is_ok()));
+        let verified = lists(&|| {
+            let outcome = verify_call(&verification, NOW).map(|_| ());
+            assert_eq!(outcome, Err(VerifyError::PolicyRejected));
+        });
+        assert_eq!((prepared, verified), (once, once));
+    }
+
+    /// The envelope gives the report up in one copy, and a reading of the report makes another one. A
+    /// preparation of the collateral needs no reading of the report.
+    #[test]
+    fn the_report_and_its_envelope_are_read_once() {
+        let copies = |run: &dyn Fn()| allocations::<u8>(1184, run);
+        let report = fixture("dstack/snp_v3_report.bin");
+        let read = copies(&|| assert!(AttestationReport::from_bytes(&report).is_ok()));
+        assert_eq!(read, 1);
+
+        let mut call = genuine();
+        let cached = cached(&call, &call, NOW);
+        let prepared = copies(&|| assert_eq!(prepare(&call, NOW).0, None));
+        call["expected_nonce"] = call["submission"]["evidence"]["nonce"].clone();
+        // The key manifest, which this genuine report does not name, is bound last.
+        let unbound = Some(VerifyError::InvalidBinding);
+        let verified = copies(&|| assert_eq!(verify(&call, NOW).0, unbound));
+        let repeated = copies(&|| assert_eq!(verify_cached(&cached, NOW).0, unbound));
+        assert_eq!((prepared, verified, repeated), (1, 2, 2));
+    }
+
     #[test]
     fn genuine_and_padded_inputs_stay_within_the_bound() {
         let padded = with_hex(
@@ -304,8 +429,7 @@ mod snp {
 #[cfg(feature = "tdx")]
 mod tdx {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use serde_json::json;
+    use dcap_qvl::{QeIdentity, QeTcbLevel, TcbInfo};
     use tee_miner_verifier::{
         decode_cached_call, decode_preparation_call, prepare_call, verify_cached_call,
         MAX_ATTESTATION_BYTES,
@@ -318,8 +442,7 @@ mod tdx {
     /// The Legacy call; its collateral carries the quote's PCK chain, as
     /// `TEE_Market.md` V4 requires of a prepared TDX collateral.
     fn genuine() -> Value {
-        let mut call: Value =
-            serde_json::from_slice(&fixture("legacy/derived/preparation-call.json")).unwrap();
+        let mut call = unbound("legacy/derived/preparation-call.json");
         let carrier = hex::decode(call.pointer(ATTESTATION).unwrap().as_str().unwrap()).unwrap();
         let end = b"-----END CERTIFICATE-----";
         let last = carrier.windows(end.len()).rposition(|w| w == end).unwrap() + end.len();
@@ -337,20 +460,6 @@ mod tdx {
             .unwrap()
     }
 
-    /// A cached verification of `call`'s evidence against the genuine prepared collateral.
-    fn verify_cached(call: &Value) -> Outcome {
-        let preparation = serde_json::to_vec(&genuine()).unwrap();
-        let prepared = prepare_call(&decode_preparation_call(&preparation).unwrap(), NOW).unwrap();
-        let evidence = &call["submission"]["evidence"];
-        let cached = serde_json::to_vec(&json!({
-            "v": 1, "evidence": evidence, "cache": STANDARD.encode(&prepared.cache),
-            "expected_cache_hash": hex::encode(prepared.cache_hash), "policy": call["policy"],
-            "expected_nonce": evidence["nonce"],
-        }))
-        .unwrap();
-        measured(|| decode_cached_call(&cached).and_then(|call| verify_cached_call(&call, NOW)))
-    }
-
     /// The three entry points that decode the quote: preparation, cold and cached verification.
     fn all_entries(call: &Value) -> [(&'static str, Outcome); 3] {
         let mut verification = call.clone();
@@ -358,7 +467,10 @@ mod tdx {
         [
             ("prepare-collateral", prepare(call, NOW)),
             ("verify", verify(&verification, NOW)),
-            ("verify-cached", verify_cached(call)),
+            (
+                "verify-cached",
+                verify_cached(&cached(&genuine(), call, NOW), NOW),
+            ),
         ]
     }
 
@@ -426,6 +538,39 @@ mod tdx {
             VerifyError::InvalidTdxEvidence,
             &outcomes,
         );
+    }
+
+    /// A reading of the quote copies the 4,300 bytes behind its signed part. A reading of the TCB info
+    /// collects the levels of its two modules, and one of the QE identity its own levels, each into a
+    /// list of four places of the same size.
+    #[test]
+    fn the_quote_the_tcb_info_and_the_qe_identity_are_read_once() {
+        let lists = |run: &dyn Fn()| allocations::<QeTcbLevel>(4, run);
+        let mut call = genuine();
+        let text = |name: &str| call["submission"]["collateral"]["data"][name].clone();
+        let (tcb_info, qe_identity) = (text("tcb_info"), text("qe_identity"));
+        let tcb_levels = lists(&|| {
+            serde_json::from_str::<TcbInfo>(tcb_info.as_str().unwrap()).unwrap();
+        });
+        let qe_levels = lists(&|| {
+            serde_json::from_str::<QeIdentity>(qe_identity.as_str().unwrap()).unwrap();
+        });
+        assert_eq!((tcb_levels, qe_levels), (2, 1));
+
+        let preparation = decode_preparation_call(&serde_json::to_vec(&call).unwrap()).unwrap();
+        let cached = decode_cached_call(&cached(&call, &call, NOW)).unwrap();
+        call["expected_nonce"] = call["submission"]["evidence"]["nonce"].clone();
+        let call = decode_call(&serde_json::to_vec(&call).unwrap()).unwrap();
+        // The key manifest, which this genuine quote does not name, is bound last.
+        let unbound = Some(VerifyError::InvalidBinding);
+        let prepare = || assert!(prepare_call(&preparation, NOW).is_ok());
+        let verify = || assert_eq!(verify_call(&call, NOW).err(), unbound);
+        assert_eq!((lists(&prepare), lists(&verify)), (3, 3));
+        // The preparation leaves the other two documents to a cached verification.
+        let verify_cached = || assert_eq!(verify_cached_call(&cached, NOW).err(), unbound);
+        for run in [&prepare as &dyn Fn(), &verify, &verify_cached] {
+            assert_eq!(allocations::<u8>(4300, run), 1);
+        }
     }
 
     #[test]

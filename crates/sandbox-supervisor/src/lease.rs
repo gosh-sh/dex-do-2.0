@@ -22,7 +22,7 @@
 use crate::{
     authority::Authority,
     error::Refusal,
-    gateway::{Access as GatewayAccess, ConnectionId},
+    gateway::{Access as GatewayAccess, ConnectionId, TokenIssued},
     test_buyer::{Gate, TestBuyer},
 };
 use async_trait::async_trait;
@@ -35,13 +35,15 @@ use axum::{
     Router,
 };
 use ed25519_dalek::{Signer, SigningKey};
+use futures_util::future::BoxFuture;
 use rand_core::{OsRng, RngCore};
 use sandbox_records::{
     canon::{self, Origin, Reader},
-    crypto, sbc3, Access, Artifacts, Assignment, AttestationOpening, AuthorizeOrder, Boot, BootKey,
-    Checkpoint, CoveredOrder, Decision, Delivery, DeliveryEvidence, InferencePolicy,
-    ModuleEvidence, Placement, Profile, Record, Rekey, RekeyAuthorization, RekeyEvidence,
-    RekeyOpening, RekeyStart, Scope, Session, SessionInference, Terms, A64,
+    crypto, parent_addresses_sha256, parent_addresses_valid, sbc3, Access, Artifacts, Assignment,
+    AttestationOpening, AuthorizeOrder, Boot, BootKey, Checkpoint, CoveredOrder, Decision,
+    Delivery, DeliveryEvidence, InferencePolicy, ModuleEvidence, Placement, Profile, Record, Rekey,
+    RekeyAuthorization, RekeyEvidence, RekeyOpening, RekeyStart, Scope, Session, SessionInference,
+    Terms, A64,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -49,12 +51,14 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 use tee_miner::Attestor;
-use tee_seller::{daughter_chain::Lineage, sandbox::Outcome};
+use tee_seller::{address, daughter_chain::Lineage, sandbox::Outcome};
+use tee_seller_client::lists_end;
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 /// A verified funded PENDING order and its exact committed Terms (GOSH Sandbox §2).
 #[derive(Clone, Debug)]
 pub struct PendingOrder {
+    pub payer: A64,
     pub terms: Terms,
     /// The finalized chain time of the proof, seconds.
     pub chain_time_s: u64,
@@ -111,16 +115,32 @@ pub trait Chain: Send + Sync {
     ) -> Option<[u8; 32]> {
         None
     }
+    /// Current native operational authority over the stable, assigned inference wallet.
+    async fn buyer_authorized(
+        &self,
+        _payer: A64,
+        _lease: A64,
+        _identity: sandbox_records::BuyerWalletIdentity,
+    ) -> bool {
+        false
+    }
+
     /// The successful VM-generated `avm.account.init` of the canonical K1 inference wallet of
-    /// `buyer_wallet_pubkey` from its authenticated external deploy (Interfaces §4.3
+    /// `wallet_id` from its authenticated external deploy (Interfaces §4.3
     /// buyer_wallet_init, Security Protocol S8.2).
-    async fn buyer_wallet_init(&self, _buyer_wallet_pubkey: &[u8; 32]) -> Option<Checkpoint> {
+    async fn buyer_wallet_init(
+        &self,
+        _payer: A64,
+        _lease: A64,
+        _identity: sandbox_records::BuyerWalletIdentity,
+        _wallet_id: &[u8; 32],
+    ) -> Option<Checkpoint> {
         None
     }
     /// Security Protocol S8.2: the daughter's own signed external Init of the canonical K1
     /// inference wallet of `key`, sent only once the seller funded the wallet's address;
     /// `Refused` when nothing went out.
-    async fn init_buyer_wallet(&self, _key: &SigningKey) -> Outcome {
+    async fn init_buyer_wallet(&self, _payer: A64, _nonce: [u8; 32], _key: &SigningKey) -> Outcome {
         Outcome::Refused
     }
     /// Extensions X12: the order's latest committed native `tee.sandbox.rekey` binding, its
@@ -129,8 +149,8 @@ pub trait Chain: Send + Sync {
         None
     }
     /// K1, Extensions X7.1: the full address of the canonical inference wallet of
-    /// `buyer_wallet_pubkey`; `None` when the release does not derive one.
-    fn buyer_wallet(&self, _buyer_wallet_pubkey: &[u8; 32]) -> Option<A64> {
+    /// `wallet_id`; `None` when the release does not derive one.
+    fn buyer_wallet(&self, _wallet_id: &[u8; 32]) -> Option<A64> {
         None
     }
     /// GOSH Sandbox §5: the test buyer over the initialized inference wallet of `seed` under
@@ -138,6 +158,7 @@ pub trait Chain: Send + Sync {
     /// none.
     async fn start_test_buyer(
         &self,
+        _wallet_id: [u8; 32],
         _seed: &[u8; 32],
         _policy: InferencePolicy,
         _gate: Arc<Gate>,
@@ -149,8 +170,8 @@ pub trait Chain: Send + Sync {
 /// The public egress of a customer BYOP workload (GOSH Sandbox §5 "Customer BYOP").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Byop {
-    /// The parent's addresses, which the workload never reaches: the IPv4 members of the
-    /// signed Assignment.parent_addresses and the IPv4 peer of the connection that carried it.
+    /// The parent's addresses, which the workload never reaches: the IPv4 members of the list
+    /// that the parent gave with the Assignment and the actual IPv4 peers of its connections.
     pub parent: Vec<Ipv4Addr>,
 }
 
@@ -159,18 +180,23 @@ pub trait Workload: Send + Sync {
     /// Starts the workload of the requested Profile; `byop` is present exactly when the
     /// committed Terms select customer BYOP (GOSH Sandbox §5 "Customer BYOP").
     fn start(&self, requested: &Profile, byop: Option<&Byop>) -> Result<(), String>;
+    /// Denies the running BYOP workload another address of the parent.
+    fn deny(&self, parent: Ipv4Addr) -> Result<(), String>;
     /// Ends the workload; an error while its termination is not shown.
     fn stop(&self) -> Result<(), String>;
 }
 
 struct Assigned {
-    connection: ConnectionId,
-    /// The peer address of `connection`, set by the listener.
-    parent_peer: Option<IpAddr>,
+    connection: Option<ConnectionId>,
+    submission: [u8; 32],
+    /// GOSH Sandbox §5 "Customer BYOP": the parent's signed public control-plane addresses and its
+    /// connections' actual peers, even behind NAT. IPv6 never leaves the lease link.
+    parent: Vec<Ipv4Addr>,
     boot: AttestationOpening<Boot>,
     assignment: Assignment,
     parent_signature: [u8; 64],
     assignment_signature: [u8; 64],
+    payer: A64,
     terms: Terms,
     session: Session,
     /// The dedicated inference-wallet key generated inside this daughter and the recovery capsule
@@ -187,7 +213,7 @@ enum Purpose {
     Rekey,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct AssignScope {
     lease: A64,
     terms_sha256: [u8; 32],
@@ -216,13 +242,13 @@ enum WorkloadState {
 #[derive(Default)]
 struct Shared {
     accounting: Option<SigningKey>,
-    /// The latest Boot exchange of each open connection.
+    /// The latest Boot of each open connection.
     boot: HashMap<ConnectionId, AttestationOpening<Boot>>,
-    assign_challenges: HashMap<(ConnectionId, AssignScope), [u8; 32]>,
+    issued: Option<(AssignScope, [u8; 32], AttestationOpening<Boot>)>,
     assigned: Option<Assigned>,
-    /// The delivery-purpose Session exchanges on the assigning connection: one of them is the
-    /// original.
-    parent_sessions: Vec<AttestationOpening<Session>>,
+    /// The latest delivery-purpose Session exchange on the assigning connection (Security Protocol
+    /// S5): the original of the next pending Delivery.
+    parent_session: Option<AttestationOpening<Session>>,
     /// Extensions X12.2: the complete original evidence of each acknowledged pending delivery
     /// handoff by its hash; the committed Delivery names one of them.
     handed: BTreeMap<[u8; 32], DeliveryEvidence>,
@@ -230,15 +256,19 @@ struct Shared {
     evidence: Option<DeliveryEvidence>,
     /// The verified successful Init of the inference wallet (Interfaces §4.3).
     buyer_wallet_init: Option<Checkpoint>,
-    /// The outcome of this daughter's external Init of the inference wallet (S8.2).
-    wallet_init: Option<Outcome>,
+    /// The outcome of this daughter's external Init of the inference wallet (S8.2) and the moment
+    /// after its send.
+    wallet_init: Option<(Outcome, Instant)>,
     /// GOSH Sandbox §5: the test buyer over the initialized inference wallet, once started.
     test_buyer_started: bool,
     pub(crate) test_buyer: Option<Arc<TestBuyer>>,
-    /// The test buyer's committed-lease gate: open from the committed Delivery to the stop.
+    /// Whether that start ended, with a buyer or without one, or the lease stopped.
+    buyer_settled: watch::Sender<bool>,
+    /// The test buyer's committed-lease gate: open from the committed Delivery to the stop, except
+    /// in a suspension.
     buyer_gate: Arc<Gate>,
-    /// The latest fresh Session exchange of each open connection.
-    live: HashMap<ConnectionId, AttestationOpening<Session>>,
+    /// The latest fresh Session exchange of each open connection, and whether its Access is issued.
+    live: HashMap<ConnectionId, (AttestationOpening<Session>, bool)>,
     access_challenges: HashMap<ConnectionId, (Scope, [u8; 32])>,
     /// Interfaces §4.4: the one-use RekeyStart challenge of each connection and the
     /// predecessor binding it is scoped to.
@@ -256,6 +286,7 @@ struct Shared {
     rekey_sessions: HashMap<ConnectionId, AttestationOpening<Session>>,
     /// The consumed authorization's opening until its native commitment.
     successor: Option<RekeyOpening>,
+    reply_connection: Option<ConnectionId>,
     /// The first connection served with the current key, and with the candidate key of a
     /// suspended successor exchange (`crate::serve::Transport::switch`): every connection
     /// from it on, and none before it, holds that key.
@@ -304,13 +335,19 @@ impl Shared {
         }
     }
 
-    /// Ends every connection's private admission, token and challenge (Security Protocol S5).
+    /// Ends every connection's private admission, token and challenge, and the requests admitted
+    /// so far, and pauses the test buyer (Security Protocol S5, GOSH Sandbox §5); the lease itself
+    /// goes on.
     fn invalidate(&mut self) {
         self.boot.clear();
+        self.issued = None;
         self.live.clear();
+        self.reply_connection = None;
         self.access_challenges.clear();
         self.start_challenges.clear();
         self.tokens.clear();
+        self.authority = self.authority.take().map(|a| a.renew());
+        self.buyer_gate.suspend();
     }
 }
 
@@ -324,12 +361,18 @@ pub type NewKey = (
 /// The trusted TLS/key owner's source of a new key.
 pub type KeySource = Box<dyn Fn() -> Result<NewKey, String> + Send + Sync>;
 
+/// The platform's source of a current verification input.
+pub type CollateralSource =
+    Box<dyn Fn() -> BoxFuture<'static, Result<Vec<Vec<u8>>, String>> + Send + Sync>;
+
 pub struct Lease {
     boot: Boot,
     observed: Profile,
     artifacts: Artifacts,
     /// The platform's verification input of every opening (Interfaces §4.2).
-    collateral: Vec<Vec<u8>>,
+    collateral: tokio::sync::Mutex<Vec<Vec<u8>>>,
+    buyer_read: tokio::sync::Mutex<()>,
+    collateral_source: OnceLock<CollateralSource>,
     attestor: Arc<dyn Attestor>,
     chain: Arc<dyn Chain>,
     workload: Arc<dyn Workload>,
@@ -339,9 +382,12 @@ pub struct Lease {
 
 type Answer = Result<Vec<u8>, Refusal>;
 
-/// Security Protocol S4, Extensions X12.1: the maximum complete encoded evidence-bearing
-/// application body of this compatible release, 2 MiB.
-pub const MAX_EVIDENCE_BODY: usize = 2_097_152;
+pub use tee_seller::daughter_tls::MAX_EVIDENCE_BODY;
+
+/// Security Protocol S5 "its control-message limits", Extensions X12.1: T §17 "the request body to
+/// the operator API | 64 KiB", for the routes whose requests carry no evidence. `/assign` takes its
+/// small requests and the evidence handoff alike.
+const MAX_CONTROL_BODY: usize = 64 * 1024;
 
 impl Lease {
     /// `boot` holds the attested host inputs, the TLS key and the endpoint; `artifacts`
@@ -361,11 +407,29 @@ impl Lease {
         if collateral.is_empty() {
             return Err("no collateral".to_owned());
         }
+        // Security Protocol S4: the Delivery's evidence holds the Boot's opening and the Session's,
+        // which names more, with this collateral in both.
+        let opening = AttestationOpening {
+            record: boot,
+            challenge: [0; 32],
+            evidence: Vec::new(),
+            collateral,
+        };
+        if 2 * opening.to_canonical().len() > MAX_EVIDENCE_BODY {
+            return Err("the evidence cannot fit its bound".to_owned());
+        }
+        let AttestationOpening {
+            record: boot,
+            collateral,
+            ..
+        } = opening;
         Ok(Arc::new(Self {
             boot,
             observed,
             artifacts,
-            collateral,
+            collateral: collateral.into(),
+            buyer_read: tokio::sync::Mutex::new(()),
+            collateral_source: OnceLock::new(),
             attestor,
             chain,
             workload,
@@ -382,9 +446,59 @@ impl Lease {
         self.state().assigned.as_ref().map(|a| a.assignment.lease)
     }
 
+    /// Interfaces §4: `Terms.access_key` of the accepted Assignment.
+    pub fn access_key(&self) -> Option<[u8; 32]> {
+        self.state().assigned.as_ref().map(|a| a.terms.access_key)
+    }
+
     /// GOSH Sandbox §5: the started test buyer of this lease.
     pub fn test_buyer(&self) -> Option<Arc<TestBuyer>> {
         self.state().test_buyer.clone()
+    }
+
+    /// GOSH Sandbox §5, W4: the owner installs the key after the delivery, so a call of the workload
+    /// waits for the test buyer; none without inference or after the stop.
+    pub(crate) async fn ready_buyer(&self) -> Option<Arc<TestBuyer>> {
+        let mut settled = {
+            let state = self.state();
+            state.assigned.as_ref()?.session.inference?;
+            state.buyer_settled.subscribe()
+        };
+        settled.wait_for(|settled| *settled).await.ok()?;
+        self.test_buyer()
+    }
+
+    /// Reconcile the live owner slot independently of the immutable Delivery.
+    pub async fn refresh_buyer(self: &Arc<Self>) {
+        // The chain follower and a fresh session can observe the same owner change.
+        let Ok(_read) = self.buyer_read.try_lock() else {
+            return;
+        };
+        let Some((payer, lease, identity)) = ({
+            let state = self.state();
+            state.assigned.as_ref().and_then(|a| {
+                state.delivery_sha256?;
+                if state.stopped() {
+                    return None;
+                }
+                Some((
+                    a.payer,
+                    a.assignment.lease,
+                    a.session.inference?.buyer_wallet,
+                ))
+            })
+        }) else {
+            return;
+        };
+        let active = self.chain.buyer_authorized(payer, lease, identity).await;
+        let mut state = self.state();
+        if !active || !state.serving() || state.candidate.is_some() || state.successor.is_some() {
+            state.buyer_gate.suspend();
+        } else if state.test_buyer_started {
+            state.buyer_gate.resume();
+        } else {
+            start_test_buyer(self, &mut state);
+        }
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -399,34 +513,64 @@ impl Lease {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Forgets the connection's challenges, openings and token.
+    /// The issued Assignment and its Boot survive a lost submission. Other
+    /// challenges, openings and tokens belong only to this connection.
     pub fn connection_closed(&self, connection: ConnectionId) {
         let mut state = self.state();
         state.boot.remove(&connection);
+        if let Some(a) = state
+            .assigned
+            .as_mut()
+            .filter(|a| a.connection == Some(connection))
+        {
+            a.connection = None;
+        }
         state.live.remove(&connection);
         state.access_challenges.remove(&connection);
         state.tokens.remove(&connection);
         state.rekey_sessions.remove(&connection);
+        if state.reply_connection == Some(connection) {
+            state.reply_connection = None;
+        }
         state.start_challenges.remove(&connection);
-        state.assign_challenges.retain(|(c, _), _| *c != connection);
     }
 
     /// Security Protocol S8.2: once the seller funded the inference wallet's address, this
-    /// daughter signs and sends the wallet's external Init with the key it generated; an accepted
-    /// or unknown Init is never sent again, and nothing is sent after the stop.
+    /// daughter submits the owner-bound deployment with its independent submitter key; an accepted
+    /// or unknown Init is not sent again while its message can run, and later only to a wallet that
+    /// is still uninitialized (`NetworkChain::init_wallet`). Nothing is sent after the stop.
     pub async fn init_buyer_wallet(&self) {
-        let key = {
+        let (key, payer, nonce) = {
             let state = self.state();
-            let sent = state.wallet_init.is_some_and(|o| o != Outcome::Refused);
+            let sent = state.wallet_init.is_some_and(|(outcome, at)| {
+                outcome != Outcome::Refused && at.elapsed().as_secs() <= tee_seller::expire_at(0)
+            });
             match state.assigned.as_ref().and_then(|a| a.inference.as_ref()) {
                 Some((key, _)) if state.serving() && !sent && state.buyer_wallet_init.is_none() => {
-                    key.clone()
+                    let assigned = state.assigned.as_ref().expect("assigned inference");
+                    (
+                        key.clone(),
+                        assigned.payer,
+                        assigned.assignment.lease[..32]
+                            .try_into()
+                            .expect("lease dapp"),
+                    )
                 }
                 _ => return,
             }
         };
-        let outcome = self.chain.init_buyer_wallet(&key).await;
-        self.state().wallet_init = Some(outcome);
+        let outcome = self.chain.init_buyer_wallet(payer, nonce, &key).await;
+        self.state().wallet_init = Some((outcome, Instant::now()));
+    }
+
+    /// M 3.1: whether the inference wallet's Init, which this daughter sends, or the commitment of
+    /// its replaced transport key is still to be read.
+    pub fn waiting_for_effect(&self) -> bool {
+        let state = self.state();
+        let mut inference = state.assigned.iter().filter_map(|a| a.inference.as_ref());
+        state.serving()
+            && (state.successor.is_some()
+                || state.buyer_wallet_init.is_none() && inference.next().is_some())
     }
 
     /// A newer chain reading (GOSH Sandbox S3): its chain time and the cutoff it knows.
@@ -447,13 +591,20 @@ impl Lease {
         let now = Instant::now();
         let authority = state.authority.get_or_insert_with(|| {
             let authority = Authority::new(cutoff_s, chain_s, now);
-            let (lease, watched) = (self.clone(), authority.clone());
+            let (lease, mut watched) = (self.clone(), authority.clone());
             tokio::spawn(async move {
-                watched.expire().await;
-                let mut state = lease.state();
-                if !state.stopped() {
+                loop {
+                    watched.expire().await;
+                    let mut state = lease.state();
                     // This also wakes on verified CLOSED; that stop owns its teardown attempt.
-                    drop(lease.stop_locked(&mut state));
+                    if state.stopped() {
+                        return;
+                    }
+                    match &state.authority {
+                        // A key replacement ended the watched one, not the lease.
+                        Some(next) if !Arc::ptr_eq(next, &watched) => watched = next.clone(),
+                        _ => return drop(lease.stop_locked(&mut state)),
+                    }
                 }
             });
             authority
@@ -549,15 +700,22 @@ impl Lease {
         let mut session = state
             .current_session()
             .ok_or("no live verified_delivery session")?;
+        let access_key = state.assigned.as_ref().map(|a| a.terms.access_key);
+        let sealed = access_key.and_then(|key| sealed(&key, &session.lease, endpoint));
         session.boot_sha256 = boot.sha256();
         session.tls_spki_sha256 = tls_spki_sha256;
-        session.endpoint = endpoint;
+        session.endpoint = sealed.ok_or("cannot seal the endpoint")?;
         let first = switch().map_err(|_| "cannot serve the candidate key")?;
         state.invalidate();
         state.rekey_sessions.clear();
         state.candidate = Some((boot, session));
         state.candidate_from = first.0;
         Ok(())
+    }
+
+    /// Installs the platform's source of a current verification input once.
+    pub fn set_collateral_source(&self, source: CollateralSource) {
+        let _ = self.collateral_source.set(source);
     }
 
     /// Installs the trusted TLS/key owner's source of new keys once.
@@ -612,6 +770,7 @@ impl Lease {
         state.key_from = state.candidate_from;
         state.rekey_sessions.clear();
         state.invalidate();
+        // The next native authority reading reopens the buyer gate after rekey.
     }
 
     /// Extensions X7.1: the measured buyer's authorization of one covered B4 `market.order`:
@@ -629,7 +788,7 @@ impl Lease {
         let session = &assigned.session;
         let key = session
             .inference
-            .map(|i| i.buyer_wallet_pubkey)
+            .map(|i| i.buyer_wallet.wallet_id())
             .filter(|_| assigned.terms.referral_policy.covered)?;
         let delivery = Delivery {
             manifest: session.clone(),
@@ -639,6 +798,7 @@ impl Lease {
         let a = &assigned.assignment;
         if state.stopped()
             || !live
+            || !state.buyer_gate.is_open()
             || state.candidate.is_some()
             || Some(delivery.sha256()) != state.delivery_sha256
             || order.network != a.network
@@ -716,7 +876,6 @@ impl Lease {
                 authority.revoke();
             }
             state.invalidate();
-            state.assign_challenges.clear();
             state.rekey_sessions.clear();
             state.accounting = None;
             // Security Protocol S6: the dedicated inference-wallet seed and its capsule end
@@ -730,6 +889,7 @@ impl Lease {
             if let Some(buyer) = state.test_buyer.take() {
                 buyer.stop();
             }
+            state.buyer_settled.send_replace(true);
             state.stop.send_replace(StopPhase::Stopping);
         }
         let retry = match state.workload {
@@ -803,19 +963,45 @@ impl Lease {
         .unwrap_or(false)
     }
 
-    async fn evidence(
+    /// The opening of `record` for `challenge`, with fresh evidence.
+    async fn opening<T: Record>(
         &self,
         stage: u8,
-        challenge: &[u8; 32],
-        record: [u8; 32],
-    ) -> Result<Vec<u8>, Refusal> {
+        challenge: [u8; 32],
+        record: T,
+    ) -> Result<AttestationOpening<T>, Refusal> {
         if !self.state().serving() {
             return Err(Refusal::NOT_READY);
         }
-        self.attestor
-            .attest(sbc3::report_data(stage, challenge, &record))
-            .await
-            .map_err(|_| Refusal::NOT_READY)
+        let report_data = sbc3::report_data(stage, &challenge, &record.sha256());
+        let collateral = self.current_collateral().await;
+        let collateral = collateral.map_err(|_| Refusal::NOT_READY)?;
+        let evidence = self.attestor.attest(report_data).await;
+        let evidence = evidence.map_err(|_| Refusal::NOT_READY)?;
+        Ok(AttestationOpening {
+            record,
+            challenge,
+            evidence,
+            collateral,
+        })
+    }
+
+    /// Security Protocol S5: a live opening is judged with current collateral, and a lease may last
+    /// longer than the revocation list that the daughter took at its start. From the end of that
+    /// list the platform's current one replaces it.
+    async fn current_collateral(&self) -> Result<Vec<Vec<u8>>, String> {
+        let mut held = self.collateral.lock().await;
+        let end = held
+            .first()
+            .and_then(|collateral| lists_end(&serde_json::from_slice(collateral).ok()?));
+        // The bound is never below the chain time by which a verifier judges.
+        let bound = |a: &Arc<Authority>| a.bound(Instant::now());
+        let now = self.state().authority.as_ref().map(bound);
+        let ended = end.zip(now).is_some_and(|(end, now)| now >= end);
+        if let Some(source) = self.collateral_source.get().filter(|_| ended) {
+            *held = source().await?;
+        }
+        Ok(held.clone())
     }
 }
 
@@ -841,8 +1027,9 @@ fn reply(bytes: Vec<u8>) -> Response {
     response
 }
 
-/// The connection and the exact body of a JSON request without a query.
-async fn input(request: Request) -> Result<(ConnectionId, Vec<u8>), Refusal> {
+/// The connection and the exact body, of at most `bound` bytes, of a JSON request without a
+/// query.
+async fn input(request: Request, bound: usize) -> Result<(ConnectionId, Vec<u8>), Refusal> {
     let connection = *request
         .extensions()
         .get::<ConnectionId>()
@@ -854,9 +1041,13 @@ async fn input(request: Request) -> Result<(ConnectionId, Vec<u8>), Refusal> {
     if !json || request.uri().query().is_some() {
         return Err(Refusal::MALFORMED);
     }
-    // Security Protocol S4, Extensions X12.1: the complete encoded evidence-bearing body is
-    // bounded before allocation and while reading.
-    let body = to_bytes(request.into_body(), MAX_EVIDENCE_BODY)
+    // Extensions X12.1: no transfer coding.
+    if request.headers().contains_key(header::TRANSFER_ENCODING) {
+        return Err(Refusal::MALFORMED);
+    }
+    // Security Protocol S4, S5, Extensions X12.1: the complete encoded body is bounded before
+    // allocation and while reading.
+    let body = to_bytes(request.into_body(), bound)
         .await
         .map_err(|_| Refusal::MALFORMED)?;
     Ok((connection, body.to_vec()))
@@ -879,7 +1070,7 @@ async fn attest(State(lease): State<Arc<Lease>>, request: Request) -> Response {
 
 /// Interfaces §4.2 `POST /v1/sandbox/attest`.
 async fn attest_inner(lease: &Arc<Lease>, request: Request) -> Answer {
-    let (connection, body) = input(request).await?;
+    let (connection, body) = input(request, MAX_CONTROL_BODY).await?;
     let mut reader = Reader::new(&body).map_err(bad)?;
     let mut o = reader.obj().map_err(bad)?;
     let challenge: [u8; 32] = o.key("challenge").and_then(|r| r.hex()).map_err(bad)?;
@@ -923,15 +1114,7 @@ async fn attest_inner(lease: &Arc<Lease>, request: Request) -> Answer {
         // after it, with the current transport key or a suspended successor's candidate
         // key (Interfaces §4.4, Extensions X12).
         let boot = lease.state().served_boot(&lease.boot);
-        let evidence = lease
-            .evidence(sbc3::STAGE_BOOT, &challenge, boot.sha256())
-            .await?;
-        let opening = AttestationOpening {
-            record: boot,
-            challenge,
-            evidence,
-            collateral: lease.collateral.clone(),
-        };
+        let opening = lease.opening(sbc3::STAGE_BOOT, challenge, boot).await?;
         let mut state = lease.state();
         if !state.serving() || state.served_boot(&lease.boot) != opening.record {
             return Err(Refusal::NOT_READY);
@@ -950,8 +1133,11 @@ async fn attest_inner(lease: &Arc<Lease>, request: Request) -> Answer {
         {
             return Err(Refusal::MALFORMED);
         }
-        let parent = assigned.connection == connection;
-        let buyer_key = assigned.session.inference.map(|i| i.buyer_wallet_pubkey);
+        let parent = assigned.connection == Some(connection);
+        let buyer_key = assigned
+            .session
+            .inference
+            .map(|i| (assigned.payer, assigned.assignment.lease, i.buyer_wallet));
         let allowed = match purpose {
             // Solely the provisional inference wallet key appraisal before Init, on the
             // assigning connection (Interfaces §4.2, Security Protocol S8.2), while the key
@@ -980,24 +1166,18 @@ async fn attest_inner(lease: &Arc<Lease>, request: Request) -> Answer {
     };
     // The final Session after the verified Init of the inference wallet (Security Protocol S8.2).
     let buyer_wallet_init = match (purpose, buyer_key) {
-        (Purpose::Delivery, Some(key)) => Some(
+        (Purpose::Delivery, Some((payer, order, identity))) => Some(
             lease
                 .chain
-                .buyer_wallet_init(&key)
+                .buyer_wallet_init(payer, order, identity, &identity.wallet_id())
                 .await
                 .ok_or(Refusal::NOT_READY)?,
         ),
         _ => None,
     };
-    let evidence = lease
-        .evidence(sbc3::STAGE_SESSION, &challenge, session.sha256())
+    let opening = lease
+        .opening(sbc3::STAGE_SESSION, challenge, session)
         .await?;
-    let opening = AttestationOpening {
-        record: session,
-        challenge,
-        evidence,
-        collateral: lease.collateral.clone(),
-    };
     // Extensions X12.2: the complete exact canonical AttestationOpening.
     let response = opening.to_canonical();
     let mut state = lease.state();
@@ -1014,10 +1194,11 @@ async fn attest_inner(lease: &Arc<Lease>, request: Request) -> Answer {
             if buyer_wallet_init.is_some() {
                 state.buyer_wallet_init = buyer_wallet_init;
             }
-            state.parent_sessions.push(opening);
+            state.parent_session = Some(opening);
         }
         Purpose::Live => {
-            state.live.insert(connection, opening);
+            state.access_challenges.remove(&connection);
+            state.live.insert(connection, (opening, false));
         }
         Purpose::Rekey => {
             state.rekey_sessions.insert(connection, opening);
@@ -1033,9 +1214,15 @@ fn start_test_buyer(lease: &Arc<Lease>, state: &mut Shared) {
     let inference = state.assigned.as_ref().and_then(|assigned| {
         let policy = assigned.terms.inference.as_ref()?.inference_policy.clone();
         let covered = assigned.terms.referral_policy.covered;
-        Some((assigned.inference.as_ref()?.0.to_bytes(), policy, covered))
+        Some((
+            assigned.session.inference?.buyer_wallet.wallet_id(),
+            assigned.inference.as_ref()?.0.to_bytes(),
+            policy,
+            covered,
+        ))
     });
-    let Some((seed, policy, covered)) = inference.filter(|_| !state.test_buyer_started) else {
+    let Some((wallet_id, seed, policy, covered)) = inference.filter(|_| !state.test_buyer_started)
+    else {
         return;
     };
     state.test_buyer_started = true;
@@ -1044,7 +1231,10 @@ fn start_test_buyer(lease: &Arc<Lease>, state: &mut Shared) {
     let lease = lease.clone();
     tokio::spawn(async move {
         let seed = zeroize::Zeroizing::new(seed);
-        let buyer = lease.chain.start_test_buyer(&seed, policy, gate).await;
+        let buyer = lease
+            .chain
+            .start_test_buyer(wallet_id, &seed, policy, gate)
+            .await;
         drop(seed);
         // Extensions X7.1: a covered order's test buyer sends only covered B4s.
         if let Some(buyer) = buyer.as_ref().filter(|_| covered) {
@@ -1056,6 +1246,7 @@ fn start_test_buyer(lease: &Arc<Lease>, state: &mut Shared) {
             Some(buyer) if state.stopped() => buyer.stop(),
             buyer => state.test_buyer = buyer.map(Arc::new),
         }
+        state.buyer_settled.send_replace(true);
     });
 }
 
@@ -1074,7 +1265,7 @@ async fn assign(State(lease): State<Arc<Lease>>, request: Request) -> Response {
 
 /// The exact funded pending order whose Terms this daughter can serve, for the one seller they
 /// select (GOSH Sandbox §3).
-async fn eligible(lease: &Lease, scope: &AssignScope) -> Result<Terms, Refusal> {
+async fn eligible(lease: &Lease, scope: &AssignScope) -> Result<(Terms, A64), Refusal> {
     let order = lease
         .chain
         .pending_order(&scope.lease)
@@ -1088,7 +1279,7 @@ async fn eligible(lease: &Lease, scope: &AssignScope) -> Result<Terms, Refusal> 
     {
         return Err(Refusal::NOT_READY);
     }
-    Ok(terms)
+    Ok((terms, order.payer))
 }
 
 /// Interfaces §4.2 `POST /v1/sandbox/assign`.
@@ -1100,18 +1291,40 @@ async fn assign_inner(lease: &Lease, request: Request) -> Answer {
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
-    let (connection, body) = input(request).await?;
+    let (connection, body) = input(request, MAX_EVIDENCE_BODY).await?;
     if body.starts_with(b"{\"previous_binding_sha256\":") {
         return start_challenge(lease, connection, &body).await;
     }
     if body.starts_with(b"{\"parent_signature\":") {
-        return assign_rekey(lease, connection, &body).await;
+        let reply = assign_rekey(lease, connection, &body).await?;
+        deny_parent(lease, parent_peer).await;
+        return Ok(reply);
     }
     if body.starts_with(b"{\"certificate\":") {
         return assign_delivery(lease, connection, &body).await;
     }
-    if lease.state().assigned.is_some() {
-        return Err(Refusal::NOT_FOUND);
+    // Interfaces §4.2: only the exact accepted bytes can resume an interrupted
+    // exchange. Keep the original Boot, Session, wallet and pending evidence.
+    let submission = crypto::sha256(&body);
+    let resumed = {
+        let mut state = lease.state();
+        if state.assigned.is_some() {
+            if state.evidence.is_some() || !state.rekeys.is_empty() || !state.serving() {
+                return Err(Refusal::NOT_FOUND);
+            }
+            let assigned = state.assigned.as_mut().ok_or(Refusal::NOT_FOUND)?;
+            if assigned.submission != submission {
+                return Err(Refusal::NOT_FOUND);
+            }
+            assigned.connection = Some(connection);
+            true
+        } else {
+            false
+        }
+    };
+    if resumed {
+        deny_parent(lease, parent_peer).await;
+        return Ok(b"{}".to_vec());
     }
     let mut reader = Reader::new(&body).map_err(bad)?;
     let mut o = reader.obj().map_err(bad)?;
@@ -1128,14 +1341,21 @@ async fn assign_inner(lease: &Lease, request: Request) -> Answer {
         if state.assigned.is_some() || !state.serving() {
             return Err(Refusal::NOT_FOUND);
         }
-        let challenge = *state
-            .assign_challenges
-            .entry((connection, scope))
-            .or_insert_with(|| {
+        // A repeat refreshes the Boot evidence without changing what the parent signs.
+        let boot = state
+            .boot
+            .get(&connection)
+            .ok_or(Refusal::NOT_READY)?
+            .clone();
+        let challenge = match &state.issued {
+            Some((held, challenge, _)) if *held == scope => *challenge,
+            _ => {
                 let mut challenge = [0u8; 32];
                 OsRng.fill_bytes(&mut challenge);
                 challenge
-            });
+            }
+        };
+        state.issued = Some((scope, challenge, boot));
         let mut out = Vec::new();
         let mut w = canon::obj(&mut out);
         canon::hex(w.key("challenge"), &challenge);
@@ -1147,10 +1367,15 @@ async fn assign_inner(lease: &Lease, request: Request) -> Answer {
         .key("assignment_signature")
         .and_then(|r| r.hex())
         .map_err(bad)?;
+    let parent_addresses = o
+        .key("parent_addresses")
+        .and_then(|r| r.array(Reader::string))
+        .map_err(bad)?;
     let parent_signature: [u8; 64] = o
         .key("parent_signature")
         .and_then(|r| r.hex())
         .map_err(bad)?;
+    let salt = o.key("salt").and_then(|r| r.hex()).map_err(bad)?;
     o.end().map_err(bad)?;
     reader.finish().map_err(bad)?;
     let scope = AssignScope {
@@ -1158,15 +1383,16 @@ async fn assign_inner(lease: &Lease, request: Request) -> Answer {
         terms_sha256: a.terms_sha256,
         seller_wallet: a.seller_wallet,
     };
-    let outstanding = lease
-        .state()
-        .assign_challenges
-        .get(&(connection, scope))
-        .copied();
+    let matches_issued =
+        |(held, challenge, _): &(AssignScope, [u8; 32], AttestationOpening<Boot>)| {
+            *held == scope && *challenge == a.challenge
+        };
+    if !lease.state().issued.as_ref().is_some_and(matches_issued) {
+        return Err(Refusal::MALFORMED);
+    }
     if a.network != lease.boot.network
         || a.allocation != lease.boot.placement.sha256()
         || a.boot_sha256 != lease.boot.sha256()
-        || outstanding != Some(a.challenge)
     {
         return Err(Refusal::MALFORMED);
     }
@@ -1185,17 +1411,22 @@ async fn assign_inner(lease: &Lease, request: Request) -> Answer {
         BootKey::MachineIdSha256(_) => {
             module_lineage(lease, &a.lease, &a.seller_wallet)
                 .await?
-                .ordering_pubkey
+                .ordering_signer
         }
     };
     if !crypto::verify_strict(&co_signer, &digest, &assignment_signature) {
         return Err(Refusal::BAD_SIGNATURE);
     }
     // The order is checked again right before the one-use consumption.
-    let terms = eligible(lease, &scope).await?;
-    // Interfaces §2, §4.2: the signed parent addresses for BYOP, empty for other Terms; a
-    // missing inventory blocks BYOP (GOSH Sandbox §5 "Customer BYOP").
-    if terms.byop == a.parent_addresses.is_empty() {
+    let (terms, payer) = eligible(lease, &scope).await?;
+    // Interfaces §2, §4.2: the public parent addresses of the signed hash for BYOP, empty for
+    // other Terms; a missing inventory blocks BYOP (GOSH Sandbox §5 "Customer BYOP").
+    let public = |ip: &String| tee_seller::select_public_ip(ip.parse().ok()).is_some();
+    if parent_addresses_sha256(&parent_addresses, &salt) != a.parent_addresses_sha256
+        || !parent_addresses_valid(&parent_addresses)
+        || terms.byop == parent_addresses.is_empty()
+        || !parent_addresses.iter().all(public)
+    {
         return Err(Refusal::MALFORMED);
     }
     // GOSH Sandbox §5: only for inference, the dedicated seed generated inside this daughter and
@@ -1233,30 +1464,37 @@ async fn assign_inner(lease: &Lease, request: Request) -> Answer {
         artifacts: lease.artifacts,
         accounting_pubkey: accounting.verifying_key().to_bytes(),
         tls_spki_sha256: lease.boot.tls_spki_sha256,
-        endpoint: lease.boot.endpoint,
+        endpoint: sealed(&terms.access_key, &a.lease, lease.boot.endpoint)
+            .ok_or(Refusal::MALFORMED)?,
         inference: inference.as_ref().map(|(key, capsule)| SessionInference {
-            buyer_wallet_pubkey: key.verifying_key().to_bytes(),
+            buyer_wallet: sandbox_records::BuyerWalletIdentity::Stable {
+                wallet_id: tee_seller::daughter_chain::session_wallet_id(&payer, &a.lease),
+                operational_key: key.verifying_key().to_bytes(),
+                generation: 1,
+            },
             recovery_capsule_sha256: crypto::sha256(capsule),
             inference_policy_sha256: terms.inference_policy_sha256().expect("inference terms"),
         }),
     };
-    if state.assign_challenges.get(&(connection, scope)) != Some(&a.challenge) {
-        return Err(Refusal::MALFORMED);
-    }
-    // The original Boot is the one the parent appraised on this connection.
-    let boot = state
-        .boot
-        .get(&connection)
-        .cloned()
-        .ok_or(Refusal::NOT_READY)?;
-    state.assign_challenges.clear();
+    // Another order may have replaced the challenge during the funding check.
+    let (_, _, boot) = state
+        .issued
+        .take_if(|issued| matches_issued(issued))
+        .ok_or(Refusal::MALFORMED)?;
+    let signed = parent_addresses.iter().filter_map(|a| a.parse().ok());
+    let mut addresses: Vec<Ipv4Addr> = signed.chain(parent_peer).filter_map(ipv4).collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    state.boot.clear();
     state.assigned = Some(Assigned {
-        connection,
-        parent_peer,
+        connection: Some(connection),
+        submission,
+        parent: addresses,
         boot,
         assignment: a,
         parent_signature,
         assignment_signature,
+        payer,
         terms,
         session,
         inference,
@@ -1314,7 +1552,7 @@ async fn assign_delivery(lease: &Lease, connection: ConnectionId, body: &[u8]) -
     w.end();
     let mut state = lease.state();
     let assigned = state.assigned.as_ref().ok_or(Refusal::NOT_FOUND)?;
-    if assigned.connection != connection || !state.serving() {
+    if assigned.connection != Some(connection) || !state.serving() {
         return Err(Refusal::NOT_FOUND);
     }
     if !state.handed.contains_key(&evidence_sha256) && state.evidence.is_some() {
@@ -1323,15 +1561,14 @@ async fn assign_delivery(lease: &Lease, connection: ConnectionId, body: &[u8]) -
     let session = &assigned.session;
     let registration = sbc3::Registration(decision.registration);
     let parent_key = registration.miner_pubkey();
-    let retained = state.parent_sessions.contains(&evidence.session);
+    let retained = state.handed.contains_key(&evidence_sha256)
+        || state.parent_session.as_ref() == Some(&evidence.session);
     let local = delivery.manifest == *session
         && evidence.session.record == *session
         && evidence.session.challenge == delivery.attestation_challenge
         && retained
         && evidence.boot == assigned.boot
         && evidence.assignment == assigned.assignment
-        && evidence.parent_signature == assigned.parent_signature
-        && evidence.assignment_signature == assigned.assignment_signature
         && evidence.module == module
         && evidence.buyer_wallet_init == state.buyer_wallet_init
         && evidence_sha256 == delivery.evidence_sha256
@@ -1346,7 +1583,9 @@ async fn assign_delivery(lease: &Lease, connection: ConnectionId, body: &[u8]) -
     }
     let certificate = sbc3::Certificate::parse(&certificate).map_err(bad)?;
     let p = &certificate.preimage;
-    let certified = p.kind == sbc3::LEASE_DELIVERED
+    let certified = evidence.parent_signature == assigned.parent_signature
+        && evidence.assignment_signature == assigned.assignment_signature
+        && p.kind == sbc3::LEASE_DELIVERED
         && p.digest == delivery_sha256
         && p.issued_at == decision.checkpoint_time
         && p.scope == sbc3::scope(&session.network, &session.lease, &session.seller_wallet)
@@ -1423,7 +1662,8 @@ async fn assign_rekey(lease: &Lease, connection: ConnectionId, body: &[u8]) -> A
         return Err(Refusal::NOT_READY);
     }
     if let Some(done) = &state.successor {
-        let same = done.evidence.authorization == authorization
+        let same = state.reply_connection == Some(connection)
+            && done.evidence.authorization == authorization
             && done.evidence.parent_signature == parent_signature;
         return if same {
             Ok(rekey_reply(done))
@@ -1464,6 +1704,9 @@ async fn assign_rekey(lease: &Lease, connection: ConnectionId, body: &[u8]) -> A
         || a.boot_sha256 != boot.sha256()
         || a.session_challenge != session_opening.challenge
         || a.session_sha256 != session.sha256()
+        // Extensions X12: both views, as at the delivery.
+        || a.boot_view.policies.is_empty()
+        || a.session_view.policies.is_empty()
         || !rechecked
     {
         return Err(Refusal::MALFORMED);
@@ -1494,8 +1737,46 @@ async fn assign_rekey(lease: &Lease, connection: ConnectionId, body: &[u8]) -> A
         evidence,
     };
     let reply = rekey_reply(&opening);
+    state.reply_connection = Some(connection);
     state.successor = Some(opening);
     Ok(reply)
+}
+
+/// Interfaces §2: the address box of `endpoint` in a Session of `lease` for its customer.
+fn sealed(access_key: &[u8; 32], lease: &A64, endpoint: Origin) -> Option<[u8; address::LEN]> {
+    let at = SocketAddr::new(endpoint.0, endpoint.1);
+    address::seal(access_key, address::SESSION, lease, at)
+}
+
+fn ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
+    match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    }
+}
+
+/// GOSH Sandbox §5 "Customer BYOP": the authenticated parent came from `peer` after the assignment.
+/// The workload is denied a new address of it too, or ends with its lease when it cannot be.
+async fn deny_parent(lease: &Lease, peer: Option<IpAddr>) {
+    let Some(ip) = peer.and_then(ipv4) else {
+        return;
+    };
+    {
+        let mut state = lease.state();
+        let running = state.workload != WorkloadState::Idle;
+        match &mut state.assigned {
+            Some(a) if a.terms.byop && !a.parent.contains(&ip) => a.parent.push(ip),
+            _ => return,
+        }
+        if !running {
+            return;
+        }
+    }
+    let workload = lease.workload.clone();
+    let denied = tokio::task::spawn_blocking(move || workload.deny(ip)).await;
+    if !matches!(denied, Ok(Ok(()))) {
+        lease.stop().await;
+    }
 }
 
 /// The registration of the committed original W4 carrier of the assigned order, and the
@@ -1626,7 +1907,14 @@ fn rekey_reply(opening: &RekeyOpening) -> Vec<u8> {
 }
 
 async fn session(State(lease): State<Arc<Lease>>, request: Request) -> Response {
-    answer(session_inner(&lease, request).await)
+    let connection = request.extensions().get::<ConnectionId>().copied();
+    let mut response = answer(session_inner(&lease, request).await);
+    let state = lease.state();
+    let held = connection.filter(|c| state.tokens.contains_key(c));
+    if let Some(authority) = held.and(state.authority.clone()) {
+        response.extensions_mut().insert(TokenIssued(authority));
+    }
+    response
 }
 
 /// Interfaces §4.3 `POST /v1/sandbox/session`.
@@ -1634,7 +1922,7 @@ async fn session_inner(lease: &Arc<Lease>, request: Request) -> Answer {
     if !lease.state().serving() {
         return Err(Refusal::NOT_READY);
     }
-    let (connection, body) = input(request).await?;
+    let (connection, body) = input(request, MAX_CONTROL_BODY).await?;
     if body.starts_with(b"{\"generation\":") {
         return read_opening(lease, connection, &body);
     }
@@ -1677,11 +1965,10 @@ async fn open_session(lease: &Arc<Lease>, connection: ConnectionId, scope: Scope
         if assigned.assignment.lease != scope.lease {
             return Err(Refusal::NOT_FOUND);
         }
-        let live = state
-            .live
-            .get(&connection)
-            .cloned()
-            .ok_or(Refusal::NOT_READY)?;
+        // Interfaces §4.3: Access is issued once after a fresh Session challenge.
+        let Some((live, false)) = state.live.get(&connection).cloned() else {
+            return Err(Refusal::NOT_READY);
+        };
         (
             assigned.session.clone(),
             live,
@@ -1713,24 +2000,8 @@ async fn open_session(lease: &Arc<Lease>, connection: ConnectionId, scope: Scope
             return Err(Refusal::NOT_READY);
         }
         let assigned = state.assigned.as_ref().ok_or(Refusal::NOT_READY)?;
-        // GOSH Sandbox §5 "Customer BYOP": no route to the parent's signed public control-plane
-        // addresses nor to the assigning connection's actual peer, even behind NAT. IPv6 never
-        // leaves the lease link.
-        let byop = assigned.terms.byop.then(|| {
-            let mut parent: Vec<Ipv4Addr> = assigned
-                .assignment
-                .parent_addresses
-                .iter()
-                .filter_map(|a| a.parse::<IpAddr>().ok())
-                .chain(assigned.parent_peer)
-                .filter_map(|ip| match ip {
-                    IpAddr::V4(v4) => Some(v4),
-                    IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-                })
-                .collect();
-            parent.sort_unstable();
-            parent.dedup();
-            Byop { parent }
+        let byop = assigned.terms.byop.then(|| Byop {
+            parent: assigned.parent.clone(),
         });
         // Extensions X12.2: the committed Delivery names an acknowledged original handoff.
         let evidence = state
@@ -1748,11 +2019,6 @@ async fn open_session(lease: &Arc<Lease>, connection: ConnectionId, scope: Scope
         if start {
             state.workload = WorkloadState::Starting;
         }
-        // GOSH Sandbox §5: the test buyer starts once over the initialized wallet, after the
-        // committed W4 Delivery.
-        if state.buyer_wallet_init.is_some() {
-            start_test_buyer(lease, &mut state);
-        }
         (authority, start, byop)
     };
     if start && !lease.start_workload(session.profile, byop).await {
@@ -1763,13 +2029,21 @@ async fn open_session(lease: &Arc<Lease>, connection: ConnectionId, scope: Scope
     if !authority.current() {
         return Err(Refusal::NOT_READY);
     }
+    // Wallet reads must not stall Access, the capsule or ordinary commands.
+    if session.inference.is_some() {
+        let running = lease.clone();
+        tokio::spawn(async move { running.refresh_buyer().await });
+    }
     let mut challenge = [0u8; 32];
     OsRng.fill_bytes(&mut challenge);
     let (access, generation, binding) = {
         let mut state = lease.state();
         // The live opening is of the current binding (a replacement clears it).
         let current = state.current_session().ok_or(Refusal::NOT_READY)?;
-        if state.live.get(&connection) != Some(&live) {
+        if !matches!(state.live.get(&connection), Some((l, false)) if *l == live) {
+            return Err(Refusal::NOT_READY);
+        }
+        if state.access_challenges.contains_key(&connection) {
             return Err(Refusal::NOT_READY);
         }
         let access = Access {
@@ -1812,7 +2086,7 @@ fn read_opening(lease: &Lease, connection: ConnectionId, body: &[u8]) -> Answer 
     o.end().map_err(bad)?;
     reader.finish().map_err(bad)?;
     let state = lease.state();
-    let live = state.live.get(&connection).ok_or(Refusal::NOT_READY)?;
+    let (live, _) = state.live.get(&connection).ok_or(Refusal::NOT_READY)?;
     let evidence = state.evidence.as_ref().ok_or(Refusal::NOT_READY)?;
     if !state.serving()
         || state.delivery_sha256 != Some(scope.delivery_sha256)
@@ -1889,6 +2163,9 @@ fn submit_access(
     }
     let capsule = assigned.inference.as_ref().map(|(_, capsule)| *capsule);
     state.access_challenges.remove(&connection);
+    if let Some((_, issued)) = state.live.get_mut(&connection) {
+        *issued = true;
+    }
     let mut token = [0u8; 32];
     OsRng.fill_bytes(&mut token);
     state.tokens.insert(connection, token);

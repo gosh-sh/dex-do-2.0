@@ -7,7 +7,7 @@
 
 use crate::{tls, Deal, Offer};
 use bytes::Bytes;
-use ed25519_dalek::Signer;
+use ed25519_dalek::{Signer, SigningKey};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
@@ -22,7 +22,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -33,42 +32,32 @@ use tokio::net::TcpStream;
 
 type ClientTls = tokio_rustls::client::TlsStream<TcpStream>;
 
-/// X6, X11: the protected listing of an offer: its profile, its original non-secret offer
-/// evidence and the digest of the registration its `sell` carries.
+/// X6, X11: the protected listing of an offer: its profile and its original non-secret offer
+/// evidence.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Listing {
     pub tee_profile_sha256: [u8; 32],
     pub offer_evidence_sha256: [u8; 32],
     pub evidence: Vec<u8>,
-    pub registration_sha256: [u8; 32],
 }
 
-/// X11.1: the extension of a `sell` after its ordinary fields: none at the payload's end, else
-/// version 1, mask 1, `tee_profile_sha256[32]`, `offer_evidence_sha256[32]`, `u32le
-/// evidence_len` and the evidence, whose SHA-256 is `offer_evidence_sha256`. `None` refuses
-/// the bytes.
-pub fn listing(rest: &[u8], registration: &[u8]) -> Option<Option<Listing>> {
-    if rest.is_empty() {
+/// X11.1: the listing of the `tee.offer.protected` event `data` with the evidence of its parts, or
+/// none without one: the evidence has the length and the SHA-256 `offer_evidence_sha256`. `None`
+/// refuses the listing.
+pub fn listing(data: &Value) -> Option<Option<Listing>> {
+    if data.is_null() {
         return Some(None);
     }
-    let (head, rest) = rest.split_at_checked(2)?;
-    let (profile, rest) = rest.split_at_checked(32)?;
-    let (digest, rest) = rest.split_at_checked(32)?;
-    let (length, evidence) = rest.split_at_checked(4)?;
-    let length = u32::from_le_bytes(length.try_into().ok()?) as usize;
-    (head == [1, 1]
-        && registration.len() == 113
-        && evidence.len() == length
-        && length > 0
-        && length <= PACKAGE_BOUND / 2
-        && Sha256::digest(evidence)[..] == *digest)
-        .then(|| Listing {
-            tee_profile_sha256: profile.try_into().unwrap(),
-            offer_evidence_sha256: digest.try_into().unwrap(),
-            evidence: evidence.to_vec(),
-            registration_sha256: Sha256::digest(registration).into(),
-        })
-        .map(Some)
+    let listing = Listing {
+        tee_profile_sha256: hex_of(data, "tee_profile_sha256")?,
+        offer_evidence_sha256: hex_of(data, "offer_evidence_sha256")?,
+        evidence: hex::decode(data["evidence"].as_str()?).ok()?,
+    };
+    let evidence = &listing.evidence;
+    (!evidence.is_empty()
+        && evidence.len() <= PACKAGE_BOUND / 2
+        && Sha256::digest(evidence)[..] == listing.offer_evidence_sha256)
+        .then_some(Some(listing))
 }
 
 /// X6: the buyer's own TLS 1.3 connection to the seller of a deal, pinned to the deal's TLS
@@ -80,8 +69,13 @@ pub struct Channel {
 }
 
 impl Channel {
-    /// C3: a connection to `at` (`<host>:8701`) that holds the TLS key `tls_spki_sha256`.
-    pub async fn connect(at: &str, tls_spki_sha256: [u8; 32]) -> Option<Arc<Self>> {
+    /// C3, P9: a connection to `at` (`<host>:<port>`) that holds the TLS key `tls_spki_sha256` and is
+    /// opened with the one-time `key` of the deal.
+    pub async fn connect(
+        at: &str,
+        tls_spki_sha256: [u8; 32],
+        key: &SigningKey,
+    ) -> Option<Arc<Self>> {
         let host = at.rsplit_once(':')?.0;
         let name = host
             .trim_start_matches('[')
@@ -89,7 +83,9 @@ impl Channel {
             .to_owned();
         let name = rustls::pki_types::ServerName::try_from(name).ok()?;
         let tcp = TcpStream::connect(at).await.ok()?;
-        let config = Arc::new(tls(tls_spki_sha256));
+        // A seller that is gone breaks its connection, after the system's own times.
+        socket2::SockRef::from(&tcp).set_keepalive(true).ok()?;
+        let config = Arc::new(tls(tls_spki_sha256, key));
         let stream = tokio_rustls::TlsConnector::from(config)
             .connect(name, tcp)
             .await
@@ -319,21 +315,18 @@ pub struct Accepted {
 }
 
 /// Exact profile and context resolved from the buyer's authenticated view.
-pub(crate) struct ProfileContext<'a> {
-    pub profile: &'a AdmittedProfile,
+pub(crate) struct ProfileContext {
+    pub profile: AdmittedProfile,
     pub time: AppraisalTime,
+    /// The digest of the seller's current registration.
+    pub registration_sha256: [u8; 32],
     pub network: [u8; 32],
     pub valid_until: u64,
 }
 
-pub(crate) fn verify_listing(
-    offer: &Offer,
-    book: &[u8; 64],
-    model: &str,
-    context: &ProfileContext<'_>,
-) -> bool {
+pub(crate) fn verify_listing(offer: &Offer, model: &str, context: &ProfileContext) -> bool {
     offer.protected.as_ref().is_some_and(|listing| {
-        offer.candidate(book, context.time.chain_time)
+        offer.candidate(context.time.chain_time)
             && context
                 .profile
                 .matches(&offer.provider, model, &listing.tee_profile_sha256)
@@ -345,8 +338,42 @@ pub(crate) fn verify_listing(
     })
 }
 
+/// B6: a protected call may have an independent original after the
+/// session keys were deleted. A mismatching or unreadable copy cannot
+/// authenticate a statement. No receipt is needed for an ordinary call.
+pub(crate) fn matches_report(
+    disk: &Path,
+    stream: &[u8; 64],
+    n: u64,
+    row: &Value,
+) -> std::io::Result<bool> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let kept = match std::fs::read(custody_file(disk, stream, n)) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        other => other?,
+    };
+    let compare = || -> Option<bool> {
+        let pkg = package(&kept)?;
+        let envelope: Value = serde_json::from_slice(&pkg.native_receipt).ok()?;
+        let payload = STANDARD.decode(envelope["payload"].as_str()?).ok()?;
+        let receipt: Value = serde_json::from_slice(&payload).ok()?;
+        let cert = &receipt["certificate"];
+        let preimage = crate::field(cert, "preimage");
+        let usage = tee_market_api::Tmu5::parse(&preimage)?;
+        Some(
+            pkg.protected.deal == *stream
+                && pkg.protected.request == n
+                && usage.context == g1_context(stream, n)
+                && usage.model_hash == Sha256::digest(receipt["model"].as_str()?.as_bytes())[..]
+                && crate::signed_by(&usage.miner_pubkey, &preimage, &crate::field(cert, "sig"))
+                && crate::field(row, "signed_usage") == preimage[100..],
+        )
+    };
+    Ok(compare() == Some(true))
+}
+
 /// X6: the original T §12 envelope of request `n` of the deal: its payload signed by the
-/// deal's miner key, for the deal's context and model, with its TMU3 certificate.
+/// deal's miner key, for the deal's context and model, with its TMU5 certificate.
 fn native_receipt(deal: &Deal, n: u64, envelope: &[u8]) -> bool {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let check = || -> Option<bool> {
@@ -422,9 +449,9 @@ pub(crate) async fn qualify(
     deal: &Deal,
     book: &[u8; 64],
     offer: &Offer,
-    context: &ProfileContext<'_>,
+    context: &ProfileContext,
 ) -> Option<Accepted> {
-    verify_listing(offer, book, &deal.model, context).then_some(())?;
+    verify_listing(offer, &deal.model, context).then_some(())?;
     let listing = offer.protected.as_ref()?;
     let mut challenge = [0; 32];
     rand_core::OsRng.fill_bytes(&mut challenge);
@@ -448,14 +475,14 @@ pub(crate) async fn qualify(
         && q.seller_wallet == offer.seller_wallet
         && q.provider == offer.provider
         && q.model == deal.model
-        && q.registration_sha256 == listing.registration_sha256
+        && q.registration_sha256 == context.registration_sha256
         && q.seller_tls_spki_sha256 == deal.tls_spki_sha256
         && q.seller_connection_sha256 == binding
         && q.tee_profile_sha256 == listing.tee_profile_sha256
         && !channel.closed())
     .then_some(())?;
     let verified = answer
-        .appraise(context.profile, context.time, &challenge)
+        .appraise(&context.profile, context.time, &challenge)
         .ok()?;
     let valid_until = context.valid_until.min(verified.valid_until);
     (context.time.chain_time < valid_until).then_some(Accepted {
@@ -493,7 +520,7 @@ thread_local! {
     /// The number of next attempts to store a package that fail.
     pub(crate) static FAILING_STORES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The next answers of the buyer's own view whether a qualification is current; without one
-    /// the view answers. No release profile is admitted yet, so the view itself never says yes.
+    /// the view answers.
     pub(crate) static CURRENT: std::cell::RefCell<std::collections::VecDeque<bool>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
@@ -509,7 +536,8 @@ pub fn store(disk: &Path, deal: &[u8; 64], n: u64, bytes: &[u8]) -> std::io::Res
             return Err(std::io::ErrorKind::Other.into());
         }
         let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true).mode(0o600);
+        options.write(true).create(true).truncate(true);
+        crate::private(&mut options);
         let mut out = options.open(&new)?;
         out.write_all(bytes)?;
         out.sync_all()?;
@@ -525,8 +553,17 @@ pub enum Outcome {
     Pending,
     /// Verified, stored and acknowledged.
     Kept,
+    /// `404`, or `401 unknown_deal` once the deal has ended: the seller has no package of the
+    /// request.
+    Absent,
     /// Missing or invalid: explicitly incomplete, never verified TEE evidence.
     Incomplete,
+}
+
+/// M §3.2: the seller has no such deal.
+fn unknown_deal(error: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(error)
+        .is_ok_and(|error| error["error"]["code"] == "unknown_deal")
 }
 
 /// X6.2: one background read of request `n`'s package on `channel`: verified and stored before
@@ -551,6 +588,14 @@ pub async fn retrieve(
         None => return Ok(Outcome::Pending),
         Some((503, _)) => return Ok(Outcome::Pending),
         Some((200, package)) => package,
+        // The seller answers `unknown_deal` before it looks at the signature, and only without a
+        // package; a refused signature says nothing about the package.
+        Some((401, error)) if !unknown_deal(&error) => return Ok(Outcome::Pending),
+        // The seller released the stored package; only the answer of its acknowledgement was lost.
+        Some((401 | 404, _)) if custody_file(disk, &deal.stream, n).exists() => {
+            return Ok(Outcome::Kept)
+        }
+        Some((401 | 404, _)) => return Ok(Outcome::Absent),
         Some(_) => return Ok(Outcome::Incomplete),
     };
     if !verified(&package, deal, n, accepted) {

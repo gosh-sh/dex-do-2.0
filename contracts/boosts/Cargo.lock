@@ -395,6 +395,7 @@ version = "1.0.0"
 dependencies = [
  "avm-contract-sdk",
  "blake3",
+ "sha2",
 ]
 
 [[package]]
@@ -427,5 +428,6 @@ version = "0.1.0"
 dependencies = [
  "avm-contract-sdk",
  "common",
+ "ed25519-dalek",
  "tee-market-api",
 ]

@@ -4,8 +4,9 @@
 
 use crate::{Error, Result};
 use async_trait::async_trait;
+use ed25519_dalek::SigningKey;
 use sandbox_records::canon::Origin;
-pub use tee_seller::daughter_tls::{Tls, TlsExchange, PORT};
+pub use tee_seller::daughter_tls::{Tls, TlsExchange};
 
 /// One live connection.
 #[async_trait]
@@ -24,10 +25,10 @@ pub trait Exchange: Send {
     ) -> Result<u16>;
 }
 
-/// Opens a new actual connection to an Origin.
+/// Opens a new actual connection to an Origin, which proves the access key `key` (Interfaces §4).
 #[async_trait]
 pub trait Connector: Send + Sync {
-    async fn open(&self, origin: &Origin) -> Result<Box<dyn Exchange>>;
+    async fn open(&self, origin: &Origin, key: &SigningKey) -> Result<Box<dyn Exchange>>;
 }
 
 /// A request whose whole body the caller needs.
@@ -47,12 +48,14 @@ pub async fn call(
     Ok((status, out))
 }
 
-/// TLS 1.3 with ordinary certificate validation under the configured roots for the Origin's IP
-/// literal (Interfaces §4.3: no general certificate-verification bypass).
+/// TLS 1.3 to the Origin (Interfaces §4.3); the client compares the reported leaf key with the
+/// attested one before any private transfer (T §8.1).
 #[async_trait]
 impl Connector for Tls {
-    async fn open(&self, origin: &Origin) -> Result<Box<dyn Exchange>> {
-        let exchange = Tls::open(self, origin).await.map_err(Error::Transport)?;
+    async fn open(&self, origin: &Origin, key: &SigningKey) -> Result<Box<dyn Exchange>> {
+        let exchange = Tls::open(self, origin, key)
+            .await
+            .map_err(Error::Transport)?;
         Ok(Box::new(exchange))
     }
 }

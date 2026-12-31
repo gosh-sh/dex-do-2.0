@@ -1,11 +1,11 @@
 //! `TEE_Market.md` K3, R2, R7; GOSH Sandbox §§2-4, Interfaces §3, Extensions X3, X14: the module
-//! reads the facts of a daughter order only from proved K3, R7, R2 and buyer order events, against
+//! reads the facts of a daughter order only from K3, R7, R2 and buyer order events, against
 //! the packaged manifest and its admitted NetworkRelease; a foreign, unadmitted or
 //! profile-mismatched order never starts provisioning.
 
 use crate::daughter::{self, BuyerOrder, Gate};
 use crate::daughter_chain::{
-    facts, keep_recovered, open_leases, withhold_unfunded, Answers, Read, ORDERED, ORDER_ADMITTED,
+    facts, keep_recovered, open_leases, withhold_unfunded, Answers, Read, ORDER_ADMITTED,
     RELEASE_ADMITTED, RELEASE_RETIRING,
 };
 use crate::orders::DeployOrder;
@@ -13,25 +13,27 @@ use crate::PackagedManifest;
 use ed25519_dalek::SigningKey;
 use sandbox_records::crypto::sha256;
 use sandbox_records::{
-    sbc3, Artifacts, DaughterManifest, Launch, NetworkRelease, OrderInit, Profile, ProfileEntry,
-    Record, ReferralPolicy, Source, Terms,
+    sbc3, Artifacts, DaughterManifest, Launch, NetworkRelease, Profile, ProfileEntry, Record,
+    ReferralPolicy, Source, Terms,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
+use tee_seller::avm_events::{Event, EventField};
 use tee_seller::method_id;
-use tee_seller::sandbox::{self, Event, EventField, Inbound, Purchase, Rent, VerifiedOrder};
+use tee_seller::sandbox::Closed as SandboxClosed;
+use tee_seller::sandbox::{self, Purchase, Rent, VerifiedOrder};
 
 #[path = "../../../../tests/sandbox/daughter_chain_events.rs"]
-mod fx;
+pub(super) mod fx;
 
-const RELEASE: [u8; 32] = [0x71; 32];
-const MODULE: [u8; 32] = [0x61; 32];
-const GENERATION: u64 = 4;
+pub(super) const RELEASE: [u8; 32] = [0x71; 32];
+pub(super) const MODULE: [u8; 32] = [0x61; 32];
+pub(super) const GENERATION: u64 = 4;
 const OPERATOR: [u8; 32] = super::support::OPERATOR;
-const TENANT: [u8; 32] = [0x91; 32];
+pub(super) const TENANT: [u8; 32] = [0x91; 32];
 const NAME: &str = "dummy";
 const CODE_STORE: [u8; 64] = [0x0c; 64];
-const MULTISIG: [u8; 64] = [0x0e; 64];
+const BODY: &str = "tee.daughter_release.body";
 const NOW: u64 = 1_000;
 const ARTIFACT: &[u8] = b"daughter uki";
 const NONCE: [u8; 32] = [9; 32];
@@ -46,10 +48,10 @@ pub(super) fn release() -> NetworkRelease {
     market_package_vector[288..320].copy_from_slice(&super::support::wallet_package());
     NetworkRelease {
         network: [1; 32],
-        market_package_vector,
+        market_package_vector: market_package_vector.into(),
         service_package: [3; 32],
         order_package: [4; 32],
-        sponsor: [0; 64],
+
         order_selected_code_id: [5; 32],
         order_code_hash: [6; 32],
         order_descriptor_hash: [7; 32],
@@ -123,124 +125,114 @@ fn profile() -> Profile {
     }
 }
 
-/// The buyer's funded order, whose Terms select the seller wallet of `seller`.
+/// The stable owner tuple of a test account.
+fn funding(seed: u8) -> sandbox_records::LeaseFundingWallet {
+    let owner = tee_market_api::Address([seed; 64]);
+    let deployment_nonce = [seed; 32];
+    sandbox_records::LeaseFundingWallet {
+        owner: owner.0,
+        deployment_nonce,
+        migrate_boosts: false,
+        wallet_id: tee_market_api::wallet_account::multisig_identity(
+            owner,
+            &deployment_nonce,
+            false,
+        ),
+    }
+}
+
 fn terms(seller: u8) -> Terms {
     let r = release();
     Terms {
         customer_pubkey: key(1).verifying_key().to_bytes(),
         profile: profile(),
-        minutes: 60,
-        price_per_minute: 5,
+        seconds: 60,
+        price_per_second: 5,
         access_key: key(2).verifying_key().to_bytes(),
         byop: false,
-        seller_wallet: r
-            .seller_wallet(&key(seller).verifying_key().to_bytes())
-            .unwrap(),
+        seller_wallet: r.seller_wallet(&funding(seller).wallet_id).unwrap(),
         inference: None,
         referral_policy: ReferralPolicy { covered: false },
     }
 }
 
-/// An `AvmDeployBody` of the committed order code with `init` (acki-nacki bce992d7
-/// `specs/avm-vm/avm-contracts.md`, Deploy Body Binary Layout), and the order's address.
-fn deploy(init: &[u8]) -> (Vec<u8>, [u8; 64], [u8; 32]) {
+/// The buyer order and the events of the transaction that created it.
+fn created(terms: &Terms) -> (VerifiedOrder, Vec<Event>) {
     let r = release();
-    let owner = key(1).verifying_key().to_bytes();
-    let init_hash = *blake3::hash(init).as_bytes();
-    let salt = sbc3::order_salt(&NONCE);
-    let mut b = b"ACDP".to_vec();
-    b.extend_from_slice(&[0; 4]);
-    for field in [
-        &r.order_selected_code_id,
-        &r.order_package,
-        &r.order_code_hash,
-        &r.order_descriptor_hash,
-        &owner,
-        &init_hash,
-        &[0; 32],
-        &[0; 32],
-    ] {
-        b.extend_from_slice(field);
-    }
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b.extend_from_slice(&(salt.len() as u16).to_le_bytes());
-    b.extend_from_slice(&(init.len() as u32).to_le_bytes());
-    b.extend_from_slice(&[0; 16]);
-    assert_eq!(b.len(), 288);
-    b.extend_from_slice(&salt);
-    b.extend_from_slice(init);
-    let address = sbc3::order_address(&r.order_package, &owner, &NONCE, &init_hash);
-    (b, address, init_hash)
-}
-
-/// The proved `tee.sandbox.order_created` of the buyer order and its inbound deploy.
-fn created(terms: &Terms) -> (VerifiedOrder, (Event, Inbound)) {
-    let r = release();
-    let init = OrderInit {
-        network: r.network,
-        market_package_vector: r.market_package_vector,
-        terms: terms.clone(),
-    }
-    .to_canonical();
-    let (body, order, init_hash) = deploy(&init);
-    let field = |name: &str, kind: &str, value: String| EventField {
-        name: name.into(),
-        kind: kind.into(),
-        value: Some(value),
+    let payer = funding(1);
+    let init = sandbox_records::OrderInitV2 {
+        funding_wallet: payer.clone(),
+        order: sandbox_records::OrderInit {
+            network: r.network,
+            market_package_vector: r.market_package_vector,
+            terms: terms.clone(),
+        },
     };
-    let event = Event {
-        block_id: "00".repeat(32),
-        src_dapp_id: hex::encode(&order[..32]),
-        src_account: hex::encode(&order[32..]),
-        tx_hash: "aa".repeat(32),
-        lt: "7".into(),
-        time: 1_000,
-        seq: 1,
-        kind: "EXTERNAL".into(),
-        event_class: method_id(sandbox::ORDER_CREATED).to_string(),
-        event_name: sandbox::ORDER_CREATED.into(),
-        topics: vec![hex::encode(order), hex::encode(r.order_package)],
-        fields: vec![
-            field("rent", "u128", terms.rent().unwrap().to_string()),
-            field("terms_sha256", "data", hex::encode(terms.sha256())),
+    let hash = sandbox_records::crypto::blake3(&init.to_canonical());
+    let owner = &terms.customer_pubkey;
+    let order = sbc3::order_address(&r.order_package, owner, &NONCE, &hash);
+    let deployed = fx::event(
+        &order,
+        "avm.account.init",
+        &[
+            fx::data("init_data_hash", &hash),
+            fx::data("owner", owner),
+            fx::data("package", &r.order_package),
+            fx::data("salt", &sbc3::order_salt(&NONCE)),
+            fx::data("selected_code", &r.order_selected_code_id),
         ],
-    };
-    let inbound = Inbound {
-        hash: [0xaa; 32],
-        source: None,
-        destination: (
-            order[..32].try_into().unwrap(),
-            order[32..].try_into().unwrap(),
-        ),
-        signer: Some(key(1).verifying_key().to_bytes()),
-        method_id: 0,
-        deploy: true,
-        body,
-        event_index: 0,
-    };
-    let verified = VerifiedOrder {
-        order,
-        terms: terms.clone(),
-        terms_sha256: terms.sha256(),
-        rent: terms.rent().unwrap(),
-        nonce: NONCE,
-        init_hash,
-    };
-    assert_eq!(sandbox::verify(&event, &inbound, &r).err(), None);
-    (verified, (event, inbound))
+        0x55,
+    );
+    let rent = ("rent".to_owned(), "u128", terms.rent().unwrap().to_string());
+    let mut created = fx::event(
+        &order,
+        sandbox::ORDER_CREATED,
+        &[rent.clone(), fx::data("terms_sha256", &terms.sha256())],
+        0x55,
+    );
+    created.topics.push(hex::encode(r.order_package));
+    fx::numbered(
+        &mut created,
+        "tee.sandbox.order_init",
+        &init.to_canonical(),
+        &[],
+    );
+    let address = payer.address(&init.order).unwrap();
+    let funded = fx::event(
+        &order,
+        sandbox::ORDER_FUNDED,
+        &[fx::address("payer", &address), rent],
+        0x56,
+    );
+    let proof = fx::event(
+        &address,
+        tee_market_api::wallet_account::OPERATIONAL_KEY_EVENT,
+        &[
+            fx::data("deployment_nonce", &payer.deployment_nonce),
+            fx::num("generation", 1),
+            fx::num("migrate_boosts", 0),
+            fx::data("operational_key", owner),
+            fx::address("owner", &payer.owner),
+            fx::num("version", 1),
+            fx::data("wallet_id", &payer.wallet_id),
+        ],
+        1,
+    );
+    let events = vec![deployed, created, funded, proof];
+    (sandbox::verify(&events, &r).unwrap(), events)
 }
 
 /// One test chain: the K3 admission of the packaged manifest, the R7 association, the R2 order
 /// of seller 3 for the buyer order of `buyer_seller`, and that buyer order's events.
 pub(super) struct Chain {
-    pub(super) k3: Vec<(Event, Inbound)>,
-    pub(super) orders: Vec<(Event, Inbound)>,
-    nitro: Vec<(Event, Inbound)>,
-    pub(super) leases: BTreeMap<[u8; 64], Vec<(Event, Inbound)>>,
-    ordering_wallet: [u8; 64],
+    pub(super) k3: Vec<Event>,
+    pub(super) orders: Vec<Event>,
+    nitro: Vec<Event>,
+    pub(super) leases: BTreeMap<[u8; 64], Vec<Event>>,
+    pub(super) ordering_wallet: [u8; 64],
 }
 
-fn admission(manifest_sha256: [u8; 32], network_release: &NetworkRelease) -> (Event, Inbound) {
+fn admission(manifest_sha256: [u8; 32], network_release: &NetworkRelease) -> Event {
     let fields = [
         fx::data("manifest_sha256", &manifest_sha256),
         fx::data("platform", b"snp"),
@@ -249,24 +241,18 @@ fn admission(manifest_sha256: [u8; 32], network_release: &NetworkRelease) -> (Ev
     let opening: Value = serde_json::from_slice(&network_release.to_canonical()).unwrap();
     let manifest: Value = serde_json::from_slice(&packaged().manifest.to_canonical()).unwrap();
     let body = serde_json::json!({
-        "release_id": hex::encode(RELEASE),
-        "platform": "snp",
-        "manifest_sha256": hex::encode(manifest_sha256),
         "manifest": manifest,
+        "manifest_sha256": hex::encode(manifest_sha256),
         "network_release": opening,
+        "platform": "snp",
+        "release_id": hex::encode(RELEASE),
     });
-    (
-        fx::event(&CODE_STORE, RELEASE_ADMITTED, &fields, 1),
-        fx::internal(
-            &MULTISIG,
-            &CODE_STORE,
-            "code_store.add_daughter",
-            fx::abi(&body),
-        ),
-    )
+    let mut admitted = fx::event(&CODE_STORE, RELEASE_ADMITTED, &fields, 1);
+    fx::numbered(&mut admitted, BODY, body.to_string().as_bytes(), &[]);
+    admitted
 }
 
-fn association(profile: [u8; 32], name: &str) -> (Event, Inbound) {
+fn association(profile: [u8; 32], name: &str) -> Event {
     let c = order_contract();
     let binding = sha256(&release().service_binding().to_canonical());
     let fields = [
@@ -277,16 +263,7 @@ fn association(profile: [u8; 32], name: &str) -> (Event, Inbound) {
         fx::data("release_id", &RELEASE),
         fx::data("service_binding_sha256", &binding),
     ];
-    let body = serde_json::json!({});
-    (
-        fx::event(&c, ORDER_ADMITTED, &fields, 2),
-        fx::internal(
-            &CODE_STORE,
-            &c,
-            "miner.order.admit_daughter",
-            fx::abi(&body),
-        ),
-    )
+    fx::event(&c, ORDER_ADMITTED, &fields, 2)
 }
 
 pub(super) fn chain(buyer_seller: u8) -> Chain {
@@ -294,7 +271,7 @@ pub(super) fn chain(buyer_seller: u8) -> Chain {
     let c = order_contract();
     let terms = terms(buyer_seller);
     let (verified, created) = created(&terms);
-    let ordering = key(5).verifying_key().to_bytes();
+    let ordering = funding(5).wallet_id;
     let ordering_wallet = sbc3::wallet(&r.network, &r.market_package_vector, &ordering).unwrap();
     let purchase = Purchase {
         operator: OPERATOR,
@@ -308,14 +285,16 @@ pub(super) fn chain(buyer_seller: u8) -> Chain {
         module_generation: GENERATION,
         price: 10,
     };
-    let (_, call) = sandbox::daughter_order(&r, &verified, &purchase, &key(3), &ordering).unwrap();
-    let service = sandbox::service_address(&r, &key(3).verifying_key().to_bytes()).unwrap();
-    let inbound = fx::internal(
-        &ordering_wallet,
-        &c,
-        "miner.order.order",
-        fx::abi(&call.body),
-    );
+    let (_, call) = sandbox::daughter_order(
+        &r,
+        &verified,
+        &purchase,
+        &key(3),
+        &funding(3).wallet_id,
+        1,
+        &ordering,
+    )
+    .unwrap();
     let deploy_order = fx::event(
         &c,
         "deploy.order",
@@ -329,29 +308,56 @@ pub(super) fn chain(buyer_seller: u8) -> Chain {
         ],
         3,
     );
-    let ordered = fx::event(
+    let bytes = |name: &str| {
+        fx::data(
+            name,
+            &hex::decode(call.body[name].as_str().unwrap()).unwrap(),
+        )
+    };
+    let mut ordered = fx::event(
         &c,
-        ORDERED,
+        "deploy.daughter.ordered",
         &[
+            fx::address("lease", &verified.order),
             fx::num("module_generation", GENERATION),
             fx::data("module_release_id", &MODULE),
             fx::num("order", 1),
             fx::num("provider", 3),
             fx::data("release_id", &RELEASE),
-            fx::data("service", &service),
+            bytes("service"),
             fx::data("wallet", &ordering_wallet),
         ],
         3,
     );
+    fx::part(
+        &mut ordered,
+        "deploy.daughter.terms_v2",
+        &[
+            bytes("authorization"),
+            bytes("hosting_profile_sha256"),
+            bytes("lease_init_hash"),
+            bytes("lease_nonce"),
+            bytes("lease_owner"),
+            fx::num("order", 1),
+            bytes("tenant_sha256"),
+        ],
+    );
+    fx::part(
+        &mut ordered,
+        "deploy.daughter.authority_v2",
+        &[
+            fx::num("order", 1),
+            bytes("ordering_wallet_id"),
+            fx::num("seller_generation", 1),
+            fx::data("seller_operational_key", &key(3).verifying_key().to_bytes()),
+            bytes("seller_wallet_id"),
+        ],
+    );
     Chain {
         k3: vec![admission(packaged().manifest_sha256, &r)],
-        orders: vec![
-            association(profile_sha256(), NAME),
-            (deploy_order, inbound.clone()),
-            (ordered, inbound),
-        ],
+        orders: vec![association(profile_sha256(), NAME), deploy_order, ordered],
         nitro: Vec::new(),
-        leases: BTreeMap::from([(verified.order, vec![created])]),
+        leases: BTreeMap::from([(verified.order, created)]),
         ordering_wallet,
     }
 }
@@ -371,6 +377,7 @@ fn read_packaged(chain: &Chain, packaged: &PackagedManifest) -> Vec<daughter::Fa
             orders: &chain.orders,
             nitro: &chain.nitro,
             leases: &chain.leases,
+            refused: &[],
         },
         std::slice::from_ref(packaged),
         NOW,
@@ -399,7 +406,7 @@ fn an_admitted_order_of_the_fixed_seller_starts() {
     assert_eq!(f.order.hosting_profile_sha256, profile_sha256());
     assert_eq!(f.order.provider_name, NAME);
     assert!(
-        matches!(f.buyer, BuyerOrder::Pending { seller_wallet, minutes: 60, .. } if seller_wallet == f.seller_wallet)
+        matches!(f.buyer, BuyerOrder::Pending { seller_wallet, seconds: 60, .. } if seller_wallet == f.seller_wallet)
     );
     assert_eq!(gate(&chain, f), Gate::Start);
 }
@@ -409,13 +416,14 @@ fn an_admitted_order_of_the_fixed_seller_starts() {
 #[test]
 fn an_admission_opens_from_the_texts_that_k3_admits() {
     let good = chain(3);
-    let content = String::from_utf8(good.k3[0].1.body[4..].to_vec()).unwrap();
+    let content = String::from_utf8(good.k3[0].joined(BODY).unwrap()).unwrap();
     let with = |key: &str, member: &str| {
         let mut chain = chain(3);
         let key = format!(r#""{key}":{{"#);
         let text = content.replacen(&key, &format!("{key}{member}"), 1);
         assert_ne!(text, content);
-        chain.k3[0].1.body = [&(text.len() as u32).to_le_bytes()[..], text.as_bytes()].concat();
+        chain.k3[0].parts.clear();
+        fx::numbered(&mut chain.k3[0], BODY, text.as_bytes(), &[]);
         chain
     };
     let mut other = packaged();
@@ -442,19 +450,17 @@ fn an_admission_opens_from_the_texts_that_k3_admits() {
 async fn an_order_that_does_not_hold_its_rent_starts_no_attempt() {
     let chain = chain(3);
     let rent = terms(3).rent().unwrap();
-    let needed = rent + tee_market_api::PAYOUT_FEE;
+    let needed = tee_seller::sandbox::held(rent).unwrap();
     let lease = *chain.leases.keys().next().unwrap();
-    // The rent of 100 bytes from `last_paid` to the end of the provider's hour after the R2 order,
-    // or to a later `now`, and the earlier debt.
+    // Current storage debt and the funding of the two payments at the end both count.
     const HOUR: u64 = 3600;
-    let ordered_at = NOW - 10;
     let storage = |due| Rent {
         last_paid: (NOW - 400) as u32,
         due,
         bytes: 100,
         frozen: false,
     };
-    let (soon, late) = (100 * (390 + HOUR), 100 * (400 + HOUR));
+    let (soon, late) = (100 * 400_u64, 100 * (400 + HOUR));
     let funds = |balance, due| Some((balance, storage(due)));
     for (now, funds, expected) in [
         (NOW, funds(needed + u128::from(soon), 0), Gate::Start),
@@ -470,13 +476,36 @@ async fn an_order_that_does_not_hold_its_rent_starts_no_attempt() {
         (NOW, None, Gate::Pending),
     ] {
         let mut facts = read(&chain);
-        facts[0].ordered_at = ordered_at;
         withhold_unfunded(&mut facts, now, |order| {
             assert_eq!(order, lease);
             std::future::ready(funds)
         })
         .await;
         assert_eq!(gate(&chain, &facts[0]), expected, "{funds:?}");
+    }
+    // S7: "never borrow another lease's principal": the rent an order lacks by one unit is not
+    // found in the order beside it, which holds its own twice and stays as it was.
+    let least = needed + u128::from(soon);
+    let short = [0x77; 64];
+    let own = read(&chain).remove(0);
+    let mut lacking = own.clone();
+    let BuyerOrder::Pending { order, .. } = &mut lacking.buyer else {
+        panic!("a waiting order")
+    };
+    *order = short;
+    for lacking_first in [true, false] {
+        let mut pair = [own.clone(), lacking.clone()];
+        if lacking_first {
+            pair.reverse();
+        }
+        withhold_unfunded(&mut pair, NOW, |order| {
+            let balance = if order == short { least - 1 } else { 2 * least };
+            std::future::ready(funds(balance, 0))
+        })
+        .await;
+        let [rich, poor] = [usize::from(lacking_first), usize::from(!lacking_first)];
+        assert_eq!(pair[rich].buyer, own.buyer);
+        assert_eq!(pair[poor].buyer, BuyerOrder::Unknown);
     }
     // Only a waiting order needs its money for a new create.
     let mut facts = read(&chain);
@@ -491,18 +520,13 @@ async fn an_order_that_does_not_hold_its_rent_starts_no_attempt() {
 fn sandbox_regression_unpackaged_daughter_keeps_cleanup_facts() {
     let mut chain = chain(3);
     let lease = *chain.leases.keys().next().unwrap();
-    let event = fx::event(
-        &lease,
-        sandbox::LEASE_CLOSED,
-        &[
-            fx::num("closed_at", NOW),
-            fx::num("delivered", 1),
-            ("refund".into(), "u128", "0".into()),
-        ],
-        9,
-    );
-    let inbound = fx::internal(&lease, &lease, "unread", fx::abi(&serde_json::json!({})));
-    chain.leases.get_mut(&lease).unwrap().push((event, inbound));
+    let bill = SandboxClosed {
+        delivered: true,
+        closed_at: NOW,
+        ..Default::default()
+    };
+    let event = fx::sandbox_closed(&lease, &bill, 9);
+    chain.leases.get_mut(&lease).unwrap().push(event);
     let f = facts(
         &Read {
             code_store: &CODE_STORE,
@@ -512,6 +536,7 @@ fn sandbox_regression_unpackaged_daughter_keeps_cleanup_facts() {
             orders: &chain.orders,
             nitro: &chain.nitro,
             leases: &chain.leases,
+            refused: &[],
         },
         &[],
         NOW,
@@ -536,17 +561,19 @@ fn a_release_out_of_the_bundle_is_reopened_only_from_its_exact_admission() {
             orders: &chain.orders,
             nitro: &chain.nitro,
             leases: &chain.leases,
+            refused: &[],
         };
         facts(&read, &[], NOW)
     };
     let vector = release().market_package_vector;
     let with = |manifest: &DaughterManifest, digest, release: &NetworkRelease| {
         let mut chain = chain(3);
-        let (event, mut inbound) = admission(digest, release);
-        let mut body: Value = serde_json::from_slice(&inbound.body[4..]).unwrap();
+        let mut admitted = admission(digest, release);
+        let mut body: Value = serde_json::from_slice(&admitted.joined(BODY).unwrap()).unwrap();
         body["manifest"] = serde_json::from_slice(&manifest.to_canonical()).unwrap();
-        inbound.body = fx::abi(&body);
-        chain.k3 = vec![(event, inbound)];
+        admitted.parts.clear();
+        fx::numbered(&mut admitted, BODY, body.to_string().as_bytes(), &[]);
+        chain.k3 = vec![admitted];
         chain
     };
     let exact = packaged().manifest;
@@ -575,12 +602,35 @@ fn a_release_out_of_the_bundle_is_reopened_only_from_its_exact_admission() {
     vector_of_another[0] ^= 1;
     assert!(read(&good, &vector_of_another).is_empty());
 
-    for (retired, id) in [(false, [0x99; 32]), (true, RELEASE)] {
-        let mut chain = chain(3);
-        let fields = [fx::data("release_id", &id), fx::num("retire_at", NOW)];
-        let event = fx::event(&CODE_STORE, RELEASE_RETIRING, &fields, 4);
-        chain.k3.push((event, chain.k3[0].1.clone()));
+    // TDD1: the retirement is effective only when the finalized checkpoint has reached it.
+    for (retired, id, retire_at) in [
+        (false, [0x99; 32], NOW),
+        (true, RELEASE, NOW),
+        (false, RELEASE, NOW + 1),
+    ] {
+        let chain = retiring(id, retire_at);
         assert_eq!(read(&chain, &vector)[0].retired, retired);
+    }
+}
+
+/// The chain of an admitted order on which K3 retires the daughter release `id` at `retire_at`.
+fn retiring(id: [u8; 32], retire_at: u64) -> Chain {
+    let mut chain = chain(3);
+    let fields = [fx::data("release_id", &id), fx::num("retire_at", retire_at)];
+    let event = fx::event(&CODE_STORE, RELEASE_RETIRING, &fields, 4);
+    chain.k3.push(event);
+    chain
+}
+
+/// Market K3: modules "always enforce the effective release retirement from the code contract even
+/// if the order-contract notification is delayed": no event of the order contract names it here.
+#[test]
+fn a_packaged_release_retired_by_the_code_contract_alone_starts_nothing() {
+    for (retire_at, expected) in [(NOW, Gate::Refused), (NOW + 1, Gate::Start)] {
+        let chain = retiring(RELEASE, retire_at);
+        let facts = read(&chain);
+        assert_eq!(facts[0].retired, expected == Gate::Refused);
+        assert_eq!(gate(&chain, &facts[0]), expected);
     }
 }
 
@@ -590,7 +640,6 @@ fn a_release_out_of_the_bundle_is_reopened_only_from_its_exact_admission() {
 fn the_buyer_order_of_a_daughter_is_followed_to_its_end() {
     let mut chain = chain(3);
     let lease = *chain.leases.keys().next().unwrap();
-    let none = || fx::internal(&lease, &lease, "unread", fx::abi(&serde_json::json!({})));
     let ends_at = NOW + 60;
     let delivered = [
         fx::data("data_sha256", &[0x98; 32]),
@@ -603,18 +652,17 @@ fn the_buyer_order_of_a_daughter_is_followed_to_its_end() {
         ),
         fx::num("starts_at", NOW),
     ];
-    let closed = [
-        fx::num("closed_at", NOW),
-        fx::num("delivered", 1),
-        ("refund".into(), "u128", "0".into()),
-    ];
+    let bill = SandboxClosed {
+        delivered: true,
+        closed_at: NOW,
+        ..Default::default()
+    };
     let delivered = fx::event(&lease, sandbox::LEASE_DELIVERED, &delivered, 8);
-    let closing = |source: &[u8; 64]| fx::event(source, sandbox::LEASE_CLOSED, &closed, 9);
+    let closing = |source: &[u8; 64]| fx::sandbox_closed(source, &bill, 9);
     let followed =
         |chain: &Chain, now| open_leases(&order_contract(), &chain.orders, &chain.leases, now);
     let push = |chain: &mut Chain, event| {
-        let events = chain.leases.get_mut(&lease).unwrap();
-        events.push((event, none()));
+        chain.leases.get_mut(&lease).unwrap().push(event);
     };
 
     // Another account closed: the order stays PENDING.
@@ -629,7 +677,7 @@ fn the_buyer_order_of_a_daughter_is_followed_to_its_end() {
     push(&mut chain, closing(&lease));
     assert_eq!(read(&chain)[0].buyer, BuyerOrder::Closed);
     assert!(followed(&chain, NOW).is_empty());
-    // Without the proof of the funded order nothing is known of it.
+    // Without the deploy of the funded order nothing is known of it.
     chain.leases.get_mut(&lease).unwrap().remove(0);
     assert_eq!(read(&chain)[0].buyer, BuyerOrder::Unknown);
 
@@ -638,24 +686,26 @@ fn the_buyer_order_of_a_daughter_is_followed_to_its_end() {
     assert_eq!(followed(&chain, NOW), [lease]);
     let completed = [
         fx::data("answer_sha256", &[0x98; 32]),
+        fx::num("module_generation", GENERATION),
+        fx::data("module_release_id", &MODULE),
         fx::num("order", 1),
         fx::num("outcome", 0),
     ];
     let completed = fx::event(&order_contract(), "deploy.delete.completed", &completed, 9);
-    chain.orders.push((completed, none()));
+    chain.orders.push(completed);
     assert!(followed(&chain, NOW).is_empty());
 }
 
-/// D5, V12: the module recovers the signed delivery that R7 recorded from the proved input of the
+/// D5, V12: the module recovers the signed delivery that R7 recorded from the parts of the
 /// Nitro verifier's `deploy.result`; only that answer to that order names the machine to delete.
 #[test]
 fn a_recorded_delivery_is_recovered_from_its_accepted_answer() {
     let (r, module) = (release(), key(0x92));
-    let (network, vector) = (&r.network, &r.market_package_vector);
     let mut chain = chain(3);
     let delivery = |order: u64| fx::ModuleDelivery {
+        release: r,
+        ordering_wallet_id: funding(5).wallet_id,
         operator: OPERATOR,
-        module_wallet: sbc3::wallet(network, vector, &module.verifying_key().to_bytes()).unwrap(),
         code_store: CODE_STORE,
         nitro: tee_seller::daughter_chain::verifier(&r, "nitro").unwrap(),
         order_contract: order_contract(),
@@ -668,17 +718,51 @@ fn a_recorded_delivery_is_recovered_from_its_accepted_answer() {
         module_release_id: MODULE,
         generation: GENERATION,
         lease: [0; 64],
-        seller_pubkey: key(3).verifying_key().to_bytes(),
+        seller_wallet_id: key(3).verifying_key().to_bytes(),
         machine_id_sha256: [0x94; 32],
         hw_identity: [0x95; 32],
+        nitro_epoch: 0,
         deployed_at: NOW,
     };
     let (d, other) = (delivery(1), delivery(2));
     let answer = d.tda2(0, [0; 32], [0x96; 32]);
+    let accepted = |d: &fx::ModuleDelivery, answer: &[u8], at| {
+        use ed25519_dalek::Signer;
+        use tee_market_api::{k1, module_identity as identity};
+        let mut event = d.answered(answer, at);
+        let shared = k1::shared_from_init(&r.network, &r.market_package_vector).unwrap();
+        let id = tee_market_api::wallet_account::multisig_identity(
+            k1::multisig(&shared),
+            &[0; 32],
+            false,
+        );
+        let receipt = sha256(&identity::preimage(
+            identity::ANSWER,
+            &shared,
+            &id,
+            1,
+            &sha256(answer),
+        ));
+        event.parts.clear();
+        let signed = [answer, &d.module.sign(&receipt).to_bytes()].concat();
+        fx::numbered(
+            &mut event,
+            "deploy.answer_v2",
+            &signed,
+            &[
+                fx::data("module_release_id", &MODULE),
+                fx::num("nitro_epoch", 0),
+                fx::data("operator", &OPERATOR),
+                fx::data("module_wallet_id", &id),
+                fx::num("generation", 1),
+            ],
+        );
+        event
+    };
     chain.nitro = vec![
-        other.answered(&other.tda2(0, [0; 32], [0x96; 32]), 4),
-        d.answered(&d.tda2(0, [0; 32], [0x97; 32]), 5),
-        d.answered(&answer, 6),
+        accepted(&other, &other.tda2(0, [0; 32], [0x96; 32]), 4),
+        accepted(&d, &d.tda2(0, [0; 32], [0x97; 32]), 5),
+        accepted(&d, &answer, 6),
     ];
     assert_eq!(read(&chain)[0].delivery, None, "no recorded delivery");
     chain.orders.push(d.recorded(&sha256(&answer)));
@@ -689,11 +773,12 @@ fn a_recorded_delivery_is_recovered_from_its_accepted_answer() {
     assert_eq!(read(&chain)[0].delivery, None, "no accepted answer");
     // A read without the recorded answer is repeated, also when it holds a failed attempt of the
     // order and the recheck of another one.
-    chain.nitro[0] = other.rechecked(&other.tda2(1, [0x79; 32], [0x96; 32]), 4);
+    chain.nitro[0] = accepted(&other, &other.tda2(1, [0x79; 32], [0x96; 32]), 4);
+    chain.nitro[0].event_name = "deploy.daughter.rechecked".into();
     let mut answers = Answers::from([(1, chain.nitro.clone())]);
     keep_recovered(&mut answers, &read(&chain));
     assert!(answers.is_empty());
-    chain.nitro.push(d.answered(&answer, 6));
+    chain.nitro.push(accepted(&d, &answer, 6));
     answers.insert(1, chain.nitro.clone());
     keep_recovered(&mut answers, &read(&chain));
     assert_eq!(answers[&1].len(), 3);
@@ -709,12 +794,22 @@ fn an_undisposed_order_is_released_only_after_its_recorded_delivery() {
     let undisposed = |chain: &Chain| crate::daughter_chain::undisposed(&c, &chain.orders);
     let event = |source: &[u8; 64], name: &str, first: &str, order: u64| {
         let mut fields = vec![fx::data(first, &[0x98; 32]), fx::num("order", order)];
-        if name == "deploy.delete.completed" {
-            fields.push(fx::num("outcome", 0));
-        }
-        let body = fx::abi(&serde_json::json!({}));
-        let inbound = fx::internal(&CODE_STORE, &c, "unread", body);
-        (fx::event(source, name, &fields, 9), inbound)
+        fields.extend(match name {
+            "deploy.delete.completed" => vec![
+                fx::num("module_generation", GENERATION),
+                fx::data("module_release_id", &MODULE),
+                fx::num("outcome", 0),
+            ],
+            "deploy.daughter.recorded" => vec![
+                fx::data("image_id_sha256", &[0x99; 32]),
+                fx::data("machine_id_sha256", &[0x9a; 32]),
+                fx::num("module_generation", GENERATION),
+                fx::data("module_release_id", &MODULE),
+                fx::data("submitting_release_id", &MODULE),
+            ],
+            _ => vec![],
+        });
+        fx::event(source, name, &fields, 9)
     };
     let recorded = |order| {
         event(
@@ -798,13 +893,10 @@ fn an_order_for_a_foreign_seller_is_refused() {
 }
 
 #[test]
-fn an_unproved_or_unadmitted_release_yields_no_facts() {
+fn a_forged_order_or_an_unadmitted_release_yields_no_facts() {
     // A forged authorization.
     let mut forged = chain(3);
-    let (_, inbound) = &mut forged.orders[2];
-    let mut body: Value = serde_json::from_slice(&inbound.body[4..]).unwrap();
-    body["authorization"] = Value::String(hex::encode([0x11; 64]));
-    inbound.body = fx::abi(&body);
+    forged.orders[2] = fx::with_field(&forged.orders[2], "authorization", &hex::encode([0x11; 64]));
     assert!(read(&forged).is_empty());
     // K3 admitted another manifest.
     let mut other = chain(3);
@@ -848,4 +940,32 @@ fn packaged_daughters_are_the_exact_manifest_and_artifact() {
     assert!(parse(vec![entry(&manifest, b"other uki")]).is_err());
     assert!(parse(vec![entry(&manifest, ARTIFACT), entry(&manifest, ARTIFACT)]).is_err());
     assert!(parse(vec![entry(b"{}", ARTIFACT)]).is_err());
+    // X14: each string is the canonical padded base64 of its bytes: nothing missing, nothing added
+    // and no other last symbol for the same bytes.
+    let texts = (STANDARD.encode(&manifest), STANDARD.encode(ARTIFACT));
+    let read = |manifest: &str, artifact: &str| {
+        parse(vec![
+            serde_json::json!({"manifest":manifest,"artifact":artifact}),
+        ])
+    };
+    assert!(read(&texts.0, &texts.1).is_ok());
+    for changed in [
+        |text: &str| format!("{text}="),
+        |text: &str| format!("{text}\n"),
+        |text: &str| format!(" {text}"),
+    ] {
+        assert!(read(&changed(&texts.0), &texts.1).is_err());
+        assert!(read(&texts.0, &changed(&texts.1)).is_err());
+    }
+    let symbols = texts.0.trim_end_matches('=');
+    assert_ne!(
+        symbols.len(),
+        texts.0.len(),
+        "the last symbol has spare bits"
+    );
+    let (rest, last) = symbols.split_at(symbols.len() - 1);
+    let last = char::from(last.as_bytes()[0] + 1);
+    let padding = &texts.0[symbols.len()..];
+    assert!(read(&format!("{rest}{last}{padding}"), &texts.1).is_err());
+    assert!(read(symbols, &texts.1).is_err());
 }

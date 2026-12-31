@@ -61,7 +61,7 @@ fn dry_run_lists_real_mount_ioctl_and_lifecycle_paths_without_privileges() {
             "mkdir /run/tool/seller",
             "chown /run/tool/seller 1001:1001 mode=0700",
             "chown /dev/sev-guest 1000:1000 mode=0600",
-            "exec /tee-miner --tool seller --tls-ip 212.73.134.32 uid=1000 gid=1000 groups=[] env=[] stdin=/dev/null no_new_privs=true",
+            "exec /tee-miner --tool seller uid=1000 gid=1000 groups=[] env=[] stdin=/dev/null no_new_privs=true",
         ],
     );
     assert!(!plan.contains("wait /run/miner/"));
@@ -70,13 +70,13 @@ fn dry_run_lists_real_mount_ioctl_and_lifecycle_paths_without_privileges() {
 }
 
 fn assert_ordered(plan: &str, interface: &str) {
-    let address = format!("SIOCSIFADDR {interface} 212.73.134.32");
+    let address = format!("SIOCSIFADDR {interface} 8.8.8.8");
     let netmask = format!("SIOCSIFNETMASK {interface} 255.255.255.255");
     let flags = format!("SIOCGIFFLAGS {interface}");
     let up = format!("SIOCSIFFLAGS {interface} up");
     let host = format!("SIOCADDRT {interface} 172.16.0.1/32 direct");
     let default = format!("SIOCADDRT {interface} 0.0.0.0/0 via 172.16.0.1");
-    let summary = format!("network {interface} 212.73.134.32/32");
+    let summary = format!("network {interface} 8.8.8.8/32");
     assert_steps(
         plan,
         &[
@@ -140,6 +140,28 @@ fn assert_ordered(plan: &str, interface: &str) {
             "finit_module /lib/modules/sev-guest.ko",
         ]
     );
+    // Technical section 3.5: the disks are listed once, and no later device is handed over.
+    assert_eq!(plan.matches("list ").count(), 1);
+    let devices = plan.lines().filter(|line| line.starts_with("chown /dev/"));
+    assert_eq!(
+        devices.collect::<Vec<_>>(),
+        ["chown /dev/sev-guest 1000:1000 mode=0600"]
+    );
+    // Technical section 3.5: the medium with the network configuration is the only mount of a block
+    // device, so the VM disk is never a file system of the guest.
+    assert_eq!(
+        plan.lines()
+            .filter(|line| line.contains("mount "))
+            .collect::<Vec<_>>(),
+        [
+            "mount proc /proc proc",
+            "mount sysfs /sys sysfs",
+            "mount devtmpfs /dev devtmpfs",
+            "mount tmpfs /run tmpfs",
+            "mount /dev/sr0 /run/cidata iso9660 ro",
+            "unmount /run/cidata",
+        ]
+    );
 }
 
 #[test]
@@ -170,7 +192,8 @@ fn measured_tools_plan_orders_miner_socket_waits_and_distinct_unprivileged_launc
         .find(|line| line.starts_with("exec /tee-miner "))
         .unwrap();
     assert!(
-        miner.starts_with("exec /tee-miner --tool z-tool --tool seller --tls-ip 212.73.134.32 uid=1000 gid=1000 groups=[]"),
+        miner
+            .starts_with("exec /tee-miner --tool z-tool --tool seller uid=1000 gid=1000 groups=[]"),
         "{miner}"
     );
     assert!(
@@ -199,6 +222,18 @@ fn measured_tools_plan_orders_miner_socket_waits_and_distinct_unprivileged_launc
             r#"exec tool seller uid=1002 gid=1002 groups=[] cwd=/run/miner/seller env=[] stdin=/dev/null no_new_privs=true caps=[CAP_SYS_TIME] argv=["/tools/seller","--fixed"]"#,
             "reap children; forward SIGTERM; power-off on miner exit",
         ],
+    );
+    // Technical section 3.5: the init starts the miner and the seller programs and nothing else.
+    assert_eq!(
+        plan.lines()
+            .filter(|line| line.starts_with("exec "))
+            .map(|line| line.split(" uid=").next().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "exec /tee-miner --tool z-tool --tool seller",
+            "exec tool z-tool",
+            "exec tool seller",
+        ]
     );
     // A socket directory is never the miner's alone; a tool's key directory is its own.
     assert!(!plan
@@ -247,7 +282,7 @@ fn mixed_tool_plan_keeps_record_indices_and_only_launches_argv_entries() {
             "mkdir /run/miner/launch-last",
             "chown /run/miner/launch-last 1000:1004 mode=0750",
             "chown /dev/sev-guest 1000:1000 mode=0600",
-            "exec /tee-miner --tool slot-first --tool launch --tool slot-last --tool launch-last --tls-ip 212.73.134.32 uid=1000 gid=1000 groups=[] env=[] stdin=/dev/null no_new_privs=true",
+            "exec /tee-miner --tool slot-first --tool launch --tool slot-last --tool launch-last uid=1000 gid=1000 groups=[] env=[] stdin=/dev/null no_new_privs=true",
             "wait /run/miner/launch/miner.sock",
             "ready /run/miner/launch/miner.sock socket=true other_write=true",
             r#"exec tool launch uid=1002 gid=1002 groups=[] cwd=/run/miner/launch env=[] stdin=/dev/null no_new_privs=true caps=[] argv=["/tools/launch","seller"]"#,
@@ -303,7 +338,7 @@ fn explicit_socket_only_plan_and_invalid_or_missing_records() {
         );
         let plan = String::from_utf8(output.stdout).unwrap();
         if valid {
-            assert!(plan.contains("exec /tee-miner --tool seller --tls-ip 212.73.134.32 uid=1000"));
+            assert!(plan.contains("exec /tee-miner --tool seller uid=1000"));
             assert!(plan.contains("mkdir /run/miner/seller"));
             assert!(!plan.contains("wait /run/miner/"));
             assert!(!plan.contains("exec tool "));

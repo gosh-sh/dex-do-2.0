@@ -169,12 +169,12 @@ fn fixed_profile_only() {
 }
 
 #[test]
-fn credentials_allow_only_management_key_and_optional_positive_bounded_number() {
+fn credentials_allow_only_management_key_and_optional_positive_number() {
     let parsed: Credential =
         serde_json::from_str(r#"{"management_key":"synthetic-management"}"#).unwrap();
     assert_eq!(parsed.management_key.as_str(), "synthetic-management");
     assert!(parsed.key_limit_usd.is_none());
-    for limit in ["0.01", "100", "999999.99"] {
+    for limit in ["0.01", "100", "999999.99", "1000001"] {
         let credential = format!(r#"{{"management_key":"synthetic","key_limit_usd":{limit}}}"#);
         assert!(serde_json::from_str::<Credential>(&credential).is_ok());
     }
@@ -188,7 +188,6 @@ fn credentials_allow_only_management_key_and_optional_positive_bounded_number() 
         r#"{"management_key":"synthetic","key_limit_usd":true}"#,
         r#"{"management_key":"synthetic","key_limit_usd":0}"#,
         r#"{"management_key":"synthetic","key_limit_usd":-1}"#,
-        r#"{"management_key":"synthetic","key_limit_usd":1000000}"#,
         r#"{"management_key":"synthetic","key_limit_usd":1e999}"#,
         r#"[]"#,
     ] {
@@ -242,6 +241,7 @@ async fn prepare_sets_model_and_query_stream_without_other_protocol_fields() {
             &model,
             serde_json::json!({"model":"ignored","stream":false,"messages":[],"temperature":0.1}),
             true,
+            0,
             operation(),
         )
         .await
@@ -282,6 +282,7 @@ async fn prepare_sets_model_and_query_stream_without_other_protocol_fields() {
                     &model,
                     invalid,
                     false,
+                    0,
                     operation()
                 )
                 .await,
@@ -328,6 +329,16 @@ async fn sse_accepts_crlf_multiline_data_and_split_utf8() {
     assert_eq!(outcome.upstream_id.as_deref(), Some("\u{e9}"));
     assert_eq!(outcome.input_tokens, Some(1));
     assert_eq!(outcome.output_tokens, Some(2));
+}
+
+#[tokio::test]
+async fn an_event_without_an_end_stops_at_the_free_memory_and_is_no_whole_answer() {
+    use tee_miner_provider_api::room::{covered, Room};
+    let usage = r#"data: {"model":"m","usage":{"prompt_tokens":1,"completion_tokens":2}}"#;
+    let start = futures_util::stream::iter([Bytes::from(format!("{usage}\n\ndata: "))]);
+    let endless = start.chain(futures_util::stream::repeat(Bytes::from(vec![b'x'; 4096])));
+    let outcome = parse_sse(Box::pin(covered(endless, Room::of(|| 1 << 20)))).await;
+    assert!(!outcome.terminated);
 }
 
 #[tokio::test]
@@ -499,6 +510,7 @@ async fn parsed_events(stream: bool, parts: Vec<&str>) -> (Outcome, Events) {
             &model,
             serde_json::json!({"messages":[]}),
             stream,
+            0,
             operation(),
         )
         .await
@@ -714,7 +726,7 @@ async fn decoder(key: &str) -> Box<dyn Decoder> {
     session.state = Box::new(Zeroizing::new(key.to_owned()));
     let body = serde_json::json!({"messages":[]});
     let prepared = OpenRouter
-        .prepare(&net, &profile, &session, &model, body, true, operation())
+        .prepare(&net, &profile, &session, &model, body, true, 0, operation())
         .await
         .unwrap();
     prepared.decoder.expect("the working key decoder")
@@ -791,12 +803,13 @@ async fn decoder_fragment_ends_do_not_depend_on_the_key() {
     }
 }
 
-/// Technical sections 10.9 and 17, plugin canon section 4: the fixed probe with the 64-token limit.
+/// Technical section 10.9, plugin canon section 4: a probe asks its task and declares no function.
 #[test]
-fn probe_body_is_the_fixed_reply_ok_request_with_64_output_tokens() {
+fn probe_body_carries_the_task_without_tools() {
+    let messages = serde_json::json!([{"role":"user","content":"Explain the tides."}]);
     assert_eq!(
-        OpenRouter.probe_body(),
-        serde_json::json!({"messages":[{"role":"user","content":"Reply with the single word OK."}],"max_tokens":64})
+        OpenRouter.probe_body(messages.clone(), 173),
+        serde_json::json!({"messages":messages,"max_tokens":173})
     );
 }
 
@@ -978,4 +991,41 @@ async fn metadata_over_the_receipt_bound_is_left_out_and_unqualified() {
     let outcome = parse_json(one(format!(r#"{{"id":"r","model":"m","usage":{usage}}}"#))).await;
     assert!(!outcome.oversized);
     assert_eq!(outcome.usage.unwrap().get(), usage);
+}
+
+/// Technical section 11.2: text, reasoning under each name that providers give it and a part of a
+/// function call are content; a chunk with only a role or with empty fields is not.
+#[tokio::test]
+async fn every_name_of_the_content_is_progress_and_a_role_is_not() {
+    use serde_json::json;
+    let counted = async |delta: &serde_json::Value| {
+        let wire = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"index":0,"delta":delta}]})
+        );
+        let (outcome, events) = parsed(true, vec![&wire]).await;
+        assert!(!outcome.error, "{delta}");
+        events == [Event::Content]
+    };
+    for delta in [
+        json!({"content":"a"}),
+        json!({"content":[{"type":"thinking","thinking":[{"type":"text","text":"a"}]}]}),
+        json!({"refusal":"a"}),
+        json!({"reasoning":"a"}),
+        json!({"content":null,"reasoning_content":"a"}),
+        json!({"reasoning_details":[{"type":"reasoning.text","text":"a"}]}),
+        json!({"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}}]}),
+        json!({"function_call":{"name":"f","arguments":""}}),
+    ] {
+        assert!(counted(&delta).await, "{delta}");
+    }
+    for delta in [
+        json!({}),
+        json!({"role":"assistant","name":"m"}),
+        json!({"role":"assistant","content":"","refusal":null,"reasoning":"","reasoning_content":null,
+            "reasoning_details":[],"tool_calls":[],"function_call":{"name":"","arguments":""}}),
+        json!({"content":[]}),
+    ] {
+        assert!(!counted(&delta).await, "{delta}");
+    }
 }

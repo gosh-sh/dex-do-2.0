@@ -672,6 +672,10 @@ fn a_byop_workload_builds_the_egress_before_the_run_and_removes_it_after_the_sto
             .collect()
     };
     assert_eq!(calls(&log), up);
+    // A later address of the parent joins the denied ones.
+    workload.deny(Ipv4Addr::new(192, 0, 2, 45)).unwrap();
+    up.push("nft add element inet gosh_byop parent { 192.0.2.45 }".to_owned());
+    assert_eq!(calls(&log), up);
     workload.stop().unwrap();
     assert_eq!(std::fs::read_to_string(&forward).unwrap(), "0");
     let mut all = up;
@@ -697,6 +701,7 @@ fn a_byop_workload_without_its_egress_rules_does_not_run() {
     let workload = launcher::Runsc::new(binary, launch_in(dir.path()), egress);
     assert!(workload.start(&requested(), Some(&byop())).is_err());
     assert!(!runsc_log.exists());
+    assert!(workload.deny(Ipv4Addr::new(192, 0, 2, 45)).is_err());
     assert_eq!(std::fs::read_to_string(&forward).unwrap(), "0");
     let calls = std::fs::read_to_string(&log).unwrap();
     assert_eq!(
@@ -768,4 +773,55 @@ fn private_metadata_parent_and_nat_addresses_are_denied() {
     }
     // The daughter's own services are never reached from the lease link.
     assert!(rules.contains("iifname \"gosh-byop0\" drop"));
+}
+
+/// GOSH Sandbox §1 "Use guest-private memory ... for workspace, temporary files and swap", §8
+/// "Keep platform ... credentials outside": beside its private tmpfs the workload has no writable
+/// place but the socket directories, its memory limit leaves no swap, and its first environment
+/// holds the search path alone, in either egress mode.
+#[test]
+fn the_workload_has_only_guest_memory_and_no_platform_environment() {
+    for byop in [false, true] {
+        let config = launcher::oci_config(&limits(), &launch(), byop).unwrap();
+        assert_eq!(config["root"]["readonly"], true);
+        let mounts: Vec<_> = config["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["type"].as_str().unwrap(),
+                    m["destination"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            mounts,
+            [
+                ("proc", "/proc"),
+                ("tmpfs", "/home"),
+                ("bind", "/run/envd"),
+                ("bind", "/run/inference"),
+                ("bind", "/run/envd-user"),
+                ("bind", "/run/envd-user1"),
+            ]
+        );
+        let memory = &config["linux"]["resources"]["memory"];
+        assert_eq!(memory["limit"], memory["swap"]);
+        assert_eq!(
+            config["process"]["env"],
+            serde_json::json!(["PATH=/usr/local/bin:/usr/bin:/bin"])
+        );
+        for argv in [
+            launcher::run_argv(&launch(), byop),
+            launcher::kill_argv(&launch()),
+            launcher::delete_argv(&launch()),
+        ] {
+            assert!(!argv.iter().any(|a| a.contains("checkpoint")
+                || a.contains("restore")
+                || a.contains("image-path")
+                || (a.contains("overlay") && a != "--overlay2=none")
+                || a.contains("file-access")));
+        }
+    }
 }

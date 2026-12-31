@@ -1,6 +1,6 @@
 [descriptor]
 execution_mode = "message_isolated"
-state_schema_id = "a49b1d0ca6e073b62a39172cd71552a49693121dd2c874b78a81d42367d7fc7e"
+state_schema_id = "2d7c9f0bc4f4944886cd3b346df7f5266b3fd17fd070d6c0bc759985686028c5"
 
 [abi]
 state_root_type_id = 1
@@ -8,7 +8,7 @@ state_root_type_id = 1
 [[abi.types]]
 id = 1
 kind = "bytes"
-name = "parameters_state_v2"
+name = "parameters_state_v6"
 
 [[abi.types]]
 id = 2

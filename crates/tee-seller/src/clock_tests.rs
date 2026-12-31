@@ -49,13 +49,17 @@ pub(super) fn refusing() -> TestClock {
 }
 
 pub(super) fn event(s: &mut Seller, source: [u8; 64], name: &str, data: Value) {
+    event_at(s, source, name, data, NOW);
+}
+pub(super) fn event_at(s: &mut Seller, source: [u8; 64], name: &str, data: Value, block_time: u64) {
     static ID: AtomicU64 = AtomicU64::new(1);
     s.observe(Event {
+        chain_order: String::new(),
         id: [b"clock".as_slice(), &ID.fetch_add(1, SeqCst).to_be_bytes()].concat(),
         source,
         name: name.into(),
         data,
-        block_time: NOW,
+        block_time,
     })
     .unwrap();
 }
@@ -89,16 +93,17 @@ pub(super) fn market_state(s: &mut Seller) {
     event(
         s,
         SELLER_WALLET,
-        "tee.registration",
+        "tee.registration_v2",
         registration(NOW, NOW + 86400),
     );
     event(
         s,
         BOOK,
         "tee.book.created",
-        json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0}),
+        json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0,"model_name":MODEL}),
     );
     event(s, BOOK, "tee.stream.deployed", deployed(STREAM));
+    event(s, BOOK, "tee.stream.rates", rates(&deal_fields(STREAM)));
     event(s, STREAM, "tee.stream.funded", json!({"amount":1000}));
     s.stream_balance(STREAM, Some(keep() + 1000));
     event(s, STREAM, "tee.stream.handover", handover());
@@ -173,7 +178,7 @@ fn p8_a_model_offers_and_funds_no_more_than_its_deals_less_its_open_deals() {
         &mut s,
         STREAM,
         "tee.stream.closing",
-        json!({"ends_at":NOW + 1200}),
+        json!({"requested_at":NOW + 1200}),
     );
     assert_eq!(sell_value(&mut s), Some(OFFER_RENT + fee));
 }
@@ -258,6 +263,45 @@ fn p10_a_second_request_of_a_deal_needs_a_genuinely_unpromised_slot() {
     let busy = s.admit(request(3)).unwrap_err();
     assert_eq!((busy.status, busy.code), (429, "busy"));
 }
+/// M P8: the receipt can still be outstanding when the request stops running.
+#[test]
+fn p8_delivered_work_keeps_its_receipt_but_leaves_the_active_count() {
+    let s = ready();
+    let active = |s: &Seller| {
+        s.0.sale_capacity(5)["sale_capacity"]["models"][MODEL][PROVIDER]["active"].clone()
+    };
+    let first = s.admit(request(1)).unwrap();
+    assert_eq!(active(&s), 1);
+    s.0.delivered(&first);
+    assert!(s.0.request_pending(&STREAM, 1));
+    assert_eq!(active(&s), 0);
+}
+
+/// P8, P10: a rent refusal can release only a deal without a running request.
+#[test]
+fn an_unpaid_close_keeps_running_work_and_stops_new_admission() {
+    let s = ready();
+    let first = s.admit(request(1)).unwrap();
+    let deal = s.0.deal(&STREAM).unwrap();
+    deal.state().close_unpaid = true;
+    assert_eq!(s.0.open_deals().values().sum::<u64>(), 1);
+    assert_eq!(s.admit(request(2)).unwrap_err().status, 410);
+    s.0.unknown_result(&first);
+    assert_eq!(s.0.open_deals().values().sum::<u64>(), 0);
+    assert!(s.0.request_pending(&STREAM, 1));
+}
+
+/// T section 10.6: a request number has a unique decimal representation.
+#[test]
+fn p10_a_leading_zero_never_admits_request_one() {
+    let s = ready();
+    let mut bad = request(1);
+    bad.n = "01".into();
+    let error = s.admit(bad).unwrap_err();
+    assert_eq!((error.status, error.code), (400, "malformed"));
+    assert!(s.admit(request(1)).is_ok());
+}
+
 /// T §10.6, P10: one funded slot authorizes one simultaneous request. A
 /// request whose answer is fully delivered no longer runs, so the next request
 /// of the deal right after that delivery takes the funded slot, even before
@@ -338,87 +382,71 @@ fn p13_a_lagging_node_with_older_or_slower_blocks_never_sets_the_guest_clock_bac
 #[test]
 fn p13_a_chain_outage_keeps_the_guest_clock_running() {
     let mut s = ready();
-    // No chain read answers for 400 s; the guest clock runs on and stays
+    // No chain read answers for 1,000 s; the guest clock runs on and stays
     // set, and the view's lag runs on the monotonic clock: the handed-over
-    // deal (closing time 1,200 s) is served for 300 s of lag (P10), and no
-    // offer is withdrawn while the lag leaves a new deal its whole service
-    // (P8).
+    // deal is served until 900 s after the seller's last message (P10), and
+    // no offer is withdrawn while the lag leaves a new deal its whole
+    // service (P8).
     assert!(s.0.admit(request(1), NOW + 5, 5000).is_ok());
     assert!(!s
         .0
         .tick(NOW + 5, 5000)
         .iter()
         .any(|a| matches!(a, Action::Wallet(c) if c.method == "withdraw")));
-    for (n, at_ms) in [(2, 300_001), (3, 400_000)] {
+    for (n, at_ms) in [(2, 900_001), (3, 1_000_000)] {
         not_ready(
             s.0.admit(request(n), NOW + at_ms / 1000, at_ms)
                 .unwrap_err(),
         );
     }
     assert!(s.0.clock_set.load(SeqCst));
-    // The next chain read, after the outage, admits again.
+    // After the outage the deal admits again at once, and the seller's empty bill goes out.
     let clock = TestClock::default();
-    clock.mono.store(400_000, SeqCst);
-    read(&s, &clock, NOW_MS + 400_000, NOW_MS + 399_000).unwrap();
-    assert!(s.0.admit(request(4), NOW + 400, 400_000).is_ok());
+    clock.mono.store(1_000_000, SeqCst);
+    read(&s, &clock, NOW_MS + 1_000_000, NOW_MS + 999_000).unwrap();
+    assert!(s.0.admit(request(4), NOW + 1000, 1_000_000).is_ok());
+    assert_eq!(bills(&s.0.tick(NOW + 1000, 1_000_000)), [(STREAM, false)]);
     // M P8: current evidence, so the version past its signed expiry is not
     // withdrawn as unproven; the outage alone withdraws nothing.
-    probed(&s, 399_000);
+    probed(&s, 999_000);
     assert!(!s
         .0
-        .tick(NOW + 400, 400_000)
+        .tick(NOW + 1000, 1_000_000)
         .iter()
         .any(|a| matches!(a, Action::Wallet(c) if c.method == "withdraw" && c.to == BOOK)));
     let _ = wallets(&mut s);
 }
 
-/// P10: a request of a handed-over deal is admitted while the view's lag on
-/// the monotonic clock is at most the deal's closing time less the 600 s
-/// inference request limit and the 300 s delivery margin; a closing time of
-/// at most 900 s leaves no lag. The guest clock does not count.
+/// P10, S5: a request of a handed-over deal is admitted while the view lags at most the 1,200 s of
+/// the seller's silence less the 300 s of a message; the lag on the monotonic clock and on the guest
+/// clock both count. The age of the seller's last message refuses nothing.
 #[test]
-fn p10_a_handed_over_deal_is_served_while_the_lag_is_at_most_its_closing_time_less_900_s() {
-    let mut s = ready();
-    // The last fresh read at monotonic 0; `STREAM` closes in 1,200 s.
-    assert!(s.0.admit(request(1), NOW + 3600, 11_000).is_ok());
-    assert!(s.0.admit(request(2), NOW, 300_000).is_ok());
-    not_ready(s.0.admit(request(3), NOW, 300_001).unwrap_err());
-    for (address, closing_s) in [
-        (stream_address(BOOK, 0x94), 900),
-        (stream_address(BOOK, 0x95), 800),
-    ] {
-        let mut fields = deal_fields(address);
-        fields["closing_s"] = json!(closing_s);
-        event(&mut s, BOOK, "tee.stream.deployed", pack(&fields));
-        event(&mut s, address, "tee.stream.funded", json!({"amount":1000}));
-        s.stream_balance(address, Some(keep() + 1000));
-        event(&mut s, address, "tee.stream.handover", handover());
-        let request = |n: u64| BuyerRequest {
-            deal: hex::encode(address),
-            sig: signature(address),
-            ..request(n)
-        };
-        assert!(s.0.admit(request(1), NOW, 0).is_ok());
-        not_ready(s.0.admit(request(2), NOW, 1).unwrap_err());
-    }
+fn p10_a_handed_over_deal_is_served_while_the_view_lags_at_most_900_s() {
+    let s = ready();
+    // The last fresh read at monotonic 0.
+    not_ready(s.0.admit(request(1), NOW + 3600, 11_000).unwrap_err());
+    assert!(s.0.admit(request(2), NOW, 900_000).is_ok());
+    not_ready(s.0.admit(request(3), NOW, 900_001).unwrap_err());
+    s.0.deal(&STREAM).unwrap().state().last_message = NOW - 5_000;
+    assert!(s.0.admit(request(3), NOW, 900_000).is_ok());
 }
 
 /// P10: only an event view read that brings a block newer than every block
 /// of its earlier reads restarts the lag: a lagging node's older or equal
-/// blocks and a request-path read do not.
+/// blocks do not.
 #[test]
 fn p10_only_a_view_read_with_a_newer_block_restarts_the_lag() {
     let s = ready();
     let clock = refusing();
-    for (mono, block_ms) in [(200_000, NOW_MS - 1000), (300_001, NOW_MS)] {
+    for (mono, block_ms) in [(200_000, NOW_MS - 1000), (900_001, NOW_MS)] {
         clock.mono.store(mono, SeqCst);
         read(&s, &clock, NOW_MS + mono, block_ms).unwrap();
     }
-    s.0.apply_read(NOW_MS + 5000, Vec::new(), &clock).unwrap();
-    not_ready(s.0.admit(request(1), NOW + 300, 300_001).unwrap_err());
-    clock.mono.store(300_002, SeqCst);
-    read(&s, &clock, NOW_MS + 300_002, NOW_MS + 5001).unwrap();
-    assert!(s.0.admit(request(1), NOW + 300, 300_002).is_ok());
+
+    not_ready(s.0.admit(request(1), NOW + 900, 900_001).unwrap_err());
+    clock.mono.store(900_002, SeqCst);
+    read(&s, &clock, NOW_MS + 900_002, NOW_MS + 5001).unwrap();
+    assert!(s.0.admit(request(1), NOW + 900, 900_002).is_ok());
 }
 
 /// P10: a view read with a newer block restarts the lag even when its
@@ -433,23 +461,9 @@ fn p10_a_view_read_with_a_newer_block_restarts_the_lag_even_when_its_setting_fai
     let clock = TestClock::default();
     clock.mono.store(200_000, SeqCst);
     read(&s, &clock, NOW_MS + 1000, NOW_MS + 3000).unwrap();
-    not_ready(s.0.admit(request(1), NOW + 300, 400_001).unwrap_err());
-    assert!(s.0.admit(request(1), NOW + 300, 400_000).is_ok());
-}
-
-/// P10: the lag restarts at an event view read that brings a block
-/// newer than every block of the view's earlier reads; a request-path read
-/// with a newer block in between does not raise that bar.
-#[test]
-fn p10_a_request_path_read_does_not_raise_the_newest_block_of_the_view() {
-    let s = ready();
-    let clock = TestClock::default();
-    clock.ms.store(NOW_MS + 100, SeqCst);
-    s.0.apply_read(NOW_MS + 5000, Vec::new(), &clock).unwrap();
-    // Newer than the view's earlier block (NOW), older than the request-path one.
-    clock.mono.store(300_001, SeqCst);
-    read(&s, &clock, NOW_MS + 300_001, NOW_MS + 4000).unwrap();
-    assert!(s.0.admit(request(1), NOW + 300, 300_001).is_ok());
+    heard(&s, NOW + 5);
+    not_ready(s.0.admit(request(1), NOW + 900, 1_000_001).unwrap_err());
+    assert!(s.0.admit(request(1), NOW + 900, 1_000_000).is_ok());
 }
 
 /// P10: the state the start creates after its reads (`Runtime::start`)
@@ -465,13 +479,14 @@ fn p10_the_started_state_keeps_the_lag_of_the_start_reads() {
     s.0.clock_started(&view.0);
     clock.mono.store(200_000, SeqCst);
     read(&s, &clock, NOW_MS + 1000, NOW_MS + 1000).unwrap();
-    not_ready(s.0.admit(request(1), NOW + 300, 400_001).unwrap_err());
-    assert!(s.0.admit(request(1), NOW + 300, 400_000).is_ok());
+    heard(&s, NOW + 1);
+    not_ready(s.0.admit(request(1), NOW + 900, 1_000_001).unwrap_err());
+    assert!(s.0.admit(request(1), NOW + 900, 1_000_000).is_ok());
 }
 
 /// P8: the event view's lag is measured as in P10, so with no chain read the
 /// model's offers are withdrawn once the monotonic clock is more than the
-/// current `closing_s` (1,200 s) less the two times of P10 (900 s) past the
+/// seller's longest silence (S5, 1,200 s) less the 300 s of P10 past the
 /// last fresh read, whatever the guest clock.
 #[test]
 fn p8_with_no_chain_read_offers_are_withdrawn_once_the_view_lag_leaves_a_new_deal_no_whole_service()
@@ -482,8 +497,8 @@ fn p8_with_no_chain_read_offers_are_withdrawn_once_the_view_lag_leaves_a_new_dea
             .iter()
             .any(|a| matches!(a, Action::Wallet(c) if c.method == "withdraw" && c.to == BOOK))
     };
-    assert!(!withdraws(300_000));
-    assert!(withdraws(300_001));
+    assert!(!withdraws(900_000));
+    assert!(withdraws(900_001));
 }
 
 /// P16: the handover of a deal goes out whatever the event view's lag, also
@@ -515,7 +530,7 @@ fn p16_an_answer_asked_for_before_the_address_change_is_refused() {
     moved["address"] = json!("moved.invalid:8701");
     s.configure(&serde_json::to_vec(&moved).unwrap()).unwrap();
     // The applied B updates the existing deal and does not close it.
-    assert!(s.0.deal(&STREAM).unwrap().state().ends_at.is_none());
+    assert!(!s.0.deal(&STREAM).unwrap().state().closing);
     assert!(s.0.needs_handover(&STREAM));
     assert!(!s
         .0
@@ -618,17 +633,6 @@ fn p13_a_read_is_judged_by_the_guest_clock_when_it_is_applied() {
     assert_eq!(clock.now_ms(), NOW_MS + 10_000);
 }
 
-/// The `close` calls among `actions`.
-fn close_calls(actions: Vec<Action>) -> Vec<WalletCall> {
-    actions
-        .into_iter()
-        .filter_map(|a| match a {
-            Action::Wallet(c) if c.method == "close" => Some(c),
-            _ => None,
-        })
-        .collect()
-}
-
 /// P8, P13: after the first setting, a failed one stops admission and, as a
 /// failed P8 condition, the offers: their `withdraw` goes to the chain, and so
 /// does any other message, here an idle deal's `close`, which the newest
@@ -652,11 +656,7 @@ fn p13_after_the_first_setting_a_failed_one_stops_admission_and_offers_only() {
     not_ready(read(&s, &refusing(), NOW_MS + 3_601_000, NOW_MS + 3_604_000).unwrap_err());
     not_ready(s.0.admit(request(1), NOW + 3601, 0).unwrap_err());
     let actions = s.0.tick(NOW + 3601, 0);
-    let close: Vec<_> = actions
-        .iter()
-        .filter(|a| matches!(a, Action::Wallet(c) if c.method == "close"))
-        .cloned()
-        .collect();
+    assert!(closes(&actions, STREAM));
     assert!(!actions
         .iter()
         .any(|a| matches!(a, Action::SignOffer { .. })));
@@ -668,14 +668,11 @@ fn p13_after_the_first_setting_a_failed_one_stops_admission_and_offers_only() {
         })
         .expect("the offer is withdrawn");
     assert!(s.0.call_allowed(&withdraw, NOW + 3601, 0));
-    let close = close_calls(close);
-    assert_eq!(close.len(), 1, "the idle deal's close is decided");
-    assert!(s.0.call_allowed(&close[0], NOW + 3601, 0));
 }
 
-/// P15: both closes, and their check at dispatch, are judged by the newest
-/// block the seller program has read: a guest clock ahead of the chain sends
-/// no `close` until that block passes the deal's time.
+/// S5, P15: a close and its check at dispatch are judged by the newest block the seller program has
+/// read: a guest clock ahead of the chain sends no `close` until that block is more than 1,200 s
+/// after the seller's last message.
 #[test]
 fn p15_a_guest_clock_ahead_of_the_chain_sends_no_close_until_the_newest_block_passes_the_deal_time()
 {
@@ -749,6 +746,140 @@ const NONCE: [u8; 32] = [0x71; 32];
 /// handover, `IDLE` idle 20 s from NOW, `ENDING` ending at
 /// NOW + 30, the challenge `NONCE` expiring at NOW + 40, and the stored offer
 /// signed at NOW with the offer lifetime 300 s.
+/// The stream contract accepted a message of the seller at `at`.
+fn heard(s: &Seller, at: u64) {
+    s.0.deal(&STREAM).unwrap().state().heard(at);
+}
+/// The empty bills among the actions, and whether each is the last one.
+fn bills(actions: &[Action]) -> Vec<([u8; 64], bool)> {
+    let bill = |a: &Action| match a {
+        Action::Bill { stream, last } => Some((*stream, *last)),
+        _ => None,
+    };
+    actions.iter().filter_map(bill).collect()
+}
+
+#[test]
+fn p15_a_fast_guest_cannot_request_an_early_empty_bill() {
+    let s = ready();
+    let _long = s.0.admit(request(1), NOW, 0).unwrap();
+    let clock = TestClock::default();
+    read(&s, &clock, (NOW + 600) * 1000, (NOW + 599) * 1000).unwrap();
+    assert!(bills(&s.0.tick(NOW + 600, 0)).is_empty());
+}
+
+/// S5, P15: a deal whose answer runs for hours, open or closing, gets an empty bill before 1,200 s
+/// of silence, and another one after the 300 s of a message that was lost. The deal ends only after
+/// the bill of its answer. An open deal in which no answer runs gets no bill, and after the 1,200 s
+/// the ordinary `close` once; from then on it admits no request.
+#[test]
+fn p15_empty_bills_keep_a_long_answer_and_no_deal_without_one() {
+    let clock = TestClock::default();
+    let tick = |s: &Seller, at: u64| {
+        read(s, &clock, at * 1000, at * 1000).unwrap();
+        let actions = s.0.tick(at, 0);
+        assert!(!closes(&actions, STREAM), "{at}");
+        let mut asked = bills(&actions);
+        asked.retain(|bill| bill.0 == STREAM);
+        asked.into_iter().map(|bill| bill.1).collect::<Vec<_>>()
+    };
+    let mut s = ready();
+    for at in [NOW + 600, NOW + 900, NOW + 1_200] {
+        assert!(tick(&s, at).is_empty(), "{at}");
+    }
+    let at = NOW + 1_201;
+    read(&s, &clock, at * 1000, at * 1000).unwrap();
+    let actions = s.0.tick(at, 0);
+    assert!(closes(&actions, STREAM) && bills(&actions).is_empty());
+    let late = s.0.admit(request(1), at, 0);
+    assert_eq!(late.unwrap_err().status, 410);
+    assert!(tick(&s, at + 300).is_empty(), "one close");
+    for closing in [false, true] {
+        s = ready();
+        let long = s.0.admit(request(1), NOW, 0).unwrap();
+        let mut last = NOW;
+        if closing {
+            let asked = json!({"requested_at":NOW});
+            event(&mut s, STREAM, "tee.stream.closing", asked);
+        }
+        for _ in 0..3 {
+            for (after, asked) in [(599, false), (600, true), (899, false), (900, true)] {
+                let expected = if asked { vec![false] } else { vec![] };
+                assert_eq!(tick(&s, last + after), expected, "{closing} {after}");
+                // Until the miner signed it, no second one is asked for.
+                assert!(tick(&s, last + after).is_empty(), "{closing} {after}");
+                s.0.bill_signed(&STREAM);
+            }
+            last += 900;
+            heard(&s, last);
+        }
+        s.0.finish(&long, Some(certificate(STREAM, 1, 1)), true, None)
+            .unwrap();
+        assert!(tick(&s, last).is_empty());
+        event(&mut s, BOOK, "tee.request.closed", closed(STREAM, 1, 1, 16));
+        let expected = if closing { vec![true] } else { vec![] };
+        assert_eq!(tick(&s, last + 1), expected);
+        s.0.bill_signed(&STREAM);
+        // A lost last bill is asked for again after the life of its message.
+        assert!(tick(&s, last + 300).is_empty());
+        assert_eq!(tick(&s, last + 301), expected);
+    }
+}
+/// P10, P13, S5: a read whose newest block is past the first `close`, but which does not bring its
+/// event yet, still admits a request. Its answer is billed, and the last bill waits for it.
+#[test]
+fn p10_an_answer_admitted_before_the_closing_event_is_read_is_paid() {
+    let mut s = ready();
+    let clock = TestClock::default();
+    let update = |s: &Seller, at: u64, events| {
+        clock.ms.store(at * 1000, SeqCst);
+        s.0.apply_update(at * 1000, events, &clock).unwrap();
+        let mut asked = bills(&s.0.tick(at, 0));
+        asked.retain(|bill| bill.0 == STREAM);
+        asked
+    };
+    let closing = Event {
+        chain_order: String::new(),
+        id: b"late closing".to_vec(),
+        source: STREAM,
+        name: "tee.stream.closing".into(),
+        data: json!({"requested_at":NOW + 1}),
+        block_time: NOW + 1,
+    };
+    assert!(update(&s, NOW + 2, vec![]).is_empty());
+    let late = s.0.admit(request(1), NOW + 2, 0).expect("admitted");
+    assert!(
+        update(&s, NOW + 3, vec![closing]).is_empty(),
+        "no last bill"
+    );
+    let refused = s.0.admit(request(2), NOW + 3, 0).unwrap_err();
+    assert_eq!((refused.status, refused.code), (410, "closed"));
+    let calls = s
+        .finish(&late, Some(certificate(STREAM, 1, 1)), true)
+        .unwrap();
+    assert_eq!((calls[0].method.as_str(), calls[0].to), ("invoice", STREAM));
+    assert!(
+        update(&s, NOW + 4, vec![]).is_empty(),
+        "the bill comes first"
+    );
+    event(&mut s, BOOK, "tee.request.closed", closed(STREAM, 1, 1, 16));
+    assert_eq!(update(&s, NOW + 5, vec![]), [(STREAM, true)]);
+}
+/// P10, P15: a request in an open deal whose last seller message is old is admitted at once, and the
+/// empty bill goes out with it.
+#[test]
+fn p10_a_request_after_an_old_message_of_the_seller_is_admitted_with_an_empty_bill() {
+    let clock = TestClock::default();
+    for after in [901, 1_200] {
+        let s = ready();
+        let at = NOW + after;
+        read(&s, &clock, at * 1000, at * 1000).unwrap();
+        s.0.admit(request(1), at, 0).expect("admitted");
+        assert_eq!(bills(&s.0.tick(at, 0)), [(STREAM, false)]);
+    }
+}
+/// The seller is silent in `IDLE` from `NOW + 20` on and in `ENDING` from `NOW + 30` on; neither
+/// was handed over.
 fn deadlines() -> Seller {
     let mut s = ready();
     event(
@@ -757,10 +888,10 @@ fn deadlines() -> Seller {
         "tee.offer.stored",
         json!({"seller_wallet":hex::encode(SELLER_WALLET),"provider":hex::encode(provider_digest(PROVIDER)),"miner_pubkey":hex::encode(miner_key()),"signed_at":NOW}),
     );
-    for (address, idle_s) in [(UNHANDED, 3600), (IDLE, 20), (ENDING, 3600)] {
-        let mut fields = deal_fields(address);
-        fields["stream_idle_s"] = json!(idle_s);
+    for address in [UNHANDED, IDLE, ENDING] {
+        let fields = deal_fields(address);
         event(&mut s, BOOK, "tee.stream.deployed", pack(&fields));
+        event(&mut s, BOOK, "tee.stream.rates", rates(&fields));
         event(&mut s, address, "tee.stream.funded", json!({"amount":1000}));
         s.stream_balance(address, Some(keep() + 1000));
     }
@@ -768,8 +899,11 @@ fn deadlines() -> Seller {
         &mut s,
         ENDING,
         "tee.stream.closing",
-        json!({"ends_at":NOW + 30}),
+        json!({"requested_at":NOW + 30}),
     );
+    for (address, silent_s) in [(IDLE, 20), (ENDING, 30)] {
+        s.0.deal(&address).unwrap().state().last_message = NOW + silent_s - 1200;
+    }
     let mut program = s.0.program();
     program.challenge_at = Some(NOW);
     program.challenge_nonce = Some(NONCE);
@@ -837,14 +971,28 @@ fn report() -> Value {
     json!({"evidence":"LOCAL DUMMY","key_manifest":"manifest"})
 }
 
+/// P4, P13: only a block reaching the verifier's expiry ends a challenge.
 #[test]
-fn p13_between_chain_reads_each_deadline_is_judged_by_the_current_guest_clock() {
+fn a_guest_ahead_cannot_expire_a_live_challenge() {
     let s = deadlines();
-    // No chain read after the first; the guest clock runs on. Each deadline
-    // just before and just after it; the closes follow the chain (P15).
+    let clock = TestClock::default();
+    read(&s, &clock, NOW_MS + 600_000, NOW_MS + 39_000).unwrap();
+    s.0.attested_for(&NONCE, report()).unwrap();
+    assert!(verifies(&s));
+
+    let s = deadlines();
+    read(&s, &clock, NOW_MS + 600_000, NOW_MS + 40_000).unwrap();
+    s.0.attested_for(&NONCE, report()).unwrap();
+    assert!(!verifies(&s));
+}
+
+#[test]
+fn p13_between_chain_reads_only_offer_renewal_follows_the_guest_clock() {
+    let s = deadlines();
+    // The guest advances while the newest block stays before challenge expiry.
     let now = |at_ms: u64| (NOW_MS + at_ms) / 1000;
     let mut observed = Vec::new();
-    s.0.attested_for(&NONCE, report(), now(40_000)).unwrap();
+    s.0.attested_for(&NONCE, report()).unwrap();
     observed.push(("challenge", 40_000, verifies(&s)));
     // P8: the renewal, at half of the offer lifetime from `signed_at`, is
     // judged on a new seller whose last chain read, at 147 s, says it is not
@@ -864,7 +1012,7 @@ fn p13_between_chain_reads_each_deadline_is_judged_by_the_current_guest_clock() 
     assert_eq!(
         observed,
         [
-            ("challenge", 40_000, false),
+            ("challenge", 40_000, true),
             ("signed_at", 149_000, false),
             ("signed_at", 150_000, true),
         ]
@@ -877,11 +1025,11 @@ fn p13_between_chain_reads_each_deadline_is_judged_by_the_current_guest_clock() 
 #[test]
 fn p10_a_full_seller_state_refuses_before_admission_and_keeps_n_free() {
     let s = ready();
-    s.0.records.store(*RECORDS - 1, SeqCst);
+    s.0.room.store(s.0.record_size(), SeqCst);
     assert!(s.0.admit(request(1), NOW, 1).is_ok());
-    assert_eq!(s.0.records.load(SeqCst), *RECORDS);
+    assert_eq!(s.0.records.load(SeqCst), 1);
     not_ready(s.0.admit(request(2), NOW, 1).unwrap_err());
-    assert_eq!(s.0.records.load(SeqCst), *RECORDS);
+    assert_eq!(s.0.records.load(SeqCst), 1);
     // One record of room again: the same number is admitted.
     s.0.records.fetch_sub(1, SeqCst);
     assert!(s.0.admit(request(2), NOW, 1).is_ok());
@@ -892,7 +1040,7 @@ fn p10_a_full_seller_state_refuses_before_admission_and_keeps_n_free() {
 #[test]
 fn p10_concurrent_admissions_never_exceed_the_record_bound() {
     let s = ready();
-    s.0.records.store(*RECORDS - 2, SeqCst);
+    s.0.room.store(2 * s.0.record_size(), SeqCst);
     let s = &s;
     let outcomes: Vec<_> = std::thread::scope(|scope| {
         (1..=6)
@@ -906,7 +1054,7 @@ fn p10_concurrent_admissions_never_exceed_the_record_bound() {
     for refused in outcomes.into_iter().filter_map(Result::err) {
         not_ready(refused);
     }
-    assert_eq!(s.0.records.load(SeqCst), *RECORDS);
+    assert_eq!(s.0.records.load(SeqCst), 2);
 }
 
 /// T §12.3, M P10: the record keeps only the certificate's preimage and
@@ -915,6 +1063,195 @@ fn p10_concurrent_admissions_never_exceed_the_record_bound() {
 fn p10_the_largest_record_bounds_the_seller_state() {
     let record = certificate_record(&json!({"preimage":"aa","sig":"bb","extra":"x".repeat(4096)}));
     assert_eq!(record, json!({"preimage":"aa","sig":"bb"}));
+}
+
+#[test]
+fn the_same_body_has_a_different_certified_context_for_each_number() {
+    let seller = ready();
+    let mut contexts = Vec::new();
+    for number in [1, 2] {
+        let admitted = seller.admit(request(number)).unwrap();
+        assert_eq!(admitted.body, request(1).body);
+        contexts.push(admitted.context);
+        let calls = seller
+            .finish(&admitted, Some(certificate(STREAM, number, 1)), true)
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "invoice");
+        seller.0.delivered(&admitted);
+    }
+    assert_ne!(contexts[0], contexts[1]);
+}
+
+#[test]
+fn the_seller_accepts_one_second_and_the_largest_cache_duration_for_a_funded_request() {
+    let mut s = ready();
+    let address = stream_address(BOOK, 0x85);
+    let mut fields = deal_fields(address);
+    fields["prices"] = json!([500_000_000, 250_000_000, 1_000_000_000]);
+    fields["deal_money"] = json!(100_000_000);
+    let mut event_rates = rates(&fields);
+    let mut schedule = read_rates(&event_rates["rates"]);
+    schedule.text_sha256 = Sha256::digest(chat_text([1, u32::MAX])).into();
+    event_rates["rates"] = json!(hex::encode(schedule.to_bytes()));
+    let mut config = config();
+    config["models"][MODEL][PROVIDER] = json!({"deals":1,"rates":{"cache_short_s":1,
+        "cache_long_s":u32::MAX,"rows":[{"up_to":null,"prices":[4, 2, 4, 4, 8]}]}});
+    s.configure(&serde_json::to_vec(&config).unwrap()).unwrap();
+    event(&mut s, BOOK, "tee.stream.deployed", pack(&fields));
+    event(&mut s, BOOK, "tee.stream.rates", event_rates);
+    event(
+        &mut s,
+        address,
+        "tee.stream.funded",
+        json!({"amount":100_000_000}),
+    );
+    s.stream_balance(address, Some(keep() + 100_000_000));
+    event(&mut s, address, "tee.stream.handover", handover());
+    let ask = BuyerRequest {
+        deal: hex::encode(address),
+        sig: signature(address),
+        ..request(1)
+    };
+    let admitted = s.admit(ask).unwrap();
+    assert_eq!(admitted.sale.cache_long_s(), u32::MAX);
+    assert!(admitted.cost >= 100_000);
+}
+
+#[test]
+fn the_two_replay_edges_meet_the_oldest_active_request_and_the_deals_own_length() {
+    for number in [0u64, 976, 977, 2000, 2523, 2524] {
+        let seller = ready();
+        let oldest = seller.admit(request(1500)).unwrap();
+        let high = seller.admit(request(2000)).unwrap();
+        seller.0.delivered(&high);
+        let attempt = seller.admit(request(number));
+        match number {
+            977 | 2523 => assert_eq!(attempt.unwrap().n, number),
+            _ => {
+                let err = attempt.unwrap_err();
+                assert_eq!((err.status, err.code), (410, "closed"), "{number}");
+            }
+        }
+        seller.0.delivered(&oldest);
+    }
+}
+
+#[test]
+fn an_unrelated_book_a_foreign_seller_and_an_unlisted_model_never_obtain_admission() {
+    let mut seller = ready();
+    for (number, source, seller_wallet) in
+        [(0x63, [0x88; 64], SELLER_WALLET), (0x64, BOOK, [0x97; 64])]
+    {
+        let addr = stream_address(source, number);
+        let mut fields = deal_fields(addr);
+        fields["seller_wallet"] = json!(hex::encode(seller_wallet));
+        event(&mut seller, source, "tee.stream.deployed", pack(&fields));
+        event(&mut seller, source, "tee.stream.rates", rates(&fields));
+        event(
+            &mut seller,
+            addr,
+            "tee.stream.funded",
+            json!({"amount":1000}),
+        );
+        seller.stream_balance(addr, Some(keep() + 1000));
+        event(&mut seller, addr, "tee.stream.handover", handover());
+        let bad = BuyerRequest {
+            deal: hex::encode(addr),
+            sig: signature(addr),
+            ..request(1)
+        };
+        let error = seller.admit(bad).unwrap_err();
+        assert_eq!((error.status, error.code), (401, "unknown_deal"));
+    }
+    let mut wrong = request(1);
+    wrong.body = br#"{"model":"absent","messages":[]}"#.to_vec();
+    assert_eq!(seller.admit(wrong).unwrap_err().status, 401);
+    let mut unsigned = request(1);
+    unsigned.sig = hex::encode([0; 64]);
+    assert_eq!(seller.admit(unsigned).unwrap_err().status, 401);
+    assert_eq!(seller.admit(request(1)).unwrap().n, 1);
+}
+
+#[test]
+fn the_seller_reserves_against_the_frozen_context_after_the_book_doubles_its_limit() {
+    let mut s = ready();
+    let mut advertised = status(256, 4, true);
+    advertised["profiles"][PROVIDER]["context_lengths"][MODEL] = json!(200);
+    s.update_status(advertised).unwrap();
+    let mut changed = config();
+    changed["models"][MODEL][PROVIDER]["context_length"] = json!(200);
+    s.configure(&serde_json::to_vec(&changed).unwrap()).unwrap();
+    let request_at = |limit| BuyerRequest {
+        body: serde_json::to_vec(&json!({"model":MODEL,"messages":[],"max_tokens":limit})).unwrap(),
+        ..request(7)
+    };
+    assert_eq!(s.admit(request_at(101)).unwrap_err().status, 413);
+    let cost = s.admit(request_at(100)).unwrap().cost;
+    for (available, paid) in [(cost - 1, false), (cost, true)] {
+        let mut next = ready();
+        next.stream_balance(STREAM, Some(keep() + available));
+        let result = next.admit(request_at(100));
+        if paid {
+            assert_eq!(result.unwrap().cost, cost);
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!((err.status, err.code), (402, "not_covered"));
+        }
+    }
+}
+
+#[test]
+fn the_seller_sends_only_one_zero_reason_at_each_of_the_two_chain_boundaries() {
+    let seller = deadlines();
+    let clock = TestClock::default();
+    let guest = NOW + 3600;
+    for (delta, expected) in [(20, None), (21, Some(IDLE)), (30, None), (31, Some(ENDING))] {
+        read(&seller, &clock, guest * 1000, NOW_MS + delta * 1000).unwrap();
+        let actual: Vec<_> = seller
+            .0
+            .tick(guest, 0)
+            .into_iter()
+            .filter_map(|action| {
+                if let Action::Wallet(c) = action {
+                    if c.method == "close" && [IDLE, ENDING].contains(&c.to) {
+                        return Some((c.to, c.body));
+                    }
+                }
+                None
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            expected
+                .into_iter()
+                .map(|to| (to, json!({})))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn p10_advancing_late_views_still_leave_time_to_deliver() {
+    let s = ready();
+    let clock = TestClock::default();
+    clock.mono.store(902_000, SeqCst);
+    read(&s, &clock, NOW_MS + 902_000, NOW_MS + 1000).unwrap();
+    // P10: the newest block is 901 s old.
+    not_ready(s.0.admit(request(1), NOW + 902, 902_000).unwrap_err());
+    clock.mono.store(902_001, SeqCst);
+    read(&s, &clock, NOW_MS + 902_001, NOW_MS + 902_000).unwrap();
+    assert!(s.0.admit(request(2), NOW + 902, 902_001).is_ok());
+}
+
+#[test]
+fn p10_guest_lag_is_compared_to_the_millisecond() {
+    let s = ready();
+    not_ready(
+        s.0.admit_ms(request(1), NOW_MS + 900_001, 11_000)
+            .unwrap_err(),
+    );
+    assert!(s.0.admit_ms(request(1), NOW_MS + 900_000, 11_000).is_ok());
 }
 
 /// P8: the diagnostic follows the real tick even when no count changes.

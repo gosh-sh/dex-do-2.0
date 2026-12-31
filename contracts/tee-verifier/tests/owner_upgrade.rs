@@ -204,3 +204,13 @@ fn malformed_owner_upgrade_never_produces_application_or_upgrade_effects() {
         no_effects(&output);
     }
 }
+
+#[test]
+fn k4_the_code_contract_and_a_stranger_upgrade_nothing() {
+    let f = Fixture::new();
+    for sender in [store(), OTHER] {
+        let output = upgrade(&f.state, sender, false, false, &upgrade_body());
+        assert_eq!(output.status_code, 1001);
+        no_effects(&output);
+    }
+}

@@ -15,16 +15,9 @@ pub(super) fn rotation(
 ) -> Arc<crate::key_mark::KeyMark> {
     let first = Mutex::new(Some(first));
     let found = crate::seal::Found::default();
-    let (mark, _failed) = crate::key_mark::KeyMark::new(found, move |_, mut stop| {
+    let (mark, _failed) = crate::key_mark::KeyMark::new(found, move |_| {
         let old = first.lock().unwrap().take();
-        let miner = old.unwrap_or_else(|| miner(source.clone()));
-        let certificates = Arc::new(crate::tls::CertificateState::new(miner.tls_identity()));
-        let maintain: futures_util::future::BoxFuture<'static, Result<(), String>> =
-            Box::pin(async move {
-                let _ = stop.wait_for(|stopped| *stopped).await;
-                Ok(())
-            });
-        Ok((miner, certificates, maintain))
+        Ok(old.unwrap_or_else(|| miner(source.clone())))
     });
     mark
 }
@@ -253,9 +246,6 @@ impl ProviderPlugin for SpendPlugin {
     fn stream_format(&self) -> StreamFormat {
         RouterPlugin.stream_format()
     }
-    fn probe_body(&self) -> Value {
-        RouterPlugin.probe_body()
-    }
     fn check_profile(&self, profile: &Profile) -> Result<(), String> {
         RouterPlugin.check_profile(profile)
     }
@@ -275,10 +265,20 @@ impl ProviderPlugin for SpendPlugin {
         model: &ModelEntry,
         body: Value,
         stream: bool,
+        cache_long_s: u32,
         operation: OperationHandle,
     ) -> Result<Prepared, PluginError> {
         RouterPlugin
-            .prepare(net, profile, session, model, body, stream, operation)
+            .prepare(
+                net,
+                profile,
+                session,
+                model,
+                body,
+                stream,
+                cache_long_s,
+                operation,
+            )
             .await
     }
     async fn spend(

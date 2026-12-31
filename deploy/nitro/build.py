@@ -31,8 +31,8 @@ DEFAULT_MEMORY = 1 << 30
 DEFAULT_CPUS = 2
 ROOT_DIRECTORIES = ["dev", "proc", "run", "sys", "tmp", "var"]
 TEST_MARKERS = [b"TEE_MINER_BENCH_", b"LOCAL_BENCH_KEY", b"LOCAL DUMMY ATTESTATION", b"LOCAL FAKE NSM DOCUMENT"]
-# The subject of the test CA (crates/tee-miner/test-ca), which only test builds hold (technical section 8.1).
-TEST_CA_MARKER = b"LOCAL TEST CA - NOT TRUSTED"
+# The errors of the local stand's wiring, which only test builds hold (technical section 8.1).
+STAND_MARKERS = [b"cannot reach parent stand", b"cannot build stand client"]
 # `network`, the seller program's network inputs (technical section 3.5, market D1), in release builds; a test build has
 # exactly one of `network` and `local_stand`, and its order worker runs on that one.
 # `wallet_code`, the hashes of the committed standard wallet code (market K1), goes with `network`.
@@ -65,6 +65,13 @@ def canonical_base64(text):
     except (TypeError, ValueError):
         return None
     return data if base64.b64encode(data).decode() == text else None
+
+
+def vcek_product(der):
+    """The processor product that a VCEK names in AMD's extension 1.3.6.1.4.1.3704.1.2 (an IA5 string, for example
+    `Milan-B0`), as the packaged policy writes it, else None."""
+    found = re.search(re.escape(bytes.fromhex("06092b060104019c780102")) + rb"\x04.\x16.([A-Za-z]+)", der, re.DOTALL)
+    return found and found[1].decode().lower()
 
 
 def check_packaged_releases(bundle_record):
@@ -120,7 +127,7 @@ def download_inputs(destination):
     """Each download directory is new; nothing is installed on the host."""
     destination.mkdir(parents=True, exist_ok=False)
     for name, (url, expected) in pinned_files(load_pins()).items():
-        with urllib.request.urlopen(url, timeout=120) as response:
+        with urllib.request.urlopen(url) as response:
             data = response.read()
         require(sha256(data) == expected, f"download SHA-256 mismatch: {name}")
         (destination / name).write_bytes(data)
@@ -249,8 +256,7 @@ def checked_static_elf(data, test_certificates=False):
                     break
             else:
                 raise ValueError("unterminated ELF dynamic table")
-    stand_markers = [b"cannot reach parent stand", b"cannot build stand client"]
-    for marker in TEST_MARKERS if test_certificates else TEST_MARKERS + [TEST_CA_MARKER] + stand_markers:
+    for marker in TEST_MARKERS if test_certificates else TEST_MARKERS + STAND_MARKERS:
         require(marker not in data, "test-only marker found in production ELF")
 
 
@@ -264,8 +270,9 @@ def files_identity(root, paths):
 
 def context_identity():
     paths = {REPO / name for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]}
-    for directory in ["crates", "contracts/common", "vendor/reqwest", "vendor/sev-8.0.0", "vendor/dcap-qvl-0.7.0", "vendor/der-0.7.10", "deploy/nitro"]:
-        paths.update(path for path in (REPO / directory).rglob("*") if path.is_file() and "__pycache__" not in path.parts)
+    for directory in ["crates", "contracts/common", "contracts/mining_root", "vendor/reqwest", "vendor/sev-8.0.0", "vendor/dcap-qvl-0.7.0", "vendor/der-0.7.10", "deploy/nitro"]:
+        paths.update(path for path in (REPO / directory).rglob("*")
+                     if path.is_file() and not {"target", "__pycache__"} & set(path.relative_to(REPO).parts))
     return files_identity(REPO, paths)
 
 
@@ -346,6 +353,14 @@ def build(inputs_directory, bundle, output, test_certificates=False):
         require(all((release["release_id"].lower(), VCPU_TYPES.get(product)) in measured
                     for release in bundle_record["releases"]),
                 "a platform row's product has no expected measurement in every packaged release")
+    # And the module packages the ARK, ASK, CRL and one VCEK of every product with a VCEK row.
+    chains = [item["data"] for item in bundle_record["collateral"] if item["kind"] == "snp"]
+    packaged = {(hashlib.sha256(base64.b64decode(chain["ark_der"])).hexdigest(),
+                 vcek_product(base64.b64decode(chain["vek_der"]))) for chain in chains
+                if chain["intermediate_der"] and chain["crls_der"]}
+    require(all((row["ark_sha256"].lower(), row["product"]) in packaged
+                for row in snp.get("platforms", []) if row["key_type"] == "vcek"),
+            "a VCEK row's product has no packaged ARK, ASK, CRL and VCEK")
     pins = load_pins()
     inputs = checked_inputs(inputs_directory)
     output.mkdir(parents=True, exist_ok=False)
@@ -434,7 +449,7 @@ def main():
     parser.add_argument("--bundle", type=Path, help="module bundle JSON packaged into the image")
     parser.add_argument("--output", type=Path, help="new absolute output directory")
     parser.add_argument("--test-certificates", action="store_true", help="test build for release-candidate runs, never a "
-                        "release: the module trusts only the test CA")
+                        "release: the module has the test chain")
     args = parser.parse_args()
     if args.fetch:
         download_inputs(args.fetch)

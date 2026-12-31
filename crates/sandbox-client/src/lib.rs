@@ -33,6 +33,9 @@ pub enum Error {
     Unverified(&'static str),
     /// The supervisor answered with this HTTP status.
     Status(u16),
+    /// The sandbox was not delivered: the reason of the last attempt of the seller's module, or
+    /// `order_time_exceeded`. The order is closed and returned `refund` SHELL base units.
+    Undelivered { reason: String, refund: u128 },
     /// The connection failed before a response.
     Transport(String),
 }
@@ -47,6 +50,12 @@ impl std::fmt::Display for Error {
             Error::State(s) => write!(f, "state: {s}"),
             Error::Unverified(s) => write!(f, "unverified: {s}"),
             Error::Status(s) => write!(f, "status {s}"),
+            Error::Undelivered { reason, refund } => {
+                write!(
+                    f,
+                    "not delivered: {reason}; refund {refund} SHELL base units"
+                )
+            }
             Error::Transport(s) => write!(f, "transport: {s}"),
         }
     }

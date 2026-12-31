@@ -37,6 +37,7 @@ use axum::{
     Router,
 };
 use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
@@ -53,6 +54,12 @@ use tokio::net::UnixStream;
 /// The identity of one accepted TLS connection, set by the supervisor's listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ConnectionId(pub u64);
+
+/// The mark of a response on a connection that holds an access token, with the authority of the
+/// token: until that ends, Security Protocol S5 bounds none of its requests, and no new connection
+/// takes its place (`crate::serve`).
+#[derive(Clone)]
+pub struct TokenIssued(pub Arc<Authority>);
 
 /// The lease's access state (Interfaces §4.3).
 pub trait Access: Send + Sync + 'static {
@@ -115,6 +122,8 @@ const FORWARDED: [&str; 6] = [
     "connect-timeout-ms",
     "keepalive-ping-interval",
 ];
+/// Security Protocol S5: the control-message limit of T §17.
+const CONTROL_MESSAGE: usize = 64 * 1024;
 /// Response headers passed back; `location`, cookies and the rest are dropped.
 const RETURNED: [&str; 4] = [
     "content-type",
@@ -201,7 +210,7 @@ async fn serve(gateway: &Arc<Gateway>, request: Request) -> Result<Response, Ref
                 .append_pair("path", &path)
                 .append_pair("username", user)
                 .finish();
-            (format!("/files?{query}"), body)
+            (format!("/files?{query}"), upload(body, authority.clone()))
         }
         _ => {
             if parts.uri.query().is_some() {
@@ -243,9 +252,11 @@ async fn serve(gateway: &Arc<Gateway>, request: Request) -> Result<Response, Ref
         }
     }
     let upstream = upstream.body(body).map_err(|_| Refusal::MALFORMED)?;
-    let response = send(gateway.socket(op, user), upstream)
-        .await
-        .ok_or(Refusal::ENVD)?;
+    // An upload still on its way ends with the authority.
+    let response = tokio::select! {
+        response = send(gateway.socket(op, user), upstream) => response.ok_or(Refusal::ENVD)?,
+        () = authority.expire() => return Err(Refusal::NOT_READY),
+    };
     let (head, incoming) = response.into_parts();
     let mut headers = HeaderMap::new();
     for name in RETURNED {
@@ -516,6 +527,15 @@ fn envd_socket(envd: &PathBuf) -> std::io::Result<File> {
     }
 }
 
+/// GOSH Sandbox §1: each part of an upload needs the current authority, also of one that envd has
+/// answered before it read all of it.
+fn upload(body: Body, authority: Arc<Authority>) -> Body {
+    Body::from_stream(body.into_data_stream().map(move |part| match part {
+        Ok(_) if !authority.current() => Err(std::io::Error::other("authority ended")),
+        part => part.map_err(std::io::Error::other),
+    }))
+}
+
 /// The response body, cut as soon as authority ends (GOSH Sandbox §1 "at the actual
 /// scheduling and I/O boundaries"); for process streams it records the started pid and
 /// forgets it at the process end.
@@ -597,6 +617,15 @@ fn scan_events(gateway: &Gateway, buffer: &mut BytesMut, pid: &mut Option<u32>) 
         let Some(total) = usize::try_from(length).ok().and_then(|l| l.checked_add(5)) else {
             return;
         };
+        // The start and the end are control messages. Of a longer envelope only a header with the
+        // unread length and the flags of an ignored one is kept.
+        if total > CONTROL_MESSAGE && buffer.len() < total {
+            let unread = (total - buffer.len()) as u32;
+            buffer.truncate(5);
+            buffer[0] = 1;
+            buffer[1..].copy_from_slice(&unread.to_be_bytes());
+            return;
+        }
         if buffer.len() < total {
             return;
         }
@@ -616,5 +645,46 @@ fn scan_events(gateway: &Gateway, buffer: &mut BytesMut, pid: &mut Option<u32>) 
         if let (Some(_), Some(ended)) = (event.end, *pid) {
             gateway.pids().remove(&ended);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Security Protocol S5 "no unbounded buffering": an envelope longer than a control message is
+    /// not kept, and the events around it are read.
+    #[test]
+    fn a_long_envelope_of_a_process_stream_is_not_kept() {
+        struct Nobody;
+        impl Access for Nobody {
+            fn admit(&self, _: ConnectionId, _: &[u8; 32]) -> Option<Arc<Authority>> {
+                None
+            }
+        }
+        let files = std::array::from_fn(|_| PathBuf::new());
+        let gateway = Gateway::new(PathBuf::new(), files, Arc::new(Nobody));
+        let output = "A".repeat(1 << 20);
+        let mut stream = Vec::new();
+        for event in [
+            json!({"start":{"pid":7}}),
+            json!({"data":{"stdout":output}}),
+            json!({"start":{"pid":8}}),
+            json!({"end":{"exitCode":0}}),
+        ] {
+            let message = json!({ "event": event }).to_string();
+            stream.push(0);
+            stream.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            stream.extend_from_slice(message.as_bytes());
+        }
+        let (mut buffer, mut pid, mut kept) = (BytesMut::new(), None, 0);
+        for part in stream.chunks(1000) {
+            buffer.extend_from_slice(part);
+            scan_events(&gateway, &mut buffer, &mut pid);
+            assert_eq!(pid, Some(7));
+            kept = kept.max(buffer.len());
+        }
+        assert!(kept <= 64 * 1024, "{kept}");
+        assert!(buffer.is_empty() && gateway.pids().is_empty());
     }
 }

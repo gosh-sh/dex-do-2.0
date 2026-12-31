@@ -1,258 +1,103 @@
 //! GOSH Sandbox §3, Security Protocol S8.3: the module route of the seller's `Hosting`. The
-//! parent buys each daughter from the deployment module of one module operator with one dedicated
-//! ordering wallet, and recovers every attempt, placement and disposal from proved chain events.
+//! parent buys daughters from the deployment module through its existing seller wallet, and
+//! recovers every attempt, placement and disposal from chain events.
 #![forbid(unsafe_code)]
 
-use crate::daughter_chain::{self as dc, ModuleChain};
-use crate::daughter_tls::{Tls, TlsExchange};
+use crate::address;
+use crate::avm_events::Event;
+use crate::daughter_chain::{self as dc, ModuleChain, VERIFIED};
+use crate::daughter_tls::Tls;
 use crate::network::{Account, SandboxMarket};
-use crate::sandbox::{self, Outcome, Rent, StorageFunding, VerifiedOrder};
+use crate::sandbox::{self, Outcome, Rent, VerifiedOrder};
 use crate::sandbox_run::{Connection, Found, Hosting, Market, Placed, Rental, Submission};
 use crate::state::EXTERNAL_EXPIRE_S;
 use crate::WalletCall;
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
 use sandbox_records::canon::Origin;
-use sandbox_records::crypto::sha256;
 use sandbox_records::{
     sbc3, Assignment, DaughterManifest, DaughterOrder, NetworkRelease, Placement, Record, A64,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
-use tee_event_proof::{Event, Inbound};
-use tee_miner_verifier::{
-    verify_attestation_with_release_lookup, Collateral, EvidenceEnvelope, NitroCollateral,
-    NitroPolicy, ProviderPolicy, ReleaseLookup, SnpPolicy, TcbPolicy, TdxPolicy,
-    VerificationContext, VerificationPolicy, VerifyError,
-};
 
-const MODULE_ACTIVE: &str = "tee.module.active";
 const WALLET_SENT: &str = "tee.wallet.sent";
-const SENT_FIELDS: [(&str, &str); 3] = [("nonce", "u64"), ("to", "address"), ("value", "u128")];
+const SENT_FIELDS: [(&str, &str); 5] = [
+    ("body_sha256", "data"),
+    ("method", "u64"),
+    ("nonce", "u64"),
+    ("to", "address"),
+    ("value", "u128"),
+];
 const DELETE_ORDERED: &str = "deploy.delete.order";
 const DELETE_COMPLETED: &str = "deploy.delete.completed";
-/// M G6: the fixed fee of one paid delivery.
-const PAID_DELIVERY_FEE: u128 = 1;
-const ORDERING_KEY_DOMAIN: &[u8] = b"gosh-sandbox/ordering-wallet";
-
-/// The module's verified attestation and the `/v1/status` answer of the same attested TLS key.
-pub struct ModuleStatus {
-    pub release_id: [u8; 32],
-    pub module_pubkey: [u8; 32],
-    pub status: Value,
-}
-
-/// GOSH Sandbox §3: the operator's deployment module over its existing API.
-#[async_trait]
-pub trait Module: Send + Sync {
-    /// A fresh attestation, verified, and the fresh status of its TLS key.
-    async fn status(&self) -> Result<ModuleStatus, String>;
-}
-
-/// T §7.3: SHA-256 of the DER root of the AWS Nitro Attestation PKI.
-const AWS_NITRO_ROOT: [u8; 32] = [
-    0x64, 0x1a, 0x03, 0x21, 0xa3, 0xe2, 0x44, 0xef, 0xe4, 0x56, 0x46, 0x31, 0x95, 0xd6, 0x06, 0x31,
-    0x7e, 0xd7, 0xcd, 0xcc, 0x3c, 0x17, 0x56, 0xe0, 0x98, 0x93, 0xf3, 0xc6, 0x8f, 0x79, 0xbb, 0x5b,
-];
-
-/// The deployment module at `address`, which the attestation under `root` authenticates: a
-/// Nitro Enclave (T §22). Its image is whatever PCR0 it attests; `ModuleHosting` then requires
-/// the release id of that image to be the serving one that K3 admitted.
-pub struct AttestedModule {
-    address: SocketAddr,
-    root: [u8; 32],
-}
-
-impl AttestedModule {
-    pub fn new(address: SocketAddr) -> Self {
-        Self::under(address, AWS_NITRO_ROOT)
-    }
-
-    pub fn under(address: SocketAddr, root: [u8; 32]) -> Self {
-        Self { address, root }
-    }
-
-    /// The module attested in `context` and the status that its attested TLS key answers.
-    pub async fn read(&self, context: &VerificationContext) -> Result<ModuleStatus, String> {
-        // T §22.5: any key may answer; the attested manifest must then name the connection's leaf.
-        let tls = Tls::attested()?;
-        let mut module = tls.dial(self.address).await?;
-        let nonce = json!({"nonce":hex::encode(context.expected_nonce)}).to_string();
-        let content = [("content-type", "application/json".to_owned())];
-        let evidence = answer(&mut module, "POST", "/v1/attest", &content, nonce.into()).await?;
-        let evidence: EvidenceEnvelope =
-            serde_json::from_slice(&evidence).map_err(|_| "invalid module evidence")?;
-        let policy = |pcr0: Vec<[u8; 48]>| VerificationPolicy {
-            releases: Vec::new(),
-            tdx: TdxPolicy {
-                root_ca_der: Vec::new(),
-                modules: Vec::new(),
-                xfam: Vec::new(),
-                mr_config_ids: Vec::new(),
-                mr_owners: Vec::new(),
-                mr_owner_configs: Vec::new(),
-                min_tcb_evaluation_data_number: 0,
-            },
-            snp: SnpPolicy {
-                platforms: Vec::new(),
-                uki: Vec::new(),
-            },
-            tcb: TcbPolicy { rules: Vec::new() },
-            provider: ProviderPolicy::A,
-            nitro: Some(NitroPolicy {
-                root_sha256: self.root,
-                pcr0,
-            }),
-        };
-        let (verified, _) = verify_attestation_with_release_lookup(
-            &evidence,
-            &Collateral::Nitro(NitroCollateral {}),
-            &policy(Vec::new()),
-            context,
-            &mut |attested| match attested {
-                ReleaseLookup::Nitro { pcr0, .. } => Ok(policy(vec![pcr0])),
-                _ => Err(VerifyError::PolicyRejected),
-            },
-        )
-        .map_err(|_| "module attestation rejected")?;
-        let manifest: Value = serde_json::from_slice(&evidence.key_manifest)
-            .map_err(|_| "invalid module manifest")?;
-        if sha256(&evidence.key_manifest) != verified.key_manifest_hash
-            || manifest["v"] != 2
-            || manifest["tls_spki_sha256"] != hex::encode(module.spki_sha256())
-        {
-            return Err("module TLS key differs from its attested key".into());
-        }
-        // The module closes a connection after its answer.
-        let attested = module.spki_sha256();
-        let mut module = tls.dial(self.address).await?;
-        if module.spki_sha256() != attested {
-            return Err("module TLS key differs from its attested key".into());
-        }
-        let status = answer(&mut module, "GET", "/v1/status", &[], Vec::new()).await?;
-        Ok(ModuleStatus {
-            release_id: verified.release_id,
-            module_pubkey: verified.miner_pubkey,
-            status: serde_json::from_slice(&status).map_err(|_| "invalid module status")?,
-        })
-    }
-}
-
-/// The body of a `200` answer.
-async fn answer(
-    module: &mut TlsExchange,
-    method: &str,
-    path: &str,
-    headers: &[(&'static str, String)],
-    body: Vec<u8>,
-) -> Result<Vec<u8>, String> {
-    let method = method.parse().map_err(|_| "invalid method")?;
-    let mut out = Vec::new();
-    let status = module
-        .request(method, path, headers, body, &mut |chunk| {
-            out.extend_from_slice(chunk)
-        })
-        .await?;
-    match status {
-        200 => Ok(out),
-        _ => Err("the module does not answer".into()),
-    }
-}
-
-#[async_trait]
-impl Module for AttestedModule {
-    async fn status(&self) -> Result<ModuleStatus, String> {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let mut expected_nonce = [0; 32];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut expected_nonce);
-        self.read(&VerificationContext {
-            now_seconds: now.map_err(|_| "the clock is before 1970")?.as_secs(),
-            expected_nonce,
-        })
-        .await
-    }
-}
+const REFUND_REQUESTED: &str = "deploy.daughter.refund_requested";
+const REFUND_SENT: &str = "deploy.daughter.refund_sent";
 
 /// The chain as the ordering wallets use it.
 #[async_trait]
 pub trait OrderingChain: Send + Sync {
-    /// The proved events of `account`, of `name` if given, in chain order.
-    async fn events(
-        &self,
-        account: &A64,
-        name: Option<&str>,
-    ) -> Result<Vec<(Event, Inbound)>, String>;
-    /// S8.2: only payments and refusals to this ordering wallet.
-    async fn payments(
-        &self,
-        account: &A64,
-        name: &str,
-        _to: &A64,
-    ) -> Result<Vec<(Event, Inbound)>, String> {
-        self.events(account, Some(name)).await
-    }
+    /// The events of `account`, of `name` if given, in chain order.
+    async fn events(&self, account: &A64, name: Option<&str>) -> Result<Vec<Event>, String>;
     /// V12, X12: the answers of the Nitro verifier contract `nitro` to the orders of `wallet` since
     /// `from` (`daughter_chain::recorded_since`): its `deploy.result` and, of any order, its
     /// `deploy.daughter.rechecked`.
-    async fn answers(
-        &self,
-        nitro: &A64,
-        _wallet: &A64,
-        from: u64,
-    ) -> Result<Vec<(Event, Inbound)>, String> {
+    async fn answers(&self, nitro: &A64, _wallet: &A64, from: u64) -> Result<Vec<Event>, String> {
         let mut rows = self.events(nitro, Some(dc::DEPLOY_RESULT)).await?;
         rows.extend(self.events(nitro, Some(dc::DAUGHTER_RECHECKED)).await?);
-        rows.retain(|(event, _)| event.time >= from);
+        rows.retain(|event| event.time >= from);
         Ok(rows)
+    }
+    /// W1, G11: the events `name` of the calls of `wallet` to `_to`; an adapter can add those of
+    /// its other calls.
+    async fn calls(&self, wallet: &A64, name: &str, _to: &A64) -> Result<Vec<Event>, String> {
+        self.events(wallet, Some(name)).await
+    }
+    /// W1: preserve send/callback order for the target across event names.
+    async fn reserve_history(&self, wallet: &A64, _target: &A64) -> Result<Vec<Event>, String> {
+        self.events(wallet, None).await
+    }
+    /// W1: the operational key that the miner holds now, once the Wallet names it; `None` when that is
+    /// not known, or for a chain whose key never changes.
+    async fn seller_key(&self) -> Option<SigningKey> {
+        None
+    }
+    /// T §10.12: stores the key that signs the machine order of the rental `order` until the rental has
+    /// ended; whether it is stored.
+    async fn keep_key(&self, _order: &A64, _key: &SigningKey) -> bool {
+        true
+    }
+    /// The keys that `keep_key` stored, also in an earlier run.
+    fn kept_keys(&self) -> Vec<SigningKey> {
+        Vec::new()
     }
     /// The account and its storage rent state, of one answer.
     async fn account(&self, address: &A64) -> Result<(Account, Option<Rent>), String>;
-    /// One call of the seller's own wallet.
+    /// Use the seller's existing signed transaction sequence.
     async fn fund(&self, call: WalletCall) -> Submission;
-    /// The external Init of the funded ordering wallet of `seed` (S8.2).
-    async fn init(&self, seed: &[u8; 32]);
-    /// One call of the ordering wallet of `seed`.
-    async fn call(&self, seed: &[u8; 32], nonce: u64, call: WalletCall) -> Submission;
+    async fn fund_with_fuel(&self, call: WalletCall, _fuel: u128) -> Submission {
+        self.fund(call).await
+    }
     /// P19: the message left its node's queue without being consumed.
     async fn not_consumed(&self, node: &str, message_hash: &str) -> bool;
     /// The newest finalized block time, in seconds.
     async fn finalized_time(&self) -> Result<u64, String>;
     fn now_ms(&self) -> u64;
-    /// The FUEL reserve of one message, in SHELL.
-    fn fuel_fee_shells(&self) -> u64;
-    /// S8.2: the prefunding of a wallet's external Init.
-    fn wallet_init_funding(&self) -> u128;
 }
 
 #[async_trait]
 impl OrderingChain for SandboxMarket {
-    async fn events(
-        &self,
-        account: &A64,
-        name: Option<&str>,
-    ) -> Result<Vec<(Event, Inbound)>, String> {
-        Ok(self.chain.proved_events(account, name, None).await?.0)
+    async fn events(&self, account: &A64, name: Option<&str>) -> Result<Vec<Event>, String> {
+        self.facts(account, name, None).await
     }
-    async fn payments(
-        &self,
-        account: &A64,
-        name: &str,
-        to: &A64,
-    ) -> Result<Vec<(Event, Inbound)>, String> {
-        Ok(self
-            .chain
-            .proved_to(account, Some(name), None, Some(to))
-            .await?
-            .0)
+    async fn calls(&self, wallet: &A64, name: &str, to: &A64) -> Result<Vec<Event>, String> {
+        self.facts(wallet, Some(name), Some(to)).await
     }
-    async fn answers(
-        &self,
-        nitro: &A64,
-        wallet: &A64,
-        from: u64,
-    ) -> Result<Vec<(Event, Inbound)>, String> {
+    async fn reserve_history(&self, wallet: &A64, target: &A64) -> Result<Vec<Event>, String> {
+        self.facts(wallet, None, Some(target)).await
+    }
+    async fn answers(&self, nitro: &A64, wallet: &A64, from: u64) -> Result<Vec<Event>, String> {
         self.chain.module_answers(nitro, wallet, from).await
     }
     async fn account(&self, address: &A64) -> Result<(Account, Option<Rent>), String> {
@@ -261,17 +106,19 @@ impl OrderingChain for SandboxMarket {
     async fn fund(&self, call: WalletCall) -> Submission {
         self.send(call).await
     }
-    async fn init(&self, seed: &[u8; 32]) {
-        // The account read of the next pass decides.
-        let _ = self.chain.init_wallet(seed).await;
+    async fn fund_with_fuel(&self, call: WalletCall, fuel: u128) -> Submission {
+        self.runtime.sandbox_funded(call, fuel).await
     }
-    async fn call(&self, seed: &[u8; 32], nonce: u64, call: WalletCall) -> Submission {
-        let seed = zeroize::Zeroizing::new(hex::encode(seed));
-        let (actual, sent) = self
-            .chain
-            .send_operator_call(seed.as_bytes(), nonce, call)
-            .await;
-        Submission::of(actual, sent)
+    async fn seller_key(&self) -> Option<SigningKey> {
+        let key = crate::network::seed(&self.runtime.wallet().await?).ok()?;
+        Some(SigningKey::from_bytes(&key))
+    }
+    async fn keep_key(&self, order: &A64, key: &SigningKey) -> bool {
+        self.runtime.assignments().keep_key(order, key);
+        self.runtime.save_assignments().await
+    }
+    fn kept_keys(&self) -> Vec<SigningKey> {
+        self.runtime.assignments().order_keys()
     }
     async fn not_consumed(&self, node: &str, message_hash: &str) -> bool {
         Market::not_consumed(self, node, message_hash).await
@@ -283,29 +130,31 @@ impl OrderingChain for SandboxMarket {
         use crate::GuestClock;
         crate::SystemClock.now_ms()
     }
-    fn fuel_fee_shells(&self) -> u64 {
-        self.chain.fuel_fee_shells()
-    }
-    fn wallet_init_funding(&self) -> u128 {
-        self.chain.wallet_init_funding()
-    }
 }
+
+/// One call and the guest time in seconds after its send.
+type Sent = (Submission, u64);
 
 /// The sends of one rental whose native result this run has not seen yet.
 #[derive(Clone, Default)]
 struct Sends {
-    /// The seller wallet's payment to the ordering wallet.
-    funding: Option<Submission>,
-    /// The ordering wallet's R2 and its `delete_machine`.
-    order: Option<Submission>,
-    delete: Option<Submission>,
-    /// The ordering wallet's last ingress nonce (W1).
-    nonce: u64,
+    /// The ordering wallet's R2, its `delete_machine` and its request for the refund.
+    order: Option<Sent>,
+    delete: Option<Sent>,
+    refund: Option<Sent>,
+    /// Why the last pass sent no R2.
+    unsent: Option<String>,
+    /// Interfaces §4: the public key that signed the delivered order.
+    signer: Option<[u8; 32]>,
+    /// The ingress nonce of the last call whose exhausted receiver reserve is reported.
+    exhausted: Option<u64>,
 }
 
 /// The module operator and its daughter that the parent buys.
 pub struct Target {
     pub operator: [u8; 32],
+    /// The operator's console tenant that the seller's image names.
+    pub tenant: Option<[u8; 32]>,
     pub manifest: DaughterManifest,
 }
 
@@ -313,45 +162,51 @@ pub struct ModuleHosting {
     release: NetworkRelease,
     target: Target,
     seller: SigningKey,
+    /// W1: the keys that replaced `seller` in this run, the newest last. An order keeps the key
+    /// that signed it.
+    replaced: Mutex<Vec<SigningKey>>,
     seller_wallet: A64,
+    seller_wallet_id: [u8; 32],
     order_contract: A64,
-    module: Arc<dyn Module>,
     chain: Arc<dyn OrderingChain>,
     tls: Tls,
-    storage: StorageFunding,
     /// The guest time of this run's start, in milliseconds.
     started_ms: u64,
     sends: Mutex<BTreeMap<[u8; 32], Sends>>,
+    /// Keep a shared-wallet R2 authorization and submission in one local order.
+    order_gate: tokio::sync::Mutex<()>,
 }
 
 impl ModuleHosting {
-    /// `seller` is the seller wallet's key, `tls` validates the daughters' certificates and
-    /// `storage` is the configured storage funding of the ordering wallets.
+    /// The seller signs purchases and authenticates the connection with its existing mining key.
     pub fn new(
         release: NetworkRelease,
         target: Target,
         seller: SigningKey,
-        module: Arc<dyn Module>,
+        seller_wallet_id: [u8; 32],
         chain: Arc<dyn OrderingChain>,
         tls: Tls,
-        storage: StorageFunding,
     ) -> Result<Self, String> {
         let (network, vector) = (&release.network, &release.market_package_vector);
-        let key = seller.verifying_key().to_bytes();
+        let key = seller_wallet_id;
         let invalid = |_| "invalid market contracts".to_owned();
+        // The last key signs new orders.
+        let mut keys = chain.kept_keys();
+        keys.push(seller.clone());
         Ok(Self {
+            seller_wallet_id,
             seller_wallet: sbc3::wallet(network, vector, &key).map_err(invalid)?,
             order_contract: sbc3::operator_order(network, vector, &target.operator)
                 .map_err(invalid)?,
             release,
             target,
             seller,
-            module,
+            replaced: Mutex::new(keys),
             started_ms: chain.now_ms(),
             chain,
             tls,
-            storage,
             sends: Mutex::default(),
+            order_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -359,33 +214,85 @@ impl ModuleHosting {
         self.sends.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// S8.2: the key of the rental's own ordering wallet, derived from the seller's key and the
-    /// rental, so that the seller recovers it without a stored binding.
-    fn ordering(&self, identity: &[u8; 32]) -> Result<(SigningKey, A64), String> {
-        let mut p = ORDERING_KEY_DOMAIN.to_vec();
-        p.push(0);
-        p.extend_from_slice(self.seller.as_bytes());
-        p.extend_from_slice(identity);
-        let key = SigningKey::from_bytes(&sha256(&p));
-        let wallet = sbc3::wallet(
-            &self.release.network,
-            &self.release.market_package_vector,
-            &key.verifying_key().to_bytes(),
-        )
-        .map_err(|_| "invalid ordering wallet".to_owned())?;
-        Ok((key, wallet))
+    fn replaced(&self) -> MutexGuard<'_, Vec<SigningKey>> {
+        self.replaced.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// R2: the rental's paid daughter order in the order contract's proved events.
-    fn paid(
+    /// W1: the newest known operational key of the seller Wallet, which signs new orders.
+    async fn signer(&self) -> SigningKey {
+        let held = self.chain.seller_key().await;
+        let mut replaced = self.replaced();
+        if let Some(key) = held {
+            replaced.retain(|known| *known != key);
+            replaced.push(key);
+        }
+        replaced.last().unwrap_or(&self.seller).clone()
+    }
+
+    /// The key with the public key `public`, if this run has held it.
+    fn held(&self, public: &[u8; 32]) -> Option<SigningKey> {
+        let replaced = self.replaced();
+        let mut keys = std::iter::once(&self.seller).chain(replaced.iter());
+        keys.find(|key| key.verifying_key().to_bytes() == *public)
+            .cloned()
+    }
+
+    /// Interfaces §4: the key that signed the order of `rental`, which its daughter knows.
+    fn key_of(&self, rental: &Rental) -> SigningKey {
+        let signer = self.sends().get(&rental.identity).and_then(|s| s.signer);
+        let key = signer.and_then(|public| self.held(&public));
+        key.unwrap_or_else(|| self.seller.clone())
+    }
+
+    /// W1: the nonces of the calls of `method` to the order contract among the `calls` of `wallet`,
+    /// those with this body `body` if given.
+    fn sent_nonces(
         &self,
-        order: &VerifiedOrder,
+        calls: &[Event],
         wallet: &A64,
-        rows: &[(Event, Inbound)],
-    ) -> Option<DaughterOrder> {
-        rows.iter().find_map(|(event, inbound)| {
+        method: &str,
+        body: Option<&Value>,
+    ) -> Vec<u64> {
+        let method = crate::method_id(method).to_string();
+        let digest = body.map(|body| {
+            let body = tee_market_api::k1::abi_bytes(body.to_string().as_bytes());
+            hex::encode(sandbox_records::crypto::sha256(&body))
+        });
+        let sent = calls.iter().filter_map(|event| {
+            let v = dc::values(event, wallet, WALLET_SENT, &SENT_FIELDS)?;
+            let ours = v[1] == method && sandbox::address(v[3]) == Some(self.order_contract);
+            let body = digest.as_ref().is_none_or(|digest| v[0] == digest);
+            (ours && body).then(|| dc::number(v[2]))?
+        });
+        sent.collect()
+    }
+
+    /// R2: the nonces of the orders that `wallet` sent to the order contract without a refusal: the
+    /// executed ones, and those without a result among `orders`, the events of the order contract
+    /// read after `calls`. The contract takes the calls of one wallet in the order of their
+    /// sending and gives each executed one its `deploy.order`.
+    fn sent_orders(
+        &self,
+        calls: &[Event],
+        orders: &[Event],
+        wallet: &A64,
+        refused: &[u64],
+    ) -> (Vec<u64>, Vec<u64>) {
+        let mut sent = self.sent_nonces(calls, wallet, "miner.order.order", None);
+        sent.retain(|nonce| !refused.contains(nonce));
+        let by = Some(hex::encode(wallet));
+        let executed = orders.iter().filter(|event| {
+            event.event_name == dc::DEPLOY_ORDER && event.field("wallet", "data") == by.as_deref()
+        });
+        let unanswered = sent.split_off(executed.count().min(sent.len()));
+        (sent, unanswered)
+    }
+
+    /// R2: the rental's paid daughter order in the order contract's events.
+    fn paid(&self, order: &VerifiedOrder, wallet: &A64, rows: &[Event]) -> Option<DaughterOrder> {
+        rows.iter().find_map(|event| {
             let (paid, seller) =
-                dc::paid_daughter_order(&self.order_contract, rows, &self.release, event, inbound)?;
+                dc::paid_daughter_order(&self.order_contract, rows, &self.release, event)?;
             (paid.ordering_wallet == *wallet
                 && paid.lease == order.order
                 && seller == self.seller_wallet)
@@ -401,7 +308,7 @@ impl ModuleHosting {
         let fields = [("release_id", "data"), ("retire_at", "u64")];
         let id = hex::encode(id);
         // A later notice replaces the scheduled time.
-        for (event, _) in rows.iter().rev() {
+        for event in rows.iter().rev() {
             let v = dc::values(event, &k3, dc::DAUGHTER_RETIRING, &fields)
                 .ok_or("invalid K3 retirement notice")?;
             if v[0] == id {
@@ -412,11 +319,12 @@ impl ModuleHosting {
         Ok(false)
     }
 
-    /// The placement of a delivery that K3 certified, R7 recorded and the Nitro verifier accepted (§3).
+    /// The placement of a delivery that K3 certified, R7 recorded and the Nitro verifier accepted
+    /// (§3), at the address that the key of the ordering wallet opens (T §22.6).
     async fn delivered(
         &self,
         paid: &DaughterOrder,
-        rows: &[(Event, Inbound)],
+        rows: &[Event],
     ) -> Result<Option<Placed>, String> {
         let wallet = paid.ordering_wallet;
         let placement = Placement::Module {
@@ -447,17 +355,62 @@ impl ModuleHosting {
             &self.seller_wallet,
             &chain,
         )
-        .map(|lineage| Placed {
-            endpoint: lineage.endpoint,
-            placement,
-            lineage: Some(lineage),
+        .and_then(|lineage| {
+            let replaced = self.replaced();
+            let mut keys = std::iter::once(&self.seller).chain(replaced.iter());
+            let at = keys
+                .find_map(|key| address::open(key, address::ANSWER, &wallet, &lineage.address))?;
+            Some(Placed {
+                endpoint: Origin(at.ip(), at.port()),
+                placement,
+                lineage: Some(lineage),
+            })
         }))
     }
 
+    /// M D4: the reason of the last failed attempt of the paid order that gets no further one.
+    async fn given_up(
+        &self,
+        paid: &DaughterOrder,
+        rows: &[Event],
+    ) -> Result<Option<String>, String> {
+        let number = paid.order.to_string();
+        let ordered = rows.iter().find(|event| {
+            let mut fields = event.fields.iter();
+            let number = Some(number.as_str());
+            event.event_name == dc::DAUGHTER_ORDERED
+                && fields.any(|f| f.name == "order" && f.value.as_deref() == number)
+        });
+        let nitro = dc::verifier(&self.release, "nitro").ok_or("invalid market contracts")?;
+        let from = ordered.map_or(0, |event| event.time);
+        let answers = self
+            .chain
+            .answers(&nitro, &paid.ordering_wallet, from)
+            .await?;
+        Ok(dc::undelivered(&self.release, &answers)
+            .into_iter()
+            .find(|order| {
+                order.operator == self.target.operator
+                    && order.order == paid.order
+                    && order.wallet == paid.ordering_wallet
+            })
+            .map(|order| order.reason))
+    }
+
+    /// `sent` with the time from which its expiry counts.
+    fn timed(&self, sent: Submission) -> Option<Sent> {
+        Some((sent, self.chain.now_ms().div_ceil(1000)))
+    }
+
     /// M G11, P19: whether `sent` can still take effect or already did; `refused` holds the
-    /// nonces of the proved refusals of its wallet.
-    async fn unresolved(&self, sent: &Submission, refused: &[u64]) -> bool {
-        if sent.outcome == Outcome::Refused || sent.nonce.is_some_and(|n| refused.contains(&n)) {
+    /// nonces of the refusals of its wallet. AVM executes no external message in a block
+    /// after its expiry: a call that the events read after the chain time `time` do not show, which
+    /// is later, never runs.
+    async fn unresolved(&self, (sent, at): &Sent, refused: &[u64], time: u64) -> bool {
+        if sent.outcome == Outcome::Refused
+            || sent.nonce.is_some_and(|n| refused.contains(&n))
+            || time > at + EXTERNAL_EXPIRE_S
+        {
             return false;
         }
         match &sent.status {
@@ -468,190 +421,125 @@ impl ModuleHosting {
 
     /// S8.2, P19: whether a call that an earlier run sent for `order` can still be executed. AVM
     /// executes no external message in a block after its expiry, so from then on the events read
-    /// after this answer show every such call. An order created since the start has none.
-    async fn earlier_call(&self, order: &A64) -> Result<bool, String> {
+    /// after the chain time `time` show every such call. An order created since the start has none.
+    async fn earlier_call(&self, order: &A64, time: u64) -> Result<bool, String> {
         let expiry = self.started_ms.div_ceil(1000) + EXTERNAL_EXPIRE_S;
-        if self.chain.finalized_time().await? > expiry {
+        if time > expiry {
             return Ok(false);
         }
         let created = self.chain.events(order, None).await?;
         Ok(!created
             .first()
-            .is_some_and(|(event, _)| event.time.saturating_mul(1000) >= self.started_ms))
+            .is_some_and(|event| event.time.saturating_mul(1000) >= self.started_ms))
     }
 
-    /// The nonces of the proved refusals at `wallet`, of calls to `to`.
-    fn refused(rows: &[(Event, Inbound)], wallet: &A64, to: &A64) -> Vec<u64> {
+    /// G6: whether this run sent `call` and the order contract ran out of its receiver reserve. The
+    /// same amount never covers it, so it is reported once and this run does not send it again.
+    fn exhausted(&self, rental: &Rental, call: &WalletCall, rows: &[Event], fuel: u128) -> bool {
+        let mut sends = self.sends();
+        let sends = sends.entry(rental.identity).or_default();
+        let sent = match call.method.as_str() {
+            "miner.order.order" => &sends.order,
+            "miner.order.delete_machine" => &sends.delete,
+            _ => &sends.refund,
+        };
+        let Some(nonce) = sent.as_ref().and_then(|(sent, _)| sent.nonce) else {
+            return false;
+        };
+        let refused = rows
+            .iter()
+            .filter_map(|row| sandbox::call_failed(row, &self.seller_wallet))
+            .any(|f| f.to == call.to && f.nonce == nonce && f.status == 31);
+        if refused && sends.exhausted.replace(nonce) != Some(nonce) {
+            println!(
+                "{}",
+                json!({"release_error":{"error":"out of the receiver reserve","method":call.method,
+                    "to":hex::encode(call.to),"nonce":nonce,"status":31,"fuel":fuel.to_string()}})
+            );
+        }
+        refused
+    }
+
+    fn refused(rows: &[Event], wallet: &A64, to: &A64) -> Vec<u64> {
         rows.iter()
-            .filter_map(|(event, _)| sandbox::call_failed(event, wallet))
+            .filter_map(|event| sandbox::call_failed(event, wallet))
             .filter(|failed| failed.to == *to)
             .map(|failed| failed.nonce)
             .collect()
     }
 
-    /// Whether a payment of the seller wallet to the ordering wallet can still arrive, from the
-    /// chain also after a restart: it did once the wallet, which pays no rent before its Init,
-    /// holds every payment, and later once its Init or a payment it received follows the last one.
-    /// `account`, read before the events and paid through `last_paid`, must already include it.
-    async fn paying(
-        &self,
-        rental: &Rental,
-        wallet: &A64,
-        account: Account,
-        last_paid: u64,
-    ) -> Result<bool, String> {
-        let (seller, identity) = (&self.seller_wallet, &rental.identity);
-        if self.earlier_call(&rental.order.order).await? {
-            return Ok(true);
+    fn deletion(to: A64, order: u64) -> WalletCall {
+        WalletCall {
+            to,
+            method: "miner.order.delete_machine".into(),
+            body: json!({"order":order}),
+            value: 0,
         }
-        let failed = self
-            .chain
-            .payments(seller, sandbox::CALL_FAILED, wallet)
-            .await?;
-        let refused = Self::refused(&failed, seller, wallet);
-        let rows = self.chain.payments(seller, WALLET_SENT, wallet).await?;
-        let sent: Vec<(u64, u128, u64)> = rows
-            .iter()
-            .filter_map(|(event, _)| {
-                let v = dc::values(event, seller, WALLET_SENT, &SENT_FIELDS)?;
-                let payment = (dc::number(v[0])?, v[2].parse().ok()?, event.time);
-                (sandbox::address(v[1]) == Some(*wallet) && !refused.contains(&payment.0))
-                    .then_some(payment)
-            })
-            .collect();
-        // A call that its wallet executed is in `sent` or refused.
-        let pending = self.sends().entry(*identity).or_default().funding.clone();
-        if let Some(call) = pending {
-            let executed = sent.iter().any(|(nonce, ..)| call.nonce == Some(*nonce));
-            if !executed && self.unresolved(&call, &refused).await {
-                return Ok(true);
-            }
-            self.sends().entry(*identity).or_default().funding = None;
-        }
-        let Some(last) = sent.iter().map(|(.., time)| *time).max() else {
-            return Ok(false);
-        };
-        let held = match account {
-            Account::Initialized { .. } => {
-                let events = self.chain.events(wallet, None).await?;
-                return Ok(!events.iter().any(|(event, inbound)| {
-                    let paid = event.event_name == tee_market_api::event::RECEIVED
-                        && inbound
-                            .source
-                            .is_some_and(|(d, a)| [d, a].concat() == *seller);
-                    (paid || event.event_name == dc::ACCOUNT_INIT)
-                        && (last..=last_paid).contains(&event.time)
-                }));
-            }
-            Account::Absent => 0,
-            Account::Uninitialized { shell } => shell,
-        };
-        let total = sent
-            .iter()
-            .fold(0u128, |sum, (_, v, _)| sum.saturating_add(*v));
-        Ok(held < total)
     }
 
-    /// S8.2, S8.4: the ordering wallet holds `needed` SHELL. Pays what is missing with its storage
-    /// funding, and never while an earlier payment can still arrive. The recorded balance does
-    /// not show the rent since the wallet's last storage phase, which its next call pays first, so
-    /// a wallet that outlived its reserve is paid again.
-    async fn funded(&self, rental: &Rental, wallet: &A64, needed: u128) -> Result<bool, String> {
-        let (account, rent) = self.chain.account(wallet).await?;
-        // An account without code owes no rent.
-        let (balance, owed, storage) = match account {
-            Account::Absent => (0, 0, self.storage.attachment),
-            Account::Uninitialized { shell } => (shell, 0, self.storage.attachment),
-            Account::Initialized { shell } => {
-                let now = self.chain.finalized_time().await?;
-                rent.and_then(|r| {
-                    let owed = r.owed(now + EXTERNAL_EXPIRE_S)?;
-                    Some((shell, owed, r.reserve(now, &self.storage)?))
-                })
-                .ok_or("the storage time of the ordering wallet is unknown")?
-            }
+    /// Check the seller's spendable balance after recorded debt and the account minimum.
+    async fn check_purchase_balance(&self, needed: u128) -> Result<(), String> {
+        self.check_balance(needed, tee_market_api::ACCOUNT_MINIMUM)
+            .await
+    }
+
+    async fn check_balance(&self, needed: u128, floor: u128) -> Result<(), String> {
+        let (account, rent) = self.chain.account(&self.seller_wallet).await?;
+        let Account::Initialized { shell: balance } = account else {
+            return Err("the existing seller wallet has no initialized account".into());
         };
-        let invalid = "invalid ordering wallet funding";
-        let held = needed.checked_add(owed).ok_or(invalid)?;
-        let paid = needed.checked_add(storage).ok_or(invalid)?.max(held);
+        let rent = rent.ok_or("the wallet debt is unknown")?;
+        let due = if rent.bytes == 0 {
+            rent.due
+        } else {
+            rent.owed(self.chain.finalized_time().await?)
+                .ok_or("the wallet debt is unknown")?
+        };
+        let held = needed
+            .checked_add(floor)
+            .and_then(|amount| amount.checked_add(due))
+            .ok_or("invalid seller wallet funding")?;
         if balance >= held {
-            return Ok(true);
+            return Ok(());
         }
-        let last_paid = rent.map_or(0, |rent| rent.last_paid.into());
-        if self.paying(rental, wallet, account, last_paid).await? {
-            return Ok(false);
-        }
-        let sent = self
-            .chain
-            .fund(WalletCall {
-                to: *wallet,
-                method: "receive".into(),
-                body: json!({}),
-                value: paid - balance,
-            })
-            .await;
-        if sent.outcome != Outcome::Refused {
-            self.sends().entry(rental.identity).or_default().funding = Some(sent);
+        Err(format!(
+            "the seller wallet needs {} more SHELL base units for its hosting call",
+            held - balance
+        ))
+    }
+
+    /// W3: whether a module of the operator is registered with `release`. The Nitro verifier's
+    /// `tee.verified` for a `tee.verify` of the operator names the module's wallet, whose newest
+    /// `tee.module.active` names the operator and the release.
+    async fn registered(&self, release: &[u8; 32]) -> Result<bool, String> {
+        let nitro = dc::verifier(&self.release, "nitro").ok_or("invalid market contracts")?;
+        let operator = self.target.operator;
+        let verified = self.chain.events(&nitro, Some(VERIFIED)).await?;
+        for wallet in dc::module_wallets(&nitro, &operator, &verified) {
+            let rows = self.chain.events(&wallet, None).await?;
+            let active = dc::active_module(&self.release, &wallet, &operator, &rows);
+            if active.is_some_and(|(_, registered)| registered == *release) {
+                return Ok(true);
+            }
         }
         Ok(false)
     }
 
-    /// One call of the ordering wallet: the FUEL of the external message and of the message it
-    /// sends, its delivery and its callback.
-    fn call_cost(&self) -> u128 {
-        2 * u128::from(self.chain.fuel_fee_shells())
-            + PAID_DELIVERY_FEE
-            + tee_market_api::CALLBACK_FEE
-    }
-
-    async fn call(&self, identity: &[u8; 32], key: &SigningKey, call: WalletCall) -> Submission {
-        let nonce = {
-            let mut sends = self.sends();
-            let sends = sends.entry(*identity).or_default();
-            sends.nonce = self.chain.now_ms().max(sends.nonce + 1);
-            sends.nonce
-        };
-        self.chain.call(key.as_bytes(), nonce, call).await
-    }
-
-    /// §3 "before spending": the attested module is the serving release of its operator's order
-    /// contract, holds its active registration there (W3), and its active session can host this
-    /// release under the installed hosting profile (X3). Gives the purchase at the next order.
+    /// §3 "before spending", from the chain alone: the operator's order contract serves this
+    /// release, a module of the serving release has its registration (W3), and the hosting
+    /// profile (X3) and the tenant are known. Gives the purchase at the next order.
     async fn purchase(&self) -> Result<sandbox::Purchase, String> {
         if self.retired(&self.target.manifest.release_id).await? {
             return Err("K3 retired the daughter release".into());
-        }
-        let module = self.module.status().await?;
-        let wallet = sbc3::wallet(
-            &self.release.network,
-            &self.release.market_package_vector,
-            &module.module_pubkey,
-        )
-        .map_err(|_| "invalid module key")?;
-        let rows = self.chain.events(&wallet, Some(MODULE_ACTIVE)).await?;
-        let registered = rows.last().and_then(|(event, _)| {
-            let fields = [
-                ("module_pubkey", "data"),
-                ("nitro_epoch", "u64"),
-                ("operator", "data"),
-                ("release_id", "data"),
-            ];
-            dc::values(event, &wallet, MODULE_ACTIVE, &fields)
-        });
-        let registered = registered.is_some_and(|v| {
-            v[0] == hex::encode(module.module_pubkey)
-                && v[2] == hex::encode(self.target.operator)
-                && v[3] == hex::encode(module.release_id)
-        });
-        if !registered {
-            return Err("the module has no registration of its operator".into());
         }
         let now = self.chain.finalized_time().await?;
         let rows = self.chain.events(&self.order_contract, None).await?;
         let id = self.target.manifest.release_id;
         let serving = dc::serving(&self.release, &self.order_contract, &id, &rows, now)
-            .filter(|serving| serving.module_release_id == module.release_id)
-            .ok_or("the module is not the serving release for this daughter")?;
+            .ok_or("no module release serves this daughter")?;
+        if !self.registered(&serving.module_release_id).await? {
+            return Err("no module of the serving release is registered".into());
+        }
         let profiles = &self.target.manifest.hosting_profiles;
         let profiles: Vec<[u8; 32]> = profiles.iter().map(|p| p.sha256()).collect();
         // X3: the operator's current hosting entry with a hosting profile of this daughter.
@@ -663,145 +551,358 @@ impl ModuleHosting {
             })
             .find(|purchase| profiles.contains(&purchase.hosting_profile_sha256))
             .ok_or("no current hosting entry for this daughter")?;
-        let profile = hex::encode(purchase.hosting_profile_sha256);
-        let id = hex::encode(id);
-        purchase.tenant_sha256 = module.status["providers"][&purchase.provider_name]["daughters"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|d| d["release_id"] == id && d["hosting_profile_sha256"] == profile)
-            .and_then(|d| dc::bytes(d["tenant_sha256"].as_str()?))
-            .ok_or("the module cannot host this daughter now")?;
+        let recorded = || dc::recorded_tenant(&self.order_contract, purchase.provider, &rows);
+        purchase.tenant_sha256 = self
+            .target
+            .tenant
+            .or_else(recorded)
+            .ok_or("the operator's tenant is unknown")?;
         Ok(purchase)
     }
 
-    /// The preparation of the ordering wallet and then its one R2. Everything before R2 is
+    /// The log line of a pass that sent no R2, once for each new `reason`, so that a rental whose
+    /// hosting is refused is never silent.
+    fn unsent(&self, rental: &Rental, reason: Option<&String>) -> Option<Value> {
+        let mut sends = self.sends();
+        let last = &mut sends.entry(rental.identity).or_default().unsent;
+        if last.as_ref() == reason {
+            return None;
+        }
+        *last = reason.cloned();
+        let order = hex::encode(rental.order.order);
+        reason.map(|reason| json!({"sandbox_not_ordered":{"order":order,"error":reason}}))
+    }
+
+    /// Validate the purchase and the existing seller wallet before R2. Each check is
     /// resumed by the next call; an error means that no R2 was sent.
     async fn order(&self, rental: &Rental) -> Result<Outcome, String> {
-        let (key, wallet) = self.ordering(&rental.identity)?;
+        let _gate = self.order_gate.lock().await;
+        let wallet = self.seller_wallet;
+        if self.find(rental).await? != Found::None {
+            return Err("the rental already has an unresolved or paid hosting order".into());
+        }
+        let time = self.chain.finalized_time().await?;
+        let mut calls = self
+            .chain
+            .calls(&wallet, WALLET_SENT, &self.order_contract)
+            .await?;
+        calls.extend(
+            self.chain
+                .calls(&wallet, sandbox::CALL_FAILED, &self.order_contract)
+                .await?,
+        );
+        let refused = Self::refused(&calls, &wallet, &self.order_contract);
+        let orders = self.chain.events(&self.order_contract, None).await?;
+        let (settled, unanswered) = self.sent_orders(&calls, &orders, &wallet, &refused);
+        if !unanswered.is_empty() {
+            return Err("the seller wallet waits for its committed R2 result".into());
+        }
+        let pending: Vec<_> = self
+            .sends()
+            .values()
+            .filter_map(|s| s.order.clone())
+            .collect();
+        for call in pending {
+            if call.0.nonce.is_some_and(|n| settled.contains(&n)) {
+                continue;
+            }
+            if self.unresolved(&call, &refused, time).await {
+                return Err("the seller wallet waits for its previous R2 result".into());
+            }
+        }
         let purchase = self.purchase().await?;
-        let public = key.verifying_key().to_bytes();
-        // R2 and the later `delete_machine`.
-        let mut needed = 2 * self.call_cost();
-        let (account, _) = self.chain.account(&wallet).await?;
-        let initialized = matches!(account, Account::Initialized { .. });
-        if !initialized {
-            needed += self.chain.wallet_init_funding();
+        let deployed = self.chain.events(&wallet, Some(dc::ACCOUNT_INIT)).await?;
+        dc::buyer_wallet_init(&self.release, &self.seller_wallet_id, &deployed)
+            .ok_or("missing canonical seller Wallet deployment")?;
+        let seller = self.signer().await;
+        let public = seller.verifying_key().to_bytes();
+        let events = self
+            .chain
+            .events(
+                &wallet,
+                Some(tee_market_api::wallet_account::OPERATIONAL_KEY_EVENT),
+            )
+            .await?;
+        let (id, current, generation) = dc::wallet_authority(&self.release, &wallet, &events)
+            .ok_or("seller Wallet authority unavailable")?;
+        if id != self.seller_wallet_id || current != public || generation == 0 {
+            return Err("seller Wallet working key replaced or cleared; new orders paused".into());
         }
-        let needed = needed
-            .checked_add(purchase.price)
-            .ok_or("invalid module price")?;
-        if !self.funded(rental, &wallet, needed).await? {
-            return Err("the ordering wallet waits for its funding".into());
-        }
-        if !initialized {
-            self.chain.init(key.as_bytes()).await;
-            return Err("the ordering wallet waits for its Init".into());
-        }
-        let init = self.chain.events(&wallet, Some(dc::ACCOUNT_INIT)).await?;
-        dc::buyer_wallet_init(&self.release, &public, &init)
-            .ok_or("the ordering wallet has no successful Init")?;
         let (_, call) = sandbox::daughter_order(
             &self.release,
             &rental.order,
             &purchase,
-            &self.seller,
-            &public,
+            &seller,
+            &id,
+            generation,
+            &id,
         )
         .map_err(|_| "invalid daughter order")?;
-        let sent = self.call(&rental.identity, &key, call).await;
+        // R2: the assigned order number has at most the decimal digits of a u64.
+        let deletion = Self::deletion(self.order_contract, u64::MAX);
+        let admitted = |row: &&Event| row.event_name == "tee.daughter_order.admitted";
+        let fuel = tee_market_api::machine_fuel(orders.iter().filter(admitted).count());
+        if self.exhausted(rental, &call, &calls, fuel) {
+            return Err("the receiver reserve of this release is too small".into());
+        }
+        let cleanup = tee_market_api::MINER_ORDER_CLEANUP_FUEL;
+        let needed = call
+            .cost_with_fuel(fuel)
+            .map_err(|e| e.to_string())?
+            .checked_add(
+                deletion
+                    .cost_with_fuel(cleanup)
+                    .map_err(|e| e.to_string())?,
+            )
+            .ok_or("invalid module price")?;
+        self.check_purchase_balance(needed).await?;
+        // GOSH Sandbox §3: this key co-signs the assignment, also after a key change and a restart.
+        if !self.chain.keep_key(&rental.order.order, &seller).await {
+            return Err("the key of the order is not stored".into());
+        }
+        let sent = self.chain.fund_with_fuel(call, fuel).await;
         let outcome = sent.outcome;
-        self.sends().entry(rental.identity).or_default().order = Some(sent);
+        self.sends().entry(rental.identity).or_default().order = self.timed(sent);
         Ok(outcome)
+    }
+
+    /// W1 evidence outlives the sender process. A committed deletion or refund for this
+    /// exact order is pending until its receiver result or a native refusal is read.
+    /// A different order on the same wallet never counts as this one's request.
+    async fn cleanup_call(
+        &self,
+        wallet: &A64,
+        method: &str,
+        order: u64,
+    ) -> Result<(Option<u64>, Vec<u64>, Vec<Event>), String> {
+        let events = self
+            .chain
+            .reserve_history(wallet, &self.order_contract)
+            .await?;
+        let body = json!({"order":order});
+        let latest = self.sent_nonces(&events, wallet, method, Some(&body)).pop();
+        let refused = Self::refused(&events, wallet, &self.order_contract);
+        Ok((latest, refused, events))
+    }
+
+    /// R3, X13.1: the ordering wallet asks the order contract for the price that it still holds
+    /// for the disposed `order`, and pays the whole refund chain. The caller sees the accepted
+    /// request in the contract's events. `Ok(true)` after a refusal.
+    async fn refund(&self, rental: &Rental, wallet: &A64, order: u64) -> Result<bool, String> {
+        // Observe the earlier-call expiry before history: a previously queued call can
+        // commit in the block which makes the expiry definitive.
+        let time = self.chain.finalized_time().await?;
+        let earlier = self.earlier_call(&rental.order.order, time).await?;
+        let (committed, refused, calls) = self
+            .cleanup_call(wallet, "miner.order.transfer", order)
+            .await?;
+        let value = tee_market_api::MINER_ORDER_COLLECT_FUNDING;
+        let call = WalletCall {
+            to: self.order_contract,
+            method: "miner.order.transfer".into(),
+            body: json!({"order":order}),
+            value,
+        };
+        let fuel = tee_market_api::MINER_ORDER_CLEANUP_FUEL;
+        if self.exhausted(rental, &call, &calls, fuel) {
+            return Ok(true);
+        }
+        // An earlier run with another amount may have run out of it. This one asks once more.
+        let exhausted = |nonce: &u64| {
+            let failed = |row| sandbox::call_failed(row, wallet);
+            let mut failed = calls.iter().filter_map(failed);
+            failed.any(|f| f.to == self.order_contract && f.nonce == *nonce && f.status == 31)
+        };
+        if let Some(nonce) = committed.filter(|nonce| !exhausted(nonce)) {
+            return Ok(refused.contains(&nonce));
+        }
+        let refund = self
+            .sends()
+            .get(&rental.identity)
+            .and_then(|s| s.refund.clone());
+        if let Some(call) = refund {
+            if call.0.nonce.is_some_and(|nonce| refused.contains(&nonce)) {
+                return Ok(true);
+            }
+            if self.unresolved(&call, &refused, time).await {
+                return Ok(false);
+            }
+        } else if earlier && committed.is_none() {
+            return Ok(false);
+        }
+        self.check_balance(call.cost_with_fuel(fuel).map_err(|e| e.to_string())?, 0)
+            .await?;
+        let sent = self.chain.fund_with_fuel(call, fuel).await;
+        self.sends().entry(rental.identity).or_default().refund = self.timed(sent);
+        Ok(false)
     }
 }
 
 #[async_trait]
 impl Hosting for ModuleHosting {
     async fn find(&self, rental: &Rental) -> Result<Found, String> {
-        let (_, wallet) = self.ordering(&rental.identity)?;
+        let wallet = self.seller_wallet;
         let rows = self.chain.events(&self.order_contract, None).await?;
         if let Some(paid) = self.paid(&rental.order, &wallet, &rows) {
-            // A paid order stays an attempt until its whole delivery is proved.
-            return Ok(match self.delivered(&paid, &rows).await? {
-                Some(placed) => Found::Placed(Box::new(placed)),
-                None if dc::recorded_since(&self.order_contract, paid.order, &rows).is_none()
-                    && self.retired(&paid.release_id).await? =>
-                {
-                    Found::Retired
-                }
-                None => Found::Attempt,
-            });
+            self.sends().entry(rental.identity).or_default().order = None;
+            // A paid order stays an attempt until its whole delivery is read.
+            if let Some(placed) = self.delivered(&paid, &rows).await? {
+                let signer = placed.lineage.as_ref().map(|l| l.ordering_signer);
+                self.sends().entry(rental.identity).or_default().signer = signer;
+                return Ok(Found::Placed(Box::new(placed)));
+            }
+            if dc::recorded_since(&self.order_contract, paid.order, &rows).is_some() {
+                return Ok(Found::Attempt);
+            }
+            if self.retired(&paid.release_id).await? {
+                return Ok(Found::Retired);
+            }
+            let given_up = self.given_up(&paid, &rows).await?;
+            return Ok(given_up.map_or(Found::Attempt, Found::Failed));
         }
-        // No R2 yet: a call of the dedicated wallet to the order contract can still be one.
-        let earlier = self.earlier_call(&rental.order.order).await?;
-        let calls = self.chain.events(&wallet, None).await?;
+        // No R2 yet: a call of the seller wallet to the order contract can still be one.
+        let time = self.chain.finalized_time().await?;
+        let earlier = self.earlier_call(&rental.order.order, time).await?;
+        let mut calls = self
+            .chain
+            .calls(&wallet, WALLET_SENT, &self.order_contract)
+            .await?;
+        calls.extend(
+            self.chain
+                .calls(&wallet, sandbox::CALL_FAILED, &self.order_contract)
+                .await?,
+        );
         let refused = Self::refused(&calls, &wallet, &self.order_contract);
-        let sent = calls.iter().any(|(event, _)| {
-            dc::values(event, &wallet, WALLET_SENT, &SENT_FIELDS).is_some_and(|v| {
-                sandbox::address(v[1]) == Some(self.order_contract)
-                    && !dc::number(v[0]).is_some_and(|nonce| refused.contains(&nonce))
-            })
-        });
+        let (_, mut sent) = self.sent_orders(&calls, &rows, &wallet, &refused);
+        // The digest of a call names no rental: only this run knows that a call was another's.
+        for (identity, sends) in self.sends().iter() {
+            if *identity != rental.identity {
+                let nonce = sends.order.as_ref().and_then(|call| call.0.nonce);
+                sent.retain(|sent| Some(*sent) != nonce);
+            }
+        }
         let order = self
             .sends()
             .get(&rental.identity)
             .and_then(|s| s.order.clone());
-        let unresolved = match order {
-            Some(call) => self.unresolved(&call, &refused).await,
-            None => false,
-        };
-        if sent || unresolved {
-            return Ok(Found::Attempt);
+        // Only this run knows of which rental its own unanswered call is.
+        if let Some(call) = order {
+            let own = call.0.nonce.is_some_and(|nonce| sent.contains(&nonce));
+            if own || self.unresolved(&call, &refused, time).await {
+                return Ok(Found::Attempt);
+            }
+        }
+        if !sent.is_empty() {
+            return Ok(Found::Unresolved);
         }
         // Only an initialized wallet sent an R2.
-        let initialized = |(event, _): &(Event, Inbound)| event.event_name == dc::ACCOUNT_INIT;
-        if earlier && calls.iter().any(initialized) {
+        let init = if earlier {
+            self.chain.events(&wallet, Some(dc::ACCOUNT_INIT)).await?
+        } else {
+            Vec::new()
+        };
+        if earlier && !init.is_empty() {
             return Ok(Found::Unresolved);
         }
         Ok(Found::None)
     }
 
     async fn provision(&self, rental: &Rental) -> Outcome {
-        self.order(rental).await.unwrap_or(Outcome::Refused)
+        let ordered = self.order(rental).await;
+        if let Some(line) = self.unsent(rental, ordered.as_ref().err()) {
+            println!("{line}");
+        }
+        ordered.unwrap_or(Outcome::Refused)
     }
 
     async fn co_sign(&self, placed: &Placed, assignment: &Assignment) -> Option<[u8; 64]> {
-        let identity = sbc3::rental_correlation(
-            &self.release.network,
-            &assignment.lease,
-            &self.seller_wallet,
-        );
-        let (key, wallet) = self.ordering(&identity).ok()?;
+        let wallet = self.seller_wallet;
         let ours = matches!(
             &placed.placement,
             Placement::Module { module_operator, ordering_wallet, .. }
                 if *module_operator == self.target.operator && *ordering_wallet == wallet
         );
-        ours.then(|| key.sign(&assignment.sha256()).to_bytes())
+        if !ours || assignment.seller_wallet != self.seller_wallet {
+            return None;
+        }
+        let rows = self.chain.events(&self.order_contract, None).await.ok()?;
+        if assignment.network != self.release.network
+            || assignment.allocation != placed.placement.sha256()
+        {
+            return None;
+        }
+        let Placement::Module {
+            order: order_number,
+            provider,
+            hosting_profile_sha256,
+            ..
+        } = &placed.placement
+        else {
+            return None;
+        };
+        let ordered = rows.iter().find(|event| {
+            dc::paid_daughter_order(&self.order_contract, &rows, &self.release, event).is_some_and(
+                |(paid, seller)| {
+                    seller == self.seller_wallet
+                        && paid.ordering_wallet == wallet
+                        && paid.order == *order_number
+                        && paid.lease == assignment.lease
+                        && paid.provider == *provider
+                        && paid.hosting_profile_sha256 == *hosting_profile_sha256
+                },
+            )
+        })?;
+        // GOSH Sandbox §3: the original key of the order co-signs, also after the Wallet has another.
+        let original = dc::ordering_signer(ordered, &self.order_contract)?;
+        let key = self.held(&original)?;
+        Some(key.sign(&assignment.sha256()).to_bytes())
     }
 
     async fn clean(&self, rental: &Rental, placed: Option<&Placed>) -> Result<bool, String> {
-        let (key, wallet) = self.ordering(&rental.identity)?;
+        let _gate = self.order_gate.lock().await;
+        let wallet = self.seller_wallet;
+        let now = self.chain.finalized_time().await?;
         let rows = self.chain.events(&self.order_contract, None).await?;
         let Some(paid) = self.paid(&rental.order, &wallet, &rows) else {
             return Ok(self.find(rental).await? == Found::None);
         };
         let order = paid.order.to_string();
         let of = |name: &str, fields: &[(&str, &str)], at: usize| {
-            rows.iter().any(|(event, _)| {
+            rows.iter().any(|event| {
                 dc::values(event, &self.order_contract, name, fields)
                     .is_some_and(|v| v[at] == order)
             })
         };
+        let recorded = dc::recorded_since(&self.order_contract, paid.order, &rows).is_some();
         // R7 accepts only the module's signed confirmed absence (outcome 0 or 2).
-        let completed = [
-            ("answer_sha256", "data"),
-            ("order", "u64"),
-            ("outcome", "u64"),
-        ];
-        if of(DELETE_COMPLETED, &completed, 1) {
-            return Ok(true);
+        let completed = rows.iter().find_map(|event| {
+            let fields = [
+                ("answer_sha256", "data"),
+                ("module_generation", "u64"),
+                ("module_release_id", "data"),
+                ("order", "u64"),
+                ("outcome", "u64"),
+            ];
+            let v = dc::values(event, &self.order_contract, DELETE_COMPLETED, &fields)?;
+            (v[3] == order).then_some(v)
+        });
+        if let Some(completed) = completed {
+            // R3, R7: the price goes to the operator with a recorded delivery and when the module
+            // that sold the order confirmed outcome 0; otherwise the contract still holds it.
+            let outcome = completed[4];
+            let sold = completed[2] == hex::encode(paid.module_release_id)
+                && dc::number(completed[1]) == Some(paid.module_generation);
+            let requested = [("module_generation", "u64"), ("order", "u64")];
+            let sent = [("amount", "u128"), ("order", "u64")];
+            if recorded
+                || (outcome == "0" && sold)
+                || paid.price == 0
+                || of(REFUND_REQUESTED, &requested, 1)
+                || of(REFUND_SENT, &sent, 1)
+            {
+                return Ok(true);
+            }
+            return self.refund(rental, &wallet, paid.order).await;
         }
         if of(
             DELETE_ORDERED,
@@ -811,39 +912,42 @@ impl Hosting for ModuleHosting {
             return Ok(false);
         }
         // A delivery recorded since find must go through the placed rental's release path.
-        if placed.is_none() && dc::recorded_since(&self.order_contract, paid.order, &rows).is_some()
-        {
+        if placed.is_none() && recorded {
             return Ok(false);
         }
-        let calls = self
-            .chain
-            .events(&wallet, Some(sandbox::CALL_FAILED))
+        let earlier = self.earlier_call(&rental.order.order, now).await?;
+        let (committed, refused, calls) = self
+            .cleanup_call(&wallet, "miner.order.delete_machine", paid.order)
             .await?;
-        let refused = Self::refused(&calls, &wallet, &self.order_contract);
+        if committed.is_some_and(|nonce| !refused.contains(&nonce)) {
+            return Ok(false);
+        }
+        let call = Self::deletion(self.order_contract, paid.order);
+        let fuel = tee_market_api::MINER_ORDER_CLEANUP_FUEL;
+        if self.exhausted(rental, &call, &calls, fuel) {
+            return Ok(false);
+        }
         let delete = self
             .sends()
             .get(&rental.identity)
             .and_then(|s| s.delete.clone());
         if let Some(call) = delete {
-            if self.unresolved(&call, &refused).await {
+            if self.unresolved(&call, &refused, now).await {
                 return Ok(false);
             }
+        } else if earlier {
+            return Ok(false);
         }
-        if self.funded(rental, &wallet, self.call_cost()).await? {
-            let call = WalletCall {
-                to: self.order_contract,
-                method: "miner.order.delete_machine".into(),
-                body: json!({"order":paid.order}),
-                value: 0,
-            };
-            let sent = self.call(&rental.identity, &key, call).await;
-            self.sends().entry(rental.identity).or_default().delete = Some(sent);
-        }
+        self.check_balance(call.cost_with_fuel(fuel).map_err(|e| e.to_string())?, 0)
+            .await?;
+        let sent = self.chain.fund_with_fuel(call, fuel).await;
+        self.sends().entry(rental.identity).or_default().delete = self.timed(sent);
         Ok(false)
     }
 
-    async fn connect(&self, endpoint: &Origin) -> Option<Box<dyn Connection>> {
-        Some(Box::new(self.tls.open(endpoint).await.ok()?))
+    async fn connect(&self, rental: &Rental, endpoint: &Origin) -> Option<Box<dyn Connection>> {
+        let key = self.key_of(rental);
+        Some(Box::new(self.tls.open(endpoint, &key).await.ok()?))
     }
 }
 

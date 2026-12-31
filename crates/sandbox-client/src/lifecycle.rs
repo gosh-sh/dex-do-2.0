@@ -1,16 +1,18 @@
-//! GOSH Sandbox §§2, 4-5 and Interfaces §4.3: the order's lifecycle from its proven events and
-//! the exact Delivery of the order's selected seller from the linked finalized `stream.invoice` transaction.
+//! GOSH Sandbox §§2, 4-5 and Interfaces §4.3: the order's lifecycle from its events and
+//! the exact Delivery of the order's selected seller from the parts of its `lease_delivered`.
 
 use crate::order::Prepared;
 use crate::{Error, Result};
 use sandbox_records::sbc3::{self, Carrier, Certificate, Registration};
-use sandbox_records::{Delivery, NetworkRelease, Record, A64};
-use tee_event_proof::{Event, Inbound};
+use sandbox_records::{Delivery, NetworkRelease, Record, Session, A64};
+use tee_seller::address;
+use tee_seller::avm_events::Event;
 use tee_seller::sandbox::{self as seller, Closed, Delivered, VerifiedOrder, ORDER_CREATED};
 
 /// The verified delivery of the order's selected seller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedDelivery {
+    pub payer: A64,
     pub delivered: Delivered,
     pub delivery: Delivery,
     /// The exact canonical Delivery opening bytes.
@@ -20,11 +22,12 @@ pub struct VerifiedDelivery {
     pub registration: Registration,
 }
 
-/// The order as its proven events show it.
+/// The order as its events show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lifecycle {
-    /// No proven successful funded init: not a valid order (§2).
+    /// No successful funded init: not a valid order (§2).
     Absent,
+    AwaitingFunding,
     Pending,
     Active(Box<VerifiedDelivery>),
     Closed {
@@ -37,8 +40,10 @@ impl Prepared {
     /// The facts a verified created event of this exact order carries.
     pub fn verified(&self) -> VerifiedOrder {
         VerifiedOrder {
+            payer: self.payer,
+            funding_wallet: self.init.funding_wallet.clone(),
             order: self.address,
-            terms: self.init.terms.clone(),
+            terms: self.init.order.terms.clone(),
             terms_sha256: self.terms_sha256,
             rent: self.rent,
             nonce: self.nonce,
@@ -47,50 +52,50 @@ impl Prepared {
     }
 }
 
-/// Applies the order's proven events, in chain order, to its lifecycle. Every event must be the
-/// order's own; a malformed or unlinked fact refuses the whole reading.
-pub fn observe(
-    release: &NetworkRelease,
-    order: &Prepared,
-    events: &[(Event, Inbound)],
-) -> Result<Lifecycle> {
+/// Applies the order's events, in chain order, to its lifecycle. Every event must be the
+/// order's own; a malformed or incomplete fact refuses the whole reading.
+pub fn observe(release: &NetworkRelease, order: &Prepared, events: &[Event]) -> Result<Lifecycle> {
     observe_order(release, &order.verified(), events)
 }
 
 /// [`observe`] of the order whose verified created event carries exactly `order`; the daughter,
-/// which holds no prepared order, takes it from the order's first proven event.
+/// which holds no prepared order, takes it from the order's first event.
 pub fn observe_order(
     release: &NetworkRelease,
     order: &VerifiedOrder,
-    events: &[(Event, Inbound)],
+    events: &[Event],
 ) -> Result<Lifecycle> {
     advance(release, order, Lifecycle::Absent, events)
 }
 
-/// Applies the order's next proven events, in chain order, to the lifecycle `state` that its
+/// Applies the order's next events, in chain order, to the lifecycle `state` that its
 /// earlier events gave.
 pub fn advance(
     release: &NetworkRelease,
     order: &VerifiedOrder,
     mut state: Lifecycle,
-    events: &[(Event, Inbound)],
+    events: &[Event],
 ) -> Result<Lifecycle> {
-    for (event, inbound) in events {
+    for event in events {
         state = match (state, event.event_name.as_str()) {
             (Lifecycle::Absent, ORDER_CREATED) => {
-                let verified = seller::verify(event, inbound, release)
+                let verified = seller::verify_init(events, release, &order.funding_wallet)
                     .map_err(|_| Error::Unverified("order_created"))?;
                 if verified != *order {
                     return Err(Error::Unverified("order_created of another order"));
                 }
+                Lifecycle::AwaitingFunding
+            }
+            (Lifecycle::AwaitingFunding, seller::ORDER_FUNDED)
+                if seller::principal_funded(order, event) =>
+            {
                 Lifecycle::Pending
             }
             (Lifecycle::Pending, seller::LEASE_DELIVERED) => {
                 let delivered = seller::lease_delivered(event, &order.order)
                     .ok_or(Error::Unverified("lease_delivered"))?;
-                Lifecycle::Active(Box::new(verified_delivery_of(
-                    release, order, &delivered, inbound,
-                )?))
+                let delivery = verified_delivery_of(release, order, &delivered, event)?;
+                Lifecycle::Active(Box::new(delivery))
             }
             (s @ (Lifecycle::Pending | Lifecycle::Active(_)), seller::LEASE_CLOSED) => {
                 let closed = seller::lease_closed(event, &order.order)
@@ -106,7 +111,8 @@ pub fn advance(
             }
             // Other order events (release_requested, native refusals) change no lifecycle here.
             (s, name)
-                if name != ORDER_CREATED
+                if name != seller::ORDER_FUNDED
+                    && name != ORDER_CREATED
                     && name != seller::LEASE_DELIVERED
                     && name != seller::LEASE_CLOSED =>
             {
@@ -119,19 +125,18 @@ pub fn advance(
 }
 
 /// The daughter's reading of the order at `lease` (GOSH Sandbox §3, Interfaces §4.2): the
-/// verified created facts from the order's first proven `tee.sandbox.order_created`, which must be
+/// verified created facts from the order's `tee.sandbox.order_created`, which must be
 /// the funded created event of exactly `lease`, and the lifecycle of all its events; `None`
 /// without it. The VM's own `avm.account.init` of the deploy precedes it (§2).
 pub fn observe_lease(
     release: &NetworkRelease,
     lease: &A64,
-    events: &[(Event, Inbound)],
+    events: &[Event],
 ) -> Result<Option<(VerifiedOrder, Lifecycle)>> {
-    let Some((event, inbound)) = events.iter().find(|(e, _)| e.event_name == ORDER_CREATED) else {
+    if !events.iter().any(|e| e.event_name == ORDER_CREATED) {
         return Ok(None);
-    };
-    let order =
-        seller::verify(event, inbound, release).map_err(|_| Error::Unverified("order_created"))?;
+    }
+    let order = seller::verify(events, release).map_err(|_| Error::Unverified("order_created"))?;
     if order.order != *lease {
         return Err(Error::Unverified("order_created of another order"));
     }
@@ -139,22 +144,14 @@ pub fn observe_lease(
     Ok(Some((order, observed)))
 }
 
-fn split(a: &A64) -> ([u8; 32], [u8; 32]) {
-    let mut d = [0; 32];
-    let mut x = [0; 32];
-    d.copy_from_slice(&a[..32]);
-    x.copy_from_slice(&a[32..]);
-    (d, x)
-}
-
-/// Interfaces §4.3: the exact Delivery and stamped carrier of the linked transaction.
+/// Interfaces §4.3: the exact Delivery and stamped carrier of the `lease_delivered` `event`.
 pub fn verified_delivery(
     release: &NetworkRelease,
     order: &Prepared,
     delivered: &Delivered,
-    inbound: &Inbound,
+    event: &Event,
 ) -> Result<VerifiedDelivery> {
-    verified_delivery_of(release, &order.verified(), delivered, inbound)
+    verified_delivery_of(release, &order.verified(), delivered, event)
 }
 
 /// [`verified_delivery`] of the order whose verified created event carries exactly `order`.
@@ -162,24 +159,20 @@ pub fn verified_delivery_of(
     release: &NetworkRelease,
     order: &VerifiedOrder,
     delivered: &Delivered,
-    inbound: &Inbound,
+    event: &Event,
 ) -> Result<VerifiedDelivery> {
     let bad = |what| Error::Unverified(what);
-    // The W4 `stream.invoice` from the selected seller's wallet to this order (§4, M C9).
-    if inbound.deploy
-        || inbound.method_id != tee_seller::method_id("stream.invoice")
-        || inbound.destination != split(&order.order)
-        || inbound.source != Some(split(&delivered.seller_wallet))
-    {
-        return Err(bad("delivery transaction"));
-    }
-    // G12 ABI bytes: u32le length, then the content.
-    let content = inbound
-        .body
-        .get(4..)
-        .filter(|c| u32::try_from(c.len()).is_ok_and(|n| inbound.body[..4] == n.to_le_bytes()))
-        .ok_or(bad("delivery carrier"))?;
-    let carrier = Carrier::parse(content).map_err(|_| bad("delivery carrier"))?;
+    // §4: what the order took from the selected seller's wallet.
+    let part = event.part("tee.sandbox.delivery_carrier");
+    let stamped = part.and_then(|part| hex::decode(part.field("carrier", "data")?).ok());
+    let stamped = stamped.filter(|carrier| carrier.len() == sbc3::CARRIER_LEN);
+    let opening = event.joined("tee.sandbox.delivery");
+    let opening = opening.ok_or(bad("delivery opening"))?;
+    let length = u32::try_from(opening.len()).map_err(|_| bad("delivery opening"))?;
+    let mut content = stamped.ok_or(bad("delivery carrier"))?;
+    content.extend_from_slice(&length.to_le_bytes());
+    content.extend_from_slice(&opening);
+    let carrier = Carrier::parse(&content).map_err(|_| bad("delivery carrier"))?;
     let opening = carrier.delivery.ok_or(bad("delivery trailer"))?;
     let certificate = Certificate::parse(&carrier.certificate).map_err(|_| bad("sbc3"))?;
     let p = &certificate.preimage;
@@ -212,12 +205,42 @@ pub fn verified_delivery_of(
         return Err(bad("delivery opening"));
     }
     Ok(VerifiedDelivery {
+        payer: order.payer,
         delivered: *delivered,
         delivery_bytes: opening.to_vec(),
         delivery,
         carrier: carrier.stamped(),
         registration: carrier.registration,
     })
+}
+
+/// Extensions X12: a binding that replaced the delivery, with the chain time of its event.
+pub type Replacement = ([u8; 32], u64);
+
+/// Extensions X12: the replacements of the `selected` delivery that the order's events give, in
+/// chain order, and the address box of the current binding: that of the last replacement, from the
+/// Session of its `tee.sandbox.rekey`, or the delivered one.
+pub fn current(
+    selected: &VerifiedDelivery,
+    events: &[Event],
+) -> Result<(Vec<Replacement>, [u8; address::LEN])> {
+    let m = &selected.delivery.manifest;
+    let mut bindings = Vec::new();
+    let mut endpoint = m.endpoint;
+    for event in events.iter().filter(|e| e.event_name == seller::REKEY) {
+        let bad = Error::Unverified("rekey event");
+        let Some(rekeyed) = seller::rekey(event, &m.lease) else {
+            return Err(bad);
+        };
+        let session = event.joined("tee.sandbox.session");
+        let session = session.and_then(|session| Session::from_canonical(&session).ok());
+        let Some(session) = session.filter(|s| s.sha256() == rekeyed.session_sha256) else {
+            return Err(bad);
+        };
+        bindings.push((rekeyed.binding_sha256, event.time));
+        endpoint = session.endpoint;
+    }
+    Ok((bindings, endpoint))
 }
 
 pub use tee_seller::daughter_chain::{buyer_wallet_init, ACCOUNT_INIT};

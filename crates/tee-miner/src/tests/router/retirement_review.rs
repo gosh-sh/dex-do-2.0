@@ -51,19 +51,9 @@ pub(super) fn miner(attestor: Arc<dyn Attestor>) -> Arc<Miner> {
 fn key_mark(first: Arc<Miner>) -> Arc<crate::key_mark::KeyMark> {
     let first = Mutex::new(Some(first));
     let found = crate::seal::Found::default();
-    let (key_mark, _failed) = crate::key_mark::KeyMark::new(found, move |_, mut stop| {
-        let miner = first
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap_or_else(|| miner(Arc::new(MockAttestor::default())));
-        let certificates = Arc::new(crate::tls::CertificateState::new(miner.tls_identity()));
-        let maintain: futures_util::future::BoxFuture<'static, Result<(), String>> =
-            Box::pin(async move {
-                let _ = stop.wait_for(|stopped| *stopped).await;
-                Ok(())
-            });
-        Ok((miner, certificates, maintain))
+    let (key_mark, _failed) = crate::key_mark::KeyMark::new(found, move |_| {
+        let old = first.lock().unwrap().take();
+        Ok(old.unwrap_or_else(|| miner(Arc::new(MockAttestor::default()))))
     });
     key_mark
 }

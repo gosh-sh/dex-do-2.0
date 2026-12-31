@@ -331,7 +331,6 @@ async fn retirement_handoff_releases_intake_before_a_blocked_network_write() {
             gate: gate.clone(),
         },
         mark.clone().operator_router(),
-        Duration::from_secs(30),
     ));
     client.write_all(b"GET /v1/purchase-report?profile=https://router.provider.test/v1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
     bounded(gate.entered.notified()).await;
@@ -675,7 +674,6 @@ async fn retirement_stream_handoff_does_not_wait_for_a_slow_client_write() {
             gate: gate.clone(),
         },
         mark.clone().tool_router("alpha"),
-        BOUND,
     ));
     let body = json!({"messages":[], "script":"stream_write"}).to_string();
     client.write_all(format!(
@@ -695,5 +693,53 @@ async fn retirement_stream_handoff_does_not_wait_for_a_slow_client_write() {
     bounded(server).await.unwrap();
     assert!(wire.starts_with(b"HTTP/1.1 200"));
     assert!(!wire.windows(b"after".len()).any(|part| part == b"after"));
+    mark.shutdown();
+}
+
+/// A client has taken the head, but no provider event is available to it yet.
+#[tokio::test]
+async fn rotation_after_the_head_delivers_no_more_of_the_retired_stream() {
+    use tokio::io::AsyncReadExt;
+    let stand = router_stand(4).await;
+    let provider = &stand.providers[0];
+    provider.script(
+        "after_head",
+        vec![
+            Step::Head(200, SSE),
+            Step::Signal("head"),
+            Step::Wait("continue"),
+            content("retired"),
+            done(),
+        ],
+    );
+    let mark = rotation(stand.api.miner.clone(), Arc::new(MockAttestor::default()));
+    admitted(&mark, 0).await;
+    let (stream, mut client) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(crate::tls::serve_connection(
+        stream,
+        mark.clone().tool_router("alpha"),
+    ));
+    let body = json!({"messages":[], "script":"after_head"}).to_string();
+    client.write_all(format!(
+        "POST /v1/infer?profile=https://router.provider.test/v1&model=m1&context={}&stream=true HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        hex::encode([0x6a;32]),body.len()
+    ).as_bytes()).await.unwrap();
+    provider.reached("head").await;
+    let mut head = vec![];
+    bounded(async {
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.unwrap());
+            assert!(head.len() < 65536);
+        }
+    })
+    .await;
+    assert!(head.starts_with(b"HTTP/1.1 200"));
+    bounded(admitted(&mark, 1)).await;
+    provider.release("continue");
+    let mut rest = Vec::new();
+    bounded(client.read_to_end(&mut rest)).await.unwrap();
+    bounded(server).await.unwrap();
+    // Hyper finishes the chunked transport. No retired payload or trailer follows.
+    assert_eq!(rest, b"0\r\n\r\n");
     mark.shutdown();
 }

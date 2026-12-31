@@ -6,9 +6,10 @@
 //! original native order. The selected endpoint, allocation identity and typed
 //! collateral open facts about the actual allocation for independent appraisal.
 
+use rand_core::{OsRng, RngCore};
 use sandbox_records::{
     canon::{self, Origin, Reader},
-    BootKey, Placement, Profile, Record,
+    Boot, BootKey, Placement, Profile, Record,
 };
 use std::{
     io::Write,
@@ -36,6 +37,7 @@ pub const HOST: &str = "/run/gosh-sandbox/boot-input.json";
 pub const RUNTIME: &str = "/run/gosh-sandbox";
 pub const R2_LOCATOR: &str = "r2-locator";
 pub const PUBLIC_IP: &str = "public-ip";
+pub const PORT: &str = "port";
 pub const MACHINE_ID: &str = "machine-id";
 /// The runsc state, the OCI bundle and envd's socket directory of the one launch.
 pub const LAUNCH: &str = "/run/gosh-sandbox/launch";
@@ -48,6 +50,8 @@ pub struct Host {
     pub placement: Placement,
     pub endpoint: Origin,
     pub key: BootKey,
+    /// Interfaces §4: the key of the parent on the direct VLEK route, which the renter names.
+    pub parent_pubkey: Option<[u8; 32]>,
     /// The offered profile, one of the manifest's ProfileEntry profiles.
     pub profile: Profile,
     /// The exact verification input of the platform's evidence (Interfaces §4.2).
@@ -55,6 +59,27 @@ pub struct Host {
 }
 
 impl Host {
+    /// The Boot of this start (GOSH Sandbox §4), with its random nonce.
+    pub fn boot(
+        &self,
+        network: [u8; 32],
+        daughter_release: [u8; 32],
+        tls_spki_sha256: [u8; 32],
+    ) -> Boot {
+        let mut nonce = [0; 32];
+        OsRng.fill_bytes(&mut nonce);
+        Boot {
+            network,
+            placement: self.placement.clone(),
+            daughter_release,
+            profile: self.profile,
+            tls_spki_sha256,
+            endpoint: self.endpoint,
+            nonce,
+            key: self.key,
+        }
+    }
+
     pub fn to_canonical(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         let mut object = canon::obj(&mut bytes);
@@ -72,15 +97,18 @@ impl Host {
         if let BootKey::MachineIdSha256(identity) = &self.key {
             canon::hex(object.key("machine_id_sha256"), identity);
         }
+        if let Some(key) = &self.parent_pubkey {
+            canon::hex(object.key("parent_pubkey"), key);
+        }
         self.placement.encode(object.key("placement"));
         self.profile.encode(object.key("profile"));
         object.end();
         bytes
     }
 
-    /// Canonical `{assignment_pubkey?,collateral,endpoint,machine_id_sha256?,placement,
-    /// profile}`, with `assignment_pubkey` exactly for VLEK and `machine_id_sha256`
-    /// exactly for module placement (GOSH Sandbox §4 Boot).
+    /// Canonical `{assignment_pubkey?,collateral,endpoint,machine_id_sha256?,parent_pubkey?,
+    /// placement,profile}`, with `assignment_pubkey` and `parent_pubkey` exactly for VLEK and
+    /// `machine_id_sha256` exactly for module placement (GOSH Sandbox §4 Boot).
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let bad = |_| "invalid host inputs".to_owned();
         let mut reader = Reader::new(bytes).map_err(bad)?;
@@ -108,6 +136,11 @@ impl Host {
         } else {
             None
         };
+        let parent_pubkey = if o.has("parent_pubkey") {
+            Some(o.key("parent_pubkey").and_then(|r| r.hex()).map_err(bad)?)
+        } else {
+            None
+        };
         let placement = o
             .key("placement")
             .and_then(Placement::decode)
@@ -115,15 +148,16 @@ impl Host {
         let profile = o.key("profile").and_then(Profile::decode).map_err(bad)?;
         o.end().map_err(bad)?;
         reader.finish().map_err(bad)?;
-        let key = match (&placement, assignment, machine) {
-            (Placement::Vlek { .. }, Some(k), None) => BootKey::AssignmentPubkey(k),
-            (Placement::Module { .. }, None, Some(h)) => BootKey::MachineIdSha256(h),
+        let key = match (&placement, assignment, parent_pubkey, machine) {
+            (Placement::Vlek { .. }, Some(k), Some(_), None) => BootKey::AssignmentPubkey(k),
+            (Placement::Module { .. }, None, None, Some(h)) => BootKey::MachineIdSha256(h),
             _ => return Err("invalid host inputs".to_owned()),
         };
         Ok(Self {
             placement,
             endpoint,
             key,
+            parent_pubkey,
             profile,
             collateral,
         })

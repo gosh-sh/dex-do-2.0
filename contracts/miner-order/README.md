@@ -3,12 +3,8 @@
 `miner-order-contract` implements market rules R1 through R6 as an AVM
 MessageIsolated Rust contract, one for each module operator. The builder
 manifest defines the `miner.order` methods and their legal status codes. Build
-it with SDK
-`5f7d218ca7d947fb60c00ca772c006674ea427f7` and qualify it with runtime
-`8fd9a745b2cd7c3b817c2f16842c915bcbd259c9`.
-The SDK release is 0.7.2, tag `avm-dev-8fd9a745b2cd-sdk-5f7d218ca7d9`;
-the Linux x86-64 bundle SHA-256 is
-`d1d4f8ed58d0a28bf16bcf6d952852d3356add70738ba40155f85b8847e07d17`.
+and qualify it with the SDK bundle and the runtime pinned in
+[`../avm-sdk.json`](../avm-sdk.json).
 
 The init data is the 320 raw bytes of the ten package ids (K1), from which the
 contract computes the code store's address. The module operator's address is
@@ -18,6 +14,10 @@ contract into the GOSH DApp, the code store's. Initialization is
 permissionless because the K1 address binds those constructor inputs.
 
 Each method accepts one ABI `bytes` value containing its exact R5 JSON object.
+Object field names must be strictly increasing in decoded UTF-8 order,
+including objects nested in arrays. The contract checks the original input
+before typed decoding; it does not sort an incoming request. Senders must encode
+their objects in this order. This does not change the private state encoding.
 The pinned ABI metadata grammar cannot list the single-segment name `receive`.
 Its handler and numeric selector, derived from the unchanged name `receive`,
 remain callable with canonical messages carrying ABI bytes for `{}`. This one
@@ -102,10 +102,24 @@ deployment require separate qualification.
 
 `src/daughter.rs` implements market rule R7 with its R2 order form and R3
 refunds for GOSH Sandbox daughter CVMs. Init keeps the K1 package vector; an
-account without it answers `not_ready` (1005) to every daughter call. The state
-JSON adds, only when non-empty, the admitted daughter releases with their
-ServiceBinding digests, the newest serving module release and generation, and
-the pending daughter orders. `miner.order.admit_daughter` and
+account without it answers `not_ready` (1005) to every daughter call. The state includes the admitted daughter releases with their ServiceBinding
+digests, the newest serving module release and generation, and the pending
+daughter orders. The first new daughter order on a drained account switches to
+MO02 indexed storage (MO03 for a configured 388-byte Root vector); a legacy JSON account with outstanding daughter orders
+retains its legacy representation until they settle and refuses new daughter
+purchases during that drain. The native owner-key
+prefix and call/event ABI are unchanged. MO02 has a 591-byte core (MO03 has 627 bytes, preserving `ROOT` + 32-byte account id) (including
+ABI length and owner-key prefix), followed by JSON metadata of the exact
+specified length, followed by 633-byte machine records in ascending order
+number. The core retains the total of held prices. Machine operations binary
+search only the requested row and patch changed bytes; order appends one row,
+and transfer uses the aggregate held prices without walking the machine list.
+Expired miner admissions are filtered before operations using admission
+metadata. Completed records are removed by their exact range. The physical
+state remains limited to 262144 bytes. Use `contracts/miner_order_state.py`
+for the public diagnostic representation; the old JSON decoder alone cannot
+read MO02. The fixed release budget must not be relied on for an undrained
+legacy JSON account. `miner.order.admit_daughter` and
 `miner.order.confirm_daughter_deletion` accept only the fixed K1 Nitro verifier;
 `miner.order.retire_daughter`, `miner.order.daughter_delivered` and the
 turnover form `miner.order.transfer{order,module_generation}` accept only the

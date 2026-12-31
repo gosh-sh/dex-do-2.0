@@ -1,7 +1,7 @@
 //! V2, V5, V6, V7, V10: release admission, verification and retirement.
 mod support;
 
-use avm_contract_sdk::MessageOutput;
+use avm_contract_sdk::{EventValue, MessageOutput};
 use serde_json::{json, Value};
 use support::*;
 
@@ -212,16 +212,22 @@ fn v5_uki_selects_the_first_live_release_sharing_a_measurement() {
 }
 
 #[test]
-fn v5_verifies_with_legacy_account_data_near_the_avm_limit() {
-    verifies_near_avm_limit(false);
+fn v5_old_verifier_state_versions_are_refused() {
+    let (mut f, _) = admitted(true);
+    for tag in [b"TVS1", b"TVS2", b"TVS4"] {
+        let current = f.state.clone();
+        f.state[36..40].copy_from_slice(tag);
+        refused(&f.call(WALLET, "tee.challenge", &json!({})), 1002);
+        f.state = current;
+    }
 }
 
 #[test]
 fn v5_verifies_with_indexed_account_data_near_the_avm_limit() {
-    verifies_near_avm_limit(true);
+    verifies_near_avm_limit();
 }
 
-fn verifies_near_avm_limit(indexed: bool) {
+fn verifies_near_avm_limit() {
     const MAX_ACCOUNT_DATA: usize = 4_194_304;
     const MAX_BODY: usize = 65_536;
 
@@ -235,23 +241,25 @@ fn verifies_near_avm_limit(indexed: bool) {
 
     let (mut f, _) = admitted(true);
     let nonce = f.challenge(WALLET, 0);
-    let (_, body) = release(nonce);
-    assert_eq!(&f.state[36..40], b"TVS2");
+    // With the most account data the costliest key manifest too (T 10.5).
+    let [most_tools, _] = longest_tools();
+    let body = verify_with_tools(nonce, &most_tools);
+    assert_eq!(&f.state[36..40], b"TVS3");
     let (records, records_end) = admission_records(&f.state);
     let target: [u8; 32] = f.state[records..records + 32].try_into().unwrap();
     assert_ne!(target, [0; 32]);
     let mut prefix = f.state[..ADMISSION_COUNT_OFFSET].to_vec();
-    prefix[36..40].copy_from_slice(if indexed { b"TVS2" } else { b"TVS1" });
+    prefix[36..40].copy_from_slice(b"TVS3");
     let mut admissions = Vec::new();
     let mut offsets = Vec::new();
     let base_size = prefix.len() + 4 + f.state.len() - records;
     let uki_count = ADMISSION_COUNT_OFFSET + 12;
     let saved_uki = &f.state[uki_count..records];
-    let index_overhead = if indexed { 8 + saved_uki.len() } else { 0 };
+    let index_overhead = 8 + saved_uki.len();
     let mut count = 1u32;
-    while let Some(room) = MAX_ACCOUNT_DATA.checked_sub(
-        base_size + index_overhead + admissions.len() + if indexed { offsets.len() * 4 } else { 0 },
-    ) {
+    while let Some(room) = MAX_ACCOUNT_DATA
+        .checked_sub(base_size + index_overhead + admissions.len() + offsets.len() * 4)
+    {
         let body_bytes = room.min(MAX_BODY - 80);
         if body_bytes < 512 {
             break;
@@ -278,7 +286,7 @@ fn verifies_near_avm_limit(indexed: bool) {
             retire_at: u64::MAX,
         })
         .unwrap();
-        if bytes.len() + if indexed { 40 } else { 36 } > room {
+        if bytes.len() + 40 > room {
             break;
         }
         offsets.push(admissions.len() as u32);
@@ -288,20 +296,17 @@ fn verifies_near_avm_limit(indexed: bool) {
         count += 1;
     }
     prefix.extend_from_slice(&count.to_le_bytes());
-    if indexed {
-        prefix
-            .extend_from_slice(&((admissions.len() + records_end - records) as u32).to_le_bytes());
-        for offset in offsets {
-            prefix.extend_from_slice(&offset.to_le_bytes());
-        }
-        let target_offset = (admissions.len() as u32).to_le_bytes();
+    prefix.extend_from_slice(&((admissions.len() + records_end - records) as u32).to_le_bytes());
+    for offset in offsets {
+        prefix.extend_from_slice(&offset.to_le_bytes());
+    }
+    let target_offset = (admissions.len() as u32).to_le_bytes();
+    prefix.extend_from_slice(&target_offset);
+    prefix.extend_from_slice(&saved_uki[..4]);
+    for pair in saved_uki[4..].as_chunks::<8>().0 {
+        assert_eq!(pair[..4], [0; 4]);
         prefix.extend_from_slice(&target_offset);
-        prefix.extend_from_slice(&saved_uki[..4]);
-        for pair in saved_uki[4..].as_chunks::<8>().0 {
-            assert_eq!(pair[..4], [0; 4]);
-            prefix.extend_from_slice(&target_offset);
-            prefix.extend_from_slice(&pair[4..]);
-        }
+        prefix.extend_from_slice(&pair[4..]);
     }
     prefix.extend_from_slice(&admissions);
     prefix.extend_from_slice(&f.state[records..]);
@@ -314,7 +319,7 @@ fn verifies_near_avm_limit(indexed: bool) {
         &prefix,
         WALLET,
         "tee.verify",
-        &abi(&serde_json::to_vec(&body).unwrap()),
+        &abi(&json_bytes(&body).unwrap()),
         f.now,
         false,
     );
@@ -342,7 +347,7 @@ fn v10_retire_takes_exactly_an_admitted_release_id_and_a_u64_date() {
     ] {
         let mut bad = good.clone();
         bad["release_id"] = id;
-        bodies.push(serde_json::to_vec(&bad).unwrap());
+        bodies.push(json_bytes(&bad).unwrap());
     }
     for date in [
         "null",
@@ -364,4 +369,137 @@ fn v10_retire_takes_exactly_an_admitted_release_id_and_a_u64_date() {
         assert_eq!(f.state, before, "{}", String::from_utf8_lossy(&body));
     }
     assert_eq!(f.call(store(), "tee.retire", &good).status_code, 0);
+}
+
+/// V2: a repeated `admit` replaces the measurements, the `csp_ids` and the role of a release and
+/// keeps its `retire_at`: with other fields too it neither postpones the retirement nor, from the
+/// cutoff on, revives the release or opens it to another date.
+#[test]
+fn v2_a_readmission_with_other_fields_keeps_the_retirement() {
+    for patch in [false, true] {
+        let mut f = Fixture::new();
+        f.patch = patch;
+        let (admit, _) = release([0; 32]);
+        let mut other = admit.clone();
+        other["module"] = json!(true);
+        if cfg!(feature = "snp") {
+            other["measurements"]["uki"][0]["measurement"] = json!("43".repeat(48));
+            other["csp_ids"] = json!(["another-test-csp"]);
+        } else if cfg!(feature = "tdx") {
+            other["measurements"]["os_images"][0]["os_image_hash"] = json!("43".repeat(32));
+        } else {
+            other["measurements"]["pcr0"] = json!(["43".repeat(48)]);
+        }
+        assert_eq!(f.call(store(), "tee.admit", &other).status_code, 0);
+        rejected(&verify(&mut f, 0));
+        retired(&mut f, &admit, RETIRE_AT.into());
+
+        // The report's own measurement arrives only now, and the earlier date holds for it too.
+        assert_eq!(f.call(store(), "tee.admit", &admit).status_code, 0);
+        f.now = RETIRE_AT - 1;
+        let output = verify(&mut f, 1);
+        assert_eq!(passed(&output), u64::from(RETIRE_AT));
+        assert_eq!(routed(&output, "tee.verified", WALLET)["evidence"], "none");
+        f.now = RETIRE_AT;
+        rejected(&verify(&mut f, 2));
+
+        for (counter, call) in [(3, &other), (4, &admit)] {
+            assert_eq!(f.call(store(), "tee.admit", call).status_code, 0);
+            rejected(&verify(&mut f, counter));
+            let before = f.state.clone();
+            refused(&retire(&mut f, &admit, u64::from(RETIRE_AT) + 200), 1002);
+            assert_eq!(f.state, before);
+        }
+    }
+}
+
+#[test]
+fn v2_a_release_retired_at_the_block_time_fails_in_the_same_block() {
+    let (mut f, admit) = admitted(false);
+    passed(&verify(&mut f, 0));
+    retired(&mut f, &admit, NOW.into());
+    assert_eq!(f.now, NOW, "the same block");
+    rejected(&verify(&mut f, 1));
+}
+
+/// The second values take the place of all the first ones, and the date of the retirement stays.
+#[test]
+fn v2_a_readmission_stores_what_a_first_admission_of_the_same_values_stores() {
+    let (first, _) = release([0; 32]);
+    let mut second = first.clone();
+    second["module"] = json!(true);
+    if cfg!(feature = "snp") {
+        second["measurements"]["uki"][0]["measurement"] = json!("43".repeat(48));
+        second["csp_ids"] = json!(["another-test-csp"]);
+    }
+    let stored = |calls: &[&Value]| {
+        let mut f = Fixture::new();
+        for sender in [OWNER, WALLET] {
+            refused(&f.call(sender, "tee.admit", calls[0]), 1001);
+        }
+        assert_eq!(f.call(store(), "tee.admit", calls[0]).status_code, 0);
+        retired(&mut f, &first, RETIRE_AT.into());
+        for call in &calls[1..] {
+            assert_eq!(f.call(store(), "tee.admit", call).status_code, 0);
+        }
+        f.state
+    };
+    assert_ne!(stored(&[&first]), stored(&[&second]));
+    assert_eq!(stored(&[&first, &second]), stored(&[&second]));
+}
+
+#[test]
+fn the_next_challenge_and_the_next_registration_take_their_own_lifetime() {
+    for patch in [false, true] {
+        let (mut f, _) = admitted(patch);
+        let first = passed(&verify(&mut f, 0));
+        assert_eq!(first, u64::from(NOW) + 86400);
+        let nonce = f.challenge(WALLET, 1);
+        let (_, body) = release(nonce);
+        f.now = NOW + 1;
+        let output = f.call(
+            OWNER,
+            "tee.set_times",
+            &json!({"challenge_s":60,"registration_s":100}),
+        );
+        assert_eq!(output.status_code, 0);
+        f.now = NOW + 599;
+        let out = f.call(WALLET, "tee.verify", &body);
+        assert_eq!(passed(&out), u64::from(NOW) + 699);
+        let next = f.call(WALLET, "tee.challenge", &json!({}));
+        event(
+            &next,
+            "tee.challenge",
+            vec![
+                ("caller", EventValue::Data(address_bytes(WALLET))),
+                (
+                    "nonce",
+                    EventValue::Data(challenge_nonce(WALLET, 2).to_vec()),
+                ),
+                ("expires_at", EventValue::U64(u64::from(NOW) + 659)),
+            ],
+        );
+        let (_, next) = release(challenge_nonce(WALLET, 2));
+        assert_eq!(
+            passed(&f.call(WALLET, "tee.verify", &next)),
+            u64::from(NOW) + 699
+        );
+    }
+}
+
+#[test]
+fn a_new_challenge_at_cutoff_cannot_refresh_an_older_registration() {
+    let (mut f, admit) = admitted(false);
+    retired(&mut f, &admit, RETIRE_AT.into());
+    f.now = RETIRE_AT - 1;
+    assert_eq!(passed(&verify(&mut f, 0)), u64::from(RETIRE_AT));
+    f.now = RETIRE_AT;
+    let refused = verify(&mut f, 1);
+    assert!(refused.outbound_intents.is_empty());
+    assert_eq!(refused.event_intents.len(), 1);
+    rejected(&refused);
+    assert_eq!(f.call(store(), "tee.admit", &admit).status_code, 0);
+    let later = verify(&mut f, 2);
+    assert!(later.outbound_intents.is_empty());
+    rejected(&later);
 }

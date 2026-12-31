@@ -147,8 +147,8 @@ struct Bundle {
     #[serde(rename = "local_stand")]
     _local_stand: Option<serde::de::IgnoredAny>,
     /// Market introduction, D1: the network inputs of the module, the seller program's
-    /// `network.json` record (technical section 3.5), which name the Block Manager by its HTTPS
-    /// origin with its trust roots.
+    /// `network.json` record (technical section 3.5), which name the Block Managers by their
+    /// HTTPS origins with their trust roots.
     #[serde(default)]
     network: Option<Value>,
     /// K1, D2: the committed code of the standard wallet, with which the module makes the signed
@@ -170,22 +170,12 @@ struct PackagedCode {
 const IMAGE: &str = "/etc/tee-deploy";
 const KEYS: &str = "/run/tee-deploy/keys";
 
-/// D1: the module's chain from the packaged network inputs: the Block Manager reads go through
-/// `relays` with TLS ending in the module and every followed event is proved (market 3.1).
+/// D1: the module's chain from the packaged network inputs: the Block Managers are read through
+/// `relays` with TLS ending in the module (market 3.1).
 pub(crate) fn network_chain(
     bytes: &[u8],
     module: Arc<Deployment>,
     relays: &nitro::Relays,
-) -> Result<(crate::network::NetworkDeploymentChain, ChainInputs), String> {
-    network_chain_proved_by(bytes, module, relays, None)
-}
-
-/// `network_chain`, with `proof` in place of the release's AVM SDK proof check when given.
-pub(crate) fn network_chain_proved_by(
-    bytes: &[u8],
-    module: Arc<Deployment>,
-    relays: &nitro::Relays,
-    proof: Option<Arc<dyn tee_seller::network::EventProof>>,
 ) -> Result<(crate::network::NetworkDeploymentChain, ChainInputs), String> {
     use tee_seller::{k1, network::NetworkChain, network::Start};
     let bundle: Bundle = serde_json::from_slice(bytes).map_err(|_| "invalid packaged bundle")?;
@@ -202,22 +192,16 @@ pub(crate) fn network_chain_proved_by(
         code_store: k1::code_store(&settings.packages, &settings.gosh),
         package_ids: settings.packages,
     };
-    let client = relays.block_manager_client(&settings.block_manager, &settings.roots)?;
-    let proof: Arc<dyn tee_seller::network::EventProof> = match proof {
-        Some(proof) => proof,
-        None => start.proof,
-    };
-    let reader = NetworkChain::new(settings.clone(), &[], &[], proof)?.with_client(client);
+    let reader = NetworkChain::new(settings.clone(), &[], &[])?
+        .with_client(|origin| relays.block_manager_client(origin, &settings.roots))?;
     let daughters = packaged_daughters(&bundle.daughters)?;
     let code = bundle.wallet_code.ok_or("missing packaged wallet code")?;
     let hash = |text: &str| {
         crate::certificate::decode_hex::<32>(text).map_err(|_| "invalid packaged wallet code")
     };
     let wallet_deploy = crate::network::WalletDeploy::new(
-        &module.core.signing_pubkey(),
         &inputs,
         &settings,
-        reader.fuel_fee_shells(),
         &hash(&code.code_hash)?,
         &hash(&code.descriptor_hash)?,
     )?;

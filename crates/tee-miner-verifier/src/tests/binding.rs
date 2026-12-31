@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!(
-        "../../../../tests/tee-verifier/fixtures/binding_vectors.json"
+        "../../../../tests/tee-verifier/fixtures/synthetic-https-v2/manifest_v2_vectors.json"
     ))
     .unwrap()
 }
@@ -133,13 +133,13 @@ fn noncanonical_duplicate_unknown_and_malformed_manifests_fail_closed() {
     let without_v = raw
         .strip_prefix('{')
         .unwrap()
-        .strip_suffix(",\"v\":1}")
+        .strip_suffix(",\"v\":2}")
         .unwrap();
     let cases = [
         format!(" {raw}"),
-        format!("{{\"v\":1,{without_v}}}"),
+        format!("{{\"v\":2,{without_v}}}"),
         serde_json::to_string_pretty(&parsed).unwrap(),
-        raw.replacen("\"v\":1", "\"v\":1,\"v\":1", 1),
+        raw.replacen("\"v\":2", "\"v\":2,\"v\":2", 1),
         raw.replacen("\"tools\":{", "\"tools\":{\"alpha\":{},", 1),
         raw.replacen(
             "\"wallet_ed25519\":",
@@ -161,7 +161,7 @@ fn noncanonical_duplicate_unknown_and_malformed_manifests_fail_closed() {
         );
     }
     for (field, value) in [
-        ("v", json!(2)),
+        ("v", json!(1)),
         ("sign", json!("AA".repeat(32))),
         ("kem", json!("00".repeat(31))),
         ("operator", json!("wrong")),
@@ -208,27 +208,77 @@ fn manifest_tool_and_purpose_identifiers_follow_the_miner_contract() {
 }
 
 #[test]
-fn ninth_tool_or_purpose_is_a_manifest_schema_failure() {
-    let vectors = vectors();
-    for ninth_tool in [true, false] {
-        let (mut evidence, context, report) = specimen(&vectors["cases"][0]);
+fn manifest_tool_and_key_counts_are_bounded_by_bytes_only() {
+    let source = vectors();
+    for (programs, keys) in [(9, 1), (1, 9), (16, 9)] {
+        let (mut evidence, context, _) = specimen(&source["cases"][0]);
         let mut manifest: Value = serde_json::from_slice(&evidence.key_manifest).unwrap();
-        manifest["tools"] = if ninth_tool {
-            json!({})
-        } else {
-            json!({"alpha":{}})
-        };
-        for index in 0..9 {
-            if ninth_tool {
-                manifest["tools"][format!("tool{index}")] = json!({});
-            } else {
-                manifest["tools"]["alpha"][format!("purpose{index}")] = json!("77".repeat(32));
+        manifest["tools"] = json!({});
+        for program in 0..programs {
+            let mut entries = serde_json::Map::new();
+            for key in 0..keys {
+                entries.insert(format!("purpose{key}"), json!("77".repeat(32)));
+            }
+            entries.sort_keys();
+            manifest["tools"][format!("tool{program}")] = Value::Object(entries);
+        }
+        manifest["tools"].as_object_mut().unwrap().sort_keys();
+        evidence.key_manifest = serde_json::to_vec(&manifest).unwrap();
+        assert!(evidence.key_manifest.len() <= crate::MAX_MANIFEST_BYTES);
+        let facts = crate::binding::verify_manifest(&evidence, &context)
+            .unwrap_or_else(|error| panic!("{programs} programs, {keys} keys: {error:?}"));
+        assert_eq!(facts.tool_keys.len(), programs);
+        for program in 0..programs {
+            let entries = &facts.tool_keys[&format!("tool{program}")];
+            assert_eq!(entries.len(), keys);
+            for key in 0..keys {
+                assert_eq!(entries[&format!("purpose{key}")], [0x77; 32]);
             }
         }
+    }
+}
+
+#[test]
+fn manifest_byte_limit_still_bounds_large_key_lists() {
+    let (mut evidence, context, _) = specimen(&vectors()["cases"][0]);
+    let mut manifest: Value = serde_json::from_slice(&evidence.key_manifest).unwrap();
+    manifest["tools"] = json!({"alpha": {}});
+    let mut previous = evidence.clone();
+    for index in 0..crate::MAX_MANIFEST_BYTES {
+        manifest["tools"]["alpha"][format!("purpose{index}")] = json!("77".repeat(32));
+        manifest["tools"]["alpha"]
+            .as_object_mut()
+            .unwrap()
+            .sort_keys();
         evidence.key_manifest = serde_json::to_vec(&manifest).unwrap();
+        if evidence.key_manifest.len() > crate::MAX_MANIFEST_BYTES {
+            assert!(crate::binding::verify_manifest(&previous, &context).is_ok());
+            assert!(matches!(
+                crate::binding::verify_manifest(&evidence, &context),
+                Err(VerifyError::InputTooLarge)
+            ));
+            return;
+        }
+        previous = evidence.clone();
+    }
+    panic!("manifest growth must reach the byte limit");
+}
+
+#[test]
+fn original_version_one_binding_vectors_are_refused_unchanged() {
+    let original: Value = serde_json::from_str(include_str!(
+        "../../../../tests/tee-verifier/fixtures/binding_vectors.json"
+    ))
+    .unwrap();
+    for vector in original["cases"].as_array().unwrap() {
+        let (evidence, context, report_data) = specimen(vector);
         assert_eq!(
-            code(crate::verify_manifest_binding(&evidence, &context, &report)),
-            5
+            code(crate::verify_manifest_binding(
+                &evidence,
+                &context,
+                &report_data
+            )),
+            VerifyError::InvalidManifest as u16
         );
     }
 }

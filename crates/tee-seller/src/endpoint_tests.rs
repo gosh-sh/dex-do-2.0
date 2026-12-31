@@ -40,27 +40,33 @@ struct World {
     /// and the highest level that a host bears.
     failing: Option<&'static str>,
     bears: u64,
+    /// How many requests a host takes in a minute; the refused ones count too.
+    per_minute: u64,
+    minute: Vec<(u64, u64)>,
+    /// Whether a failed group lowers the level of its host, as in the core.
+    lowers: bool,
     /// The accepted `config`: the requested `deals` of each pair.
     requested: BTreeMap<Pair, u64>,
     sequence: u64,
-    /// The core: the latest probe of each pair, and the claims that run.
+    /// The core: the latest probe of each pair, the pairs that ever passed
+    /// one, and the claims that run, each with the number of its probes.
     probes: BTreeMap<Pair, Value>,
-    running: Vec<Value>,
-    /// The endpoint of each claim, in their order.
+    passed: BTreeSet<Pair>,
+    running: Vec<(Value, u64)>,
+    /// The endpoint of each claim, in their order, and the number of all probes.
     claimed: Vec<String>,
+    sent: u64,
     /// The chain: the offers and deals, and each withdrawal of an offer.
     offers: BTreeMap<Pair, Stored>,
     deals: BTreeMap<[u8; 64], Pair>,
     withdrawn: Vec<(u64, Pair)>,
+    refused: Vec<(u64, Pair)>,
+    orders: u8,
     count: u64,
 }
 
 fn pair(model: &str, endpoint: &str) -> Pair {
     (model.to_owned(), endpoint.to_owned())
-}
-/// The pool of an endpoint: every endpoint of these tests has its own host.
-fn endpoint_host(endpoint: &str) -> &str {
-    endpoint
 }
 fn endpoint(i: usize) -> String {
     format!("https://host{i:02}.example/v1")
@@ -71,13 +77,8 @@ fn book_of(model: &str) -> [u8; 64] {
     book
 }
 fn new_seller() -> Seller {
-    let book_of_hash = |hash: &[u8; 32]| {
-        let mut book = [0; 64];
-        book[..32].copy_from_slice(hash);
-        Some(book)
-    };
     let mut identities = test_seller().0.identities;
-    identities.book = Arc::new(book_of_hash);
+    identities.book = Arc::new(|model: &str, _| Some(book_of(model)));
     let fees = Fees {
         rent_per_day: RENT_PER_DAY,
         payout: 3,
@@ -101,14 +102,21 @@ impl World {
             limits: BTreeMap::new(),
             failing: None,
             bears: u64::MAX,
+            per_minute: u64::MAX,
+            minute: Vec::new(),
+            lowers: true,
             requested: BTreeMap::new(),
             sequence: 0,
             probes: BTreeMap::new(),
+            passed: BTreeSet::new(),
             running: Vec::new(),
             claimed: Vec::new(),
+            sent: 0,
             offers: BTreeMap::new(),
             deals: BTreeMap::new(),
             withdrawn: Vec::new(),
+            refused: Vec::new(),
+            orders: 0,
             count: 0,
         };
         for (model, endpoint, deals) in requested {
@@ -142,7 +150,7 @@ impl World {
         self.event(PARAMETERS, "tee.params.market", json!({"market":market()}));
         self.configure();
         let registration = registration(NOW, NOW + 86_400);
-        self.event(SELLER_WALLET, "tee.registration", registration);
+        self.event(SELLER_WALLET, "tee.registration_v2", registration);
         for (stream, (model, endpoint)) in self.deals.clone() {
             self.deployed(stream, &model, &endpoint);
         }
@@ -162,8 +170,7 @@ impl World {
         self.s.0.capacity_applied(seq, self.s.0.sale_capacity(seq));
         let models: BTreeSet<String> = self.requested.keys().map(|(m, _)| m.clone()).collect();
         for model in models {
-            let created =
-                json!({"model_hash":hex::encode(Sha256::digest(model.as_bytes())),"flags":0});
+            let created = json!({"model_hash":hex::encode(Sha256::digest(model.as_bytes())),"flags":0,"model_name":model});
             self.event(book_of(&model), "tee.book.created", created);
         }
     }
@@ -171,6 +178,7 @@ impl World {
         self.count += 1;
         self.s
             .observe(Event {
+                chain_order: String::new(),
                 id: [b"endpoints".as_slice(), &self.count.to_be_bytes()].concat(),
                 source,
                 name: name.into(),
@@ -224,8 +232,7 @@ impl World {
         }
     }
     fn status(&self) -> Value {
-        let slots = |claim: &Value| claim["probe_claim"]["slots"].as_u64().unwrap();
-        let busy: u64 = self.running.iter().map(slots).sum();
+        let busy: u64 = self.running.iter().map(|(_, members)| members).sum();
         let mut profiles = json!({});
         for endpoint in self.endpoints.keys() {
             let limit = self.limits[endpoint_host(endpoint)];
@@ -255,50 +262,74 @@ impl World {
     }
 
     /// T section 10.9: the core starts the claimed group, or defers it when
-    /// it could not show a level above the present one.
+    /// it could not show a level above the present one. A pair that never
+    /// passed gets one probe, and only a trial of a passed pair runs more
+    /// probes than the present level.
     fn claim(&mut self, body: Value) {
         let claim = &body["probe_claim"];
         let endpoint = claim["provider"].as_str().unwrap().to_owned();
-        let model = claim["model"].as_str().unwrap();
+        let key = pair(claim["model"].as_str().unwrap(), &endpoint);
         self.claimed.push(endpoint.clone());
         let limit = self.limits[endpoint_host(&endpoint)];
         let slots = claim["slots"].as_u64().unwrap();
         assert!(slots > 0, "{claim}");
-        let trial = claim["total"].as_u64().unwrap() > limit;
+        let latest = self.probes.get(&key);
+        let trial = claim["total"].as_u64().unwrap() > limit
+            && latest.is_some_and(|probe| probe["ok"] == true);
         if !self.endpoints.contains_key(&endpoint) || trial && slots <= limit {
             self.answer(&body, false);
             return;
         }
+        let members = if latest.is_none() || !self.passed.contains(&key) {
+            1
+        } else if trial {
+            slots
+        } else {
+            slots.min(limit.max(1))
+        };
+        self.sent += members;
         self.count += 1;
         let request = hex::encode(u128::from(self.count).to_be_bytes());
         self.probes.insert(
-            pair(model, &endpoint),
+            key,
             json!({"request_id":request,"ok":false,"first_token_ms":0,"tokens_per_s":null,"at":null}),
         );
-        self.running.push(body);
+        self.running.push((body, members));
     }
+    /// T section 10.9: a passed group raises the level of its host to its
+    /// size, and a failed one within the present level lowers it to one less.
+    /// A host that is overloaded answers too slowly, and its answers cost money; a
+    /// refusal costs nothing.
     fn end_probes(&mut self) {
-        for body in std::mem::take(&mut self.running) {
+        for (body, members) in std::mem::take(&mut self.running) {
             let claim = &body["probe_claim"];
             let endpoint = claim["provider"].as_str().unwrap();
             let model = claim["model"].as_str().unwrap();
-            let slots = claim["slots"].as_u64().unwrap();
-            let ok = match self.endpoints.get(endpoint) {
+            let answers = match self.endpoints.get(endpoint) {
                 Some(Answers::Never) => {
-                    self.running.push(body);
+                    self.running.push((body, members));
                     continue;
                 }
-                Some(Answers::Well) => self.failing != Some(model) && slots <= self.bears,
+                Some(Answers::Well) => self.failing != Some(model),
                 _ => false,
             };
+            self.minute.retain(|(at, _)| at + 60 > self.at);
+            let sent: u64 = self.minute.iter().map(|(_, members)| members).sum();
+            self.minute.push((self.at, members));
+            let paid = answers && sent < self.per_minute;
+            let ok = paid && members <= self.bears && sent + members <= self.per_minute;
             let key = pair(model, endpoint);
             if let Some(entry) = self.probes.get_mut(&key) {
                 entry["ok"] = json!(ok);
+                entry["paid"] = json!(paid);
                 entry["at"] = json!(self.at * 1000);
             }
+            let limit = self.limits.get_mut(endpoint_host(endpoint)).unwrap();
             if ok {
-                let limit = self.limits.get_mut(endpoint_host(endpoint)).unwrap();
-                *limit = slots.max(*limit);
+                *limit = members.max(*limit);
+                self.passed.insert(key);
+            } else if self.lowers && members > 1 && members <= *limit {
+                *limit = members - 1;
             }
             self.answer(&body, ok);
         }
@@ -328,7 +359,13 @@ impl World {
                 let key = pair(&model.unwrap(), endpoint);
                 let left = self.offers.get(&key).filter(|old| old.expires_at > self.at);
                 let slots = left.map_or(0, |old| old.slots) + number("add_slots");
-                assert!(slots > 0, "{key:?}");
+                if slots == 0 {
+                    // B1: a renewal needs an offer that has not ended.
+                    self.refused.push((self.at, key));
+                    let failed = json!({"to":hex::encode(call.to),"nonce":nonce,
+                        "status":tee_market_api::status::NOT_COVERED});
+                    return self.event(SELLER_WALLET, "tee.call.failed", failed);
+                }
                 let stored = Stored {
                     slots,
                     signed_at: number("signed_at"),
@@ -359,8 +396,8 @@ impl World {
     /// B5: an order takes one slot of the pair's offer into a deal.
     fn order(&mut self, model: &str, endpoint: &str) -> [u8; 64] {
         self.count += 1;
-        let account = u8::try_from(self.deals.len() + 1).unwrap();
-        let stream = stream_address(book_of(model), account);
+        self.orders += 1;
+        let stream = stream_address(book_of(model), self.orders);
         self.deals.insert(stream, pair(model, endpoint));
         self.deployed(stream, model, endpoint);
         let key = pair(model, endpoint);
@@ -381,13 +418,14 @@ impl World {
         let mut fields = deal_fields(stream);
         fields["provider"] = json!(endpoint);
         self.event(book_of(model), "tee.stream.deployed", pack(&fields));
+        self.event(book_of(model), "tee.stream.rates", rates(&fields));
         self.event(stream, "tee.stream.funded", json!({"amount":1000}));
         self.s.stream_balance(stream, Some(keep() + 1000));
         self.event(stream, "tee.stream.handover", handover());
     }
     fn close(&mut self, stream: [u8; 64]) {
         self.deals.remove(&stream);
-        let closing = json!({"ends_at":self.at + 1200,"reason":0});
+        let closing = json!({"requested_at":self.at + 1200});
         self.event(stream, "tee.stream.closing", closing);
     }
 
@@ -576,6 +614,8 @@ fn p8_free_slots_of_a_full_machine_go_to_the_waiting_endpoints_in_turn() {
 #[test]
 fn p8_a_failed_slow_removed_or_added_endpoint_changes_nothing_for_the_others() {
     let (mut world, endpoints) = many(25, 25, 5);
+    // The failed host keeps spare room for the renewals after its recovery.
+    world.lowers = false;
     world.seconds(60);
     let streams = [0, 1].map(|i| world.order("shared", &endpoints[i]));
     world.seconds(5);
@@ -647,8 +687,56 @@ fn p8_after_a_restart_every_endpoint_is_offered_again() {
     assert_eq!(world.deals.len(), 3);
 }
 
+/// M P8, T section 4: two endpoints on one host share its limit: both are
+/// probed, and together they offer no more than the limit. An endpoint on
+/// another host has its own.
+#[test]
+fn p8_two_endpoints_on_one_host_share_its_limit() {
+    let paths = ["https://host.example/v1", "https://host.example/v2"];
+    let other = endpoint(0);
+    let requested = [("a", paths[0], 2), ("a", paths[1], 2), ("a", &other, 2)];
+    let mut world = World::new(25, 1, &requested);
+    // The host bears three requests at once, not the four that are requested.
+    world.bears = 3;
+    world.limits.insert(endpoint_host(paths[0]).to_owned(), 3);
+    world.seconds(LIFETIME);
+    let shared = paths.map(|path| world.offered("a", path));
+    assert_eq!((shared.iter().sum(), world.offered("a", &other)), (3, 2));
+    assert!(paths
+        .iter()
+        .all(|path| world.claimed.iter().any(|c| c == path)));
+}
+
+/// M P8: each waiting endpoint "gets one in turn", also one that shares its
+/// host with an endpoint that fails and waits again at once. Whichever of the
+/// four endpoints fail, every other one is probed and offered.
+#[test]
+fn p8_endpoints_that_always_fail_never_take_the_turn_of_another() {
+    let shared = ["https://host01.example/v1", "https://host01.example/v2"];
+    let endpoints = [
+        endpoint(0),
+        shared[0].to_owned(),
+        shared[1].to_owned(),
+        endpoint(2),
+    ];
+    for failing in 0..1 << endpoints.len() {
+        let requested: Vec<_> = endpoints.iter().map(|e| ("a", e.as_str(), 1)).collect();
+        let mut world = World::new(25, 1, &requested);
+        let fails = |i: &usize| failing & (1 << i) != 0;
+        for i in (0..endpoints.len()).filter(fails) {
+            world.endpoints.insert(endpoints[i].clone(), Answers::Badly);
+        }
+        world.seconds(60);
+        for i in (0..endpoints.len()).filter(|i| !fails(i)) {
+            assert!(world.sells(&endpoints[i]), "{failing:04b} {i}");
+        }
+    }
+}
+
 /// T section 10.9: "a first unknown pool starts at one". Every endpoint
-/// starts at one slot, and groups raise each to what it requests.
+/// starts at one slot, and groups raise each to what it requests. Then the
+/// idle offers fill the limits of their hosts: each one ends at its signed
+/// expiry, and its pair is probed and offered again at once.
 #[test]
 fn t10_9_pools_that_start_at_one_all_reach_their_requests() {
     let (mut world, endpoints) = many(25, 1, 6);
@@ -656,7 +744,18 @@ fn t10_9_pools_that_start_at_one_all_reach_their_requests() {
     for endpoint in &endpoints {
         assert_eq!(world.limits[endpoint_host(endpoint)], 3, "{endpoint}");
     }
-    let (_, second) = (endpoint(0), endpoint(1));
+    let mut last: BTreeMap<Pair, u64> = BTreeMap::new();
+    for _ in 0..4 * LIFETIME {
+        world.second();
+        for key in world.requested.keys() {
+            let last = last.entry(key.clone()).or_insert(world.at);
+            if world.offered(&key.0, &key.1) > 0 {
+                *last = world.at;
+            }
+            assert!(world.at - *last < 30, "+{} {key:?}", *last - NOW);
+        }
+    }
+    let second = endpoint(1);
     // The first endpoint reached 20; then the owner requests 2 of it.
     let mut world = World::new(25, 1, &[("a", &endpoints[0], 20)]);
     world.seconds(20);
@@ -711,4 +810,444 @@ fn t10_9_a_probe_gives_a_requested_slot_back_and_a_group_never_takes_one() {
     assert_eq!(world.limits[endpoint_host(&first)], 3);
     world.seconds(20);
     assert_eq!(world.limits[endpoint_host(&second)], 1, "no group ran");
+}
+
+/// M P8, T section 10.9: a model that was sold fails for seconds, in a
+/// request or in its renewal probe. While the other models of its endpoint
+/// stay qualified, that says nothing about the level of the host: their offers
+/// stay as they are, and the model sells again at the next probe after it, which
+/// comes at most 15 seconds after the last failed one.
+#[test]
+fn p8_a_sold_model_that_fails_for_seconds_takes_nothing_from_its_endpoint() {
+    let first = endpoint(0);
+    let models = ["a", "b", "bad", "c"];
+    for (count, request, outage) in [
+        (3, true, 10),
+        (3, false, 10),
+        (4, true, 3),
+        (4, true, 5),
+        (4, true, 10),
+    ] {
+        let requested: Vec<_> = models[..count]
+            .iter()
+            .map(|model| (*model, first.as_str(), 4))
+            .collect();
+        let mut world = World::new(25, 25, &requested);
+        world.seconds(20);
+        assert!(world.sells(&first));
+        world.failing = Some("bad");
+        if request {
+            // The miner clears the entry of a pair whose ordinary request failed.
+            world.probes.remove(&pair("bad", &first));
+        }
+        let mut failed = None;
+        for _ in 0..3 * LIFETIME {
+            world.second();
+            if world.offered("bad", &first) == 0 {
+                failed.get_or_insert(world.at);
+            }
+            let about = format!("{count} {request} {outage} +{}", world.at - NOW);
+            assert_eq!(world.limits[endpoint_host(&first)], 25, "{about}");
+            for (model, ..) in requested.iter().filter(|(model, ..)| *model != "bad") {
+                assert_eq!(world.offered(model, &first), 4, "{about} {model}");
+            }
+            if failed.is_some_and(|at| world.at >= at + outage) {
+                world.failing = None;
+            }
+            if failed.is_some_and(|at| world.at > at + outage + 15 + 2) {
+                assert!(world.sells(&first), "{about}");
+            }
+        }
+        assert!(failed.is_some());
+        assert!(world.withdrawn.iter().all(|(_, (model, _))| model == "bad"));
+    }
+}
+
+/// Runs `world` for `seconds` with steady buyers of `model`: they take each
+/// slot five seconds after its offer and close each deal after a hundred.
+fn buyers(world: &mut World, model: &str, endpoint: &str, seconds: u64) {
+    let mut open = Vec::new();
+    let mut offered = 0;
+    for _ in 0..seconds {
+        world.second();
+        offered = if world.offered(model, endpoint) > 0 {
+            offered + 1
+        } else {
+            0
+        };
+        if offered == 5 {
+            open.push((world.at, world.order(model, endpoint)));
+            offered = 0;
+        }
+        if open.first().is_some_and(|(at, _)| world.at >= at + 100) {
+            world.close(open.remove(0).1);
+        }
+    }
+}
+
+/// M P8, T section 10.9: a host starts at one and its first model has steady
+/// buyers. The models that wait for their first probe, from the start or added
+/// later, are probed and offered: their host reaches the level that all its
+/// models request.
+#[test]
+fn t10_9_a_waiting_model_gets_its_level_beside_one_with_steady_buyers() {
+    let first = endpoint(0);
+    for alone in [0, LIFETIME] {
+        let mut world = World::new(25, 1, &[("a", &first, 4)]);
+        buyers(&mut world, "a", &first, alone);
+        world.request("b", &first, 4);
+        world.request("c", &first, 4);
+        world.configure();
+        buyers(&mut world, "a", &first, 20);
+        let offered = ["b", "c"].map(|model| world.offered(model, &first));
+        assert!(
+            offered.iter().all(|slots| *slots > 0),
+            "{alone} {offered:?}"
+        );
+        assert_eq!(world.limits[endpoint_host(&first)], 12);
+    }
+}
+
+/// T section 10.9: "On failed/stale trial retain only still-demonstrated
+/// capacity". The host got weaker; its only model fails a trial of a higher
+/// level, and the groups after it find the level that the host still bears.
+#[test]
+fn t10_9_after_a_failed_trial_a_model_alone_shows_the_level_again() {
+    let first = endpoint(0);
+    let mut world = World::new(25, 1, &[("a", &first, 4)]);
+    world.seconds(20);
+    assert_eq!(world.limits[endpoint_host(&first)], 4);
+    world.bears = 2;
+    world.request("a", &first, 8);
+    world.configure();
+    // The groups run once the offer that holds the slots of the host ended.
+    world.seconds(LIFETIME + 20);
+    assert_eq!(world.limits[endpoint_host(&first)], 2);
+    assert_eq!(world.offered("a", &first), 2);
+}
+
+/// `models` models that request `deals` each at a host that starts at one and
+/// `bears` a level, the last of them `late` seconds after the others. Two
+/// lifetimes later: how many probes 20 lifetimes take, in how many of their
+/// seconds some model has no offer, and the world after them.
+fn at_a_host_that_bears(models: usize, deals: u64, bears: u64, late: u64) -> (u64, u64, World) {
+    let (first, names) = (endpoint(0), ["a", "b", "c", "d"]);
+    let (last, others) = names[..models].split_last().unwrap();
+    let others: Vec<_> = others.iter().map(|m| (*m, first.as_str(), deals)).collect();
+    let mut world = World::new(300, 1, &others);
+    world.bears = bears;
+    world.seconds(late);
+    world.request(last, &first, deals);
+    world.configure();
+    world.seconds(2 * LIFETIME);
+    world.sent = 0;
+    let mut unsold = 0;
+    for _ in 0..20 * LIFETIME {
+        world.second();
+        unsold += u64::from(
+            names[..models]
+                .iter()
+                .any(|m| world.offered(m, &first) == 0),
+        );
+    }
+    (world.sent, unsold, world)
+}
+
+/// T section 10.9: the models request four slots more than their host bears, so
+/// the trial of their requests fails at each renewal. It is one model's trial: it
+/// ends neither the qualification of another, whose own trial failed before, nor
+/// is the recovery of that one a reason for the next trial.
+#[test]
+fn t10_9_the_failed_trials_of_two_models_do_not_start_each_other() {
+    let (sent, _, world) = at_a_host_that_bears(4, 4, 12, 200);
+    // At most two trials and two probes of each model in a lifetime.
+    assert!(sent <= 20 * 2 * (16 + 4), "{sent} probes");
+    assert_eq!(world.limits[endpoint_host(&endpoint(0))], 12);
+}
+
+/// T section 10.9 "reduce/defer and retry": a host takes fewer requests in a
+/// minute than its models request slots, and counts the refused ones too. After
+/// a failed trial the seller asks it less and less often, so the minute empties
+/// and the host is sold again in each lifetime.
+#[test]
+fn t10_9_a_limit_of_requests_per_minute_takes_no_host_off_sale_for_good() {
+    let first = endpoint(0);
+    for (models, per_minute, late) in [(2, 17, 0), (2, 17, 10), (3, 20, 10), (3, 24, 75)] {
+        let (last, others) = ["a", "b", "c"][..models].split_last().unwrap();
+        let requested: Vec<_> = others.iter().map(|m| (*m, first.as_str(), 8)).collect();
+        let mut world = World::new(300, 1, &requested);
+        world.per_minute = per_minute;
+        world.seconds(late);
+        world.request(last, &first, 8);
+        world.configure();
+        world.seconds(2 * LIFETIME);
+        let sold = [(); 8].map(|()| {
+            let mut sold = 0;
+            for _ in 0..LIFETIME {
+                world.second();
+                sold += u64::from(world.offers.values().any(|o| o.expires_at > world.at));
+            }
+            sold
+        });
+        let about = format!("{models} at {per_minute}, +{late}: {sold:?}");
+        assert!(sold.iter().all(|sold| *sold > LIFETIME / 2), "{about}");
+    }
+}
+
+/// T section 10.9 "reduce/defer and retry": after a failed group the next one of
+/// the pair comes after 1, 5 and 15 seconds and then once a minute, or once in ten
+/// minutes when a group of the row cost money. A pass, a new `config`, a new
+/// credential and a lower level of the host end the row.
+#[test]
+fn t10_9_a_failed_pair_is_probed_again_after_the_fixed_pauses() {
+    let first = endpoint(0);
+    // The seconds from each claim to the next one; a group itself takes one.
+    let pauses = |world: &mut World, count: usize| -> Vec<u64> {
+        let claim = |world: &mut World| {
+            let claimed = world.claimed.len();
+            while world.claimed.len() == claimed {
+                world.second();
+            }
+            world.at
+        };
+        let mut last = claim(world);
+        (0..count)
+            .map(|_| claim(world) - std::mem::replace(&mut last, world.at))
+            .collect()
+    };
+    let pauses = |world: &mut World, count| -> Vec<u64> {
+        pauses(world, count).iter().map(|s| s - 1).collect()
+    };
+    let start = |answers: Answers, bears: u64| {
+        let mut world = World::new(25, 1, &[("a", &first, 1)]);
+        world.endpoints.insert(first.clone(), answers);
+        world.bears = bears;
+        world
+    };
+    // It refuses, or its answers are too slow already one by one.
+    let refuses = || start(Answers::Badly, u64::MAX);
+    let slow = || start(Answers::Well, 0);
+    assert_eq!(pauses(&mut refuses(), 6), [1, 5, 15, 60, 60, 60]);
+    assert_eq!(pauses(&mut slow(), 6), [1, 5, 15, 600, 600, 600]);
+    // One group that cost money is enough, before and after the refusals.
+    let mut world = slow();
+    assert_eq!(pauses(&mut world, 1), [1]);
+    world.endpoints.insert(first.clone(), Answers::Badly);
+    assert_eq!(pauses(&mut world, 3), [15, 600, 600]);
+    let mut world = refuses();
+    assert_eq!(pauses(&mut world, 4), [1, 5, 15, 60]);
+    world.endpoints.insert(first.clone(), Answers::Well);
+    world.bears = 0;
+    assert_eq!(pauses(&mut world, 2), [600, 600]);
+}
+#[test]
+fn t10_9_a_pass_a_config_and_a_credential_end_the_pauses() {
+    let first = endpoint(0);
+    let away = || {
+        let mut world = World::new(25, 1, &[("a", &first, 1)]);
+        world.seconds(20);
+        assert!(world.sells(&first));
+        world.endpoints.insert(first.clone(), Answers::Badly);
+        // The miner clears the entry of a pair whose ordinary request failed.
+        world.probes.remove(&pair("a", &first));
+        world.claimed.clear();
+        world
+    };
+    // In three hours it gets one probe a minute, and it is sold within a minute
+    // after its return; the next failure starts with the short pauses again.
+    let mut world = away();
+    world.seconds(3 * 3600);
+    assert!((176..=182).contains(&world.claimed.len()));
+    assert!(!world.sells(&first));
+    world.endpoints.insert(first.clone(), Answers::Well);
+    world.seconds(65);
+    assert!(world.sells(&first));
+    world.endpoints.insert(first.clone(), Answers::Badly);
+    world.probes.remove(&pair("a", &first));
+    world.seconds(5);
+    world.endpoints.insert(first.clone(), Answers::Well);
+    world.seconds(12);
+    assert!(world.sells(&first));
+    for config in [true, false] {
+        let mut world = away();
+        world.seconds(3600);
+        // In the middle of a pause.
+        let claimed = world.claimed.len();
+        while world.claimed.len() == claimed {
+            world.second();
+        }
+        world.seconds(10);
+        world.endpoints.insert(first.clone(), Answers::Well);
+        world.second();
+        assert!(!world.sells(&first));
+        if config {
+            world.configure();
+        } else {
+            world.probes.clear();
+        }
+        world.seconds(3);
+        assert!(world.sells(&first), "{config}");
+    }
+}
+
+/// T section 10.9 "reduce/defer": the host bears much less than before. Each
+/// failed group lowers its level, so the next one asks for something else and
+/// does not wait: the host sells what it still bears in minutes.
+#[test]
+fn t10_9_a_host_that_got_much_weaker_is_lowered_without_a_wait() {
+    let first = endpoint(0);
+    let mut world = World::new(300, 1, &[("a", &first, 40)]);
+    world.seconds(20);
+    assert_eq!(world.limits[endpoint_host(&first)], 40);
+    world.bears = 5;
+    world.request("a", &first, 48);
+    world.configure();
+    // The groups run once the offer that holds the slots of the host ended.
+    world.seconds(LIFETIME + 2 * 40);
+    assert_eq!(world.limits[endpoint_host(&first)], 5);
+    assert_eq!(world.offered("a", &first), 5);
+}
+
+/// T section 10.9 "reduce/defer and retry": a host bears a little less than its
+/// models request. After the failed trial of all requests the next one goes half
+/// of the way, so the host sells the level that it bears. A lifetime takes at most
+/// two trials of the level that failed and two probes of each model. Once the host
+/// bears more, it sells all requests.
+#[test]
+fn t10_9_a_host_that_bears_a_little_less_than_the_requests_sells_what_it_bears() {
+    let first = endpoint(0);
+    let host = endpoint_host(&first);
+    for (models, deals, bears) in [(1, 24, 23), (3, 8, 23), (2, 4, 7)] {
+        let (sent, _, mut world) = at_a_host_that_bears(models, deals, bears, 0);
+        let about = format!("{models} x {deals}: {sent} probes");
+        assert_eq!(world.limits[host], bears, "{about}");
+        assert!(sent <= 20 * 2 * (bears + 1 + models as u64), "{about}");
+        world.bears = u64::MAX;
+        world.seconds(2 * LIFETIME);
+        assert_eq!(world.limits[host], bears + 1, "{about}");
+    }
+    // One step at each renewal, not one after the other in the same minute. A host
+    // that failed once and then bears everything needs two; after a new `config` the
+    // next trial is one of all requests again.
+    let levels = |then: u64, config: bool| {
+        let mut world = World::new(300, 1, &[("a", &first, 24)]);
+        world.bears = 23;
+        [(); 6].map(|()| {
+            world.seconds(LIFETIME);
+            world.bears = then;
+            if config {
+                world.configure();
+            }
+            world.limits[host]
+        })
+    };
+    let all = [
+        levels(23, false),
+        levels(u64::MAX, false),
+        levels(u64::MAX, true),
+    ];
+    assert_eq!(
+        all,
+        [
+            [1, 1, 13, 13, 13, 19],
+            [1, 1, 13, 24, 24, 24],
+            [1, 1, 24, 24, 24, 24]
+        ]
+    );
+    // A level that the host shows in another way ends the memory too.
+    let mut world = World::new(25, 1, &[("a", &first, 40)]);
+    world.bears = 5;
+    world.seconds(LIFETIME);
+    assert_eq!(world.limits[host], 1);
+    (world.local, world.bears) = (300, u64::MAX);
+    world.limits.insert(host.to_owned(), 30);
+    world.seconds(3 * LIFETIME);
+    assert_eq!(world.limits[host], 40);
+}
+
+/// T section 10.9: one model of a host that starts at one never passes its
+/// probe. The other one still raises the host to what both request, whichever
+/// of them is probed first, and its next version offers all its slots.
+#[test]
+fn t10_9_a_model_that_never_passes_keeps_no_higher_level_from_its_host() {
+    let first = endpoint(0);
+    for good in ["a", "good"] {
+        let mut world = World::new(25, 1, &[(good, &first, 4), ("bad", &first, 4)]);
+        world.failing = Some("bad");
+        world.seconds(10);
+        assert_eq!(world.limits[endpoint_host(&first)], 8, "{good}");
+        // The trial goes before the failed pair's next probe, so also before the first offer when
+        // that pair was probed first.
+        assert!(matches!(world.offered(good, &first), 1 | 4), "{good}");
+        world.seconds(LIFETIME / 2);
+        for _ in 0..2 * LIFETIME {
+            world.second();
+            assert_eq!(world.offered(good, &first), 4, "+{}", world.at - NOW);
+        }
+    }
+}
+
+/// M B2, P8: the renewal probe passes in the second in which the offer ends.
+/// The Book keeps no slot of an ended offer, so the next version sells all of
+/// them again at once, and no renewal without a slot is sent.
+#[test]
+fn p8_a_probe_that_passes_as_the_offer_ends_sells_its_slots_again() {
+    let first = endpoint(0);
+    let mut world = World::new(25, 25, &[("a", &first, 4)]);
+    world.seconds(20);
+    let ends = world.offers[&pair("a", &first)].expires_at;
+    world.endpoints.insert(first.clone(), Answers::Never);
+    while world.at + 1 < ends {
+        world.second();
+        assert_eq!(world.offered("a", &first), 4, "+{}", world.at - NOW);
+    }
+    world.endpoints.insert(first.clone(), Answers::Well);
+    world.seconds(3);
+    assert_eq!(world.offered("a", &first), 4, "{:?}", world.withdrawn);
+    assert!(world.refused.is_empty(), "{:?}", world.refused);
+}
+
+/// M P8 and T section 10.9. The previous registration and its deals are
+/// reconstructed before a new pair qualifies. A different host stays silent.
+#[test]
+fn free_capacity_after_restart_starts_the_new_model_beside_a_silent_host() {
+    let (old, slow, fresh) = (endpoint(0), endpoint(1), endpoint(2));
+    let mut world = World::new(12, 12, &[("a", &old, 1)]);
+    world.seconds(20);
+    let stream = world.order("a", &old);
+    world.request("b", &slow, 1);
+    world.request("c", &fresh, 1);
+    world.endpoints.insert(slow.clone(), Answers::Never);
+    world.probes.clear();
+    world.running.clear();
+    world.claimed.clear();
+    world.start_program();
+    world.seconds(30);
+    assert!(world.claimed.contains(&slow));
+    assert!(world.passed.contains(&pair("c", &fresh)));
+    assert_eq!(world.offered("c", &fresh), 1);
+    assert_eq!(world.deals.get(&stream), Some(&pair("a", &old)));
+    assert_eq!(world.offered("b", &slow), 0);
+}
+
+/// M P8, P3, T section 10.6: after a restart with open deals under another
+/// C_local the seller offers exactly what those deals leave of it.
+#[test]
+fn p8_a_restart_with_open_deals_offers_the_rest_of_the_new_local_limit() {
+    let endpoint = endpoint(0);
+    let mut world = World::new(25, 100, &[("a", &endpoint, 100)]);
+    world.seconds(60);
+    let offered = |world: &World| world.offers[&pair("a", &endpoint)].slots;
+    assert_eq!(offered(&world), 25);
+    for _ in 0..3 {
+        world.order("a", &endpoint);
+    }
+    world.seconds(5);
+    assert_eq!((world.deals.len(), offered(&world)), (3, 22));
+    world.probes.clear();
+    world.running.clear();
+    world.local = 45;
+    world.start_program();
+    world.seconds(60);
+    assert_eq!((world.deals.len(), offered(&world)), (3, 42));
 }

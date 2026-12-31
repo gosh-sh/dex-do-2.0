@@ -17,15 +17,19 @@ use sandbox_records::{sbc3, Purchase, Record, SandboxReferral};
 use tee_market_api::book::RetainedBookRecord;
 use tee_market_api::economics;
 use tee_market_api::status;
+#[cfg(test)]
+use tee_market_api::HourBucket;
 use tee_market_api::{
-    event, k1, method, offer_preimage_with_boost, protected_offer_preimage, Address, BookBoosts,
-    BookInit, BookState, ClosedArgs, Encode, EndedArgs, FailedDeploy, FailedDeploys, FundArgs,
-    HourBucket, HourTotals, MarketValues, OfferNotice, OrderArgs, Prices, ReclaimArgs, SellArgs,
-    Seller, SellerClass, StoredOffer, StreamTerms, WithdrawArgs, BOOK_CODE_EVENT_CLASS,
-    CALLBACK_FEE, PAYOUT_FEE, ROLE_BOOK, SHELL_CURRENCY_ID,
+    event, k1, method, Address, BookBoosts, BookInit, BookState, ClosedArgs, Encode, EndedArgs,
+    FailedDeploy, FailedDeploys, FundArgs, HourTotals, InvoiceRow, KeyTotal, MarketValues,
+    OfferNotice, OrderArgs, RateKey, Rates, ReclaimArgs, SellArgs, Seller, SellerClass,
+    StoredOffer, StreamTerms, WithdrawArgs, BOOK_CODE_EVENT_CLASS, CALLBACK_FEE, PAYOUT_FEE,
+    ROLE_BOOK, SHELL_CURRENCY_ID,
 };
 
+mod history;
 mod market_ring;
+mod referrals;
 mod state;
 use state::{OfferSummary, State};
 
@@ -36,7 +40,6 @@ pub const MAX_STATE: usize = common::MAX_STATE_BYTES;
 /// Live offers (owner decision of 24.11.2026), independently of the state cap.
 pub const MAX_OFFERS: usize = 2_000;
 const OFFER_ROUTE: u128 = FUEL + common::DELIVERY_FEE;
-
 /// The user calls that pay `BOOK_FEE` on top of the money they carry
 /// (owner 2026-12-09: a shared contract never freezes).
 fn charged(method_id: u64) -> bool {
@@ -52,28 +55,99 @@ fn charged(method_id: u64) -> bool {
 }
 
 /// The SHELL a message carries for its purpose: a user call's attachment
-/// less `BOOK_FEE`, which stays in the Book; a call that brings less than
-/// the fee is refused.
+/// less the unchanged tariff and separately funded native operation reserve,
+/// neither of which may enter offer custody / buyer principal.
 fn carried(input: &MessageInput<'_>) -> Result<u128> {
     let attached = amount_of(input.message.extra(), SHELL_CURRENCY_ID);
     if input.message.is_callback() || !charged(input.message.method_id()) {
         return Ok(attached);
     }
     attached
-        .checked_sub(tee_market_api::BOOK_FEE)
+        .checked_sub(tee_market_api::book_call_funding(input.message.method_id()))
         .ok_or(status::NOT_COVERED)
 }
 /// K1: the stream code this book deploys, the BLAKE3 of the stream's
 /// `contract.wasm` and `contract.descriptor`. `.github/market-contracts.sh
 /// build` fails when the built stream differs from these literals.
+#[cfg(feature = "provider-eligibility-prototype")]
 pub const STREAM_WASM_HASH: [u8; 32] =
-    k1::hex32("eb6d5c6fd716bffe4288525179895c2f6db57a91d9716a8f2f497f7d13a8c77f");
+    k1::hex32("d6556f4d4a864f1005dfad686923018f847b62e90ac5efbe8c67434ddb35db50");
+#[cfg(feature = "provider-eligibility-prototype")]
 pub const STREAM_DESCRIPTOR_HASH: [u8; 32] =
-    k1::hex32("8920065d197e157bcf5f85ce74061c8aa8668c6dab38376780469366fc32edc6");
+    k1::hex32("b9c8a3efb23d7b934038d856a932e70fa286735a6541a2933e71b31b0883fe3b");
 
-/// The stream code of `STREAM_WASM_HASH` and `STREAM_DESCRIPTOR_HASH`.
+#[cfg(not(feature = "provider-eligibility-prototype"))]
+pub const STREAM_WASM_HASH: [u8; 32] =
+    k1::hex32("30d6b90942e9e4241cda8959a827210724016393b9c0de11790d314ab30838a4");
+#[cfg(not(feature = "provider-eligibility-prototype"))]
+pub const STREAM_DESCRIPTOR_HASH: [u8; 32] =
+    k1::hex32("b9c8a3efb23d7b934038d856a932e70fa286735a6541a2933e71b31b0883fe3b");
 pub fn stream_code() -> tee_market_api::StreamCode {
     k1::child_code(&STREAM_WASM_HASH, &STREAM_DESCRIPTOR_HASH)
+}
+
+fn request_fields(
+    report: &ClosedArgs,
+    commission: u128,
+    stream: Address,
+) -> Vec<(&'static str, EventValue)> {
+    vec![
+        ("amount", EventValue::U128(report.amount)),
+        ("commission", EventValue::U128(commission)),
+        ("count", EventValue::U64(report.list.rows.len() as u64)),
+        ("report_hash", EventValue::Data(report.report_hash.to_vec())),
+        (
+            "seller_wallet",
+            EventValue::Address(common::avm(report.seller_wallet)),
+        ),
+        ("stream", EventValue::Address(common::avm(stream))),
+    ]
+}
+pub fn offer_fields(
+    s: &SellArgs,
+    provider_id: &[u8; 32],
+    seller: Address,
+    expires_at: u64,
+) -> [(&'static str, EventValue); 7] {
+    [
+        ("expires_at", EventValue::U64(expires_at)),
+        (
+            "miner_pubkey",
+            EventValue::Data(s.registration.miner_pubkey.to_vec()),
+        ),
+        ("provider", EventValue::Data(provider_id.to_vec())),
+        (
+            "rates_sha256",
+            EventValue::Data(s.offer.rates.digest().to_vec()),
+        ),
+        ("seller_wallet", EventValue::Address(common::avm(seller))),
+        ("signed_at", EventValue::U64(s.signed_at)),
+        (
+            "tls_spki_sha256",
+            EventValue::Data(s.registration.tls_spki_sha256.to_vec()),
+        ),
+    ]
+}
+pub fn deployed_fields(
+    stream: Address,
+    counter: u64,
+    t: &StreamTerms,
+) -> [(&'static str, EventValue); 1] {
+    let mut terms = Vec::with_capacity(353);
+    terms.extend_from_slice(&stream.account_id());
+    terms.extend_from_slice(&t.seller.wallet.0);
+    terms.extend_from_slice(&t.buyer_wallet.0);
+    terms.extend_from_slice(&t.buyer_pubkey);
+    terms.extend_from_slice(&t.buyer_box_pubkey);
+    terms.extend_from_slice(&t.seller.miner_pubkey);
+    terms.extend_from_slice(&t.seller.tls_spki_sha256);
+    for value in [t.commission_bp.into(), counter] {
+        terms.extend_from_slice(&value.to_be_bytes());
+    }
+    terms.extend_from_slice(&t.deal_money.to_be_bytes());
+    terms.push(32);
+    terms.extend_from_slice(&sha256(&t.seller.provider));
+    [("terms", EventValue::Data(terms))]
 }
 
 /// Sandbox X11: the immutable Sandbox Order package this book accepts
@@ -81,9 +155,9 @@ pub fn stream_code() -> tee_market_api::StreamCode {
 /// and `contract.descriptor`. `.github/market-contracts.sh build` fails when
 /// the built order differs from these literals.
 pub const ORDER_WASM_HASH: [u8; 32] =
-    k1::hex32("dc8e674662f15392cb392612d5ae5fe18610332b2eea5118db783aef46950967");
+    k1::hex32("503c0b96d3b2dd51044165a245b4be4b3698b587c95bd603a85e968f012b6c0a");
 pub const ORDER_DESCRIPTOR_HASH: [u8; 32] =
-    k1::hex32("fe13bba50060d6da30c842d7af357523151cd7a42ef3da380f2c62bc14ce755a");
+    k1::hex32("3f3473d903f97cc420401d8f9cdca2dc29edc92cf2b31be857b123be22e818c8");
 
 /// Propose the fixed receiver reserve for a same-DApp send under G6.
 /// AVM determines whether the route adds a delivery fee.
@@ -94,7 +168,13 @@ fn send_local(
     extra: Vec<CurrencyAmount>,
     body: Vec<u8>,
 ) {
-    out.send_with_fuel(to, method_id, extra, common::abi_bytes(&body), FUEL);
+    out.send_with_fuel(
+        to,
+        method_id,
+        extra,
+        common::abi_bytes(&body),
+        tee_market_api::STREAM_FUND_FUEL,
+    );
 }
 
 pub struct Book;
@@ -109,13 +189,15 @@ impl Contract for Book {
     }
 }
 
-/// K1: init `ids`, owner `gosh`; `model_hash`
+/// K1: init `ids`, owner `gosh`; exact `model_name`
 /// and `flags` are in the salt.
 fn book_init(deploy: &avm_contract_sdk::DeployInput<'_>) -> Option<BookInit> {
-    let (model_hash, flags) = k1::book_of_salt(deploy.salt())?;
+    let (model_name, flags) = k1::book_of_salt(deploy.salt())?;
+    let model_hash = sha256(model_name.as_bytes());
     Some(BookInit {
         shared: common::k1::shared(deploy.init_data(), deploy.owner_id())?,
         model_hash,
+        model_name,
         flags,
     })
 }
@@ -129,13 +211,13 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
     // The seller program deploys a book by an external message; any other
     // deploy is an unused copy outside the K1 place (line 14).
     let init = book_init(&deploy).ok_or(status::MALFORMED)?;
-    if init.flags != 0 {
+    if init.flags > 7 {
         return Err(status::MALFORMED);
     }
     if !matches!(input.caller, Caller::External(_)) {
         return Err(status::UNAUTHORIZED);
     }
-    // B13: a canonical successful Init retains model_hash and flags=0 and
+    // B13: a canonical successful Init retains model_name, model_hash and pricing flags and
     // announces the Book; it sends no listing request.
     let mut out = Out::new();
     out.event(
@@ -144,10 +226,14 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
         &[
             ("flags", EventValue::U64(init.flags)),
             ("model_hash", EventValue::Data(init.model_hash.to_vec())),
+            (
+                "model_name",
+                EventValue::Data(init.model_name.as_bytes().to_vec()),
+            ),
         ],
     );
     let mut state = vec![ROLE_BOOK];
-    BookState {
+    let initial = BookState {
         init,
         offers: Vec::new(),
         order_counter: 0,
@@ -160,8 +246,8 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
         deploying: 0,
         failed: FailedDeploys::default(),
         retained: Vec::new(),
-    }
-    .encode(&mut state);
+    };
+    tee_market_api::book::encode_snapshot_indexed(&initial, &mut state);
     Ok(out.finish_raw(state))
 }
 
@@ -176,12 +262,18 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
     if input.state.first() != Some(&ROLE_BOOK) {
         return Err(status::MALFORMED);
     }
-    let mut book = State::open(input.state)?;
+    let now = now(input);
+    // All ordinary operations open the same borrowed hourly window. Only
+    // exact current-key deltas, or bounded rollover segments, are written.
+    let mut book = if input.message.method_id() == method::CODE_UPGRADE {
+        State::open_callback(input.state)?
+    } else {
+        State::open_lazy(input.state, now / 3600)?
+    };
     if input.required_state_output_mode == StateOutputMode::FullReplace {
         book.enable_full_replace();
     }
     let mut out = Out::new();
-    let now = now(input);
     let me = addr(input.destination);
     let approved = market_ring::book_code(input, &book.init);
     if input.message.method_id() == method::CODE_UPGRADE {
@@ -196,20 +288,39 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
         output.code_upgrade_intent = Some(intent);
         return Ok(output);
     }
-    close_hours(&mut book.boosts, now / 3600)?;
+    #[cfg(feature = "provider-eligibility-prototype")]
+    if matches!(
+        input.message.method_id(),
+        method::BOOK_ELIGIBILITY_PAGE | method::BOOK_ELIGIBILITY_SYNC
+    ) {
+        let sender = internal_caller(input, status::UNAUTHORIZED)?;
+        if input.message.method_id() == method::BOOK_ELIGIBILITY_PAGE
+            && sender != k1::mining_root(&book.init.shared)
+        {
+            return Err(status::UNAUTHORIZED);
+        }
+        // Local fresh-only feature: the legacy list is not synchronized or
+        // paid for. No automatic migration or deletion of old records.
+        return Err(status::NOT_READY);
+    }
     let incoming = carried(input)?;
     let sender = match input.caller {
         Caller::Internal(from) => Some(addr(from)),
         _ => None,
     };
-    prune_one(input, &mut book, sender, now, incoming, &mut out)?;
+    // A prior opportunistic expiry must not spend the new caller's funded
+    // operation reserve before that operation commits its outputs.
+    let pending = incoming.saturating_add(if charged(input.message.method_id()) {
+        tee_market_api::book_call_funding(input.message.method_id()) - tee_market_api::BOOK_FEE
+    } else {
+        0
+    });
+    prune_one(input, &mut book, sender, now, pending, &mut out)?;
     if matches!(
         input.message.method_id(),
         method::RECEIVE | method::MARKET_SELL
     ) {
-        if let Some((index, _)) = book.find_retained(|record| {
-            matches!(record, RetainedBookRecord::OfferReplay { expires_at, .. } if expires_at <= now)
-        })? {
+        if let Some((index, _)) = book.find_offer_replay(None, now)? {
             book.remove_retained(index)?;
         }
     }
@@ -219,29 +330,36 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
         let sender = internal_caller(input, unauthorized)?;
         match input.message.method_id() {
             method::MARKET_SELL => {
+                let raw = tee_market_api::codec::body_bytes(body).map_err(|_| status::MALFORMED)?;
+                let key: [u8; 32] = raw
+                    .get(..32)
+                    .ok_or(status::MALFORMED)?
+                    .try_into()
+                    .map_err(|_| status::MALFORMED)?;
+                if k1::wallet(&book.init.shared, &key) != sender {
+                    return Err(unauthorized);
+                }
                 let offer: SellArgs = args(body)?;
                 if k1::wallet(&book.init.shared, &offer.wallet_pubkey) != sender {
                     return Err(unauthorized);
                 }
                 let market = market(input, &book)?;
-                // B §5: keep up with the root's eligibility changes; a Book
-                // that missed some still trades, without mining.
+                #[cfg(not(feature = "provider-eligibility-prototype"))]
                 catch_up(&mut book, input)?;
-                sell(input, &mut book, sender, offer, market, now, &mut out)?
+                sell_priced(input, &mut book, sender, offer, market, now, &mut out)?
             }
             method::MARKET_WITHDRAW => {
                 let withdraw: WithdrawArgs = args(body)?;
                 if let Some(i) = book.find(sender, &withdraw.provider)? {
-                    delete_offer(input, &mut book, i, incoming, &mut out)?;
+                    delete_offer(input, &mut book, i, incoming, &mut out, true)?;
                 }
             }
             method::MARKET_ORDER => {
-                let order_args = args(body)?;
+                let order_args: OrderArgs = args(body)?;
                 let market = market(input, &book)?;
-                // B §5: keep up with the root's eligibility changes; a Book
-                // that missed some still trades, without mining.
+                #[cfg(not(feature = "provider-eligibility-prototype"))]
                 catch_up(&mut book, input)?;
-                order(input, &mut book, sender, order_args, market, now, &mut out)?
+                order_priced(input, &mut book, sender, order_args, market, now, &mut out)?
             }
             method::MARKET_NEXT => {
                 let stream: Address = args(body)?;
@@ -253,21 +371,21 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
                     &mut out,
                     stream,
                     method::STREAM_FUND,
-                    shell(money),
+                    shell(money + tee_market_api::STREAM_FUND_RETURN_FUNDING),
                     FundArgs { payer: sender }.to_bytes(),
                 );
+                book.paid_out += money + tee_market_api::BOOK_NEXT_NATIVE;
             }
             method::MARKET_CLOSED => {
-                let ClosedArgs {
-                    n,
-                    entry,
-                    seller_wallet,
-                    prices,
-                    provider_id,
-                } = args(body)?;
+                let report: ClosedArgs = args(body)?;
                 authenticate_stream(input, sender)?;
-                // Sandbox X7.2: the decision uses the snapshot of the
-                // preceding closed hours, before this entry is added.
+                let prepared = report.rates.prepare().ok_or(status::MALFORMED)?;
+                if prepared.method() != book.init.flags {
+                    return Err(status::MALFORMED);
+                }
+                let allocations = allocate_report(&report, prepared, incoming)?;
+                // Freeze X7 eligibility from the preceding closed-hour snapshot
+                // for this whole report, before adding any of its rows.
                 let referral = match covered_record(&book, sender.account_id())? {
                     Some((
                         _,
@@ -276,54 +394,61 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
                             referral_bp,
                             ..
                         },
-                    )) => {
-                        let entitlement = referral_entitlement(
-                            &book.boosts,
-                            &entry,
-                            seller_wallet,
-                            &prices,
-                            incoming,
-                            referral_bp,
-                        );
-                        Some((beneficiary, entitlement))
+                    )) if book.history_eligible(&report.rates)
+                        && book.history_class().has_other_than(&report.seller_wallet) =>
+                    {
+                        Some((beneficiary, referral_bp))
                     }
                     _ => None,
                 };
+                let mining =
+                    report.amount > 0 && mining_eligible(&mut book, &report.provider_id, input)?;
+                let mut entitlement = 0u128;
+                for (row, (raw_price, amount, commission)) in
+                    report.list.rows.iter().zip(allocations)
+                {
+                    let due = raw_price / tee_market_api::PRICE_UNIT_TOKENS;
+                    if let Some((_, bp)) = referral {
+                        // X7 excludes capped payments, including the G3
+                        // worst-reserve cap on an oversized certified answer.
+                        if amount > 0 && due == amount {
+                            let bp = u128::from(bp);
+                            let share =
+                                commission / 10_000 * bp + commission % 10_000 * bp / 10_000;
+                            entitlement =
+                                entitlement.checked_add(share).ok_or(status::MALFORMED)?;
+                        }
+                    }
+                    let length =
+                        if mining && amount > 0 && tee_market_api::cert_status::is_paid(row.status)
+                        {
+                            prepared.request_length(row).ok_or(status::MALFORMED)?
+                        } else {
+                            0
+                        };
+                    paid_request_with_raw(
+                        &mut book.boosts,
+                        row,
+                        &report.rates,
+                        (raw_price, length),
+                        amount,
+                        report.seller_wallet,
+                        mining,
+                    )?;
+                }
                 out.event(
                     event::REQUEST_CLOSED,
                     &[me],
-                    &[
-                        ("amount", EventValue::U128(entry.amount)),
-                        ("cached", EventValue::U64(entry.cached)),
-                        ("code", EventValue::U64(entry.code.into())),
-                        ("commission", EventValue::U128(incoming)),
-                        (
-                            "first_token_ms",
-                            EventValue::U64(entry.first_token_ms.into()),
-                        ),
-                        ("generation_ms", EventValue::U64(entry.generation_ms.into())),
-                        ("input", EventValue::U64(entry.input)),
-                        ("n", EventValue::U64(n)),
-                        ("output", EventValue::U64(entry.output)),
-                        (
-                            "seller_wallet",
-                            EventValue::Address(common::avm(seller_wallet)),
-                        ),
-                        ("status", EventValue::U64(entry.status.into())),
-                        ("stream", EventValue::Address(common::avm(sender))),
-                    ],
+                    &request_fields(&report, incoming, sender),
                 );
-                // The attached SHELL is the commission; it stays in the
-                // book's balance, which B10 spends. The stream reports its
-                // actual seller payment and its own deal prices, so only a
-                // fully paid execution enters the market benchmark.
-                let mining = tee_market_api::cert_status::is_paid(entry.status)
-                    && entry.amount > 0
-                    && mining_eligible(&mut book, &provider_id, input)?;
-                paid_request(&mut book.boosts, &entry, seller_wallet, mining)?;
+                let mut rows = Vec::with_capacity(report.list.bytes_len().saturating_sub(2));
+                for row in &report.list.rows {
+                    row.encode(&mut rows);
+                }
+                out.numbered("tee.request.rows", me, "rows", &rows, &[], 1)?;
                 if let Some(market) = market_ring::latest(input, &book.init) {
                     top_up_shared(input, &mut book, &market, &mut out)?;
-                    if let Some((beneficiary, entitlement)) = referral {
+                    if let Some((beneficiary, _)) = referral {
                         pay_referral(input, &book, &market, beneficiary, entitlement, &mut out)?;
                     }
                 }
@@ -335,7 +460,11 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
                 } = args(body)?;
                 authenticate_stream(input, sender)?;
                 if let Some((index, _)) = covered_record(&book, sender.account_id())? {
-                    book.remove_retained(index)?;
+                    if let Some(index) = index {
+                        book.remove_retained(index)?;
+                    } else {
+                        book.clear_group_coverage(sender.account_id())?;
+                    }
                 }
                 out.event(
                     event::STREAM_ENDED,
@@ -354,32 +483,52 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
                 // Owner decision of 24.11.2026: anyone may ask, since the
                 // money goes only to the two wallets of the deal's terms.
                 let ReclaimArgs { counter, terms } = args(body)?;
+                let stream = k1::stream(&me, &stream_code().package_id, counter, &terms);
+                let (hash, name, buyer, seller, backing) = (
+                    terms.model_hash,
+                    terms.model_name,
+                    terms.buyer_wallet,
+                    terms.seller.wallet,
+                    terms.handover_backing,
+                );
                 if counter == 0
                     || counter > book.order_counter
-                    || terms.model_hash != book.init.model_hash
+                    || hash != book.init.model_hash
+                    || name != book.init.model_name
                 {
                     return Err(status::CLOSED);
                 }
-                let stream = k1::stream(&me, &stream_code().package_id, counter, &terms);
                 let failed = book.reclaim(stream)?;
-                refund_failed(&mut book, &terms, failed, me, &mut out)?;
+                refund_failed_priced(&mut book, buyer, seller, backing, failed, me, &mut out)?;
             }
             method::MARKET_SANDBOX_REFERRAL => sandbox_referral(input, &mut book, sender)?,
+            #[cfg(not(feature = "provider-eligibility-prototype"))]
             method::BOOK_ELIGIBILITY_PAGE => {
                 if sender != k1::mining_root(&book.init.shared) {
                     return Err(unauthorized);
                 }
                 eligibility_page(input, &mut book, args(body)?)?;
             }
+            #[cfg(not(feature = "provider-eligibility-prototype"))]
             method::BOOK_ELIGIBILITY_SYNC => {
                 common::empty_body(body)?;
-                request_eligibility(&book, incoming, &mut out)?
+                request_eligibility(&mut book, incoming, &mut out)?
             }
             _ => return Err(status::MALFORMED),
         }
     } else {
         common::empty_json(input.message.body())?;
     }
+    finish_book_state(input, book, out, approved)
+}
+
+fn finish_book_state(
+    input: &MessageInput<'_>,
+    book: State<'_>,
+    mut out: Out,
+    approved: Option<([u8; 32], [u8; 32])>,
+) -> Result<MessageOutput> {
+    let me = addr(input.destination);
     // K4: the self-call reads the same ring again at its own native snapshot.
     let upgrade_read = approved
         .filter(|(selected, _)| *selected != input.selected_code_id)
@@ -421,7 +570,7 @@ fn sandbox_referral(input: &MessageInput<'_>, book: &mut State<'_>, sender: Addr
         return Err(status::UNAUTHORIZED);
     }
     let shared = &book.init.shared;
-    let context = [&shared.gosh[..], &k1::ids_bytes(&shared.ids)].concat();
+    let context = [&shared.gosh[..], &k1::shared_init(shared)].concat();
     let originator = |a: &[u8; 64]| a[..32] == a[32..];
     if r.market_context_sha256 != sha256(&context)
         || !originator(&r.buyer_wallet)
@@ -433,36 +582,19 @@ fn sandbox_referral(input: &MessageInput<'_>, book: &mut State<'_>, sender: Addr
     if r.ends_at <= now(input) {
         return Err(status::CLOSED);
     }
-    // Replay protection lasts until the original paid end; then every expired
-    // referral record leaves at once, so both records of one notification,
-    // which share its end, always leave together.
-    let now = now(input);
-    while let Some((n, _)) = book.find_retained(|record| match record {
-        RetainedBookRecord::ReferralPurchase { ends_at, .. }
-        | RetainedBookRecord::ReferralAuthorization { ends_at, .. } => ends_at <= now,
-        _ => false,
-    })? {
-        book.remove_retained(n)?;
-    }
-    let installed = book.find_retained(|record| {
-        matches!(record, RetainedBookRecord::ReferralAuthorization { key: k, .. } if k == key)
-    })?;
-    if installed.is_some() {
-        return Err(status::CLOSED);
-    }
-    book.append_retained(RetainedBookRecord::ReferralPurchase {
-        binding: sha256(&[&key[..], &r.purchase_sha256].concat()),
-        lease: lease[..32].try_into().map_err(|_| status::MALFORMED)?,
-        ends_at: r.ends_at,
-        consumed: false,
-    })?;
-    book.append_retained(RetainedBookRecord::ReferralAuthorization {
-        key,
-        beneficiary: r.beneficiary[..32]
-            .try_into()
-            .map_err(|_| status::MALFORMED)?,
-        ends_at: r.ends_at,
-    })
+    book.install_referral(
+        tee_market_api::book::ReferralPair {
+            key,
+            binding: sha256(&[&key[..], &r.purchase_sha256].concat()),
+            lease: lease[..32].try_into().map_err(|_| status::MALFORMED)?,
+            beneficiary: r.beneficiary[..32]
+                .try_into()
+                .map_err(|_| status::MALFORMED)?,
+            ends_at: r.ends_at,
+            consumed: false,
+        },
+        now(input),
+    )
 }
 
 /// Sandbox X7.1: B4 with an authorization id consumes the installed one-use
@@ -482,13 +614,25 @@ fn consume_referral(
     now: u64,
 ) -> Result<tee_market_api::CoveredTerms> {
     let key = sha256(&[&buyer.0[..], &c.authorization_id].concat());
-    let (beneficiary, ends_at) = match book.find_retained(|record| {
-        matches!(record, RetainedBookRecord::ReferralAuthorization { key: k, .. } if k == key)
-    })? {
-        Some((_, RetainedBookRecord::ReferralAuthorization { beneficiary, ends_at, .. })) => {
-            (beneficiary, ends_at)
+    let indexed = if book.indexed_referrals() {
+        Some(book.referral_pair(&key)?.ok_or(status::UNAUTHORIZED)?)
+    } else {
+        None
+    };
+    let (beneficiary, ends_at) = if let Some((_, pair)) = indexed {
+        (pair.beneficiary, pair.ends_at)
+    } else {
+        match book.find_referral_authorization(key)? {
+            Some((
+                _,
+                RetainedBookRecord::ReferralAuthorization {
+                    beneficiary,
+                    ends_at,
+                    ..
+                },
+            )) => (beneficiary, ends_at),
+            _ => return Err(status::UNAUTHORIZED),
         }
-        _ => return Err(status::UNAUTHORIZED),
     };
     let value: Vec<tee_market_api::Amount> = input
         .message
@@ -513,12 +657,28 @@ fn consume_referral(
     }
     .sha256();
     let binding = sha256(&[&key[..], &purchase].concat());
-    let (n, lease) = match book.find_retained(|record| {
-        matches!(record, RetainedBookRecord::ReferralPurchase { binding: b, .. } if b == binding)
-    })? {
-        Some((n, RetainedBookRecord::ReferralPurchase { lease, consumed: false, .. })) => (n, lease),
-        Some(_) => return Err(status::CLOSED),
-        None => return Err(status::UNAUTHORIZED),
+    let (n, lease) = if let Some((i, pair)) = indexed {
+        if pair.binding != binding {
+            return Err(status::UNAUTHORIZED);
+        }
+        if pair.consumed {
+            return Err(status::CLOSED);
+        }
+        (i, pair.lease)
+    } else {
+        match book.find_referral_purchase(binding)? {
+            Some((
+                n,
+                RetainedBookRecord::ReferralPurchase {
+                    lease,
+                    ends_at: paid_end,
+                    consumed: false,
+                    ..
+                },
+            )) if paid_end == ends_at => (n, lease),
+            Some(_) => return Err(status::CLOSED),
+            None => return Err(status::UNAUTHORIZED),
+        }
     };
     if now >= ends_at {
         return Err(status::CLOSED);
@@ -528,15 +688,19 @@ fn consume_referral(
     if beneficiary == seller || beneficiary == buyer || seller == buyer {
         return Err(status::UNAUTHORIZED);
     }
-    book.replace_retained(
-        n,
-        RetainedBookRecord::ReferralPurchase {
-            binding,
-            lease,
-            ends_at,
-            consumed: true,
-        },
-    )?;
+    if let Some((_, pair)) = indexed {
+        book.consume_referral_pair(n, &pair)?;
+    } else {
+        book.replace_retained(
+            n,
+            RetainedBookRecord::ReferralPurchase {
+                binding,
+                lease,
+                ends_at,
+                consumed: true,
+            },
+        )?;
+    }
     Ok(tee_market_api::CoveredTerms {
         lease: full(lease),
         beneficiary,
@@ -549,33 +713,15 @@ fn consume_referral(
 fn covered_record(
     book: &State<'_>,
     account: [u8; 32],
-) -> Result<Option<(usize, RetainedBookRecord)>> {
-    book.find_retained(|record| {
-        matches!(record, RetainedBookRecord::CoveredStream { account: a, .. } if a == account)
-    })
-}
-
-/// Sandbox X7.2 at B6: a full positive G3 payment with eligible historical
-/// work earns `floor(commission * referral_bp / 10000)` of actual commission.
-fn referral_entitlement(
-    boosts: &BookBoosts,
-    e: &tee_market_api::ClosedEntry,
-    seller_wallet: Address,
-    prices: &Prices,
-    commission: u128,
-    referral_bp: u32,
-) -> u128 {
-    let due = economics::amount(prices, e.input, e.cached, e.output);
-    if !tee_market_api::cert_status::is_paid(e.status)
-        || e.amount == 0
-        || due != Some(e.amount)
-        || !eligible(boosts, prices)
-        || !boosts.snapshot.class.has_other_than(&seller_wallet)
-    {
-        return 0;
+) -> Result<Option<(Option<usize>, RetainedBookRecord)>> {
+    if let Some(record) = book.group_coverage(account)? {
+        return Ok(Some((None, record)));
     }
-    let bp = u128::from(referral_bp);
-    commission / 10_000 * bp + commission % 10_000 * bp / 10_000
+    if book.indexed_coverage() {
+        return Ok(None);
+    }
+    book.find_covered_retained(account)
+        .map(|found| found.map(|(i, r)| (Some(i), r)))
 }
 
 /// Sandbox X7.2, B9: an authenticated full-payment B6 pays the fixed
@@ -624,7 +770,7 @@ fn decode(raw: &[u8]) -> Result<(BookState, Records<[u8; 64]>)> {
 pub fn encode(book: &BookState) -> (Vec<u8>, Records<[u8; 64]>) {
     let mut raw = vec![ROLE_BOOK];
     book.encode(&mut raw);
-    let start = 1 + tee_market_api::book::HEADER_LEN;
+    let start = 1 + tee_market_api::book::header_len(&raw[1..]).unwrap();
     let mut offers: Vec<_> = book.offers.iter().collect();
     offers.sort_unstable_by_key(|o| o.seller_wallet);
     let at = offers
@@ -647,26 +793,53 @@ pub fn encode(book: &BookState) -> (Vec<u8>, Records<[u8; 64]>) {
     )
 }
 
-fn add_totals(a: &mut HourTotals, b: &HourTotals) -> Result<()> {
-    *a = HourTotals {
-        u: a.u.checked_add(b.u).ok_or(status::MALFORMED)?,
-        c: a.c.checked_add(b.c).ok_or(status::MALFORMED)?,
-        o: a.o.checked_add(b.o).ok_or(status::MALFORMED)?,
-        k: a.k.checked_add(b.k).ok_or(status::MALFORMED)?,
-        class: a.class.union(b.class),
-    };
+fn add_key(t: &mut HourTotals, entry: KeyTotal) -> Result<()> {
+    match t.keys.binary_search_by_key(&entry.key, |old| old.key) {
+        Ok(i) => {
+            let old = &mut t.keys[i];
+            old.count = old
+                .count
+                .checked_add(entry.count)
+                .ok_or(status::MALFORMED)?;
+            old.paid = old.paid.checked_add(entry.paid).ok_or(status::MALFORMED)?;
+        }
+        Err(i) => t.keys.insert(i, entry),
+    }
     Ok(())
 }
 
-/// Prices are SHELL per million tokens. Keep the numerator in that unit
-/// until checking payment coverage or comparing two tariffs.
-fn price_numerator(u: u128, c: u128, o: u128, p: &Prices) -> Option<u128> {
-    u.checked_mul(p.input.into())?
-        .checked_add(c.checked_mul(p.cached.into())?)?
-        .checked_add(o.checked_mul(p.output.into())?)
+#[cfg(test)]
+fn add_totals(a: &mut HourTotals, b: &HourTotals) -> Result<()> {
+    let n = a.n.checked_add(b.n).ok_or(status::MALFORMED)?;
+    let k = a.k.checked_add(b.k).ok_or(status::MALFORMED)?;
+    let effective_length = a
+        .effective_length
+        .checked_add(b.effective_length)
+        .ok_or(status::MALFORMED)?;
+    for entry in &b.keys {
+        if let Ok(i) = a.keys.binary_search_by_key(&entry.key, |old| old.key) {
+            a.keys[i]
+                .count
+                .checked_add(entry.count)
+                .ok_or(status::MALFORMED)?;
+            a.keys[i]
+                .paid
+                .checked_add(entry.paid)
+                .ok_or(status::MALFORMED)?;
+        }
+    }
+    for entry in &b.keys {
+        add_key(a, *entry)?;
+    }
+    a.n = n;
+    a.k = k;
+    a.effective_length = effective_length;
+    a.class = a.class.union(b.class);
+    Ok(())
 }
 
 /// Lazily materialize S[hour-1]. Empty skipped hours need no stored bucket.
+#[cfg(test)]
 fn close_hours(s: &mut BookBoosts, hour: u64) -> Result<()> {
     if hour <= s.hour {
         return Ok(());
@@ -674,7 +847,7 @@ fn close_hours(s: &mut BookBoosts, hour: u64) -> Result<()> {
     if s.current.k > 0 && hour - s.hour <= 24 {
         s.buckets.push(HourBucket {
             hour: s.hour,
-            totals: s.current,
+            totals: core::mem::take(&mut s.current),
         });
     }
     s.buckets.retain(|b| hour - b.hour <= 24);
@@ -691,6 +864,7 @@ fn close_hours(s: &mut BookBoosts, hour: u64) -> Result<()> {
 /// shows, in order, and tells whether the records then hold every change.
 /// A missed change marks them stale until someone pays for the list
 /// (`book.eligibility_sync`); the Book never spends its own SHELL on it.
+#[cfg(not(feature = "provider-eligibility-prototype"))]
 fn catch_up(book: &mut State, input: &MessageInput<'_>) -> Result<bool> {
     let Some(mut sync) = eligibility_sync(book)? else {
         return Ok(false);
@@ -722,6 +896,7 @@ fn catch_up(book: &mut State, input: &MessageInput<'_>) -> Result<bool> {
 /// Owner 2026-12-09: a Book whose records miss a root change still trades,
 /// but no deal counts for mining until someone pays for the list
 /// (`book.eligibility_sync`).
+#[cfg(not(feature = "provider-eligibility-prototype"))]
 fn mining_eligible(
     book: &mut State,
     provider_id: &[u8; 32],
@@ -750,11 +925,25 @@ fn mining_eligible(
         }))
 }
 
+/// Feature-only mining benchmark. The authenticated Stream report already
+/// binds its provider; current status comes only from that canonical native
+/// provider ring. Missing/invalid read omits benchmark credit, not commerce.
+#[cfg(feature = "provider-eligibility-prototype")]
+fn mining_eligible(
+    book: &mut State,
+    provider_id: &[u8; 32],
+    input: &MessageInput<'_>,
+) -> Result<bool> {
+    Ok(provider_gate::latest_admitted(input, &book.init.shared, provider_id).unwrap_or(false))
+}
+
+#[cfg(not(feature = "provider-eligibility-prototype"))]
 fn reward_epoch(input: &MessageInput<'_>) -> u64 {
     let seq = u64::from(input.context.block_seq_no);
     seq - seq % tee_market_api::REWARD_EPOCH_BLOCKS
 }
 
+#[cfg(not(feature = "provider-eligibility-prototype"))]
 #[derive(Clone, Copy)]
 struct Sync {
     seq: u64,
@@ -763,6 +952,7 @@ struct Sync {
     next: u32,
 }
 
+#[cfg(not(feature = "provider-eligibility-prototype"))]
 fn eligibility_sync(book: &State) -> Result<Option<Sync>> {
     Ok(book
         .find_retained(|r| matches!(r, RetainedBookRecord::EligibilitySync { .. }))?
@@ -782,6 +972,7 @@ fn eligibility_sync(book: &State) -> Result<Option<Sync>> {
         }))
 }
 
+#[cfg(not(feature = "provider-eligibility-prototype"))]
 fn put_sync(book: &mut State, s: Sync) -> Result<()> {
     let record = RetainedBookRecord::EligibilitySync {
         seq: s.seq,
@@ -796,12 +987,13 @@ fn put_sync(book: &mut State, s: Sync) -> Result<()> {
 }
 
 /// B §5 `book.eligibility_sync`: anyone, usually a seller whose deals should
-/// count, pays for the root's whole list. The Book keeps `BOOK_FEE`, which
-/// pays its forwarding route, and forwards the rest to the root, which
+/// count, pays for the root's whole list. The unchanged Book tariff and
+/// separate Root route reserve stay in the Book; it forwards the remaining page funding, which
 /// refuses a request that does not pay every page; the Book's own balance
 /// pays nothing.
-fn request_eligibility(book: &State, forward: u128, out: &mut Out) -> Result<()> {
-    if forward < tee_market_api::ROOT_REPLY {
+#[cfg(not(feature = "provider-eligibility-prototype"))]
+fn request_eligibility(book: &mut State, forward: u128, out: &mut Out) -> Result<()> {
+    if tee_market_api::eligibility_prepaid_pages(forward).is_none() {
         return Err(status::NOT_COVERED);
     }
     out.send_with_fuel(
@@ -810,16 +1002,19 @@ fn request_eligibility(book: &State, forward: u128, out: &mut Out) -> Result<()>
         shell(forward),
         tee_market_api::EligibilityList {
             model_hash: book.init.model_hash,
+            model_name: book.init.model_name,
             flags: book.init.flags,
         }
         .to_body(),
-        tee_market_api::MINING_FUEL,
+        tee_market_api::ROOT_ELIGIBILITY_FUEL,
     );
+    book.paid_out += forward + tee_market_api::ROOT_ELIGIBILITY_ROUTE;
     Ok(())
 }
 
 /// Keep continuous coverage when an admission touches the previous window.
 /// A later removal of that admission keeps the same start of coverage.
+#[cfg(not(feature = "provider-eligibility-prototype"))]
 fn apply_window(book: &mut State, w: tee_market_api::EligibilityWindow, epoch: u64) -> Result<()> {
     let found = book.find_retained(|r| {
         matches!(r, RetainedBookRecord::MiningEligibility { endpoint, .. } if endpoint == w.endpoint)
@@ -852,6 +1047,7 @@ fn apply_window(book: &mut State, w: tee_market_api::EligibilityWindow, epoch: u
 /// and starts the reading; a page that does not continue the reading changes
 /// nothing. After the last page the records hold every change up to its
 /// `seq`.
+#[cfg(not(feature = "provider-eligibility-prototype"))]
 fn eligibility_page(
     input: &MessageInput<'_>,
     book: &mut State,
@@ -894,54 +1090,269 @@ fn eligibility_page(
     )
 }
 
+/// Exact floor(a*b/d), for a,b <= d. The checked fast path covers ordinary
+/// amounts. The bounded fallback doubles the remainder without overflow.
+fn mul_div(a: u128, b: u128, d: u128) -> Option<u128> {
+    if d == 0 || a > d || b > d {
+        return None;
+    }
+    if a == 0 || b == 0 {
+        return Some(0);
+    }
+    if a == d {
+        return Some(b);
+    }
+    if b == d {
+        return Some(a);
+    }
+    if let Some(product) = a.checked_mul(b) {
+        return Some(product / d);
+    }
+    // A fully or nearly paid row commonly has a tiny rounding remainder.
+    // floor(a*b/d) = a-ceil(a*(d-b)/d), without a wide multiplication.
+    if let Some(product) = a.checked_mul(d - b) {
+        return a.checked_sub(product.div_ceil(d));
+    }
+    let mut q = 0u128;
+    let mut r = 0u128;
+    for bit in (0..128).rev() {
+        q = q.checked_mul(2)?;
+        if r >= d - r {
+            r -= d - r;
+            q = q.checked_add(1)?;
+        } else {
+            r *= 2;
+        }
+        if b >> bit & 1 != 0 {
+            if r >= d - a {
+                r -= d - a;
+                q = q.checked_add(1)?;
+            } else {
+                r += a;
+            }
+        }
+    }
+    Some(q)
+}
+
+/// S3/B6: the original list allocation, additionally retaining each
+/// validated raw price for referral and statistics. Validate the rates once
+/// at entry, and each signed row once here; no accounting or state mutation
+/// occurs until the reported payment and commission both fully allocate.
+fn allocate_report(
+    report: &ClosedArgs,
+    prepared: tee_market_api::PreparedRates<'_>,
+    commission: u128,
+) -> Result<Vec<(u128, u128, u128)>> {
+    if !report.list.valid_numbers()
+        || !report.list.report_fits(&report.rates)
+        || report.commission_bp > 10_000
+    {
+        return Err(status::MALFORMED);
+    }
+    let mut pay_left = report.amount;
+    let mut commission_left = commission;
+    let mut allocated = Vec::with_capacity(report.list.rows.len());
+    for row in &report.list.rows {
+        let raw = prepared.raw_price(row).ok_or(status::MALFORMED)?;
+        let pay = (raw / tee_market_api::PRICE_UNIT_TOKENS).min(pay_left);
+        pay_left = pay_left.checked_sub(pay).ok_or(status::MALFORMED)?;
+        let cut = economics::commission_for(pay, report.commission_bp).min(commission_left);
+        commission_left = commission_left.checked_sub(cut).ok_or(status::MALFORMED)?;
+        allocated.push((raw, pay, cut));
+    }
+    if pay_left != 0 || commission_left != 0 {
+        return Err(status::MALFORMED);
+    }
+    Ok(allocated)
+}
+
+#[cfg(test)]
 fn paid_request(
     s: &mut BookBoosts,
-    e: &tee_market_api::ClosedEntry,
+    row: &InvoiceRow,
+    rates: &Rates,
+    amount: u128,
     seller_wallet: Address,
     mining: bool,
 ) -> Result<()> {
-    let u = e.input.checked_sub(e.cached).ok_or(status::MALFORMED)?;
-    if !mining || !tee_market_api::cert_status::is_paid(e.status) || e.amount == 0 {
+    if !mining || !tee_market_api::cert_status::is_paid(row.status) || amount == 0 {
         return Ok(());
     }
-    let k = e
-        .amount
+    let prepared = rates.prepare().ok_or(status::MALFORMED)?;
+    let raw = prepared.raw_price(row).ok_or(status::MALFORMED)?;
+    let length = prepared.request_length(row).ok_or(status::MALFORMED)?;
+    paid_request_reference_with_raw(s, row, rates, (raw, length), amount, seller_wallet, mining)
+}
+
+fn paid_request_with_raw(
+    s: &mut BookBoosts,
+    row: &InvoiceRow,
+    rates: &Rates,
+    (raw, length): (u128, u64),
+    amount: u128,
+    seller_wallet: Address,
+    mining: bool,
+) -> Result<()> {
+    if !mining || !tee_market_api::cert_status::is_paid(row.status) || amount == 0 {
+        return Ok(());
+    }
+    let k = amount
         .checked_mul(tee_market_api::PRICE_UNIT_TOKENS)
         .ok_or(status::MALFORMED)?;
-    add_totals(
-        &mut s.current,
-        &HourTotals {
-            u: u.into(),
-            c: e.cached.into(),
-            o: e.output.into(),
-            k,
-            class: SellerClass::Sole(seller_wallet),
-        },
-    )?;
+    let n = s.current.n.checked_add(1).ok_or(status::MALFORMED)?;
+    let total = s.current.k.checked_add(k).ok_or(status::MALFORMED)?;
+    let effective = s
+        .current
+        .effective_length
+        .checked_add(u128::from(length))
+        .ok_or(status::MALFORMED)?;
+    let (mut raw_so_far, mut paid_so_far) = (0u128, 0u128);
+    // The entire Book invocation is atomic on failure. Accumulate directly
+    // in the one report delta; do not allocate and merge one temporary
+    // HourTotals vector (and search the same key twice) per signed row.
+    for usage in &row.usage {
+        let line = rates
+            .lines
+            .get(usize::from(usage.line))
+            .ok_or(status::MALFORMED)?;
+        raw_so_far = raw_so_far
+            .checked_add(u128::from(usage.count) * u128::from(line.price))
+            .ok_or(status::MALFORMED)?;
+        let paid = mul_div(raw_so_far, k, raw).ok_or(status::MALFORMED)?;
+        add_key(
+            &mut s.current,
+            KeyTotal {
+                key: line.key(),
+                count: u64::from(usage.count),
+                paid: paid.checked_sub(paid_so_far).ok_or(status::MALFORMED)?,
+            },
+        )?;
+        paid_so_far = paid;
+    }
+    if paid_so_far != k {
+        return Err(status::MALFORMED);
+    }
+    s.current.n = n;
+    s.current.k = total;
+    s.current.effective_length = effective;
+    s.current.class = s.current.class.union(SellerClass::Sole(seller_wallet));
     if s.first_paid.is_none() {
         s.first_paid = Some(s.hour);
     }
     Ok(())
 }
 
-/// Whether an offer at `p` earns Boosts now. A snapshot whose volume or
-/// price product overflows `u128` is not eligible; it never refuses the sell.
-pub fn eligible(s: &BookBoosts, p: &Prices) -> bool {
-    if s.first_paid.is_none_or(|h| s.hour <= h) {
+#[cfg(test)]
+fn paid_request_reference_with_raw(
+    s: &mut BookBoosts,
+    row: &InvoiceRow,
+    rates: &Rates,
+    (raw, length): (u128, u64),
+    amount: u128,
+    seller_wallet: Address,
+    mining: bool,
+) -> Result<()> {
+    if !mining || !tee_market_api::cert_status::is_paid(row.status) || amount == 0 {
+        return Ok(());
+    }
+    // Preserve the prior K = actual paid SHELL * 1,000,000 even for a
+    // partially paid row. Give each key its proportional share, using
+    // cumulative integer floors so the allocations sum to K exactly.
+    let k = amount
+        .checked_mul(tee_market_api::PRICE_UNIT_TOKENS)
+        .ok_or(status::MALFORMED)?;
+    let mut raw_so_far = 0u128;
+    let mut paid_so_far = 0u128;
+    let mut delta = HourTotals {
+        n: 1,
+        k,
+        effective_length: u128::from(length),
+        class: SellerClass::Sole(seller_wallet),
+        keys: Vec::new(),
+    };
+    for usage in &row.usage {
+        let line = rates
+            .lines
+            .get(usize::from(usage.line))
+            .ok_or(status::MALFORMED)?;
+        raw_so_far = raw_so_far
+            .checked_add(u128::from(usage.count) * u128::from(line.price))
+            .ok_or(status::MALFORMED)?;
+        let paid = mul_div(raw_so_far, k, raw).ok_or(status::MALFORMED)?;
+        add_key(
+            &mut delta,
+            KeyTotal {
+                key: line.key(),
+                count: u64::from(usage.count),
+                paid: paid.checked_sub(paid_so_far).ok_or(status::MALFORMED)?,
+            },
+        )?;
+        paid_so_far = paid;
+    }
+    if paid_so_far != k {
+        return Err(status::MALFORMED);
+    }
+    add_totals(&mut s.current, &delta)?;
+    if s.first_paid.is_none() {
+        s.first_paid = Some(s.hour);
+    }
+    Ok(())
+}
+
+/// V4: compare the candidate's tariffs against actual comparable paid work
+/// over the same preceding 24 closed hours. K and F are both scaled by 1e6.
+pub fn eligible(s: &BookBoosts, rates: &Rates) -> bool {
+    if s.first_paid.is_none_or(|h| s.hour <= h) || rates.method().is_none() {
         return false;
     }
-    let t = s.snapshot;
-    let Some(q) = t.u.checked_add(t.c).and_then(|v| v.checked_add(t.o)) else {
-        return false;
-    };
-    if q == 0 {
+    let t = &s.snapshot;
+    if t.n == 0 || t.k == 0 {
         return false;
     }
-    let Some(f) = price_numerator(t.u, t.c, t.o, p) else {
-        return false;
+    // A row's result-unit count wins over its input-unit count; when no
+    // matching result was used, its input count is the effective length.
+    // Summing row-level lengths is essential: mixed rows cannot recover
+    // that mean from the aggregated per-key usage counters.
+    let mean = u64::try_from(t.effective_length / u128::from(t.n)).unwrap_or(u64::MAX);
+    let mut f = 0u128;
+    let mut k = t.k;
+    let mut matched = false;
+    let request = RateKey {
+        kind: 24,
+        size: 0,
+        variant: 0,
     };
-    // Exact 2F < 3K without overflowing either product.
-    (f / 3, 2 * (f % 3)) < (t.k / 2, 3 * (t.k % 2))
+    let request_line = rates.find(request, mean);
+    for entry in &t.keys {
+        if entry.key == request {
+            // The fee is charged once per request, not by the observed
+            // declared count; its actual paid contribution stays in K.
+            matched |= entry.count != 0 && request_line.is_some();
+            continue;
+        }
+        if let Some((_, line)) = rates.find(entry.key, mean) {
+            matched |= entry.count != 0;
+            let Some(sum) = f.checked_add(u128::from(entry.count) * u128::from(line.price)) else {
+                return false;
+            };
+            f = sum;
+        } else {
+            // Use this key's allocated ACTUAL paid amount, not the
+            // unrounded theoretical price that may exceed it.
+            let Some(left) = k.checked_sub(entry.paid) else {
+                return false;
+            };
+            k = left;
+        }
+    }
+    if let Some((_, line)) = request_line {
+        let Some(sum) = f.checked_add(u128::from(t.n) * u128::from(line.price)) else {
+            return false;
+        };
+        f = sum;
+    }
+    matched && k > 0 && (f / 3, 2 * (f % 3)) < (k / 2, 3 * (k % 2))
 }
 
 /// B10: the book's own free SHELL: its native balance after this execution's
@@ -979,6 +1390,7 @@ fn offer_notice(
         Vec::new(),
         OfferNotice {
             model_hash: init.model_hash,
+            model_name: init.model_name,
             flags: init.flags,
             earned_from: earned.0,
             earned_to: earned.1,
@@ -990,90 +1402,22 @@ fn offer_notice(
     OFFER_ROUTE
 }
 
-pub fn prices_bytes(p: &Prices) -> Vec<u8> {
-    [p.input, p.cached, p.output]
-        .into_iter()
-        .flat_map(u64::to_be_bytes)
-        .collect()
-}
-
 #[cfg(test)]
 pub(crate) fn market_json(m: &MarketValues) -> Vec<u8> {
-    let mut market = b"{\"offer_lifetime_s\":".to_vec();
-    json::write_num(m.offer_lifetime_s.into(), &mut market);
-    market.extend_from_slice(b",\"closing_s\":");
-    json::write_num(m.closing_s.into(), &mut market);
-    market.extend_from_slice(b",\"stream_idle_s\":");
-    json::write_num(m.stream_idle_s.into(), &mut market);
-    market.extend_from_slice(b",\"book_keep\":");
+    let mut market = b"{\"book_keep\":".to_vec();
     json::write_num(m.book_keep, &mut market);
-    market.extend_from_slice(b",\"top_up\":");
-    json::write_num(m.top_up, &mut market);
     market.extend_from_slice(b",\"commission_bp\":");
     json::write_num(m.commission_bp.into(), &mut market);
+    market.extend_from_slice(b",\"invoice_s\":");
+    json::write_num(m.invoice_s.into(), &mut market);
+    market.extend_from_slice(b",\"offer_lifetime_s\":");
+    json::write_num(m.offer_lifetime_s.into(), &mut market);
+    market.extend_from_slice(b",\"referral_bp\":");
+    json::write_num(m.referral_bp.into(), &mut market);
+    market.extend_from_slice(b",\"top_up\":");
+    json::write_num(m.top_up, &mut market);
     market.push(b'}');
     market
-}
-
-pub fn offer_fields(
-    s: &SellArgs,
-    provider_id: &[u8; 32],
-    seller: Address,
-    expires_at: u64,
-) -> [(&'static str, EventValue); 10] {
-    [
-        (
-            "context_length",
-            EventValue::U64(s.offer.context_length.into()),
-        ),
-        ("expires_at", EventValue::U64(expires_at)),
-        (
-            "miner_pubkey",
-            EventValue::Data(s.registration.miner_pubkey.to_vec()),
-        ),
-        ("offer_sig", EventValue::Data(s.offer_sig.to_vec())),
-        ("prices", EventValue::Data(prices_bytes(&s.offer.prices))),
-        ("provider", EventValue::Data(provider_id.to_vec())),
-        ("seller_wallet", EventValue::Address(common::avm(seller))),
-        ("signed_at", EventValue::U64(s.signed_at)),
-        (
-            "tls_spki_sha256",
-            EventValue::Data(s.registration.tls_spki_sha256.to_vec()),
-        ),
-        ("wallet_pubkey", EventValue::Data(s.wallet_pubkey.to_vec())),
-    ]
-}
-
-pub fn deployed_fields(
-    stream: Address,
-    counter: u64,
-    t: &StreamTerms,
-) -> [(&'static str, EventValue); 1] {
-    let mut terms = Vec::with_capacity(401);
-    terms.extend_from_slice(&stream.account_id());
-    terms.extend_from_slice(&t.seller.wallet.0);
-    terms.extend_from_slice(&t.buyer_wallet.0);
-    terms.extend_from_slice(&t.buyer_pubkey);
-    terms.extend_from_slice(&t.buyer_box_pubkey);
-    terms.extend_from_slice(&t.seller.miner_pubkey);
-    terms.extend_from_slice(&t.seller.tls_spki_sha256);
-    for v in [
-        t.seller.prices.input,
-        t.seller.prices.cached,
-        t.seller.prices.output,
-        t.seller.context_length.into(),
-        t.closing_s.into(),
-        t.stream_idle_s.into(),
-        t.commission_bp.into(),
-        counter,
-    ] {
-        terms.extend_from_slice(&v.to_be_bytes());
-    }
-    terms.extend_from_slice(&t.deal_money.to_be_bytes());
-    // B5: the compact provider slot carries the endpoint digest (G10).
-    terms.push(32);
-    terms.extend_from_slice(&sha256(&t.seller.provider));
-    [("terms", EventValue::Data(terms))]
 }
 
 fn delete_offer(
@@ -1082,6 +1426,7 @@ fn delete_offer(
     i: u32,
     pending: u128,
     out: &mut Out,
+    separately_funded_refund: bool,
 ) -> Result<()> {
     let offer = book.remove(i)?;
     if offer.replay_horizon > now(input) {
@@ -1092,7 +1437,7 @@ fn delete_offer(
         })?;
     }
     let me = addr(input.destination);
-    book.paid_out += refund(&offer, me, out);
+    book.paid_out += refund(&offer, me, out, separately_funded_refund);
     if offer.eligible {
         let free = free(input, book, pending);
         book.paid_out += offer_notice(
@@ -1109,7 +1454,7 @@ fn delete_offer(
 
 /// M B3/B7: deleting an offer returns its backing by an ordinary transfer;
 /// the payout and its fixed funding (B10) are the offer's funds when sent.
-fn refund(offer: &OfferSummary, me: Address, out: &mut Out) -> u128 {
+fn refund(offer: &OfferSummary, me: Address, out: &mut Out, separately_funded: bool) -> u128 {
     out.event(
         event::OFFER_DELETED,
         &[me],
@@ -1122,7 +1467,11 @@ fn refund(offer: &OfferSummary, me: Address, out: &mut Out) -> u128 {
             ("signed_at", EventValue::U64(offer.signed_at)),
         ],
     );
-    let refunded = offer.funds.saturating_sub(PAYOUT_FEE);
+    let refunded = if separately_funded {
+        offer.funds
+    } else {
+        offer.funds.saturating_sub(PAYOUT_FEE)
+    };
     if refunded == 0 {
         return 0;
     }
@@ -1142,7 +1491,7 @@ fn prune_one(
     let Some(i) = book.earliest_expired(now, sender)? else {
         return Ok(false);
     };
-    delete_offer(input, book, i, pending, out)?;
+    delete_offer(input, book, i, pending, out, false)?;
     Ok(true)
 }
 
@@ -1188,7 +1537,19 @@ fn offer_identity(seller: Address, provider: &[u8]) -> [u8; 32] {
     tee_market_api::blake3::hash(&bytes)
 }
 
-fn sell(
+/// Every advertised list must fit an ordinary native deploy, even when
+/// the buyer selects covered terms. The deploy envelope is limited to the
+/// ordinary outbound body size (not the special external code-deploy cap).
+/// It is larger than both the corresponding Stream's maximum application
+/// state and the Wallet-wrapped reclaim. Use the actual provider byte length.
+fn openable_rates(rates: &Rates, endpoint_len: usize, protected: bool) -> bool {
+    // S1 fixed fields (incl. one-byte endpoint length): 461 bytes;
+    // extension mask: 2, covered terms: 172, protected digests: 64.
+    let s1 = 461usize + endpoint_len + rates.bytes_len() + 2 + 172 + 64 * usize::from(protected);
+    k1::DEPLOY_HEADER_BYTES + 8 + s1 <= tee_market_api::MAX_MESSAGE_BODY
+}
+
+fn sell_priced(
     input: &MessageInput<'_>,
     book: &mut State<'_>,
     seller: Address,
@@ -1197,38 +1558,33 @@ fn sell(
     now: u64,
     out: &mut Out,
 ) -> Result<()> {
+    if tee_market_api::platform::name(s.registration.platform).is_none() {
+        return Err(status::MALFORMED);
+    }
     if s.registration.expires_at <= now {
         return Err(status::NOT_ACTIVE);
     }
-    let p = s.offer.prices;
-    if p.cached > p.input {
-        return Err(status::MALFORMED);
-    }
     let bad_offer = status::BAD_OFFER;
+    if s.offer.rates.method() != Some(book.init.flags)
+        || sha256(&s.offer.text) != s.offer.rates.text_sha256
+        || !openable_rates(
+            &s.offer.rates,
+            s.offer.provider.len(),
+            s.protected.is_some(),
+        )
+        || input.message.body().len() + 120 > tee_market_api::MAX_MESSAGE_BODY
+    {
+        return Err(bad_offer);
+    }
     let me = addr(input.destination);
     let expires_at = s.expires_at;
-    // G10: the v3 preimage over the exact canonical endpoint; a protected
-    // offer signs its X6.1 digests and opens its exact evidence.
-    let preimage = match &s.protected {
-        None => offer_preimage_with_boost(
-            &me,
-            &s.wallet_pubkey,
-            &s.offer,
-            expires_at,
-            s.add_slots,
-            s.slot_backing,
-            s.boost_previous_signed_at,
-            s.boost_through,
-            s.signed_at,
-        ),
-        Some(p) => {
-            if sha256(&p.evidence) != p.protected.offer_evidence_sha256 {
-                return Err(bad_offer);
-            }
-            protected_offer_preimage(&s, &me)
-        }
+    if s.protected
+        .as_ref()
+        .is_some_and(|p| sha256(&p.evidence) != p.protected.offer_evidence_sha256)
+    {
+        return Err(bad_offer);
     }
-    .ok_or(bad_offer)?;
+    let preimage = s.preimage(&me).ok_or(bad_offer)?;
     if !verify_strict(
         &s.registration.miner_pubkey,
         &sha256(&preimage),
@@ -1241,18 +1597,12 @@ fn sell(
     let provider_id = sha256(&s.offer.provider);
     let old_index = book.find(seller, &provider_id)?;
     let old = old_index.map(|i| book.offer(i)).transpose()?;
-    if old
-        .as_ref()
-        .is_some_and(|o| o.offer.provider != s.offer.provider)
-    {
+    if old.as_ref().is_some_and(|o| o.provider != s.offer.provider) {
         return Err(status::MALFORMED);
     }
     let replay = if old.is_none() {
         let identity = offer_identity(seller, &provider_id);
-        book.find_retained(|record| {
-            matches!(record, RetainedBookRecord::OfferReplay { key, expires_at, .. }
-                if key == identity && expires_at > now)
-        })?
+        book.find_offer_replay(Some(identity), now)?
     } else {
         None
     };
@@ -1288,6 +1638,7 @@ fn sell(
             || expires_at < o.replay_horizon
             || (o.expires_at > now && s.slot_backing != o.slot_backing)
     }) || (old.is_none() && (s.add_slots == 0 || s.slot_backing == 0))
+        || (s.add_slots == 0 && old.as_ref().is_some_and(|offer| offer.expires_at <= now))
     {
         return Err(bad_offer);
     }
@@ -1313,11 +1664,14 @@ fn sell(
         .checked_add(new_backing)
         .ok_or(status::MALFORMED)?;
     let surplus = deposit - new_backing;
-    let deal_fee = economics::offer_deal_fee(market.closing_s, market.stream_idle_s);
-    if total_slots == 0 || frozen_backing < deal_fee {
+    let deal_fee = economics::deal_network_fee_for_rates(&s.offer.rates);
+    if total_slots == 0 {
+        return Err(status::BAD_OFFER);
+    }
+    if frozen_backing < deal_fee {
         return Err(status::NOT_COVERED);
     }
-    let eligible = eligible(&book.boosts, &p);
+    let eligible = book.history_eligible(&s.offer.rates);
     let (earned_from, earned_to) = old
         .as_ref()
         .filter(|offer| {
@@ -1341,7 +1695,7 @@ fn sell(
         });
     if let Some(i) = old_index.filter(|_| active.is_none()) {
         let old = book.remove(i)?;
-        book.paid_out += refund(&old, me, out);
+        book.paid_out += refund(&old, me, out, false);
         if old.eligible {
             let free = free(input, book, deposit);
             book.paid_out += offer_notice(&book.init, free, seller, false, (0, 0, [0; 32]), out);
@@ -1359,9 +1713,26 @@ fn sell(
         let free = free(input, book, new_backing);
         book.paid_out += offer_notice(&book.init, free, seller, false, (0, 0, [0; 32]), out);
     }
-    let fields = offer_fields(&s, &provider_id, seller, expires_at);
-    out.event_parts(event::OFFER_STORED, &[me], &fields);
-    if s.protected.is_some() {
+    out.event_parts(
+        event::OFFER_STORED,
+        &[me],
+        &offer_fields(&s, &provider_id, seller, expires_at),
+    );
+    out.event(
+        "tee.offer.endpoint",
+        &[me],
+        &[
+            ("endpoint", EventValue::Data(s.offer.provider.clone())),
+            ("provider", EventValue::Data(provider_id.to_vec())),
+            ("seller_wallet", EventValue::Address(common::avm(seller))),
+            ("signed_at", EventValue::U64(s.signed_at)),
+            ("slots", EventValue::U64(u64::from(total_slots))),
+        ],
+    );
+    let mut list = s.offer.rates.to_bytes();
+    list.extend_from_slice(&s.offer.text);
+    out.numbered("tee.offer.list", me, "data", &list, &[], 1)?;
+    if let Some(protected) = &s.protected {
         // X11.1: the digest of the exact native sell payload as W4 stamped it.
         let payload = tee_market_api::codec::body_bytes(input.message.body())
             .map_err(|_| status::MALFORMED)?;
@@ -1369,19 +1740,36 @@ fn sell(
             event::OFFER_PROTECTED,
             &[me],
             &[
+                (
+                    "offer_evidence_sha256",
+                    EventValue::Data(protected.protected.offer_evidence_sha256.to_vec()),
+                ),
                 ("offer_sha256", EventValue::Data(sha256(payload).to_vec())),
                 ("provider", EventValue::Data(provider_id.to_vec())),
                 ("seller_wallet", EventValue::Address(common::avm(seller))),
                 ("signed_at", EventValue::U64(s.signed_at)),
+                (
+                    "tee_profile_sha256",
+                    EventValue::Data(protected.protected.tee_profile_sha256.to_vec()),
+                ),
             ],
         );
+        out.numbered(
+            "tee.offer.evidence",
+            me,
+            "data",
+            &protected.evidence,
+            &[],
+            1,
+        )?;
     }
     let offer = StoredOffer {
         seller_wallet: seller,
         provider_id,
         wallet_pubkey: s.wallet_pubkey,
         registration: s.registration,
-        offer: s.offer,
+        provider: s.offer.provider,
+        rates_sha256: s.offer.rates.digest(),
         signed_at: s.signed_at,
         offer_sig: s.offer_sig,
         expires_at,
@@ -1396,7 +1784,9 @@ fn sell(
         protected: s.protected.as_ref().map(|p| p.protected),
     };
     match book.find(seller, &provider_id)? {
-        Some(i) => book.replace(i, offer)?,
+        Some(i) => {
+            book.replace(i, offer)?;
+        }
         None => {
             book.insert(offer)?;
         }
@@ -1427,7 +1817,7 @@ fn sell(
     Ok(())
 }
 
-fn order(
+fn order_priced(
     input: &MessageInput<'_>,
     book: &mut State<'_>,
     buyer: Address,
@@ -1449,12 +1839,10 @@ fn order(
         return Err(status::NO_OFFER);
     }
     // X11.1: an order binds exactly the offer's protected fields.
-    if offer.offer.prices != o.prices
-        || offer.offer.context_length != o.context_length
-        || offer.protected != o.protected
-    {
+    if offer.rates_sha256 != o.rates.digest() || offer.protected != o.protected {
         return Err(status::TERMS_CHANGED);
     }
+    book.ensure_indexed_for_order()?;
     let covered = match o.covered {
         Some(c) => Some(consume_referral(
             input,
@@ -1467,15 +1855,17 @@ fn order(
         )?),
         None => None,
     };
-    let worst = economics::worst_reserve(&o.prices, o.context_length).ok_or(status::MALFORMED)?;
+    let worst = o.rates.reserve(None).ok_or(status::MALFORMED)?;
     let money = carried(input)?;
     // G8: the buyer funds one native lifecycle; the seller's slot backing
     // is distinct commercial custody frozen into the deal.
-    let deal_fee = economics::deal_network_fee(market.closing_s, market.stream_idle_s);
-    let minimum = worst
-        .checked_add(economics::commission_for(worst, market.commission_bp))
-        .and_then(|m| m.checked_add(economics::request_payout_funding(worst)))
-        .and_then(|m| m.checked_add(deal_fee));
+    let deal_fee = economics::deal_network_fee_for_rates(&o.rates);
+    let minimum = economics::checked_min_opening_money_for_rates_with_coverage(
+        &o.rates,
+        worst,
+        market.commission_bp,
+        covered.is_some(),
+    );
     if offer.remaining_slots == 0
         || offer.slot_backing < deal_fee
         || offer.funds < deal_fee
@@ -1488,6 +1878,8 @@ fn order(
     book.order_counter = book.order_counter.checked_add(1).ok_or(status::MALFORMED)?;
     let terms = StreamTerms {
         model_hash: book.init.model_hash,
+        model_name: book.init.model_name,
+        flags: book.init.flags,
         buyer_wallet: buyer,
         buyer_pubkey: o.buyer_pubkey,
         buyer_box_pubkey: o.buyer_box_pubkey,
@@ -1495,20 +1887,19 @@ fn order(
             wallet: offer.seller_wallet,
             miner_pubkey: offer.registration.miner_pubkey,
             tls_spki_sha256: offer.registration.tls_spki_sha256,
-            prices: o.prices,
-            context_length: o.context_length,
-            provider: offer.offer.provider.clone(),
+            rates: o.rates,
+            provider: offer.provider.clone(),
         },
-        closing_s: market.closing_s,
-        stream_idle_s: market.stream_idle_s,
         commission_bp: market.commission_bp,
         deal_money: money,
         handover_backing: offer.slot_backing,
         covered,
         protected: offer.protected,
     };
+    let deploy_fuel = economics::stream_deploy_fuel(&terms.seller.rates);
+    let deploy_route = economics::stream_deploy_route_for_rates(&terms.seller.rates);
     let rest = money
-        .checked_sub(CALLBACK_FEE)
+        .checked_sub(CALLBACK_FEE + deploy_route)
         .and_then(|m| m.checked_add(offer.slot_backing))
         .ok_or(status::MALFORMED)?;
     let funds = offer
@@ -1520,25 +1911,34 @@ fn order(
     book.set_slots(i, remaining)?;
     let counter = book.order_counter;
     let (stream, envelope) = stream_deploy(input.destination, &terms, counter);
-    book.append_retained(RetainedBookRecord::Deploy {
-        account: stream.account_id(),
-        counter,
-        handover_backing: terms.handover_backing,
-    })?;
-    // B5 keeps the exact S1 opening until native Init succeeds or the
-    // failed deploy's actual return is reclaimed.
-    let init = k1::stream_init(&terms);
-    for record in tee_market_api::book::stream_init_records(stream.account_id(), counter, &init) {
-        book.append_retained(record)?;
+    if envelope.len() > tee_market_api::MAX_MESSAGE_BODY
+        || (ReclaimArgs {
+            counter,
+            terms: terms.clone(),
+        })
+        .to_body()
+        .len()
+            + 120
+            > tee_market_api::MAX_MESSAGE_BODY
+    {
+        return Err(status::BAD_OFFER);
     }
-    // Sandbox X7.2: B5 records the covered Stream and its fixed attribution.
-    if let Some(c) = &terms.covered {
-        book.append_retained(RetainedBookRecord::CoveredStream {
+    let init = k1::stream_init(&terms);
+    let coverage = terms
+        .covered
+        .as_ref()
+        .map(|c| RetainedBookRecord::CoveredStream {
             account: stream.account_id(),
             beneficiary: c.beneficiary.account_id(),
             referral_bp: c.referral_bp,
-        })?;
-    }
+        });
+    book.insert_group(
+        stream.account_id(),
+        counter,
+        terms.handover_backing,
+        &init,
+        coverage,
+    )?;
     // Owner decision 22.11: the book builds every input of the deploy and
     // sends it within its DApp; the deal is published at once and the book
     // keeps no deal list. Owner decision 24.11: the deploy asks for a
@@ -1548,11 +1948,11 @@ fn order(
         stream_code().deploy_method,
         shell(rest),
         envelope,
-        FUEL,
+        deploy_fuel,
         method::MARKET_DEPLOYED,
     );
     // B10: the deploy, its route and its callback leave the free balance.
-    book.paid_out += rest + CALLBACK_FEE + PAYOUT_FEE;
+    book.paid_out += rest + CALLBACK_FEE + deploy_route;
     // The ordinary event is a bounded projection of S1.
     if terms.protected.is_none() && terms.covered.is_none() {
         out.event(
@@ -1567,6 +1967,10 @@ fn order(
             event::STREAM_EXTENDED,
             &[me],
             &[
+                (
+                    "buyer_pubkey",
+                    EventValue::Data(terms.buyer_pubkey.to_vec()),
+                ),
                 ("counter", EventValue::U64(book.order_counter)),
                 (
                     "init_data_hash",
@@ -1577,8 +1981,16 @@ fn order(
             ],
         );
     }
+    out.numbered(
+        event::STREAM_RATES,
+        me,
+        "rates",
+        &terms.seller.rates.to_bytes(),
+        &[("stream", EventValue::Address(common::avm(stream)))],
+        1,
+    )?;
     if remaining == 0 {
-        delete_offer(input, book, i, 0, out)?;
+        delete_offer(input, book, i, 0, out, false)?;
     }
     make_room(input, book, buyer, now, false, 0, out)?;
     Ok(())
@@ -1640,31 +2052,20 @@ fn deploy_callback(input: &MessageInput<'_>) -> MessageOutput {
         common::shell_only(input.message.extra())?;
         let mut out = Out::new();
         let amount = amount_of(input.message.extra(), SHELL_CURRENCY_ID);
-        let Some((index, RetainedBookRecord::Deploy { handover_backing, .. })) = book.find_retained(|record| {
-            matches!(record, RetainedBookRecord::Deploy { account, .. } if account == from.account_id)
-        })? else {
+        let Some((index, group)) = book.group(from.account_id)? else {
             return Ok(unchanged());
         };
+        if !group.pending {
+            return Ok(unchanged());
+        }
         if header.status_code == 0 {
-            book.remove_retained(index)?;
-            drop_stream_init(&mut book, from.account_id)?;
+            book.settle_group(index, group, true, true)?;
             if amount > 0 {
                 out.receive(addr(from), shell(amount), FUEL);
-                // B5, B10: the forwarded value is no free Book credit.
                 book.paid_out += amount + PAYOUT_FEE;
             }
         } else {
-            book.replace_retained(
-                index,
-                RetainedBookRecord::FailedBacking {
-                    account: from.account_id,
-                    handover_backing,
-                },
-            )?;
-            // Sandbox X7.2: a failed covered deploy has no executions to attribute.
-            if let Some((n, _)) = covered_record(&book, from.account_id)? {
-                book.remove_retained(n)?;
-            }
+            book.settle_group(index, group, false, false)?;
             book.keep_failure(FailedDeploy {
                 stream: addr(from),
                 amount,
@@ -1688,30 +2089,32 @@ fn deploy_callback(input: &MessageInput<'_>) -> MessageOutput {
 
 /// M B14: one funded reclaim atomically distributes only the actual native
 /// failed-deploy return, seller backing first and the buyer the remainder.
-fn refund_failed(
+fn refund_failed_priced(
     book: &mut State<'_>,
-    terms: &StreamTerms,
+    buyer_wallet: Address,
+    seller_wallet: Address,
+    expected_backing: u128,
     failed: FailedDeploy,
     me: Address,
     out: &mut Out,
 ) -> Result<()> {
     let account = failed.stream.account_id();
-    let Some((index, RetainedBookRecord::FailedBacking { handover_backing, .. })) = book.find_retained(|record| {
-        matches!(record, RetainedBookRecord::FailedBacking { account: a, .. } if a == account)
-    })? else {
+    let Some((index, group)) = book.group(account)? else {
         return Err(status::MALFORMED);
     };
-    if handover_backing != terms.handover_backing {
+    if group.pending || group.backing != expected_backing {
         return Err(status::MALFORMED);
     }
-    book.remove_retained(index)?;
-    drop_stream_init(book, account)?;
+    let handover_backing = group.backing;
+    book.settle_group(index, group, true, false)?;
     let seller = failed.amount.min(handover_backing);
     let buyer = failed.amount - seller;
-    for (recipient, gross) in [(terms.seller.wallet, seller), (terms.buyer_wallet, buyer)] {
-        let amount = gross.saturating_sub(PAYOUT_FEE);
+    // The reclaim caller separately attached two payout routes. Never
+    // subtract the same native reserve from the returned failed-deal funds.
+    for (recipient, amount) in [(seller_wallet, seller), (buyer_wallet, buyer)] {
         if amount > 0 {
             out.receive(recipient, shell(amount), FUEL);
+            book.paid_out += amount + PAYOUT_FEE;
         }
     }
     out.event(
@@ -1720,13 +2123,6 @@ fn refund_failed(
         &[("stream", EventValue::Address(common::avm(failed.stream)))],
     );
     Ok(())
-}
-
-/// B5: releases the retained S1 opening of the Stream `account`.
-fn drop_stream_init(book: &mut State<'_>, account: [u8; 32]) -> Result<()> {
-    book.remove_retained_where(|record| {
-        matches!(record, RetainedBookRecord::StreamInit { account: a, .. } if a == account)
-    })
 }
 
 fn top_up_shared(
@@ -1759,3 +2155,7 @@ mod tests;
 
 #[cfg(test)]
 mod fuzz;
+
+// Local fresh-only feature; default dispatcher remains the old list.
+#[cfg(feature = "provider-eligibility-prototype")]
+mod provider_gate;

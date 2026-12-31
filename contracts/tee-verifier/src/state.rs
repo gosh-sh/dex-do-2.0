@@ -200,7 +200,7 @@ impl<'a> Challenges<'a> {
 pub struct Admissions<'a> {
     records: &'a [u8],
     count: u32,
-    directory: Option<&'a [u8]>,
+    directory: &'a [u8],
     uki_directory: &'a [u8],
     change: Option<([u8; 32], Vec<u8>)>,
 }
@@ -212,60 +212,30 @@ fn release_record<'a>(reader: &mut Reader<'a>) -> Result<([u8; 32], &'a [u8]), u
 }
 
 impl<'a> Admissions<'a> {
-    fn read(reader: &mut Reader<'a>, indexed: bool) -> Result<Self, u32> {
+    fn read(reader: &mut Reader<'a>) -> Result<Self, u32> {
         let count = reader.count(36)?;
-        if indexed {
-            let records_len = reader.u32()? as usize;
-            let directory = reader.take(count as usize * 4)?;
-            let uki_count = reader.count(8)? as usize;
-            let uki_directory = reader.take(uki_count * 8)?;
-            return Ok(Self {
-                records: reader.take(records_len)?,
-                count,
-                directory: Some(directory),
-                uki_directory,
-                change: None,
-            });
-        }
-        let records = reader.0;
-        let mut previous = None;
-        for _ in 0..count {
-            let (id, _) = release_record(reader)?;
-            if previous.is_some_and(|previous| previous >= id) {
-                return Err(MALFORMED);
-            }
-            previous = Some(id);
-        }
+        let records_len = reader.u32()? as usize;
+        let directory = reader.take(count as usize * 4)?;
+        let uki_count = reader.count(8)? as usize;
+        let uki_directory = reader.take(uki_count * 8)?;
         Ok(Self {
-            records: &records[..records.len() - reader.0.len()],
+            records: reader.take(records_len)?,
             count,
-            directory: None,
-            uki_directory: &[],
+            directory,
+            uki_directory,
             change: None,
         })
     }
 
     pub fn get(&self, id: &[u8; 32]) -> Result<Option<Admission>, u32> {
-        if let Some(directory) = self.directory {
-            let index = lower_bound(directory.len() / 4, |i| {
-                let offset = index_word(directory, i * 4)?;
-                Ok(self.record(offset)?.0 < *id)
-            })?;
-            if index < directory.len() / 4 {
-                let (stored, record) = self.record(index_word(directory, index * 4)?)?;
-                if stored == *id {
-                    return decode_admission(record).map(Some);
-                }
-            }
-            return Ok(None);
-        }
-        let mut reader = Reader(self.records);
-        while !reader.0.is_empty() {
-            let (stored, record) = release_record(&mut reader)?;
-            match stored.cmp(id) {
-                std::cmp::Ordering::Less => {}
-                std::cmp::Ordering::Equal => return decode_admission(record).map(Some),
-                std::cmp::Ordering::Greater => break,
+        let index = lower_bound(self.directory.len() / 4, |i| {
+            let offset = index_word(self.directory, i * 4)?;
+            Ok(self.record(offset)?.0 < *id)
+        })?;
+        if index < self.directory.len() / 4 {
+            let (stored, record) = self.record(index_word(self.directory, index * 4)?)?;
+            if stored == *id {
+                return decode_admission(record).map(Some);
             }
         }
         Ok(None)
@@ -283,31 +253,19 @@ impl<'a> Admissions<'a> {
     ) -> Result<Option<tee_miner_verifier::SnpUkiEntry>, u32> {
         let wanted = hex::encode(measurement);
         let wanted = wanted.as_bytes();
-        if self.directory.is_some() {
-            let index = lower_bound(self.uki_directory.len() / 8, |i| {
-                let (candidate, record) = self.uki_index_entry(i)?;
-                Ok(candidate < wanted || (candidate == wanted && retirement(record)? <= now))
-            })?;
-            if index == self.uki_directory.len() / 8 {
-                return Ok(None);
-            }
-            let (candidate, record) = self.uki_index_entry(index)?;
-            return if candidate == wanted {
-                matching_uki(record, wanted)
-            } else {
-                Ok(None)
-            };
+        let index = lower_bound(self.uki_directory.len() / 8, |i| {
+            let (candidate, record) = self.uki_index_entry(i)?;
+            Ok(candidate < wanted || (candidate == wanted && retirement(record)? <= now))
+        })?;
+        if index == self.uki_directory.len() / 8 {
+            return Ok(None);
         }
-        let mut reader = Reader(self.records);
-        while !reader.0.is_empty() {
-            let (_, record) = release_record(&mut reader)?;
-            if retirement(record)? > now {
-                if let Some(entry) = matching_uki(record, wanted)? {
-                    return Ok(Some(entry));
-                }
-            }
+        let (candidate, record) = self.uki_index_entry(index)?;
+        if candidate == wanted {
+            matching_uki(record, wanted)
+        } else {
+            Ok(None)
         }
-        Ok(None)
     }
 
     #[cfg(feature = "snp")]
@@ -329,29 +287,27 @@ impl<'a> Admissions<'a> {
     fn chunks(&self, chunks: &mut Vec<Chunk<'a>>) -> Result<(), u32> {
         let Some((replacement, encoded)) = &self.change else {
             count(chunks, 1, self.count as usize)?;
-            if let Some(directory) = self.directory {
-                chunks.extend([
-                    Chunk {
-                        key: vec![1, 1],
-                        bytes: (self.records.len() as u32).to_le_bytes().to_vec().into(),
-                    },
-                    Chunk {
-                        key: vec![1, 2],
-                        bytes: directory.into(),
-                    },
-                    Chunk {
-                        key: vec![1, 3],
-                        bytes: ((self.uki_directory.len() / 8) as u32)
-                            .to_le_bytes()
-                            .to_vec()
-                            .into(),
-                    },
-                    Chunk {
-                        key: vec![1, 4],
-                        bytes: self.uki_directory.into(),
-                    },
-                ]);
-            }
+            chunks.extend([
+                Chunk {
+                    key: vec![1, 1],
+                    bytes: (self.records.len() as u32).to_le_bytes().to_vec().into(),
+                },
+                Chunk {
+                    key: vec![1, 2],
+                    bytes: self.directory.into(),
+                },
+                Chunk {
+                    key: vec![1, 3],
+                    bytes: ((self.uki_directory.len() / 8) as u32)
+                        .to_le_bytes()
+                        .to_vec()
+                        .into(),
+                },
+                Chunk {
+                    key: vec![1, 4],
+                    bytes: self.uki_directory.into(),
+                },
+            ]);
             chunks.push(Chunk {
                 key: vec![1, 5],
                 bytes: self.records.into(),
@@ -558,6 +514,10 @@ pub struct State<'a> {
     /// K4: the code takes no upgrade.
     pub code_locked: bool,
     pub counter: u64,
+    #[cfg(feature = "nitro")]
+    pub notification_sequence: u64,
+    #[cfg(feature = "nitro")]
+    pub module_receipts: crate::module_receipt::Receipts<'a>,
     pub challenge_s: u32,
     pub registration_s: u32,
     pub admitted: Admissions<'a>,
@@ -572,15 +532,61 @@ impl<'a> State<'a> {
             packages,
             code_locked: false,
             counter: 0,
+            #[cfg(feature = "nitro")]
+            notification_sequence: 0,
+            #[cfg(feature = "nitro")]
+            module_receipts: crate::module_receipt::Receipts::default(),
             challenge_s: 600,
             registration_s: 86_400,
             admitted: Admissions {
-                directory: Some(&[]),
+                directory: &[],
                 ..Admissions::default()
             },
             cache: BTreeMap::new(),
             challenges: Challenges::default(),
         }
+    }
+
+    #[cfg(feature = "nitro")]
+    pub fn next_notification(&mut self, method: u64) -> Result<u64, u32> {
+        let next = self.notification_sequence.checked_add(1).ok_or(FULL)?;
+        let handler = common::daughter_ticket::handler(next, method).ok_or(FULL)?;
+        self.notification_sequence = next;
+        Ok(handler)
+    }
+
+    /// Only the fixed header is needed to validate a native callback. Do not
+    /// load or rewrite the large admission/challenge/cache regions.
+    #[cfg(feature = "nitro")]
+    pub fn notification_context(bytes: &[u8]) -> Result<(Address, u64), u32> {
+        let mut reader = Reader(wire::bytes(bytes)?);
+        let owner_key = reader.array::<32>()?;
+        let version = reader.take(4)?;
+        let owner = Address::from_bytes(reader.array()?);
+        if owner.account_id != owner_key
+            || !matches!(
+                version,
+                b"TVS3" | b"TVS4" | b"TVS5" | b"TVS6" | b"TVS7" | b"TVS8"
+            )
+        {
+            return Err(MALFORMED);
+        }
+        let anchored = matches!(version, b"TVS5" | b"TVS6" | b"TVS8");
+        let packages = reader.take(if anchored {
+            k1::CONFIGURED_INIT_LEN
+        } else {
+            k1::IDS_LEN
+        })?;
+        if !identity::valid_init(packages) {
+            return Err(MALFORMED);
+        }
+        reader.take(1 + 4 + 4 + 8)?;
+        let has_sequence = matches!(version, b"TVS4" | b"TVS6" | b"TVS7" | b"TVS8");
+        let sequence = if has_sequence { reader.u64()? } else { 0 };
+        if sequence > common::daughter_ticket::MAX_SEQUENCE || (has_sequence && sequence == 0) {
+            return Err(MALFORMED);
+        }
+        Ok((identity::code_store(packages, owner.dapp_id), sequence))
     }
 
     /// K1: the contract with the deployer and miner code.
@@ -610,18 +616,22 @@ impl<'a> State<'a> {
         }
         let mut reader = Reader(wire::bytes(bytes)?);
         let owner_key = reader.array::<32>()?;
-        let (indexed, init_len) = match reader.take(4)? {
-            b"TVS1" => (false, k1::LEGACY_IDS_LEN),
-            b"TVS2" => (true, k1::LEGACY_IDS_LEN),
-            b"TVS3" => (true, k1::IDS_LEN),
-            b"TVS4" => (true, k1::CONFIGURED_INIT_LEN),
-            _ => return Err(MALFORMED),
-        };
+        let version = reader.take(4)?;
+        let has_sequence =
+            matches!(version, b"TVS4" | b"TVS6" | b"TVS7" | b"TVS8") && cfg!(feature = "nitro");
+        if !matches!(version, b"TVS3" | b"TVS5") && !has_sequence {
+            return Err(MALFORMED);
+        }
         let owner = Address::from_bytes(reader.array()?);
         if owner.account_id != owner_key {
             return Err(MALFORMED);
         }
-        let packages = reader.take(init_len)?;
+        let anchored = matches!(version, b"TVS5" | b"TVS6" | b"TVS8");
+        let packages = reader.take(if anchored {
+            k1::CONFIGURED_INIT_LEN
+        } else {
+            k1::IDS_LEN
+        })?;
         if !identity::valid_init(packages) {
             return Err(MALFORMED);
         }
@@ -641,7 +651,24 @@ impl<'a> State<'a> {
         state.challenge_s = challenge_s;
         state.registration_s = registration_s;
         state.counter = counter;
-        state.admitted = Admissions::read(&mut reader, indexed)?;
+        #[cfg(feature = "nitro")]
+        if has_sequence {
+            state.notification_sequence = reader.u64()?;
+            if state.notification_sequence == 0
+                || state.notification_sequence > common::daughter_ticket::MAX_SEQUENCE
+            {
+                return Err(MALFORMED);
+            }
+        }
+        #[cfg(feature = "nitro")]
+        if matches!(version, b"TVS7" | b"TVS8") {
+            use crate::module_receipt::{Receipt, Receipts};
+            let count = reader.count(Receipt::BYTES)? as usize;
+            state.module_receipts = Receipts::from_records(
+                reader.take(count.checked_mul(Receipt::BYTES).ok_or(MALFORMED)?)?,
+            )?;
+        }
+        state.admitted = Admissions::read(&mut reader)?;
         for _ in 0..reader.count(Cache::HEADER_BYTES)? {
             let start = reader.0;
             let hash = reader.array()?;
@@ -668,25 +695,78 @@ impl<'a> State<'a> {
         let mut chunks = Vec::new();
         let mut header = vec![0; 4]; // The canonical ABI bytes length, filled below.
         header.extend_from_slice(&self.owner.account_id); // SDK owner_key_offset = 4.
-        header.extend_from_slice(if self.packages.len() == k1::CONFIGURED_INIT_LEN {
-            b"TVS4"
-        } else if self.packages.len() == k1::IDS_LEN {
-            b"TVS3"
-        } else if self.admitted.directory.is_some() || self.admitted.change.is_some() {
-            b"TVS2"
-        } else {
-            b"TVS1"
-        });
+        #[cfg(feature = "nitro")]
+        let has_sequence = self.notification_sequence != 0;
+        #[cfg(not(feature = "nitro"))]
+        let has_sequence = false;
+        #[cfg(feature = "nitro")]
+        let has_receipts = !self.module_receipts.is_empty();
+        #[cfg(not(feature = "nitro"))]
+        let has_receipts = false;
+        if has_receipts && !has_sequence {
+            return Err(MALFORMED);
+        }
+        header.extend_from_slice(
+            match (
+                self.packages.len() == k1::CONFIGURED_INIT_LEN,
+                has_sequence,
+                has_receipts,
+            ) {
+                (false, false, _) => b"TVS3",
+                (false, true, false) => b"TVS4",
+                (true, false, _) => b"TVS5",
+                (true, true, false) => b"TVS6",
+                (false, true, true) => b"TVS7",
+                (true, true, true) => b"TVS8",
+            },
+        );
         header.extend_from_slice(&self.owner.bytes());
         header.extend_from_slice(self.packages);
         header.push(u8::from(self.code_locked));
         header.extend_from_slice(&self.challenge_s.to_le_bytes());
         header.extend_from_slice(&self.registration_s.to_le_bytes());
         header.extend_from_slice(&self.counter.to_le_bytes());
+        #[cfg(feature = "nitro")]
+        if has_sequence {
+            header.extend_from_slice(&self.notification_sequence.to_le_bytes());
+        }
         chunks.push(Chunk {
             key: vec![0],
             bytes: header.into(),
         });
+        #[cfg(feature = "nitro")]
+        if has_receipts {
+            count(&mut chunks, 0, self.module_receipts.len())?;
+            let records = self.module_receipts.records();
+            if let Some((at, receipt)) = self.module_receipts.insertion() {
+                if records.is_empty() {
+                    chunks.push(Chunk {
+                        key: vec![0, 1],
+                        bytes: receipt.bytes().into(),
+                    });
+                } else {
+                    chunks.extend([
+                        Chunk {
+                            key: vec![0, 1],
+                            bytes: records[..at].into(),
+                        },
+                        Chunk {
+                            key: vec![0, 2],
+                            bytes: receipt.bytes().into(),
+                        },
+                        Chunk {
+                            key: vec![0, 3],
+                            bytes: records[at..].into(),
+                        },
+                    ]);
+                }
+            } else {
+                chunks.push(Chunk {
+                    key: vec![0, 1],
+                    bytes: records.into(),
+                });
+            }
+        }
         self.admitted.chunks(&mut chunks)?;
         count(&mut chunks, 2, self.cache.len())?;
         let mut cache: Vec<_> = self.cache.iter().collect();
@@ -800,7 +880,21 @@ impl Chunks<'_> {
         // count is odd, the single rounding byte stays unallocated.
         let releases = self.size_of_sections(|section| section <= 1);
         let extra_header = self.0[0].bytes.len().saturating_sub(DEFAULT_HEADER_BYTES);
-        (MAX_ACCOUNT_DATA_BYTES - releases.max(RELEASE_RESERVE_BYTES + extra_header)) / 2
+        let pending_sequence = if cfg!(feature = "nitro") && extra_header == 0 {
+            8
+        } else {
+            0
+        };
+        let receipts = self
+            .0
+            .iter()
+            .filter(|chunk| chunk.key[0] == 0 && chunk.key.len() > 1)
+            .map(|chunk| chunk.bytes.len())
+            .sum::<usize>();
+        MAX_ACCOUNT_DATA_BYTES.saturating_sub(
+            (releases + pending_sequence)
+                .max(RELEASE_RESERVE_BYTES + extra_header + pending_sequence + receipts),
+        ) / 2
     }
 
     fn size_of_sections(&self, include: impl Fn(u8) -> bool) -> usize {
@@ -853,6 +947,35 @@ fn key(section: u8, expires: Option<u64>, id: &[u8]) -> Vec<u8> {
 /// Each call changes at most one record per section plus expired cache entries and challenges.
 fn patches(old: &Chunks<'_>, new: &Chunks<'_>) -> Result<Vec<StatePatch>, u32> {
     use std::cmp::Ordering;
+    // Split only the borrowed receipt slice at the one new insertion.
+    // The surrounding bytes remain identical and are never copied.
+    let receipt_split;
+    let old = if let Some(mid) = new.0.iter().position(|chunk| chunk.key == [0, 2]) {
+        let index = old
+            .0
+            .iter()
+            .position(|chunk| chunk.key == [0, 1])
+            .ok_or(MALFORMED)?;
+        let records = old.0[index].bytes.as_ref();
+        let at = new.0[mid - 1].bytes.len();
+        let (prefix, suffix) = records.split_at_checked(at).ok_or(MALFORMED)?;
+        let mut chunks = old.0[..index].to_vec();
+        chunks.extend([
+            Chunk {
+                key: vec![0, 1],
+                bytes: prefix.into(),
+            },
+            Chunk {
+                key: vec![0, 3],
+                bytes: suffix.into(),
+            },
+        ]);
+        chunks.extend_from_slice(&old.0[index + 1..]);
+        receipt_split = Chunks(chunks, old.1);
+        &receipt_split
+    } else {
+        old
+    };
     let split;
     let old = if let Some(mid) = new.0.iter().position(|chunk| chunk.key == [1, 6]) {
         let index = old
@@ -953,4 +1076,42 @@ fn patches(old: &Chunks<'_>, new: &Chunks<'_>) -> Result<Vec<StatePatch>, u32> {
         return Err(FULL);
     }
     Ok(patches)
+}
+
+#[cfg(test)]
+mod root_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn retained_root_constructor_is_persisted_in_verifier_header() {
+        let owner = Address {
+            dapp_id: [0x55; 32],
+            account_id: [0x55; 32],
+        };
+        let ids = [0x31; k1::IDS_LEN];
+        let legacy = State::new(owner, &ids).chunks().unwrap().bytes();
+        assert_eq!(&legacy[36..40], b"TVS3");
+        let mut init = ids.to_vec();
+        init.extend_from_slice(b"ROOT");
+        init.extend_from_slice(&[0x73; 32]);
+        let state = State::new(owner, &init);
+        let encoded = state.chunks().unwrap().bytes();
+        assert_eq!(&encoded[36..40], b"TVS5");
+        assert_eq!(encoded.len(), legacy.len() + 36);
+        let decoded = State::decode(&encoded).unwrap();
+        assert_eq!(decoded.packages, init.as_slice());
+        assert_eq!(decoded.code_store(), state.code_store());
+        assert_eq!(decoded.chunks().unwrap().bytes(), encoded);
+        #[cfg(feature = "nitro")]
+        {
+            let mut state = decoded;
+            state.notification_sequence = 1;
+            let with_sequence = state.chunks().unwrap().bytes();
+            assert_eq!(&with_sequence[36..40], b"TVS6");
+            assert_eq!(
+                State::notification_context(&with_sequence).unwrap(),
+                (state.code_store(), 1)
+            );
+        }
+    }
 }

@@ -61,16 +61,24 @@ impl ChipVendor {
     async fn get(&self, url: &str) -> Result<(HeaderMap, Vec<u8>), Failure> {
         let response = self.client.get(url).send().await;
         let response = response.map_err(|_| Failure::Transient(format!("{url} is unavailable")))?;
-        if response.status() != reqwest::StatusCode::OK {
-            let text = format!("{url} answered {}", response.status());
-            return Err(Failure::of(response.status(), text));
+        let (status, headers) = (response.status(), response.headers().clone());
+        // An error status decides without its body.
+        if status != reqwest::StatusCode::OK {
+            let text = format!("{url} answered {status}");
+            return Err(Failure::of(status, text));
         }
-        let headers = response.headers().clone();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|_| Failure::Transient(format!("{url} broke off")))?;
+        let body = response.bytes().await;
+        let body = body.map_err(|_| Failure::Transient(format!("{url} broke off")))?;
         Ok((headers, body.to_vec()))
+    }
+
+    /// The headers of a GET and the CRL that it gives.
+    async fn crl(&self, url: &str) -> Result<(HeaderMap, Vec<u8>), Failure> {
+        let answer = self.get(url).await?;
+        match x509_parser::parse_x509_crl(&answer.1) {
+            Ok(([], _)) => Ok(answer),
+            _ => Err(unreadable(url)),
+        }
     }
 
     /// The VCEK at the KDS `path`, asked for once.
@@ -84,11 +92,16 @@ impl ChipVendor {
             let id = hex::encode(Sha256::digest(path.as_bytes()));
             state.join(format!("vcek-{id}.der"))
         });
-        if let Some(bytes) = file.as_ref().and_then(|name| std::fs::read(name).ok()) {
+        let kept = file.as_ref().and_then(|name| std::fs::read(name).ok());
+        if let Some(bytes) = kept.filter(|bytes| certificate(bytes)) {
             held().insert(path, bytes.clone());
             return Ok(bytes);
         }
-        let (_, vcek) = self.get(&format!("{}{path}", self.kds)).await?;
+        let url = format!("{}{path}", self.kds);
+        let (_, vcek) = self.get(&url).await?;
+        if !certificate(&vcek) {
+            return Err(unreadable(&url));
+        }
         if let Some(name) = file {
             // Publish complete files only. A cache write failure cannot prevent verification.
             let tmp = name.with_extension(format!("{}.tmp", std::process::id()));
@@ -126,12 +139,11 @@ impl ChipVendor {
         };
         let base = format!("{}/{key}/v1/{product}", self.kds);
         let (_, chain) = self.get(&format!("{base}/cert_chain")).await?;
-        let (_, crl) = self.get(&format!("{base}/crl")).await?;
+        let crl = self.crl(&format!("{base}/crl")).await?.1;
         // KDS gives the ASK or the ASVK, then the ARK.
-        let chain = pem::parse_many(&chain).map_err(|_| "a malformed KDS certificate chain")?;
-        let [intermediate, ark]: [pem::Pem; 2] = chain
-            .try_into()
-            .map_err(|_| "the KDS chain is not the ASK or the ASVK and the ARK")?;
+        let chain = pem::parse_many(&chain).ok();
+        let chain = chain.and_then(|chain| <[pem::Pem; 2]>::try_from(chain).ok());
+        let [intermediate, ark] = chain.ok_or_else(|| unreadable(&format!("{base}/cert_chain")))?;
         Ok(Collateral::Snp(SnpCollateral {
             ark_der: ark.into_contents(),
             intermediate_der: intermediate.into_contents(),
@@ -156,7 +168,7 @@ impl ChipVendor {
             "{pcs}/sgx/certification/v4/pckcrl?ca={}&encoding=der",
             ca.as_id_str()
         );
-        let (headers, pck_crl) = self.get(&crl).await?;
+        let (headers, pck_crl) = self.crl(&crl).await?;
         let pck_crl_issuer_chain = issuer_chain(&headers, "SGX-PCK-CRL-Issuer-Chain")?;
         let tcb = format!(
             "{pcs}/tdx/certification/v4/tcb?fmspc={}",
@@ -164,13 +176,12 @@ impl ChipVendor {
         );
         let (headers, tcb_body) = self.get(&tcb).await?;
         let tcb_info_issuer_chain = issuer_chain(&headers, "TCB-Info-Issuer-Chain")?;
-        let tcb: TcbInfo = serde_json::from_slice(&tcb_body).map_err(|_| "a malformed TCB info")?;
+        let tcb: TcbInfo = serde_json::from_slice(&tcb_body).map_err(|_| unreadable(&tcb))?;
         let qe = format!("{pcs}/tdx/certification/v4/qe/identity");
         let (headers, qe_body) = self.get(&qe).await?;
         let qe_identity_issuer_chain = issuer_chain(&headers, "SGX-Enclave-Identity-Issuer-Chain")?;
-        let qe: QeIdentity =
-            serde_json::from_slice(&qe_body).map_err(|_| "a malformed QE identity")?;
-        let (_, root_ca_crl) = self.get(&self.root_crl).await?;
+        let qe: QeIdentity = serde_json::from_slice(&qe_body).map_err(|_| unreadable(&qe))?;
+        let (_, root_ca_crl) = self.crl(&self.root_crl).await?;
         Ok(Collateral::Tdx(QuoteCollateralV3 {
             pck_crl_issuer_chain,
             root_ca_crl,
@@ -196,6 +207,20 @@ impl Vendor for ChipVendor {
             Platform::Tdx { quote } => self.tdx(&quote).await,
         }
     }
+}
+
+/// The time, in seconds, from which a revocation list of the SNP `collateral` no longer counts: the
+/// earliest `nextUpdate`, which V4 takes as exclusive.
+pub fn lists_end(collateral: &Collateral) -> Option<u64> {
+    let Collateral::Snp(collateral) = collateral else {
+        return None;
+    };
+    let end = |list: &Vec<u8>| {
+        let (_, list) = x509_parser::parse_x509_crl(list).ok()?;
+        u64::try_from(list.next_update()?.timestamp()).ok()
+    };
+    let ends: Option<Vec<_>> = collateral.crls_der.iter().map(end).collect();
+    ends?.into_iter().min()
 }
 
 /// T §7.2: the platform of the `VersionedAttestation`.
@@ -276,17 +301,27 @@ struct QeIdentity<'a> {
 }
 
 /// Intel PCS gives each issuer chain percent-encoded in a header.
-fn issuer_chain(headers: &HeaderMap, name: &str) -> Result<String, String> {
+fn issuer_chain(headers: &HeaderMap, name: &str) -> Result<String, Failure> {
     let value = headers.get(name).and_then(|value| value.to_str().ok());
-    let value = value.ok_or_else(|| format!("Intel PCS gave no {name}"))?;
+    let value = value.ok_or_else(|| unreadable(name))?;
     let chain = percent_encoding::percent_decode_str(value).decode_utf8();
     chain
         .map(|chain| chain.into_owned())
-        .map_err(|_| format!("a malformed {name}"))
+        .map_err(|_| unreadable(name))
 }
 
-fn signature(text: &str) -> Result<Vec<u8>, String> {
-    hex::decode(text).map_err(|_| "a malformed Intel PCS signature".into())
+fn signature(text: &str) -> Result<Vec<u8>, Failure> {
+    hex::decode(text).map_err(|_| unreadable("the Intel PCS signature"))
+}
+
+/// P19: an answer that is not what the vendor serves there, such as the page of a front, says
+/// nothing about the report: the vendor is asked again.
+fn unreadable(what: &str) -> Failure {
+    Failure::Transient(format!("unreadable answer of the vendor: {what}"))
+}
+
+fn certificate(der: &[u8]) -> bool {
+    matches!(x509_parser::parse_x509_certificate(der), Ok(([], _)))
 }
 
 #[cfg(test)]

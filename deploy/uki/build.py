@@ -25,13 +25,12 @@ TARGET = "x86_64-unknown-linux-musl"
 # Host programs that compile, authenticate or unpack the image inputs; release.json records each one's
 # SHA-256 and version.
 BUILD_TOOLS = ["gcc", "ld", "rustc", "cargo", "python3", "zstd", "gpgv", "dpkg-deb", "make", "objcopy"]
-# Technical section 8.1, "Test builds": the subject of the test CA (crates/tee-miner/test-ca), which only
-# test builds hold, and the ACME origin, which they do not.
-TEST_CA_MARKER = b"LOCAL TEST CA - NOT TRUSTED"
+# Technical section 8.1, "Test builds": the text that the miner and the Sandbox supervisor of a test build,
+# and only of one, print at their start.
+TEST_BUILD_MARKER = b"TEST BUILD - NOT A RELEASE"
 # `tee_seller::stand::STARTUP_REFUSED`: only a binary that links the seller's stand wiring
 # (`test-certificates`) holds it.
 STAND_MARKER = b"seller stand startup refused"
-ACME_ORIGIN = b"acme-v02.api.letsencrypt.org"
 # Technical section 3.5: the seller program's network inputs, `network.json` and the files that the seller
 # program reads with it (`tee_seller::network::Start::read`), in its image directory `/etc/tee-miner/seller`.
 SELLER_NETWORK = {"network.json": 0o644, "avm-local-stand": 0o755, "wasmtime-profile": 0o644, "wallet.acab": 0o644,
@@ -53,10 +52,10 @@ def nitro_network_files(names):
             (name.startswith("nitro-verifier-") and name.endswith(".wasm") and
              name[15:-5].isascii() and name[15:-5].isdigit())}
 
-# The joined market stand's SDK 0.7.2 artifact (tee-deploy/tests/stand/run.py).
+# The local stand of the pinned SDK bundle, which the market stand runs.
 # This exact executable needs the glibc loader and libc already included for ip/nft,
 # plus libgcc_s. Other daughter executables still go through the static ELF check.
-SDK_STAND_SHA256 = "1a5c48ea1927ce07a8ad4a0b1079f5306296d32286dc23250de306ecbb4085b0"
+SDK_STAND_SHA256 = json.loads((REPO / "contracts/avm-sdk.json").read_text())["files_sha256"]["bin/avm-local-stand"]
 SUPERVISOR = "usr/bin/sandbox-supervisor"
 # GOSH Sandbox §5 "Customer BYOP": the launcher's `ip` and `nft` (`sandbox_supervisor::launcher`),
 # every library they load and the loader their ELF names, from the pinned packages: image path,
@@ -131,7 +130,7 @@ def download_inputs(destination):
     for name, (url, expected) in urls.items():
         # archive.ubuntu.com answers 403 to urllib's default User-Agent.
         request = urllib.request.Request(url, headers={"User-Agent": "uki-build"})
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with urllib.request.urlopen(request) as response:
             data = response.read()
         require(sha256(data) == expected, f"download SHA-256 mismatch: {name}")
         (destination / name).write_bytes(data)
@@ -196,7 +195,7 @@ def checked_static_elf(data, test_certificates=False, markers_allowed=False):
             else:
                 raise ValueError("unterminated ELF dynamic table")
     markers = [b"TEE_MINER_BENCH_", b"LOCAL_BENCH_KEY", b"LOCAL DUMMY ATTESTATION"]
-    for marker in [] if markers_allowed else markers if test_certificates else markers + [TEST_CA_MARKER]:
+    for marker in [] if markers_allowed else markers if test_certificates else markers + [TEST_BUILD_MARKER]:
         require(marker not in data, "test-only marker found in production ELF")
 
 
@@ -215,7 +214,7 @@ def _parse_tools(data):
     # Validate JSON numbers and Unicode without replacing the measured bytes.
     json.dumps(record, ensure_ascii=False, allow_nan=False).encode("utf-8")
     require(isinstance(record, dict) and isinstance(record.get("tools"), list), "measured tools must be an array")
-    require(1 <= len(record["tools"]) <= 8, "one to eight measured tools required")
+    require(record["tools"], "at least one measured tool required")
     tools, ids = [], set()
     for tool in record["tools"]:
         require(isinstance(tool, dict), "measured tool must be an object")
@@ -427,9 +426,10 @@ def checked_modules(modules):
 
 
 def context_identity():
-    paths = {REPO / name for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deploy/profiles.json"]}
-    for directory in ["crates", "contracts/common", "vendor/reqwest", "vendor/sev-8.0.0", "vendor/dcap-qvl-0.7.0", "vendor/der-0.7.10", "tests/provider-fixture", "deploy/uki"]:
-        paths.update(path for path in (REPO / directory).rglob("*") if path.is_file() and "__pycache__" not in path.parts)
+    paths = {REPO / name for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deploy/profiles.json", "contracts/avm-sdk.json"]}
+    for directory in ["crates", "contracts/common", "contracts/mining_root", "vendor/reqwest", "vendor/sev-8.0.0", "vendor/dcap-qvl-0.7.0", "vendor/der-0.7.10", "tests/provider-fixture", "deploy/uki"]:
+        paths.update(path for path in (REPO / directory).rglob("*")
+                     if path.is_file() and not {"target", "__pycache__"} & set(path.relative_to(REPO).parts))
     digest = hashlib.sha256()
     for path in sorted(paths):
         digest.update(str(path.relative_to(REPO)).encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
@@ -466,11 +466,13 @@ def toolchain_identity(sysroot, host):
     return {"components": components, "sha256": digest.hexdigest()}
 
 
-def expected_measurements(measure, firmware_dir, uki, release_id):
+def expected_measurements(measure, firmware_dir, uki, release_id, *, daughter=False):
     """One row for each launch configuration: the vCPU type enters the measurement, so each plan has one
     expected measurement for each admitted processor product (technical section 3.5)."""
     rows = []
     for configuration in json.loads((HERE / "configurations.json").read_bytes()):
+        if daughter and configuration["vcpus"] != 1:
+            continue
         firmware = firmware_dir / (configuration["firmware_sha256"] + ".fd")
         require(sha256(firmware.read_bytes()) == configuration["firmware_sha256"], "provider firmware SHA-256 mismatch")
         command = [measure, "--mode", "snp", "--vcpus", str(configuration["vcpus"]), "--vcpu-type", configuration["vcpu_type"],
@@ -599,8 +601,7 @@ def build(packages, firmware_dir, measure, output, tools=(), test_certificates=F
         checked_static_elf(data, test_certificates and image_name == "tee-miner")
         binaries[image_name] = data
     if test_certificates:
-        require(TEST_CA_MARKER in binaries["tee-miner"] and ACME_ORIGIN not in binaries["tee-miner"],
-                "a test build's miner must hold the test CA and no ACME origin")
+        require(TEST_BUILD_MARKER in binaries["tee-miner"], "a test build's miner must hold its mark")
     run([output / "cargo-target" / TARGET / "release/tee-miner-init", "--check-tools", staged_tools])
     daughter_artifacts = None
     if daughter is None:
@@ -608,14 +609,14 @@ def build(packages, firmware_dir, measure, output, tools=(), test_certificates=F
         files.update(tool_binaries)
         files.update(network_files)
         files.update(ssh)
-        files.update({"etc/tee-miner/profiles.json": (0o644, (REPO / "deploy/profiles.json").read_bytes()),
-                      "etc/tee-miner/tools.json": (0o644, tool_record)})
+        files["etc/tee-miner/tools.json"] = (0o644, tool_record)
+        if test_certificates:  # Technical section 4: the test profiles enter no release.
+            files["etc/tee-miner/profiles.json"] = (0o644, (REPO / "deploy/profiles.json").read_bytes())
     else:
         supervisor = (output / "cargo-target" / TARGET / "release" / "sandbox-supervisor").read_bytes()
         checked_static_elf(supervisor, test_certificates)
         if test_certificates:
-            require(TEST_CA_MARKER in supervisor and ACME_ORIGIN not in supervisor,
-                    "a test build's supervisor must hold the test CA and no ACME origin")
+            require(TEST_BUILD_MARKER in supervisor, "a test build's supervisor must hold its mark")
         files, daughter_artifacts = daughter_files(daughter, packages, pins, extracted, supervisor, binaries["init"])
         files["init"] = (0o755, binaries["init"])
     files["etc/resolv.conf"] = (0o644, b"")
@@ -646,7 +647,7 @@ def build(packages, firmware_dir, measure, output, tools=(), test_certificates=F
     versions = json.loads(versions.stdout)
     for name, installed in versions.items():
         require(f"{name}=={installed} --hash=sha256:" in requirements, f"measurement dependency not pinned: {name}")
-    rows = expected_measurements(measure, firmware_dir, output / "tee-miner.efi", release_id)
+    rows = expected_measurements(measure, firmware_dir, output / "tee-miner.efi", release_id, daughter=daughter is not None)
     for row in rows:
         write_json(output / f"policy-{row['firmware_sha256'][:12]}-{row['vcpus']}-{row['vcpu_type']}.json", row)
     require(context_identity() == before, "source inputs changed during the build")
@@ -704,7 +705,7 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--tool", action="append", default=[], metavar="ID=PATH", help="static tool ELF paired with each measured tools.json argv entry")
     parser.add_argument("--test-certificates", action="store_true", help="test build for release-candidate runs, never a "
-                        "release: the miner signs its certificate with the test CA and orders none from Let's Encrypt")
+                        "release: the miner has test profiles, test keys and diagnostics")
     parser.add_argument("--test-tools-record", type=Path, help="test builds only: the measured tool record instead of "
                         "tools.json; a seller argv there makes this build include the seller with its stand wiring")
     parser.add_argument("--qualification-policy", action="store_true", help="test builds only: the miner holds the "

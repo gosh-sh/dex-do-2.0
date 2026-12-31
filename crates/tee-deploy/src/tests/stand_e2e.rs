@@ -22,6 +22,9 @@ use std::{
 };
 use tee_miner::Attestor;
 
+/// What a disposable stand account starts with, in SHELL base units: its deploy and its own later calls.
+const DEPLOY_FUNDING: u64 = 100_000_000_000_000;
+
 struct Stand {
     binary: PathBuf,
     profile: PathBuf,
@@ -62,6 +65,7 @@ impl Stand {
             .arg(&self.state)
             .arg("--wasmtime-profile")
             .arg(&self.profile)
+            .args(["--avm-version", "1.2"])
             .args(args)
             .output()
             .unwrap();
@@ -104,7 +108,7 @@ impl Stand {
             "--expire-at".into(),
             (time + 3600).to_string(),
             "--fuel-fee-shells".into(),
-            "1000".into(),
+            tee_market_api::VERIFIER_FUEL.to_string(),
         ]
     }
 
@@ -169,7 +173,7 @@ impl Stand {
         assert!(!ok, "unfunded deployment unexpectedly succeeded");
         assert_eq!(required["error"], "funding_required", "{required}");
         let address = required["address"].as_str().unwrap().to_owned();
-        self.fund(&address, 10_000_000);
+        self.fund(&address, DEPLOY_FUNDING);
         self.ok("deploy", &args);
         if cached.is_none() {
             let code = blake3::hash(&std::fs::read(artifacts.join("contract.wasm")).unwrap());
@@ -206,6 +210,8 @@ impl Stand {
         identity: &str,
         extra: &str,
     ) -> (bool, Value) {
+        let mut body = body.clone();
+        body.sort_all_objects();
         let mut args = vec![
             "--address".into(),
             address.into(),
@@ -214,7 +220,7 @@ impl Stand {
             "--args-json".into(),
             json!(format!(
                 "0x{}",
-                hex::encode(serde_json::to_vec(body).unwrap())
+                hex::encode(serde_json::to_vec(&body).unwrap())
             ))
             .to_string(),
             "--identity".into(),
@@ -259,11 +265,13 @@ impl Stand {
         body: &Value,
         shells: u64,
     ) -> Value {
-        let mut bytes = serde_json::to_vec(body).unwrap();
-        if method == "tee.deploy_answer" {
-            // W4: the whole body, whose first 72 bytes the module's wallet writes over.
+        let mut body = body.clone();
+        body.sort_all_objects();
+        let mut bytes = serde_json::to_vec(&body).unwrap();
+        if method == "tee.deploy_answer_v2" {
+            // W4: the whole body, whose first 112 bytes the module's wallet writes over.
             bytes = [
-                [0xff; 72].as_slice(),
+                [0xff; tee_market_api::MODULE_REGISTRATION_V2_LEN].as_slice(),
                 &(bytes.len() as u32).to_le_bytes(),
                 &bytes,
             ]
@@ -300,11 +308,9 @@ impl Stand {
         value
     }
 
-    /// The FUEL reserve, in SHELL, of the stand's largest execution, as the deployment module's answers carry it.
+    /// The FUEL reserve that the deployment module's answers carry.
     fn cross_dapp_fuel(&self) -> u64 {
-        let config = &self.ok("inspect", &[])["local_config"];
-        let fuel = config["max_message_execution_fuel"].as_u64().unwrap();
-        fuel.div_ceil(config["fuel_per_shell"].as_u64().unwrap())
+        tee_market_api::VERIFIER_FUEL as u64
     }
 
     /// K2: the code of `artifacts` is published once, by an external deploy of one unused copy, which
@@ -323,7 +329,7 @@ impl Stand {
 
     /// K1: the ten package ids, the init data; the receiver double is the code store and the wallet, and
     /// the stand has no book, Boosts, mining root and parameters contract.
-    fn package_ids(&self) -> [u8; 320] {
+    fn package_ids(&self) -> [u8; 352] {
         let config: Value =
             serde_json::from_slice(&std::fs::read("stand-e2e.json").unwrap()).unwrap();
         stand_package_ids(&config)
@@ -376,7 +382,7 @@ impl Stand {
         envelope[268..272].copy_from_slice(&(init_data.len() as u32).to_le_bytes());
         envelope.extend_from_slice(salt.as_bytes());
         envelope.extend_from_slice(&init_data);
-        self.fund(&address, 10_000_000);
+        self.fund(&address, DEPLOY_FUNDING);
         let body = json!({"destination":address,"body":hex::encode(envelope)});
         let (accepted, value) = self.call_as(deployer, "stand.deploy", &body, "user", "");
         if !accepted {
@@ -518,62 +524,6 @@ impl Stand {
             .collect()
     }
 
-    fn seller_successes(&self, verifier: &str) -> Vec<Value> {
-        let events = self.ok("events", &[]);
-        events["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|encoded| {
-                let bytes = hex::decode(encoded.as_str().unwrap()).unwrap();
-                let segments = [bytes.as_slice()];
-                let reader = capnp::message::Reader::new(
-                    capnp::message::SegmentArray::new(&segments),
-                    capnp::message::ReaderOptions::new(),
-                );
-                let event = reader
-                    .get_root::<crate::event_log_capnp::avm_event::Reader<'_>>()
-                    .unwrap();
-                if event.get_event_name().unwrap().to_str().unwrap() != "deploy.success"
-                    || [
-                        event.get_src_dapp().unwrap(),
-                        event.get_src_account().unwrap(),
-                    ]
-                    .concat()
-                        != chain_address(verifier)
-                {
-                    return None;
-                }
-                let fields = event.get_fields().unwrap();
-                assert_eq!(fields.len(), 5);
-                let mut result = serde_json::Map::new();
-                let mut size = 64 + "deploy.success".len();
-                let topics = event.get_topics().unwrap();
-                assert_eq!(topics.len(), 1);
-                assert_eq!(topics.get(0).unwrap(), chain_address(verifier));
-                for field in fields.iter() {
-                    let name = field.get_name().unwrap().to_str().unwrap();
-                    size += name.len();
-                    let value = match field.get_value().unwrap().which().unwrap() {
-                        crate::event_log_capnp::event_value::U64Value(value) => {
-                            size += 8;
-                            json!(value)
-                        }
-                        crate::event_log_capnp::event_value::DataValue(value) => {
-                            let value = value.unwrap();
-                            size += value.len();
-                            json!(hex::encode(value))
-                        }
-                        _ => panic!("unexpected seller success field type"),
-                    };
-                    assert!(result.insert(name.into(), value).is_none());
-                }
-                assert!(size <= 484);
-                Some(Value::Object(result))
-            })
-            .collect()
-    }
-
     fn next_rent(&self, address: &str) -> (u128, Value) {
         let inspected = self.ok("inspect", &[]);
         let account = inspected["accounts"]
@@ -645,10 +595,15 @@ fn chain_address(address: &str) -> [u8; 64] {
         .unwrap()
 }
 
-/// The V12 `deploy_answer` input of a receipt: only its signed answer and signature.
-fn signed_answer(receipt: &Value) -> Value {
-    json!({"answer": receipt["answer"], "answer_sig": receipt["answer_sig"]})
+/// V12: what the module signs for the Wallet `id` with the first key that its owner installs.
+fn v2_digest(inputs: &ChainInputs, domain: &[u8], id: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
+    let preimage =
+        tee_market_api::module_identity::preimage(domain, &inputs.shared(), id, GENERATION, digest);
+    Sha256::digest(preimage).into()
 }
+
+/// The generation of the first installed key (W1).
+const GENERATION: u64 = 1;
 
 fn checked_receipt(
     receipt: &Value,
@@ -674,7 +629,12 @@ fn checked_receipt(
     VerifyingKey::from_bytes(&decoded.module_pubkey)
         .unwrap()
         .verify_strict(
-            &Sha256::digest(&envelope.answer),
+            &v2_digest(
+                inputs,
+                tee_market_api::module_identity::ANSWER,
+                &inputs.module_id(),
+                &Sha256::digest(&envelope.answer).into(),
+            ),
             &Signature::from_bytes(&envelope.answer_sig),
         )
         .unwrap();
@@ -683,7 +643,7 @@ fn checked_receipt(
 
 #[tokio::test(start_paused = true)]
 #[ignore = "requires pinned SDK artifacts; run tests/stand/run.py"]
-async fn real_stand_order_failure_retry_success_receipt_and_refund() {
+async fn real_stand_order_without_installed_keys_gets_no_answer_and_an_underpaid_one_its_refund() {
     let stand = Stand::configured();
     stand.ok("init", &[]);
     let wallet = stand.deploy(&stand.receiver_artifacts, "relay", &json!("0x"), None);
@@ -744,7 +704,7 @@ async fn real_stand_order_failure_retry_success_receipt_and_refund() {
     let inputs = ChainInputs {
         nitro_verifier: chain_address(&receiver),
         code_store: chain_address(&wallet),
-        package_ids: PackageIds::Legacy(package_ids),
+        package_ids: PackageIds::fresh(package_ids),
     };
     let chain = LocalStandChain::new(
         stand.binary.clone(),
@@ -754,10 +714,7 @@ async fn real_stand_order_failure_retry_success_receipt_and_refund() {
         true,
     )
     .unwrap();
-    let console = state(vec![
-        Attempt::Fail(DeployStep::Upload, Some("123"), None),
-        Attempt::Success,
-    ]);
+    let console = state(vec![Attempt::Success]);
     let deployment = unbound(console.clone());
     let operator = chain_owner(&wallet);
     let binding = binding_request_to(&owner(), &deployment.status(), NETWORK, operator);
@@ -840,110 +797,20 @@ async fn real_stand_order_failure_retry_success_receipt_and_refund() {
         chain_address(&order_address)
     );
     assert_eq!(snapshot.orders[0].provider, "dummy");
-    deployment.process_chain(&chain, &inputs).await.unwrap();
-    let receipts = stand.receipts(&receiver);
-    assert_eq!(receipts.len(), 1);
-    let first = checked_receipt(&receipts[0], &inputs, chain_address(&wallet), 1);
-    assert_eq!(first.attempt, 1);
-    assert!(
-        matches!(first.body,AnswerBody::Failure { ref code,step:Step::Upload,.. } if code=="provider_error")
-    );
-    assert!(
-        stand.seller_successes(&receiver).is_empty(),
-        "failed attempt has no certificate event"
-    );
-    assert_eq!(
-        chain.snapshot().await.unwrap().results.len(),
-        1,
-        "actual failure event drives retry"
-    );
+    // D2, W1: neither the ordering wallet nor the module's has an installed key, so the paid order stays
+    // open: nothing is bought and nothing is answered.
+    for _ in 0..2 {
+        deployment.process_chain(&chain, &inputs).await.unwrap();
+        tokio::time::advance(RETRY).await;
+    }
+    assert!(stand.receipts(&receiver).is_empty());
+    assert!(console.lock().unwrap().plans.is_empty());
+    assert!(chain.snapshot().await.unwrap().results.is_empty());
     let foreign = stand.deploy(
         &stand.receiver_artifacts,
         "foreign-emitter",
         &json!("0x"),
         None,
-    );
-    stand.call(&foreign, "tee.deploy_answer", &signed_answer(&receipts[0]));
-    assert_eq!(
-        chain.snapshot().await.unwrap().results.len(),
-        1,
-        "a real foreign emitter with valid signed fields is ignored"
-    );
-    deployment.process_chain(&chain, &inputs).await.unwrap();
-    tokio::time::advance(RETRY - Duration::from_secs(1)).await;
-    deployment.process_chain(&chain, &inputs).await.unwrap();
-    assert_eq!(stand.receipts(&receiver).len(), 1);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    deployment.process_chain(&chain, &inputs).await.unwrap();
-    let receipts = stand.receipts(&receiver);
-    assert_eq!(receipts.len(), 2);
-    let second = checked_receipt(&receipts[1], &inputs, chain_address(&wallet), 1);
-    assert_eq!(second.attempt, 2);
-    assert!(
-        matches!(second.body,AnswerBody::Success {ref machine_id,ref image_id,..} if machine_id=="123" && image_id=="456")
-    );
-    if let AnswerBody::Success {
-        ref certificate,
-        ref address,
-        ..
-    } = second.body
-    {
-        assert_eq!(hex::decode(&certificate.preimage).unwrap().len(), 156);
-        assert_eq!(hex::decode(&certificate.sig).unwrap().len(), 64);
-        assert_eq!(
-            stand.seller_successes(&receiver),
-            vec![json!({
-                "order":1,
-                "wallet":hex::encode(chain_address(&wallet)),
-                "operator":hex::encode(operator[1]),
-                "deploy_cert":format!("{}{}",certificate.preimage,certificate.sig),
-                "address":hex::encode(address.as_bytes()),
-            })],
-            "seller obtains the exact DeployCert and endpoint from actual verifier events"
-        );
-    }
-    assert_eq!(console.lock().unwrap().plans.len(), 2);
-    assert_eq!(console.lock().unwrap().plans[1], json!({"server_id":123}));
-    assert_eq!(
-        console.lock().unwrap().labels,
-        vec![crate::orders::order_label(&chain_address(&order_address), 1); 2]
-    );
-    let completed = chain.snapshot().await.unwrap();
-    assert_eq!(
-        completed.results.len(),
-        2,
-        "actual success event completes the order"
-    );
-    assert_eq!(completed.results[1].attempt, 2);
-    assert_eq!(completed.results[1].kind, 0);
-    for (result, receipt) in completed.results.iter().zip(&receipts) {
-        assert_eq!(result.order, 1);
-        assert_eq!(result.wallet, chain_address(&wallet));
-        assert_eq!(result.operator, operator[1]);
-        assert_eq!(
-            result.answer_sha256.as_slice(),
-            Sha256::digest(hex::decode(receipt["answer"].as_str().unwrap()).unwrap()).as_slice()
-        );
-    }
-    assert_eq!(completed.results[0].code, "provider_error");
-    assert_eq!(completed.results[0].step, Step::Upload);
-    assert_eq!(completed.results[1].step, Step::Certify);
-    assert!(completed.results[1].code.is_empty());
-    assert_eq!(
-        completed.results[1].machine_id_sha256.as_slice(),
-        Sha256::digest(b"123").as_slice()
-    );
-    assert_eq!(
-        completed.results[1].image_id_sha256.as_slice(),
-        Sha256::digest(b"456").as_slice()
-    );
-    deployment.process_chain(&chain, &inputs).await.unwrap();
-    tokio::time::advance(RETRY).await;
-    deployment.process_chain(&chain, &inputs).await.unwrap();
-    assert_eq!(
-        stand.receipts(&receiver).len(),
-        2,
-        "success prevents more attempts"
     );
     let events_before = stand.ok("events", &[]);
     assert_eq!(&stand.raw_state(&order_address)[4..36], order_owner_key);
@@ -984,167 +851,14 @@ async fn real_stand_order_failure_retry_success_receipt_and_refund() {
         wallet_before,
         "all 99 SHELL return to ordering wallet, minus actual stand fees"
     );
-    std::fs::write(
-        "stand-e2e-receipts.json",
-        serde_json::to_vec_pretty(&receipts).unwrap(),
-    )
-    .unwrap();
-    // Aggregate event budget includes topic, name and every field name/value.
-    let event_payload = 64
-        + "deploy.result".len()
-        + [
-            "order",
-            "wallet",
-            "operator",
-            "attempt",
-            "kind",
-            "step",
-            "code",
-            "machine_id_sha256",
-            "image_id_sha256",
-            "answer_sha256",
-            "failed_ids",
-        ]
-        .iter()
-        .map(|name| name.len())
-        .sum::<usize>()
-        + 8
-        + 64
-        + 32
-        + 8
-        + 8
-        + 8
-        + 32
-        + 32
-        + 32
-        + 32;
-    // Proposed M V10: `failed_ids` adds 4 bytes per deletion failure, at most 16.
-    let worst_case_payload = event_payload + 16 * 4;
-    assert_eq!(event_payload, 426);
-    assert_eq!(worst_case_payload, 490);
-    assert!(worst_case_payload <= 500);
-    assert_eq!(stand.result_payloads(&receiver), vec![event_payload; 2]);
     let proof = json!({"hosting":hosting_proof,
         "refund":{"sent_shells":"99","wallet_before":wallet_before.to_string(),"wallet_after":stand.shells(&wallet).to_string(),
             "order_before":order_before.to_string(),"order_after":stand.shells(&order_address).to_string(),
             "fees_before":fees_before.to_string(),"fees_after":stand.fees().to_string(),"order_rent_shells":order_rent.to_string(),
-            "rent":rent_proof,"order_state_before":hex::encode(&order_state_before),"order_state_after":hex::encode(stand.raw_state(&order_address))},
-        "event_capacity":{"runtime_limit":500,"failure_payload_bytes":event_payload,
-            "success_payload_bytes":event_payload,"worst_case_payload_bytes":worst_case_payload,
-            "success_result_event_emitted":true,
-            "scope":"compact failure and success events; full signed answers in receiver state; V12 is not implemented"}});
+            "rent":rent_proof,"order_state_before":hex::encode(&order_state_before),"order_state_after":hex::encode(stand.raw_state(&order_address))}});
     std::fs::write(
         "stand-e2e-proof.json",
         serde_json::to_vec_pretty(&proof).unwrap(),
-    )
-    .unwrap();
-
-    // Exercise the actual receiver and SDK encoder at both TDA1 bounds without
-    // adding module attempts or changing the paid order's failure/success path.
-    let mut maximum_receipts = Vec::new();
-    for (index, original) in receipts.iter().enumerate() {
-        let number = 100 + index as u64;
-        let mut maximum =
-            answer::decode(&hex::decode(original["answer"].as_str().unwrap()).unwrap()).unwrap();
-        maximum.order = number;
-        maximum.delete_failures = (0..16)
-            .map(|entry| DeleteFailure {
-                resource: Resource::Machine,
-                resource_id: format!("{entry:02}{}", "d".repeat(253)),
-            })
-            .collect();
-        match &mut maximum.body {
-            AnswerBody::Success {
-                machine_id,
-                image_id,
-                address,
-                ..
-            } => {
-                *machine_id = "m".repeat(255);
-                *image_id = "i".repeat(255);
-                *address = "2606:4700:4700:1111:2222:3333:4444:5555".into();
-            }
-            AnswerBody::Failure {
-                machine_id,
-                image_id,
-                code,
-                ..
-            } => {
-                *machine_id = "m".repeat(255);
-                *image_id = "i".repeat(255);
-                *code = "c".repeat(32);
-            }
-        }
-        let encoded = answer::encode(&maximum).unwrap();
-        let mut call = original.clone();
-        call["order"] = json!(number);
-        call["answer"] = json!(hex::encode(&encoded));
-        call["answer_sig"] = json!(deployment
-            .core
-            .sign_digest(&Sha256::digest(&encoded).into()));
-        stand.call(&receiver, "tee.deploy_answer", &signed_answer(&call));
-        let retained = stand.receipts(&receiver);
-        assert_eq!(
-            retained.last(),
-            Some(&call),
-            "full maximum answer retained byte-for-byte"
-        );
-        let checked = checked_receipt(
-            retained.last().unwrap(),
-            &inputs,
-            chain_address(&wallet),
-            number,
-        );
-        assert_eq!(checked.delete_failures.len(), 16);
-        assert!(checked
-            .delete_failures
-            .iter()
-            .all(|entry| entry.resource_id.len() == 255));
-        let snapshot = chain.snapshot().await.unwrap();
-        assert_eq!(snapshot.results.len(), 3 + index);
-        let result = snapshot.results.last().unwrap();
-        assert_eq!(result.order, number);
-        assert_eq!(
-            result.answer_sha256.as_slice(),
-            Sha256::digest(&encoded).as_slice()
-        );
-        assert_eq!(
-            result.machine_id_sha256.as_slice(),
-            Sha256::digest("m".repeat(255)).as_slice()
-        );
-        assert_eq!(
-            result.image_id_sha256.as_slice(),
-            Sha256::digest("i".repeat(255)).as_slice()
-        );
-        assert_eq!(result.kind, if index == 0 { 1 } else { 0 });
-        assert_eq!(
-            result.failed_ids,
-            checked
-                .delete_failures
-                .iter()
-                .map(|entry| {
-                    let digest = Sha256::digest(format!("machine\0{}", entry.resource_id));
-                    [digest[0], digest[1], digest[2], digest[3]]
-                })
-                .collect::<Vec<_>>()
-        );
-        maximum_receipts.push(call);
-    }
-    assert_eq!(stand.receipts(&receiver).len(), 4);
-    // The two earlier summaries name no deletion failure; the two maximum answers name 16 each.
-    assert_eq!(
-        stand.result_payloads(&receiver),
-        vec![
-            event_payload,
-            event_payload,
-            worst_case_payload,
-            worst_case_payload
-        ]
-    );
-    assert_eq!(console.lock().unwrap().plans.len(), 2);
-    std::fs::write(
-        "stand-e2e-maximum-receipts.json",
-        serde_json::to_vec_pretty(&maximum_receipts).unwrap(),
     )
     .unwrap();
 
@@ -1176,7 +890,7 @@ async fn real_stand_order_failure_retry_success_receipt_and_refund() {
         deployment.process_chain(&chain, &inputs).await,
         Err(RELEASE_ADDED.to_owned())
     );
-    assert_eq!(console.lock().unwrap().plans.len(), 2);
+    assert!(console.lock().unwrap().plans.is_empty());
 }
 
 /// A `stand.relay` request whose ABI body has exactly `bytes` bytes and whose
@@ -1218,8 +932,9 @@ fn configured_artifacts<'a>(config: &'a Value, name: &str) -> Option<&'a str> {
     }
 }
 
-fn stand_package_ids(config: &Value) -> [u8; 320] {
-    let mut ids = [0; 320];
+fn stand_package_ids(config: &Value) -> [u8; 352] {
+    let mut ids = [0; 352];
+    ids[320..].fill(1);
     for (package, name) in [
         (2, "receiver"),
         (3, "order"),
@@ -1263,7 +978,8 @@ fn relay_fixture_uses_numeric_shells_and_adds_the_call_tariff_once() {
 fn stand_k1_list_keeps_the_deferred_tdx_slot_without_an_artifact() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = json!({"tdx_artifacts": null});
-    let mut expected = [0; 320];
+    let mut expected = [0; 352];
+    expected[320..].fill(1);
     for (slot, name) in [
         (2, "receiver"),
         (3, "order"),

@@ -10,9 +10,9 @@ use common::{addr, event_bytes, internal_caller, respond, Out, Result, MAX_EVENT
 use tee_market_api::status;
 use tee_market_api::{event, method, Encode, MarketValues, Reader, Shared, ROLE_PARAMETERS};
 
-pub const START_TUNING: &[u8] = br#"{"pause_threshold":{"min_requests":10,"ratio_percent":200,"margin_points":5},"recovery_share_percent":5,"deal_ahead":10,"rank_window_s":1800}"#;
+pub const START_TUNING: &[u8] = br#"{"pause_threshold":{"margin_points":5,"min_requests":10,"ratio_percent":200},"rank_window_s":1800,"recovery_share_percent":5}"#;
 pub const START_MARKET: &[u8] =
-    br#"{"offer_lifetime_s":300,"closing_s":1200,"stream_idle_s":3600,"book_keep":0,"top_up":0,"commission_bp":50,"referral_bp":0}"#;
+    br#"{"book_keep":0,"commission_bp":50,"invoice_s":60,"offer_lifetime_s":20000,"referral_bp":0,"top_up":0}"#;
 
 const MALFORMED: u32 = status::MALFORMED;
 /// AVM event ID of `tee.params.market`.
@@ -20,7 +20,7 @@ const MARKET_EVENT_CLASS: u64 = 0x0fdd_0f8e_b92c_016d;
 /// AVM event ID of `tee.params.book_code` (N4).
 const BOOK_CODE_EVENT_CLASS: u64 = 0xe64c_3f58_432e_d90e;
 /// The state layout: tuning and market only (N1, N2).
-const STATE_VERSION: u8 = 3;
+const STATE_VERSION: u8 = 6;
 
 pub struct Parameters;
 
@@ -216,57 +216,34 @@ fn publish_market(out: &mut Out, me: tee_market_api::Address, market: &[u8]) -> 
 }
 
 fn tuning_ok(t: &Value) -> Option<()> {
-    let [pause, recovery, ahead, window] = t.fields([
-        "pause_threshold",
-        "recovery_share_percent",
-        "deal_ahead",
-        "rank_window_s",
-    ])?;
+    let [pause, recovery, window] =
+        t.fields(["pause_threshold", "recovery_share_percent", "rank_window_s"])?;
     let [a, b, c] = pause.fields(["min_requests", "ratio_percent", "margin_points"])?;
     a.u32_at_least(0)?;
     b.u32_at_least(0)?;
     c.u32_at_least(0)?;
     recovery.u32_at_least(0).filter(|r| *r <= 100)?;
-    ahead.u32_at_least(1)?;
     window.u32_at_least(1)?;
     Some(())
 }
 
-/// N2/N3 and Sandbox X11: the seven market fields, or the historical six
-/// without `referral_bp`, which then is zero.
+/// N2/N3 and Sandbox X11: the exact six market fields.
 fn market_values(m: &Value) -> Option<MarketValues> {
-    const SIX: [&str; 6] = [
-        "offer_lifetime_s",
-        "closing_s",
-        "stream_idle_s",
+    let [keep, commission_bp, invoice, offer, referral_bp, top_up] = m.fields([
         "book_keep",
-        "top_up",
         "commission_bp",
-    ];
-    let (six, referral_bp) = match m.fields([
-        SIX[0],
-        SIX[1],
-        SIX[2],
-        SIX[3],
-        SIX[4],
-        SIX[5],
+        "invoice_s",
+        "offer_lifetime_s",
         "referral_bp",
-    ]) {
-        Some([a, b, c, d, e, f, r]) => (
-            [a, b, c, d, e, f],
-            r.u32_at_least(0).filter(|v| *v <= 10_000)?,
-        ),
-        None => (m.fields(SIX)?, 0),
-    };
-    let [offer, closing, idle, keep, top_up, commission_bp] = six;
+        "top_up",
+    ])?;
     Some(MarketValues {
         offer_lifetime_s: offer.u32_at_least(1)?,
-        closing_s: closing.u32_at_least(900)?,
-        stream_idle_s: idle.u32_at_least(1)?,
+        invoice_s: invoice.u32_at_least(1).filter(|v| *v <= 60)?,
         book_keep: keep.num()?,
         top_up: top_up.num()?,
         commission_bp: commission_bp.u32_at_least(0).filter(|v| *v <= 10_000)?,
-        referral_bp,
+        referral_bp: referral_bp.u32_at_least(0).filter(|v| *v <= 10_000)?,
     })
 }
 

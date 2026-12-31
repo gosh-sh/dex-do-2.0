@@ -151,12 +151,10 @@ impl Matrix {
     }
 
     pub(super) async fn grant_all(&self, controller: &Controller) -> Result<(), String> {
+        // T 10.9: the seller claims the first probes after socket startup.
         for (index, endpoint) in self.0.iter().enumerate() {
             let key = endpoint.key(index, 0)?;
             endpoint.grant(controller, Some(&key)).await?;
-            controller
-                .ready(&endpoint.base_url, &endpoint.model, None)
-                .await?;
         }
         Ok(())
     }
@@ -209,7 +207,7 @@ async fn control(
     let Some(endpoint) = matrix.0.get(index) else {
         return StatusCode::NOT_FOUND;
     };
-    let result = async {
+    let result: Result<(), String> = async {
         let status = controller.status().await?;
         if action == "rotate" {
             let old = status["profiles"][&endpoint.base_url]["probe"][&endpoint.model]
@@ -221,9 +219,14 @@ async fn control(
                 return Err("replacement endpoint key equals the original".into());
             }
             endpoint.grant(&controller, Some(&key)).await?;
-            controller
-                .ready(&endpoint.base_url, &endpoint.model, Some(old))
-                .await
+            // T 10.9: retirement is immediate. The next seller status
+            // read claims the replacement, as for the single-provider stand.
+            let after = controller.status().await?;
+            let probe = &after["profiles"][&endpoint.base_url]["probe"][&endpoint.model];
+            if probe["request_id"].as_str() == Some(old) {
+                return Err("retired endpoint probe is still active".into());
+            }
+            Ok(())
         } else if action == "revoke" {
             endpoint.grant(&controller, None).await?;
             if !controller.status().await?["profiles"][&endpoint.base_url].is_null() {

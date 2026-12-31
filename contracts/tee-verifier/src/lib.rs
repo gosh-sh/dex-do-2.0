@@ -19,6 +19,8 @@ mod daughter;
 mod identity;
 mod json;
 #[cfg(feature = "nitro")]
+mod module_receipt;
+#[cfg(feature = "nitro")]
 mod nitro;
 mod policy;
 mod state;
@@ -132,6 +134,10 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput, u32> {
         wire::empty(&wire::decode(input.message.body())?)?;
         return Ok(unchanged(input));
     }
+    #[cfg(feature = "nitro")]
+    if input.message.method_id() == tee_market_api::method::MODULE_RECEIPT_TERMINAL {
+        return bounded_output(module_receipt::terminal(input)?);
+    }
     let mut state = State::decode(input.state)?;
     if state.owner.dapp_id != input.destination.dapp_id {
         return Err(MALFORMED);
@@ -169,10 +175,25 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput, u32> {
         )?);
         return bounded_output(output);
     }
+    #[cfg(feature = "nitro")]
+    if method == method_id("tee.deploy_answer") {
+        // Fresh markets use only V2 stable Wallet authority and retained
+        // acceptance receipts. The obsolete selector admits no new work.
+        return Err(MALFORMED);
+    }
+    #[cfg(feature = "nitro")]
+    let old_receipt_count = state.module_receipts.len();
     // W4, V12: the module's wallet writes its registration in front of the call.
     let start = if method == method_id("tee.deploy_answer") {
         wire::MODULE_REGISTRATION_LEN
     } else {
+        #[cfg(feature = "nitro")]
+        if method == method_id("tee.deploy_answer_v2") {
+            nitro::MODULE_REGISTRATION_V2_LEN
+        } else {
+            0
+        }
+        #[cfg(not(feature = "nitro"))]
         0
     };
     let value = wire::decode(input.message.body().get(start..).ok_or(MALFORMED)?)?;
@@ -180,7 +201,14 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput, u32> {
     if method == method_id("tee.challenge")
         || method == method_id("tee.verify")
         || method == method_id("tee.deploy_answer")
+        || method == method_id("tee.deploy_answer_v2")
     {
+        // SNP/TDX challenge and verification require an internal caller.
+        // Classify that refusal before checking the call's attached fee.
+        #[cfg(any(feature = "snp", feature = "tdx"))]
+        if method != method_id("tee.deploy_answer") {
+            caller(input)?;
+        }
         paid(input, CALL_FEE)?;
     }
     let mut adds_challenge = false;
@@ -244,8 +272,42 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput, u32> {
         inserts_cache = inserted;
         effects
     };
+    // The verified business tariff is separate from the actual outbound native
+    // reserves, delivery charges, callback charges and onward attached funding.
+    // Refuse the whole authenticated execution if its actual outgoing route is
+    // not funded by this caller. A semantic refusal with no outbound keeps only
+    // the existing tariff; no new balance or refund bookkeeping is introduced.
+    if !effects.outbound.is_empty() {
+        let costs = effects
+            .outbound
+            .iter()
+            .try_fold(CALL_FEE, |total, message| {
+                let value = message
+                    .extra
+                    .iter()
+                    .try_fold(0u128, |v, x| v.checked_add(x.amount))?;
+                total
+                    .checked_add(message.fuel_fee_shells)?
+                    .checked_add(tee_market_api::DELIVERY_FEE)?
+                    .checked_add(value)
+            })
+            .and_then(|total| {
+                total.checked_add(
+                    (effects.callbacks.len() as u128).checked_mul(tee_market_api::CALLBACK_FEE)?,
+                )
+            })
+            .ok_or(FULL)?;
+        paid(input, costs)?;
+    }
     state.cleanup(now);
     let updated = state.chunks()?;
+    // Receipt insertion must fit both existing public partitions and the
+    // reserved admission region; rejection is atomic, old obligations survive.
+    #[cfg(feature = "nitro")]
+    if state.module_receipts.len() > old_receipt_count {
+        updated.check_cache_room()?;
+        updated.check_challenge_room()?;
+    }
     // Active authenticated hits insert nothing, just as challenge renewals
     // use an existing slot. Every new or expired-key insertion pays the current
     // quota even when expiry cleanup makes the final cache smaller.
@@ -329,7 +391,7 @@ fn platform_call(
     method: u64,
     value: &Value,
 ) -> Result<(Effects, bool), u32> {
-    if method == method_id("tee.deploy_answer") {
+    if method == method_id("tee.deploy_answer") || method == method_id("tee.deploy_answer_v2") {
         nitro::deploy_answer(input, state, value).map(|effects| (effects, false))
     } else {
         Err(MALFORMED)
@@ -421,6 +483,52 @@ fn verify(input: &MessageInput<'_>, state: &mut State, value: &Value) -> Result<
             .map_err(|_| VerifyError::MalformedInput)?
             .filter(|entry| now < entry.retire_at)
             .ok_or(VerifyError::ReleaseRejected)?;
+        #[cfg(feature = "nitro")]
+        if entry.module
+            && call.module_wallet.is_none()
+            && !csp.as_ref().is_some_and(|id| entry.csp_ids.contains(id))
+        {
+            return Err(VerifyError::InvalidBinding);
+        }
+        #[cfg(feature = "nitro")]
+        if let Some(request) = &call.module_wallet {
+            // The one-time challenge and attestation remain verified first.
+            // A V2 module must additionally prove that its actual attested
+            // key is authorized now by the canonical stable Wallet.
+            if !entry.module
+                || csp.as_ref().is_some_and(|id| entry.csp_ids.contains(id))
+                || caller != state.wallet(request.identity.wallet_id)
+                || call.owner.dapp_id != call.owner.account_id
+            {
+                return Err(VerifyError::InvalidBinding);
+            }
+            // V2 module self-submission: the canonical Wallet's authenticated
+            // immutable owner is the operator. The owner's genuine key setter
+            // delegated ordinary Wallet work to the current operational key.
+            let proof = nitro::current_authority(input, state, request.identity)
+                .map_err(|_| VerifyError::InvalidBinding)?;
+            if proof.owner.0 != call.owner.bytes() {
+                return Err(VerifyError::InvalidBinding);
+            }
+            let key = proof.operational_key;
+            let binding_hash = wire::fixed::<32>(&call.binding["binding_hash"])
+                .map_err(|_| VerifyError::InvalidBinding)?;
+            let mut context_hash = Sha256::new();
+            context_hash.update(challenge.nonce);
+            context_hash.update(binding_hash);
+            let digest = nitro::identity_digest(
+                state,
+                request.identity,
+                tee_market_api::module_identity::REGISTRATION,
+                &context_hash.finalize().into(),
+            )
+            .map_err(|_| VerifyError::InvalidBinding)?;
+            if key != tee.miner_pubkey
+                || nitro::verify_signature(&key, &digest, &request.signature).is_err()
+            {
+                return Err(VerifyError::InvalidBinding);
+            }
+        }
         Ok((tee, csp, entry))
     });
     let code = verified
@@ -449,7 +557,7 @@ fn verify(input: &MessageInput<'_>, state: &mut State, value: &Value) -> Result<
     let expires_at = (now + u64::from(state.registration_s))
         .min(tee.collateral_expires_at)
         .min(entry.retire_at);
-    let evidence = if csp.is_some_and(|id| entry.csp_ids.contains(&id)) {
+    let evidence = if csp.as_ref().is_some_and(|id| entry.csp_ids.contains(id)) {
         "vlek"
     } else if entry.module {
         "module"
@@ -458,7 +566,14 @@ fn verify(input: &MessageInput<'_>, state: &mut State, value: &Value) -> Result<
     };
     // V6: a module's registration goes to the wallet of its key.
     let wallet = if evidence == "module" {
-        state.wallet(tee.miner_pubkey)
+        #[cfg(feature = "nitro")]
+        let identity = call
+            .module_wallet
+            .as_ref()
+            .map_or(tee.miner_pubkey, |request| request.identity.wallet_id);
+        #[cfg(not(feature = "nitro"))]
+        let identity = tee.miner_pubkey;
+        state.wallet(identity)
     } else {
         call.owner
     };
@@ -473,10 +588,27 @@ fn verify(input: &MessageInput<'_>, state: &mut State, value: &Value) -> Result<
             ("wallet", EventValue::Data(wallet.bytes().to_vec())),
             ("miner_pubkey", EventValue::Data(tee.miner_pubkey.to_vec())),
             ("hw_identity", EventValue::Data(hw_identity)),
+            #[cfg(feature = "nitro")]
+            (
+                "operator",
+                EventValue::Data(if call.module_wallet.is_some() {
+                    call.owner.account_id.to_vec()
+                } else {
+                    caller.account_id.to_vec()
+                }),
+            ),
             ("expires_at", EventValue::U64(expires_at)),
         ],
     )?);
     let body = serde_json::json!({"tee":tee,"submitter":caller.value(),"binding":call.binding,"evidence":evidence,"expires_at":expires_at,"nitro_epoch":policy::nitro_epoch(now)?});
+    #[cfg(feature = "nitro")]
+    let body = if let Some(request) = call.module_wallet {
+        let mut body = body;
+        body["module_wallet"] = request.identity.value();
+        body
+    } else {
+        body
+    };
     effects
         .outbound
         .push(send(wallet, "tee.verified", &body, VERIFIED_RESERVE)?);
@@ -629,16 +761,18 @@ fn event(
 /// G6: the FUEL reserve, in SHELL, that this contract sets and pays for its reply `tee.verified` (#7)
 /// to a wallet: the cost of the wallet's handler at the costliest state and body the canon allows,
 /// measured in `.github/contract-memory/outbound-reserves.json`. The sender supplies it on every route.
-pub const VERIFIED_RESERVE: u128 = 4;
+// Current owner Wallet accepts tee.verified at up to 6.628541 SHELL of
+// compute + ending memory in the verified SDK 0.8.0-pre.2 receiver vectors.
+// This measured class is independent of the fixed delivery fee and tariff.
+pub const VERIFIED_RESERVE: u128 = tee_market_api::VERIFIER_REPLY_FUEL;
 /// G6 reserve for the seller wallet's largest legal deployment answer (#33)
 /// on the pinned AVM SDK profile.
-pub const DEPLOY_ORDER_RESERVE: u128 = 12;
-/// G6: the FUEL reserve, in SHELL, of a daughter notification of the Nitro verifier contract, the
-/// code store's `miner.order.daughter_delivered` and the order contract's
-/// `miner.order.confirm_daughter_deletion`: the cost of the costlier handler at the costliest
-/// state and body, measured in `.github/contract-memory/outbound-reserves.json`. The sender supplies
-/// it on every route.
-pub const NOTIFY_RESERVE: u128 = 106;
+// Current receiver vectors measured success 1.409471, failure 1.292828
+// SHELL (compute + memory, excluding delivery); keep one result class.
+pub const DEPLOY_ORDER_RESERVE: u128 = tee_market_api::VERIFIER_DEPLOY_RESULT_FUEL;
+/// Conservative automatic daughter delivery/disposal notification receiver reserve.
+/// The sender cannot prove a historical MinerOrder target uses indexed storage.
+pub const NOTIFY_RESERVE: u128 = tee_market_api::VERIFIER_NOTIFY_FUEL;
 
 /// G6: every outbound carries the measured reserve of its receiver's handler, never the inbound one.
 fn send(
@@ -647,13 +781,15 @@ fn send(
     body: &Value,
     fuel_fee_shells: u128,
 ) -> Result<OutboundIntent, u32> {
+    let mut body = body.clone();
+    body.sort_all_objects();
     Ok(OutboundIntent {
         input_index: 0,
         destination: destination.into(),
         fuel_fee_shells,
         extra: Vec::new(),
         method_id: method_id(name),
-        body: wire::abi(&serde_json::to_vec(body).map_err(|_| MALFORMED)?)?,
+        body: wire::abi(&serde_json::to_vec(&body).map_err(|_| MALFORMED)?)?,
     })
 }
 
@@ -675,3 +811,20 @@ fn bounded_output(output: MessageOutput) -> Result<MessageOutput, u32> {
 }
 
 avm_contract_sdk::export_message_contract!(TeeVerifier);
+
+#[cfg(test)]
+mod ordered_outbound_tests {
+    use super::*;
+
+    #[test]
+    fn outbound_json_order_does_not_depend_on_serde_map_features() {
+        let body = serde_json::json!({"z":9,"a":{"z":2,"a":1}});
+        let original = body.to_string();
+        let sent = send(Address::from_bytes([0; 64]), "tee.verified", &body, 1).unwrap();
+        assert_eq!(
+            wire::bytes(&sent.body).unwrap(),
+            br#"{"a":{"a":1,"z":2},"z":9}"#
+        );
+        assert_eq!(body.to_string(), original);
+    }
+}

@@ -41,7 +41,7 @@ async fn discovery_prepare_https_client_parser_and_usage_are_exercised_together(
         let mut prepared = OpenAiCompatible
             .prepare(&net, &profile, &session,
                 &ModelEntry { canonical: "dummy-model".into(), provider_model: "dummy-provider-model".into() },
-                json!({"messages":[{"role":"user","content":"OK"}],"max_tokens":16}), true, operation)
+                json!({"messages":[{"role":"user","content":"OK"}],"max_tokens":16}), true, 0, operation)
             .await
             .unwrap();
         let (head, body) = net.send_stream(prepared.request).await.unwrap();

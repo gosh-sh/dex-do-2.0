@@ -10,13 +10,16 @@ use sandbox_records::protected::{
 use serde_json::{json, Value};
 use tee_market_api::{
     codec::{body_bytes, Decode, Encode},
-    event, method, protected_offer_preimage, Address, Amount, Offer, Prices, Protected,
-    ProtectedSell, Registration, SellArgs, SendArgs, Tmu3, REGISTRATION_LEN, SHELL_CURRENCY_ID,
+    event, method, protected_offer_preimage, Address, Amount, LineCount, Offer, Prices, Protected,
+    ProtectedSell, RateRow, Rates, Registration, SellArgs, SendArgs, Tmu5, REGISTRATION_LEN,
+    SHELL_CURRENCY_ID,
 };
 use tee_miner_provider_api::RECEIPT_ENVELOPE_BYTES;
 
 const MODEL: &str = "test-model";
 const REQUEST: u64 = 3;
+/// The text of the price list of a chat model.
+const LIST_TEXT: &[u8] = br#"{"op":["/chat/completions"]}"#;
 const DEAL: [u8; 64] = [0x24; 64];
 const BOOK: [u8; 64] = [0x25; 64];
 const SELLER: [u8; 64] = [0x26; 64];
@@ -38,17 +41,18 @@ fn signed_receipt(payload: &[u8], key: &SigningKey) -> Vec<u8> {
 fn receipt_scenarios(key: &SigningKey, request: [u8; 32], response: [u8; 32]) -> [Vec<u8>; 2] {
     let signer = key.verifying_key().to_bytes();
     let context = g1_context(&DEAL, REQUEST);
-    let preimage = Tmu3 {
+    let preimage = Tmu5 {
         miner_pubkey: signer,
         context,
         model_hash: sha256(MODEL.as_bytes()),
-        input_tokens: 10,
-        output_tokens: 5,
-        cached_tokens: 0,
         first_token_ms: 7,
         generation_ms: 9,
         status: 1,
         code: 200,
+        usage: vec![
+            LineCount { line: 0, count: 10 },
+            LineCount { line: 4, count: 5 },
+        ],
     }
     .preimage();
     let mut payload = json!({
@@ -65,7 +69,7 @@ fn receipt_scenarios(key: &SigningKey, request: [u8; 32], response: [u8; 32]) ->
         "http_status": 200,
         "stream": false,
         "complete": true,
-        "stalled": false,
+        "ended_by_seller": false,
         "certified": true,
         "input_tokens": 10,
         "cached_tokens": 0,
@@ -78,7 +82,7 @@ fn receipt_scenarios(key: &SigningKey, request: [u8; 32], response: [u8; 32]) ->
         "first_token_at": 1_791_000_000_007_u64,
         "finished_at": 1_791_000_000_009_u64,
         "certificate": {
-            "preimage": hex::encode(preimage),
+            "preimage": hex::encode(&preimage),
             "sig": hex::encode(key.sign(&sha256(&preimage)).to_bytes()),
         },
     });
@@ -102,17 +106,24 @@ fn sell_body_sizes(
 ) -> (usize, usize, usize) {
     let wallet_pubkey = [0x31; 32];
     let book = Address(qualification.book);
+    let mut rates = Rates::from_chat(vec![RateRow {
+        up_to: 4096,
+        prices: Prices {
+            input: 10,
+            cached: 5,
+            write_short: 10,
+            write_long: 10,
+            output: 20,
+        },
+    }]);
+    rates.text_sha256 = sha256(LIST_TEXT);
     let mut sell = SellArgs {
         wallet_pubkey,
         registration,
         offer: Offer {
-            prices: Prices {
-                input: 10,
-                cached: 5,
-                output: 20,
-            },
+            rates,
+            text: LIST_TEXT.to_vec(),
             provider: qualification.provider.as_bytes().to_vec(),
-            context_length: 4096,
         },
         signed_at: registration.issued_at,
         boost_previous_signed_at: 0,
@@ -191,49 +202,49 @@ fn genuine_evidence_sizes_against_protected_wire_bounds() {
             "Hopper EAT",
             HOPPER,
             "9a535f4f0f1514a31664fe3763c5d3e44bee16e492b4a04a82bf7059abc7705e",
-            [27_364, 56_356, 60_812, 188_380],
+            [27_364, 56_356, 60_844, 188_380],
             true,
         ),
         (
             "Hopper EAT + JWKS",
             &hopper_with_jwks,
             "cd12db64164daee01d1df3dc4c85a516310168401a6a290e1003fcb1f58ba56e",
-            [29_917, 61_462, 65_918, 193_486],
+            [29_917, 61_462, 65_950, 193_486],
             true,
         ),
         (
             "TD15Ex quote + collateral",
             &td15ex,
             "d3204640c7d34bb89b7db28c688727190218c1e2abfd6564d4f691dd07867a16",
-            [29_494, 60_616, 65_072, 192_640],
+            [29_494, 60_616, 65_104, 192_640],
             true,
         ),
         (
             "Tinfoil SNP + chain + CRL",
             &tinfoil_snp,
             "7bf922dca851d2aab0e22ebfec077b5ec3c673257fd21dcdfd327b4c2ae5df34",
-            [6_737, 15_102, 19_558, 147_126],
+            [6_737, 15_102, 19_590, 147_126],
             true,
         ),
         (
             "Privatemode SNP carrier",
             &privatemode_snp,
             "0c0e6c94cefeab5adf85a658b664efd9efcc56947f7bfdf62debca1ff51e3d47",
-            [6_637, 14_902, 19_358, 146_926],
+            [6_637, 14_902, 19_390, 146_926],
             true,
         ),
         (
             "Privatemode coordinator document",
             PRIVATEMODE,
             "3536768bd5beda2b44aa6f5e1c6179486cf0086d05acbd18c1b21485fe2fda31",
-            [157_532, 316_692, 321_148, 448_716],
+            [157_532, 316_692, 321_180, 448_716],
             false,
         ),
         (
             "Sigstore bundle",
             SIGSTORE,
             "92db672484f1edbe9c7d03e72d4726aea1e98e03c65803e82e47a56b1b6eb927",
-            [21_848, 45_324, 49_780, 177_348],
+            [21_848, 45_324, 49_812, 177_348],
             true,
         ),
     ];
@@ -243,7 +254,7 @@ fn genuine_evidence_sizes_against_protected_wire_bounds() {
     let response = sha256(b"X6 size-test response");
     let receipts = receipt_scenarios(&key, request, response);
     assert_eq!(RECEIPT_ENVELOPE_BYTES, 65_536);
-    assert_eq!(receipts.each_ref().map(Vec::len), [1_751, 65_535]);
+    assert_eq!(receipts.each_ref().map(Vec::len), [1_767, 65_535]);
     assert!(receipts[1].len() <= RECEIPT_ENVELOPE_BYTES);
     assert!(receipts[1].len() + 4 > RECEIPT_ENVELOPE_BYTES);
     assert_eq!(PACKAGE_BOUND, 2_097_152);
@@ -318,7 +329,7 @@ fn genuine_evidence_sizes_against_protected_wire_bounds() {
             sell_body_sizes(&qualification, &key, registration, evidence);
         assert_eq!(
             (sell, book_body, wallet_body),
-            (618 + raw, 622 + raw, 742 + raw),
+            (731 + raw, 735 + raw, 855 + raw),
             "{name}"
         );
         assert_eq!(book_body <= NATIVE_BODY_BYTES, fits_native, "{name}");

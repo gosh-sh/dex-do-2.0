@@ -281,6 +281,7 @@ version = "1.0.0"
 dependencies = [
  "avm-contract-sdk",
  "blake3",
+ "sha2",
 ]
 
 [[package]]

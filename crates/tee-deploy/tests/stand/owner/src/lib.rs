@@ -11,6 +11,9 @@ struct Owner;
 
 /// The SHELL currency (`TEE_Market.md` G1).
 const SHELL: u32 = 2;
+/// The FUEL of a call that leaves the DApp of the double, 10 SHELL of its balance: only a call
+/// within a DApp needs none.
+const FUEL: u128 = 10_000_000_000;
 
 fn method(name: &str) -> u64 {
     u64::from_le_bytes(
@@ -109,13 +112,14 @@ fn process(input: MessageInput<'_>) -> Option<MessageOutput> {
     } else {
         return None;
     };
+    let own = destination.dapp_id == input.destination.dapp_id;
     let mut output = MessageOutput::success(StateUpdate::FullReplace(input.state.to_vec()));
     output.outbound_intents.push(OutboundIntent {
         input_index: 0,
         destination,
         method_id,
         body,
-        fuel_fee_shells: 0,
+        fuel_fee_shells: if own { 0 } else { FUEL },
         extra,
     });
     Some(output)

@@ -21,21 +21,23 @@ use sandbox_hosting_double::{synthetic, Daughters, SupervisorHosting};
 use sandbox_records::canon::{Origin, Reader};
 use sandbox_records::sbc3::{self, Carrier, Certificate, Preimage, Registration};
 use sandbox_records::{
-    Artifacts, Assignment, Checkpoint, DaughterManifest, Delivery, LeaseDelivered, NetworkRelease,
-    Profile, ProfileEntry, Record, Scope, A64,
+    Artifacts, Assignment, Boot, Checkpoint, DaughterManifest, Decision, Delivery, LeaseDelivered,
+    NetworkRelease, OrderInitV2, Profile, ProfileEntry, Record, Scope, A64,
 };
 use sandbox_supervisor::lease::{Chain, CommittedDelivery, Parent, PendingOrder};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tee_event_proof::{Event, EventField};
-use tee_seller::daughter::{DaughterAppraiser, Trust};
+use tee_seller::address;
+use tee_seller::avm_events::{Event, EventField};
+use tee_seller::daughter::{Appraiser, Authorization, DaughterAppraiser, Trust};
 use tee_seller::sandbox::{self, Delivered, Outcome, VerifiedOrder};
-use tee_seller::sandbox_run::{self, Inputs, Lifecycle, Market, Submission};
+use tee_seller::sandbox_run::{self, Assignments, Inputs, Lifecycle, Market, Submission};
 use tee_seller::WalletCall;
 use tokio::sync::watch;
 
 use tee_seller::method_id;
+use tee_seller::sandbox::Closed as SandboxClosed;
 #[path = "../../../tests/sandbox/daughter_chain_events.rs"]
 mod fx;
 
@@ -44,6 +46,7 @@ const ACCESS: u8 = 2;
 const PARENT: u8 = 0x31;
 const DIRECT: u8 = 0x41;
 const SELLER: u8 = 0x61;
+const SELLER_ID: [u8; 32] = [0x76; 32];
 const RELEASE_ID: [u8; 32] = [6; 32];
 const MINER: [u8; 32] = [0x33; 32];
 /// The network's block production time of the ledger, the value `tee-seller`'s network tests
@@ -67,10 +70,9 @@ fn now_s() -> u64 {
 fn release() -> NetworkRelease {
     NetworkRelease {
         network: [1; 32],
-        market_package_vector: [2; sbc3::VECTOR_LEN],
+        market_package_vector: [2; sbc3::VECTOR_LEN].into(),
         service_package: [3; 32],
         order_package: [4; 32],
-        sponsor: [0; 64],
         order_selected_code_id: [5; 32],
         order_code_hash: [6; 32],
         order_descriptor_hash: [7; 32],
@@ -138,7 +140,7 @@ fn appraiser() -> DaughterAppraiser {
         "snp",
         Some(MINER),
     )];
-    facts.extend(fx::miner_release(&k3, &MINER, &[synthetic::CSP_ID]));
+    facts.push(fx::miner_release(&k3, &MINER, &[synthetic::CSP_ID]));
     // K4: the pinned executable of the SNP verifier opens its current selection.
     let rule = serde_json::to_value(synthetic::trust()).unwrap();
     let (verifier_wasm, code_hash) = fx::rules_wasm("snp:*:*", 0, false, rule.clone(), rule);
@@ -159,9 +161,19 @@ fn appraiser() -> DaughterAppraiser {
     .unwrap()
 }
 
+/// The facts that authorize `appraiser` do not change during the run.
+struct Unchanged;
+
+#[async_trait]
+impl Authorization for Unchanged {
+    async fn appraiser(&self) -> Arc<dyn Appraiser> {
+        Arc::new(appraiser())
+    }
+}
+
 fn seller_wallet() -> A64 {
     let r = release();
-    sbc3::wallet(&r.network, &r.market_package_vector, &public(SELLER)).unwrap()
+    sbc3::wallet(&r.network, &r.market_package_vector, &SELLER_ID).unwrap()
 }
 
 /// The seller wallet's W3 registration of the measured parent, as W4 stamps it.
@@ -199,6 +211,7 @@ fn order_created(order: &A64) -> Event {
         event_name: sandbox::ORDER_CREATED.into(),
         topics: vec![hex::encode(order)],
         fields: Vec::new(),
+        parts: Vec::new(),
     }
 }
 
@@ -228,6 +241,7 @@ fn lease_delivered(order: &A64, d: &Delivered) -> Event {
             field("seller_wallet", "address", &committed),
             field("starts_at", "u64", &d.starts_at.to_string()),
         ],
+        parts: Vec::new(),
     }
 }
 
@@ -241,6 +255,7 @@ struct State {
 }
 
 struct Ledger {
+    assignments: Assignments,
     state: Mutex<State>,
     delivered: watch::Sender<Option<A64>>,
 }
@@ -291,7 +306,7 @@ impl Ledger {
             seller_wallet: seller_wallet(),
             digest: delivery.sha256(),
             starts_at,
-            ends_at: starts_at + terms.minutes * 60,
+            ends_at: starts_at + terms.seconds,
             rent: terms.rent().unwrap(),
         };
         state
@@ -315,20 +330,43 @@ impl Ledger {
     }
 
     fn close(&self, order: A64) {
-        let mut closed = order_created(&order);
-        closed.event_name = sandbox::LEASE_CLOSED.into();
-        closed.fields = vec![
-            field("closed_at", "u64", &now_s().to_string()),
-            field("delivered", "u64", "1"),
-            field("refund", "u128", "0"),
-        ];
-        self.state().events.entry(order).or_default().push(closed);
+        let mut state = self.state();
+        let (starts_at, ends_at, rent) = {
+            let delivered = &state.deliveries[&order].1;
+            (delivered.starts_at, delivered.ends_at, delivered.rent)
+        };
+        let closed_at = now_s();
+        let price = rent / u128::from(ends_at - starts_at);
+        let paid = price * u128::from(closed_at.min(ends_at) - starts_at);
+        let bill = SandboxClosed {
+            delivered: true,
+            closed_at,
+            starts_at,
+            ends_at,
+            paid,
+            rent_refund: rent - paid,
+            refund: rent - paid,
+        };
+        let closed = fx::sandbox_closed(&order, &bill, 0x45);
+        state.events.entry(order).or_default().push(closed);
     }
 }
 
 /// The seller program's chain, seller wallet and measured parent signer.
 #[async_trait]
 impl Market for Ledger {
+    async fn funded_before(&self, _wallet: &A64, _to: &A64, _since: u64) -> Result<bool, String> {
+        Err("the direct rental has no inference wallet".into())
+    }
+
+    fn assignments(&self) -> &Assignments {
+        &self.assignments
+    }
+
+    async fn save_assignments(&self) -> bool {
+        true
+    }
+
     /// The direct route reads no Nitro selection.
     async fn current_nitro_epoch(&self) -> Option<u64> {
         None
@@ -371,7 +409,7 @@ impl Market for Ledger {
     ) -> Result<(Vec<Event>, Option<String>), String> {
         assert_eq!(
             *service,
-            sandbox::service_address(&release(), &public(SELLER)).unwrap()
+            sandbox::service_address(&release(), &SELLER_ID).unwrap()
         );
         if after.is_some() {
             return Ok((Vec::new(), after));
@@ -384,7 +422,7 @@ impl Market for Ledger {
             topics: vec![hex::encode(service)],
             fields: vec![
                 field("enabled", "u64", "1"),
-                field("min_price_per_minute", "u128", "5"),
+                field("min_price_per_second", "u128", "5"),
                 field("profile", "data", &profile),
                 field("slots", "u64", "1"),
             ],
@@ -444,7 +482,7 @@ impl Market for Ledger {
                 scope: sbc3::scope(&release().network, &order, &seller_wallet()),
                 issued_at: data.decision.checkpoint_time,
                 digest: data.delivery.sha256(),
-                aux: public(SELLER),
+                aux: SELLER_ID,
             };
             let certificate = Certificate {
                 preimage,
@@ -461,24 +499,29 @@ impl Market for Ledger {
             );
         }
         let mut d = o.key("data").ok()?.obj().ok()?;
-        let allocation = d.key("allocation").ok()?.hex::<32>().ok()?;
         let assignment_pubkey = d.key("assignment_pubkey").ok()?.hex::<32>().ok()?;
         let assignment_signature = d.key("assignment_signature").ok()?.hex::<64>().ok()?;
-        let boot_sha256 = d.key("boot_sha256").ok()?.hex::<32>().ok()?;
+        let boot = Boot::decode(d.key("boot").ok()?).ok()?;
         let challenge = d.key("challenge").ok()?.hex::<32>().ok()?;
+        let decision = Decision::decode(d.key("decision").ok()?).ok()?;
+        let _ = d.key("lease_nonce").ok()?.hex::<32>().ok()?;
+        OrderInitV2::decode(d.key("order_init").ok()?).ok()?;
         let parent_addresses = d.key("parent_addresses").ok()?.array(Reader::string).ok()?;
-        let terms_sha256 = d.key("terms_sha256").ok()?.hex::<32>().ok()?;
+        let salt = d.key("salt").ok()?.hex().ok()?;
         d.end().ok()?;
         let lease: A64 = o.key("destination").ok()?.hex().ok()?;
         let assignment = Assignment {
             network: release().network,
-            allocation,
-            boot_sha256,
+            allocation: boot.placement.sha256(),
+            boot_sha256: boot.sha256(),
             lease,
-            terms_sha256,
+            terms_sha256: decision.terms_sha256,
             challenge,
             seller_wallet: seller_wallet(),
-            parent_addresses,
+            parent_addresses_sha256: sandbox_records::parent_addresses_sha256(
+                &parent_addresses,
+                &salt,
+            ),
         };
         ed25519_dalek::VerifyingKey::from_bytes(&assignment_pubkey)
             .ok()?
@@ -511,6 +554,7 @@ impl Chain for Ledger {
         }
         let order = state.orders.iter().find(|o| o.order == *lease)?;
         Some(PendingOrder {
+            payer: order.payer,
             terms: order.terms.clone(),
             chain_time_s: now_s(),
         })
@@ -539,6 +583,7 @@ async fn two_independent_orders_deliver_run_and_release_the_same_seller_slot() {
     std::env::set_var("TMPDIR", &long);
     let (delivered, mut on_delivery) = watch::channel(None);
     let ledger = Arc::new(Ledger {
+        assignments: Assignments::default(),
         state: Mutex::default(),
         delivered,
     });
@@ -552,6 +597,7 @@ async fn two_independent_orders_deliver_run_and_release_the_same_seller_slot() {
                 csp_id: synthetic::CSP_ID.as_bytes().to_vec(),
                 hosting_profile_sha256: [0x9d; 32],
                 assignment_key: key(DIRECT),
+                parent: key(SELLER),
             },
             ledger.clone(),
         )
@@ -560,12 +606,19 @@ async fn two_independent_orders_deliver_run_and_release_the_same_seller_slot() {
 
     // The customer's order of this seller, built and validated by the customer client, and a
     // funded order of the same customer that selects another seller.
+    let owner = tee_market_api::Address([0x99; 64]);
     let request = Request {
+        funding_wallet: sandbox_records::LeaseFundingWallet {
+            owner: owner.0,
+            deployment_nonce: [7; 32],
+            migrate_boosts: false,
+            wallet_id: tee_market_api::wallet_account::multisig_identity(owner, &[7; 32], false),
+        },
         customer_pubkey: public(CUSTOMER),
         access_key: public(ACCESS),
         profile: profile(),
-        minutes: 60,
-        price_per_minute: 5,
+        seconds: 3_600,
+        price_per_second: 5,
         native_fees: 7,
         features: Features::default(),
         seller_wallet: seller_wallet(),
@@ -603,7 +656,8 @@ async fn two_independent_orders_deliver_run_and_release_the_same_seller_slot() {
         release: release(),
         manifest: DaughterManifest::from_canonical(&manifest()).unwrap(),
         seller_wallet: seller_wallet(),
-        seller_pubkey: public(SELLER),
+        seller_wallet_id: SELLER_ID,
+        seller_operational_key: public(SELLER),
         parent_addresses: Vec::new(),
         wallet_init_funding: 1_010 + tee_market_api::WALLET_BOOSTS_FUNDING,
         storage: sandbox::StorageFunding {
@@ -614,7 +668,7 @@ async fn two_independent_orders_deliver_run_and_release_the_same_seller_slot() {
     let mut seller = {
         let (ledger, hosting) = (ledger.clone(), hosting.clone());
         tokio::spawn(async move {
-            sandbox_run::run(lifecycle, &*ledger, &*hosting, &appraiser()).await;
+            sandbox_run::run(lifecycle, &*ledger, &*hosting, &Unchanged).await;
         })
     };
     let mut previous_spki = None;
@@ -631,14 +685,15 @@ async fn two_independent_orders_deliver_run_and_release_the_same_seller_slot() {
         previous_spki = Some(spki);
 
         ledger.close(order.address);
-        tokio::time::timeout(BLOCK * 10, async {
+        // M 3.1: the seller program reads a running rental every 5 s.
+        tokio::time::timeout(tee_seller::network::IDLE_VIEW + BLOCK * 10, async {
             while hosting.count() != 0 {
                 tokio::time::sleep(BLOCK).await;
             }
         })
         .await
         .expect("the seller releases the daughter after the Order closes");
-        assert!(hosting.open(&endpoint).await.is_none());
+        assert!(hosting.open(&endpoint, &key(access)).await.is_none());
     }
     assert!(!ledger.state().deliveries.contains_key(&other.address));
     assert_eq!(ledger.state().sent, ["sandbox.invoice", "sandbox.invoice"],);
@@ -652,7 +707,10 @@ async fn use_order(
     access_key: u8,
 ) -> (Origin, [u8; 32]) {
     let (committed, facts, opening) = ledger.state().deliveries[&order.address].clone();
-    let endpoint = committed.delivery.manifest.endpoint;
+    let sealed = committed.delivery.manifest.endpoint;
+    let access = key(access_key);
+    let at = address::open(&access, address::SESSION, &order.address, &sealed).unwrap();
+    let endpoint = Origin(at.ip(), at.port());
     assert_eq!(
         hosting.count(),
         1,
@@ -663,16 +721,17 @@ async fn use_order(
         Some(order.address)
     );
 
-    // The customer: a fresh TLS connection to the delivered Origin, the live Session on it and
+    // The customer: a fresh TLS connection to the opened address, the live Session on it and
     // the session for the signed Access.
     let customer = CustomerDelivery {
+        payer: order.payer,
         delivered: facts,
         delivery: committed.delivery.clone(),
         delivery_bytes: opening,
         carrier: committed.carrier,
         registration: registration(),
     };
-    let mut exchange = hosting.open(&endpoint).await.unwrap();
+    let mut exchange = hosting.open(&endpoint, &key(access_key)).await.unwrap();
     let spki = exchange.spki_sha256();
     assert_eq!(spki, committed.delivery.manifest.tls_spki_sha256);
     let json = [("content-type", "application/json".to_owned())];
@@ -706,7 +765,7 @@ async fn use_order(
     let offer = session::offer(&body).unwrap();
     // Extensions X12.1: the original evidence the session response names, read on the same
     // connection.
-    let openings = session::read_openings(&mut exchange, &scope, &offer, &live)
+    let openings = session::read_openings(&mut exchange, &customer, &scope, &offer, &live)
         .await
         .unwrap();
     let access = session::check_offer(
@@ -717,6 +776,7 @@ async fn use_order(
         &live,
         &spki,
         &appraiser(),
+        &[&appraiser()],
         None,
     )
     .expect("the delivery, its evidence and the live Session verify for the actual key");

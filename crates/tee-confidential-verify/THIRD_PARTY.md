@@ -37,6 +37,8 @@ without a key over one TLS connection to `inference.tinfoil.sh`: the
 attestation for the challenge in the tests, `/.well-known/tinfoil-proxy` and the
 server leaf certificate. `profiles/tinfoil/sigstore_trusted_root.json` is the
 same Sigstore trusted root as the fixture.
+`synthetic-genoa/` is a test-only AMD hierarchy that `generate.py` made; nothing
+in it is AMD or hardware evidence.
 `genoa-ark.der` and `genoa-ask.der` are the base64-decoded constants from
 `attestation/sev_snp.rs:20-78`. The two DCAP quote and collateral samples
 originate from Phala Network's dcap-qvl and are distributed with

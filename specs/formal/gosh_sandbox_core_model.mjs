@@ -42,7 +42,8 @@ function initial(route) {
     route, now: 0, order: { phase: "uninitialized", balance: 0, delivery: null },
     allocation: { held: false, wallet: null, r2: null, create: null, resources: [], boot: false,
       certified: null, r7: null, release: null, disposal: false, absent: false, signed: null },
-    guest: { phase: "dormant", channel: null, attempts: 0, installed: [], data: null, poweroff: false },
+    guest: { phase: "dormant", channel: null, attempts: 0, workload: "idle", kernelResult: null, installed: [], data: null, poweroff: false,
+      effective: null, clockReady: false, authorityCurrent: false, terminalCutoff: null },
     obtained: null, upload: null, covered: false, payments: {}, b6: {}, native: {}, trace: [],
   };
 }
@@ -52,6 +53,17 @@ function stop(guest) {
     guest.phase = "stopping";
     guest.channel = null;
   }
+}
+
+// S3/P13: observed effective time and current authority are not a native
+// wall-time upper bound. An observed terminal retirement can only tighten.
+function observedGate(g, order) {
+  return g.effective !== null && g.clockReady && g.authorityCurrent &&
+    g.effective < order.end && (g.terminalCutoff === null || g.effective < g.terminalCutoff);
+}
+function stopAtKnown(g, order) {
+  if (g.effective !== null && ((order.delivery !== null && g.effective >= order.end) ||
+      (g.terminalCutoff !== null && g.effective >= g.terminalCutoff))) stop(g);
 }
 
 function executeOrder(s, input) {
@@ -110,7 +122,7 @@ function apply(s, input) {
   const a = s.allocation;
   const g = s.guest;
   const pending = order.phase === "pending";
-  const live = g.phase === "live" && g.channel === order.delivery && s.now < order.end &&
+  const live = g.phase === "live" && g.channel === order.delivery && observedGate(g, order) &&
     a.resources.includes("machine") && actor === customer && input.opening === order.delivery;
   const accepted = { status: "accepted" };
   const denied = { status: "denied" };
@@ -211,10 +223,27 @@ function apply(s, input) {
       a.held = false;
       a.absent = true;
       return accepted;
+    case "startWorkload":
+      if (g.phase !== "dormant" || g.workload !== "idle" || order.phase !== "active" ||
+          actor !== customer || input.opening !== order.delivery || !observedGate(g, order) ||
+          !a.boot || !a.resources.includes("machine")) return denied;
+      g.workload = "starting";
+      return accepted;
+    case "finishStart":
+      if (g.workload !== "starting" || !["dormant", "stopping"].includes(g.phase) ||
+          !["running", "no-context"].includes(input.result)) return denied;
+      g.workload = input.result === "running" ? "running" : "idle";
+      return accepted;
+    case "noWorkloadTerminal":
+      if (g.phase !== "stopping" || g.workload !== "idle" || g.attempts !== 0) return denied;
+      g.phase = "terminal";
+      g.kernelResult = "not-needed";
+      g.poweroff = true;
+      return accepted;
     case "session":
-      if (g.phase !== "dormant" || order.phase !== "active" || actor !== customer ||
+      if (g.phase !== "dormant" || g.workload !== "running" || order.phase !== "active" || actor !== customer ||
           input.opening !== order.delivery || input.qualification !== "live-evidence" ||
-          s.now >= order.end || !a.resources.includes("machine")) return denied;
+          !observedGate(g, order) || !a.resources.includes("machine")) return denied;
       g.phase = "live";
       g.channel = input.opening;
       return accepted;
@@ -239,17 +268,43 @@ function apply(s, input) {
       s.obtained = { bytes: input.bytes, owner: actor };
       return { status: "private", bytes: input.bytes };
     case "time":
-      s.now += 1;
-      if (order.delivery !== null && s.now >= order.end) stop(g);
+      s.now += 1; // actual native time, not necessarily yet observed
+      return accepted;
+    case "observeClock":
+      if (!a.boot || !["dormant","live"].includes(g.phase)) return denied;
+      if (input.result === "valid") {
+        g.effective = Math.max(g.effective ?? 0, s.now);
+        g.clockReady = true;
+        g.authorityCurrent = true; // independently authenticated current view
+      } else if (input.result === "contradictory") {
+        g.clockReady = false;
+        g.authorityCurrent = false;
+      } else if (input.result === "unopenable-policy") {
+        g.authorityCurrent = false; // no current K4 opening; existing cutoff is unchanged
+      } else if (input.result !== "outage") return denied;
+      stopAtKnown(g, order);
+      return accepted;
+    case "elapsed":
+      if (g.effective === null || !["dormant","live"].includes(g.phase)) return denied;
+      g.effective++;
+      stopAtKnown(g, order);
+      return accepted;
+    case "retirementCutoff":
+      if (!a.boot || !["dormant","live"].includes(g.phase) || !input.authenticated ||
+          !Number.isSafeInteger(input.cutoff) || input.cutoff < 0) return denied;
+      g.terminalCutoff = Math.min(g.terminalCutoff ?? Infinity, input.cutoff);
+      stopAtKnown(g, order);
       return accepted;
     case "observeStop":
       if (!a.resources.includes("machine") || (input.reason === "closed" && order.phase !== "closed")) return denied;
       stop(g);
       return accepted;
     case "teardown":
-      if (g.phase !== "stopping") return denied;
+      if (g.phase !== "stopping" || g.workload !== "running" || g.attempts >= 2 ||
+          !["confirmed", "failed"].includes(input.result)) return denied;
       g.attempts++;
-      if (input.result === "confirmed") g.phase = "terminal";
+      g.kernelResult = input.result;
+      if (input.result === "confirmed") { g.phase = "terminal"; g.workload = "idle"; }
       else if (g.attempts === 2) g.phase = "machine-error";
       g.poweroff = g.phase !== "stopping";
       return accepted;
@@ -323,13 +378,44 @@ function checkStep(before, after, input, effect) {
   if (effect.status === "private") {
     assert.equal(before.guest.phase, "live", "FR-06 live authority");
     assert.equal(before.guest.channel, before.order.delivery, "FR-06 actual delivery");
-    assert.ok(before.now < before.order.end, "FR-06 paid cutoff");
+    assert.notEqual(before.guest.effective, null, "FR-06 first valid observation");
+    assert.equal(before.guest.clockReady, true, "FR-06 P13 ready");
+    assert.equal(before.guest.authorityCurrent, true, "FR-06 current authority");
+    assert.ok(before.guest.effective < before.order.end, "FR-06 observed paid cutoff");
+    assert.ok(before.guest.terminalCutoff === null || before.guest.effective < before.guest.terminalCutoff, "FR-06 observed retirement cutoff");
     assert.equal(input.actor, terms.customer, "FR-06 exact customer");
   }
+  if (input.type === "observeClock" && input.result === "unopenable-policy" && effect.status === "accepted") {
+    assert.equal(after.guest.authorityCurrent, false, "D2 withhold new sensitive action");
+    assert.equal(after.guest.terminalCutoff, before.guest.terminalCutoff, "D2 unknown opening does not invent a cutoff");
+  }
+  if (before.guest.effective !== null)
+    assert.ok(after.guest.effective !== null && after.guest.effective >= before.guest.effective, "P13 nonregression");
+  if (before.guest.terminalCutoff !== null)
+    assert.ok(after.guest.terminalCutoff !== null && after.guest.terminalCutoff <= before.guest.terminalCutoff, "S3 retirement cannot extend");
+  if (["stopping","terminal","machine-error"].includes(before.guest.phase))
+    assert.ok(["stopping","terminal","machine-error"].includes(after.guest.phase), "S3 no stopped authority reacquisition");
   if (before.allocation.held && !after.allocation.held) {
     assert.equal(before.allocation.resources.length, 0, "FR-02 original resources reconciled");
     assert.notEqual(before.allocation.create?.result, "unknown", "FR-07 unknown create retains slot");
     assert.ok(after.allocation.absent, "FR-07 authenticated absence");
+  }
+  if (["terminal", "machine-error"].includes(before.guest.phase))
+    assert.deepEqual(after.guest, before.guest, "S6 final local phase absorbing");
+  if (after.guest.phase === "terminal") {
+    assert.equal(after.guest.workload, "idle", "S6 no workload contexts");
+    assert.equal(after.guest.channel, null, "S6 routes closed");
+    if (before.guest.phase !== "terminal") {
+      assert.equal(before.guest.phase, "stopping");
+      if (after.guest.attempts === 0) {
+        assert.equal(before.guest.workload, "idle", "S6 zero attempts requires independent idle state");
+        assert.equal(after.guest.kernelResult, "not-needed");
+      } else {
+        assert.equal(before.guest.workload, "running");
+        assert.equal(after.guest.kernelResult, "confirmed");
+        assert.equal(after.guest.attempts, before.guest.attempts + 1);
+      }
+    }
   }
   if (after.guest.phase === "machine-error") {
     assert.equal(after.guest.attempts, 2, "S6 one retry");
@@ -410,9 +496,39 @@ const cases = [
     orderCall("deliver", seller, 1, "native-abort", { opening, actual: "refused", expect: "refused" }),
     deliver,
     [{ type: "time" }, "accepted"], [{ type: "time" }, "accepted"],
+    [{ type: "observeClock", result: "valid" }, "accepted"],
     [{ ...guest("session"), qualification: "live-evidence" }, "denied"],
     [guest("work"), "denied"],
   ], s => assert.equal(s.guest.phase, "stopping")),
+  trace("S6: no started workload permits zero-attempt terminal, not provider absence", "direct", [
+    ...direct, deliver,
+    [{ type: "observeStop", reason: "assignment-invalid" }, "accepted"],
+    [{ type: "teardown", result: "confirmed" }, "denied"],
+    [{ type: "noWorkloadTerminal" }, "accepted"],
+    [guest("work"), "denied"],
+  ], s => { assert.equal(s.guest.phase, "terminal"); assert.equal(s.guest.attempts, 0); assert.equal(s.allocation.absent, false); }),
+  trace("S6: stop races unresolved start; successful late launch must be torn down", "direct", [
+    ...direct, deliver,
+    [{ type: "observeClock", result: "valid" }, "accepted"],
+    [guest("startWorkload"), "accepted"],
+    [{ type: "observeStop", reason: "assignment-invalid" }, "accepted"],
+    [{ type: "noWorkloadTerminal" }, "denied"],
+    [{ type: "teardown", result: "confirmed" }, "denied"],
+    [{ type: "finishStart", result: "running" }, "accepted"],
+    [{ type: "noWorkloadTerminal" }, "denied"],
+    [{ type: "teardown", result: "confirmed" }, "accepted"],
+    [guest("work"), "denied"],
+  ], s => { assert.equal(s.guest.phase, "terminal"); assert.equal(s.guest.attempts, 1); }),
+  trace("S6: stop races unresolved start; proved no contexts permits zero attempts", "direct", [
+    ...direct, deliver,
+    [{ type: "observeClock", result: "valid" }, "accepted"],
+    [guest("startWorkload"), "accepted"],
+    [{ type: "observeStop", reason: "assignment-invalid" }, "accepted"],
+    [{ type: "noWorkloadTerminal" }, "denied"],
+    [{ type: "finishStart", result: "no-context" }, "accepted"],
+    [{ type: "noWorkloadTerminal" }, "accepted"],
+    [guest("work"), "denied"],
+  ], s => { assert.equal(s.guest.phase, "terminal"); assert.equal(s.guest.attempts, 0); }),
   trace("A03/A06: wrong identity, exhausted capacity and untrusted locator", "direct", [
     ...provision,
     ...[
@@ -482,8 +598,54 @@ const cases = [
     assert.ok(s.allocation.certified);
     assert.equal(s.allocation.r7, "frozen");
   }),
+  trace("S3/P13: native ahead, absent/contradictory authority and known cutoff", "direct", [
+    ...direct, deliver,
+    [{ ...guest("session"), qualification: "live-evidence" }, "denied"],
+    [{ type: "observeClock", result: "valid" }, "accepted"],
+    [guest("startWorkload"), "accepted"],
+    [{ type: "finishStart", result: "running" }, "accepted"],
+    [{ ...guest("session"), qualification: "live-evidence" }, "accepted"],
+    [{ type: "time" }, "accepted"], [{ type: "time" }, "accepted"],
+    [{ type: "observeClock", result: "outage" }, "accepted"],
+    [guest("work"), "private"], // no unsupported actual-time upper-bound theorem
+    [{ type: "observeClock", result: "contradictory" }, "accepted"],
+    [guest("work"), "denied"],
+    [{ type: "observeClock", result: "valid" }, "accepted"],
+    [guest("work"), "denied"],
+  ], s => assert.equal(s.guest.phase, "stopping")),
+  trace("S3 D2: unopenable current K4 policy withholds work without changing cutoff", "direct", [
+    ...direct, deliver,
+    [{ type: "observeClock", result: "valid" }, "accepted"],
+    [guest("startWorkload"), "accepted"],
+    [{ type: "finishStart", result: "running" }, "accepted"],
+    [{ ...guest("session"), qualification: "live-evidence" }, "accepted"],
+    [{ type: "retirementCutoff", cutoff: 1, authenticated: true }, "accepted"],
+    [{ type: "observeClock", result: "unopenable-policy" }, "accepted"],
+    [guest("work"), "denied"],
+    [{ type: "observeClock", result: "outage" }, "accepted"],
+    [guest("work"), "denied"],
+    [{ type: "observeClock", result: "valid" }, "accepted"],
+    [guest("work"), "private"],
+    [{ type: "elapsed" }, "accepted"],
+    [guest("work"), "denied"],
+  ], s => { assert.equal(s.guest.terminalCutoff, 1); assert.equal(s.guest.phase, "stopping"); }),
+  trace("S3/P13: earlier known retirement, stale extension and elapsed equality", "direct", [
+    ...direct, deliver,
+    [{ type: "observeClock", result: "valid" }, "accepted"],
+    [guest("startWorkload"), "accepted"],
+    [{ type: "finishStart", result: "running" }, "accepted"],
+    [{ ...guest("session"), qualification: "live-evidence" }, "accepted"],
+    [{ type: "retirementCutoff", cutoff: 1, authenticated: true }, "accepted"],
+    [{ type: "retirementCutoff", cutoff: 3, authenticated: true }, "accepted"],
+    [guest("work"), "private"],
+    [{ type: "elapsed" }, "accepted"],
+    [guest("work"), "denied"],
+  ], s => { assert.equal(s.guest.phase, "stopping"); assert.equal(s.guest.terminalCutoff, 1); }),
   trace("S6/X5/X8: confined opaque output, teardown failure, customer S3", "direct", [
     ...direct, deliver,
+    [{ type: "observeClock", result: "valid" }, "accepted"],
+    [guest("startWorkload"), "accepted"],
+    [{ type: "finishStart", result: "running" }, "accepted"],
     [{ ...guest("session"), qualification: "live-evidence" }, "accepted"],
     [{ ...guest("run"), scope: "workspace", package: "tool" }, "denied"],
     [{ ...guest("install"), scope: "workspace", package: "tool" }, "private"],
@@ -503,6 +665,9 @@ const cases = [
   }),
   trace("A15/X7: actual B6 after B10, native refusal, capped S3", "direct", [
     ...direct, deliver,
+    [{ type: "observeClock", result: "valid" }, "accepted"],
+    [guest("startWorkload"), "accepted"],
+    [{ type: "finishStart", result: "running" }, "accepted"],
     [{ ...guest("session"), qualification: "live-evidence" }, "accepted"],
     [{ ...guest("cover"), book, stream }, "accepted"],
     [paid, "accepted"],

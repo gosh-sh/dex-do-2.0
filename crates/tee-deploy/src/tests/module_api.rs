@@ -4,9 +4,12 @@
 
 use super::*;
 use crate::answer::{self, AnswerBody};
-use crate::orders::{ChainSnapshot, DeployAnswer, DeploymentChain, DEPLOY_RETRY};
+use crate::orders::{ChainSnapshot, DeployAnswer, DeploymentChain, VIEW_INTERVAL};
 use crate::tests::chain_fixture::DELIVERED_TO;
 use ed25519_dalek::SigningKey;
+
+#[path = "error_bodies.rs"]
+mod error_bodies;
 
 fn recheck_body() -> Vec<u8> {
     serde_json::to_vec(&json!({"provider":"vpsbg","machine_id":MACHINE_ID})).unwrap()
@@ -71,6 +74,12 @@ async fn unsigned_foreign_or_mismatched_requests_never_reach_the_console() {
     harness.activate().await;
     let console = harness.console.count();
     let foreign = SigningKey::from_bytes(&[0x18; 32]);
+    let exact = |nonce: &str, sig: &str| {
+        vec![
+            ("request-nonce", nonce.to_owned()),
+            ("request-sig", sig.to_owned()),
+        ]
+    };
     for (path, other, body) in [("/v1/recheck", "/v1/deploy", recheck_body())] {
         let nonce = harness.request_nonce().await;
         let own = request_signature(&owner(), "POST", path, &body, &nonce);
@@ -84,6 +93,27 @@ async fn unsigned_foreign_or_mismatched_requests_never_reach_the_console() {
                 "bad_signature",
             ),
             (vec![("request-sig", own.clone())], 401, "bad_signature"),
+            // T §22.5: each header has its exact length: 31 and 33, 63 and 65 bytes.
+            (
+                exact(&hex::encode(&nonce[..31]), &own),
+                401,
+                "bad_signature",
+            ),
+            (
+                exact(&(hex::encode(nonce) + "00"), &own),
+                401,
+                "bad_signature",
+            ),
+            (
+                exact(&hex::encode(nonce), &own[..126]),
+                401,
+                "bad_signature",
+            ),
+            (
+                exact(&hex::encode(nonce), &(own.clone() + "00")),
+                401,
+                "bad_signature",
+            ),
             (
                 vec![
                     ("request-nonce", hex::encode(nonce).to_uppercase()),
@@ -152,9 +182,28 @@ async fn unsigned_foreign_or_mismatched_requests_never_reach_the_console() {
                 409,
                 "stale_nonce",
             ),
+            // T §22.5: "the module checks in this order": the header forms, the nonce, the
+            // signature and only then the body.
+            (
+                exact(&hex::encode([0x5c; 32]), &own[..126]),
+                401,
+                "bad_signature",
+            ),
+            (
+                signed(&foreign, path, &body, &[0x5c; 32]),
+                409,
+                "stale_nonce",
+            ),
         ] {
             assert_error(harness.send(path, &body, &headers).await, status, code).await;
         }
+        let headers = signed(&foreign, path, b"{", &nonce);
+        assert_error(
+            harness.send(path, b"{", &headers).await,
+            401,
+            "bad_signature",
+        )
+        .await;
         assert_eq!(
             harness.request_nonce().await,
             nonce,
@@ -187,6 +236,148 @@ async fn an_accepted_signature_is_single_use_and_a_replay_reaches_no_console() {
         .await;
         assert_eq!((harness.console.count(), harness.miner.count()), counts);
     }
+}
+
+/// Extensions X39: "Do not add a public admin, deployment or commercial HTTP API"; T §22.3, item 3:
+/// no trust root or public key is installed "through runtime data, operator API or tool sockets".
+#[tokio::test]
+async fn the_module_serves_only_its_five_calls_and_installs_no_trust_root() {
+    let harness = Harness::start(Scenario::Success).await;
+    harness.activate().await;
+    let trust = |harness: &Harness| {
+        serde_json::to_vec(&(&harness.deployment.policy, &harness.deployment.collateral)).unwrap()
+    };
+    let (before, console) = (trust(&harness), harness.console.count());
+    let root = json!({"root_der":"AA==","tls_spki_sha256":"55".repeat(32),"policy":{}});
+    let post = http::Method::POST;
+    for (method, path) in [
+        (post.clone(), "/v1/infer"),
+        (post.clone(), "/v1/offer"),
+        (post.clone(), "/v1/handover"),
+        (post.clone(), "/v1/purchase-report"),
+        (post.clone(), "/v1/tool/alpha"),
+        (http::Method::GET, "/v1/receipts/1"),
+        (post.clone(), "/v1/sandbox/attest"),
+        (post.clone(), "/v1/deploy"),
+        (post.clone(), "/v1/policy"),
+        (post.clone(), "/v1/roots"),
+        (http::Method::PUT, "/v1/collateral"),
+        // A path of the module with the method of another call.
+        (post.clone(), "/v1/status"),
+        (post, "/v1/operator"),
+        (http::Method::GET, "/v1/attest"),
+        (http::Method::PUT, "/v1/secrets"),
+        (http::Method::DELETE, "/v1/recheck"),
+    ] {
+        let request = harness.client.request(method.clone(), harness.url(path));
+        let response = request.json(&root).send().await.unwrap();
+        assert_eq!(response.status(), 404, "{method} {path}");
+        assert_error(response, 404, "not_found").await;
+    }
+    let status = harness.status().await;
+    for kind in ["trust_root", "tls_public_key", "policy"] {
+        let request = secret_request(&owner(), &status, kind, "vpsbg", 2, b"root");
+        assert_error(
+            harness.post("/v1/secrets", &request).await,
+            400,
+            "malformed",
+        )
+        .await;
+    }
+    for field in ["root_der", "tls_spki_sha256", "collateral", "address"] {
+        let mut body = json!({"provider":"vpsbg","machine_id":MACHINE_ID});
+        body[field] = json!("55".repeat(32));
+        assert_error(harness.post("/v1/recheck", &body).await, 400, "malformed").await;
+    }
+    assert_eq!(trust(&harness), before);
+    assert_eq!(harness.status().await["last_seq"], status["last_seq"]);
+    assert_eq!(harness.console.count(), console);
+    assert_eq!(harness.miner.count(), 0);
+    // The same module still certifies under its packaged trust.
+    let nonce = harness.request_nonce().await;
+    assert_eq!(signed_recheck(&harness, &nonce).await.status(), 200);
+}
+
+/// T §22, recheck: "It obtains that exact machine's current IP from the authenticated console":
+/// after the console gives the machine another address, the recheck connects to it and the
+/// certified answer, on HTTP and for the chain, names it.
+#[tokio::test]
+async fn a_recheck_uses_the_address_that_the_console_names_now() {
+    const MOVED: &str = "1.1.1.1";
+    let fixture = Arc::new(SyntheticSnp::with_ips(&[
+        MACHINE_ADDRESS,
+        MOVED,
+        "127.0.0.1",
+    ]));
+    let source = fixture.clone();
+    let miner =
+        Peer::https_with_config(fixture.server_config(), &fixture.root_der, move |request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let nonce = decode(body["nonce"].as_str().unwrap());
+            let evidence = source.evidence(nonce, ManifestVersion::V2, ReportCase::Good);
+            Reply::json(200, serde_json::to_value(evidence).unwrap())
+        })
+        .await;
+    let moved = Arc::new(AtomicBool::new(false));
+    let now = moved.clone();
+    let console = Peer::https(move |_| {
+        let mut machine = server(456, true, false, "active");
+        if now.load(Ordering::SeqCst) {
+            let text = machine.to_string();
+            assert!(text.contains(MACHINE_ADDRESS));
+            machine = serde_json::from_str(&text.replace(MACHINE_ADDRESS, MOVED)).unwrap();
+        }
+        Reply::json(200, machine)
+    })
+    .await;
+    let transport = Arc::new(HttpFixtureTransport {
+        client: miner.client.clone(),
+        endpoint: miner.https_url("/v1/attest"),
+        seen: Mutex::new(vec![]),
+    });
+    let module = Deployment::new_for_test(
+        inputs(),
+        vec![Box::new(crate::tests::console::TestConsole)],
+        Arc::new(FixtureAttestor::default()),
+        transport.clone(),
+        Origins::new,
+        ready_options(console.client.clone()),
+    )
+    .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let router = module.clone().operator_router();
+    let harness = Harness {
+        deployment: module.clone(),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        endpoint,
+        console,
+        miner,
+        transport: transport.clone(),
+        attestor: Arc::new(FixtureAttestor::default()),
+        operator_task: tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+        _kds: Arc::new(KdsPeer::sink().await),
+    };
+    harness.activate().await;
+    let deployed = order_success(harness.deploy().await);
+    assert_eq!(deployed["address"], MACHINE_ADDRESS);
+    moved.store(true, Ordering::SeqCst);
+    let ((code, certified), sent) = sends_during(&harness, false, recheck(&harness)).await;
+    assert_eq!(code, 200, "{certified}");
+    assert_eq!(certified["machine_id"], deployed["machine_id"]);
+    assert_eq!(certified["address"], MOVED);
+    let seen = transport.seen.lock().unwrap().clone();
+    let addresses: Vec<_> = seen
+        .iter()
+        .map(|(address, _)| address.ip().to_string())
+        .collect();
+    assert_eq!(addresses, [MACHINE_ADDRESS, MOVED]);
+    assert_eq!(sent.len(), 1);
+    let sent = answer::decode(&sent[0].answer).unwrap();
+    // This console reports no launch data, so the port is the one of a machine without them.
+    let moved = SocketAddr::new(MOVED.parse().unwrap(), 8700);
+    assert!(matches!(&sent.body, AnswerBody::Success { address, .. }
+            if opened(&sent.wallet, address) == Some(moved)));
 }
 
 async fn signed_recheck(harness: &Harness, nonce: &[u8; 32]) -> reqwest::Response {
@@ -230,6 +421,33 @@ async fn market_http_signed_malformed_rechecks_return_400_before_console_io() {
     }
     assert_eq!(harness.console.count(), 0);
     assert_eq!(harness.miner.count(), 0);
+}
+
+/// Technical section 15: "The deployment module uses native/public artifact retrieval, not a
+/// tool_data input": a valid opening that the operator signed and encrypted is refused.
+#[tokio::test]
+async fn the_module_takes_no_verifier_opening_from_its_operator() {
+    let harness = Harness::start(Scenario::Success).await;
+    harness.activate().await;
+    let status = harness.status().await;
+    let wasm = crate::tests::orders::verifier_executable(
+        r#"{"critical":true,"current":{},"effective_at":"150","previous":{},"scope":"nitro:*:*"}"#,
+    );
+    let code_hash = blake3::hash(&wasm);
+    assert!(crate::policy_opening::policy_opening(&wasm, code_hash.as_bytes()).is_some());
+    let opening = json!({"code_hash":code_hash.to_hex().as_str(),"wasm":STANDARD.encode(&wasm)});
+    let opening = opening.to_string();
+    let packaged = harness.deployment.verifier_openings.len();
+    let console = harness.console.count();
+    let (kind, target) = ("tool_data", "seller/policy");
+    let request = secret_request(&owner(), &status, kind, target, 2, opening.as_bytes());
+    let answer = harness.post("/v1/secrets", &request).await;
+    assert_error(answer, 400, "malformed").await;
+    assert_eq!(harness.status().await["last_seq"], status["last_seq"]);
+    let openings = &harness.deployment.verifier_openings;
+    assert_eq!(openings.len(), packaged);
+    assert!(!openings.contains_key(code_hash.as_bytes()));
+    assert_eq!(harness.console.count(), console);
 }
 
 /// Technical section 22.5: the request nonce is single-use and has no age, so
@@ -279,6 +497,7 @@ fn view(block_height: u64, event_count: usize, challenge_s: Option<u32>) -> Chai
         block_height,
         event_count,
         challenge_s,
+        module_authority: Some(crate::tests::support::installed_module()),
         ..Default::default()
     }
 }
@@ -292,6 +511,9 @@ impl DeploymentChain for FailedRead {
     }
     async fn next_event(&self) -> Result<(), String> {
         unreachable!("one read only")
+    }
+    async fn wallet_key(&self, _: &[u8; 64], _: u64) -> Result<Option<[u8; 32]>, String> {
+        unreachable!("no orders are read")
     }
     async fn send(
         &self,
@@ -452,6 +674,9 @@ impl DeploymentChain for Sends {
     async fn next_event(&self) -> Result<(), String> {
         std::future::pending().await
     }
+    async fn wallet_key(&self, _: &[u8; 64], _: u64) -> Result<Option<[u8; 32]>, String> {
+        Ok(Some(ordering_key().verifying_key().to_bytes()))
+    }
     async fn send(
         &self,
         target: [u8; 64],
@@ -469,7 +694,7 @@ impl DeploymentChain for Sends {
     }
 }
 
-/// What the module's worker sends during `work` and for two `DEPLOY_RETRY` after it, with no
+/// What the module's worker sends during `work` and for two `VIEW_INTERVAL` after it, with no
 /// `deploy.result` of it.
 async fn sends_during<T>(
     harness: &Harness,
@@ -492,7 +717,7 @@ async fn sends_during<T>(
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
-        tokio::time::advance(DEPLOY_RETRY).await;
+        tokio::time::advance(VIEW_INTERVAL).await;
     }
     tokio::time::resume();
     assert!(!worker.is_finished());
@@ -511,8 +736,30 @@ async fn a_successful_recheck_is_sent_on_chain_once_to_the_wallet_of_the_deliver
     for fails in [false, true] {
         let harness = Harness::start(Scenario::Success).await;
         harness.activate().await;
-        let ((code, certified), sent) = sends_during(&harness, fails, recheck(&harness)).await;
-        assert_eq!(code, 200, "{certified}");
+        let nonce = harness.request_nonce().await;
+        let mut earlier = nonce;
+        for byte in earlier.iter_mut().rev() {
+            let (value, borrow) = byte.overflowing_sub(1);
+            *byte = value;
+            if !borrow {
+                break;
+            }
+        }
+        let before = (harness.console.count(), harness.miner.count());
+        assert_error(signed_recheck(&harness, &earlier).await, 409, "stale_nonce").await;
+        assert_eq!(harness.request_nonce().await, nonce);
+        assert_eq!((harness.console.count(), harness.miner.count()), before);
+        let ((code, certified), sent) = sends_during(&harness, fails, async {
+            response_json(signed_recheck(&harness, &nonce).await).await
+        })
+        .await;
+        assert_eq!(code, 200, "a valid nonce admits one recheck");
+        let retired = harness.request_nonce().await;
+        assert_ne!(retired, nonce);
+        let counts = (harness.console.count(), harness.miner.count());
+        assert_error(signed_recheck(&harness, &nonce).await, 409, "stale_nonce").await;
+        assert_eq!(harness.request_nonce().await, retired);
+        assert_eq!((harness.console.count(), harness.miner.count()), counts);
         let [envelope] = sent.as_slice() else {
             panic!("{} answers", sent.len())
         };
@@ -521,7 +768,13 @@ async fn a_successful_recheck_is_sent_on_chain_once_to_the_wallet_of_the_deliver
         ed25519_dalek::VerifyingKey::from_bytes(&module_pubkey)
             .unwrap()
             .verify_strict(
-                &Sha256::digest(&envelope.answer),
+                &Sha256::digest(tee_market_api::module_identity::preimage(
+                    tee_market_api::module_identity::ANSWER,
+                    &crate::tests::support::chain_inputs().shared(),
+                    &crate::tests::support::chain_inputs().module_id(),
+                    1,
+                    &Sha256::digest(&envelope.answer).into(),
+                )),
                 &ed25519_dalek::Signature::from_bytes(&envelope.answer_sig),
             )
             .unwrap();
@@ -542,7 +795,8 @@ async fn a_successful_recheck_is_sent_on_chain_once_to_the_wallet_of_the_deliver
         };
         assert_eq!(json!(certificate), certified["deploy_cert"]);
         assert_eq!(machine_id, MACHINE_ID);
-        assert_eq!(json!(address), certified["address"]);
+        assert_eq!(certified["address"], MACHINE_ADDRESS);
+        assert_eq!(opened(&DELIVERED_TO, &address), Some(machine_at(8700)));
         assert_eq!(image_id, "456", "the image that the console reports booted");
     }
 }
@@ -673,4 +927,137 @@ async fn a_restart_drops_a_pending_recheck_answer_and_makes_no_recheck() {
     assert!(sent.is_empty());
     assert_eq!(restarted.console.count(), console);
     assert_eq!(restarted.miner.count(), 0);
+}
+
+/// T §22.1: "The module generates an unpredictable 32-byte challenge" for each certification.
+#[tokio::test]
+async fn each_certification_has_its_own_random_challenge() {
+    let harness = Harness::start(Scenario::Success).await;
+    harness.activate().await;
+    let controls = harness.deployment.controls.as_ref().unwrap();
+    controls.nonces.lock().unwrap().clear();
+    let body = json!({"provider":"vpsbg","machine_id":MACHINE_ID});
+    for _ in 0..2 {
+        assert_eq!(harness.post("/v1/recheck", &body).await.status(), 200);
+    }
+    let seen = harness.transport.seen.lock().unwrap();
+    let challenges: Vec<_> = seen.iter().map(|(_, challenge)| *challenge).collect();
+    assert_eq!(challenges.len(), 2);
+    assert_ne!(challenges[0], challenges[1]);
+    assert!(challenges.iter().all(|c| *c != [c[0]; 32]));
+}
+
+/// Technical section 22: the binding, the form of both headers, the nonce and the signature are
+/// checked in this order, and all of them before the body.
+#[tokio::test]
+async fn every_fault_of_a_recheck_is_answered_before_a_body_that_is_no_json() {
+    const PATH: &str = "/v1/recheck";
+    let harness = Harness::start(Scenario::Success).await;
+    let foreign = SigningKey::from_bytes(&[0x18; 32]);
+    let nonce = harness.request_nonce().await;
+    let headers = signed(&owner(), PATH, b"{", &nonce);
+    assert_error(harness.send(PATH, b"{", &headers).await, 409, "no_operator").await;
+    harness.bind().await;
+    let nonce = harness.request_nonce().await;
+    let mut short = signed(&foreign, PATH, b"{", &nonce);
+    short[0].1.pop();
+    for (headers, status, code) in [
+        (vec![], 401, "bad_signature"),
+        (short, 401, "bad_signature"),
+        (
+            signed(&foreign, PATH, b"{", &[0x5c; 32]),
+            409,
+            "stale_nonce",
+        ),
+        (signed(&foreign, PATH, b"{", &nonce), 401, "bad_signature"),
+    ] {
+        assert_error(harness.send(PATH, b"{", &headers).await, status, code).await;
+        assert_eq!(harness.request_nonce().await, nonce);
+    }
+    let headers = signed(&owner(), PATH, b"{", &nonce);
+    assert_error(harness.send(PATH, b"{", &headers).await, 400, "malformed").await;
+    assert_ne!(harness.request_nonce().await, nonce);
+    assert_eq!(harness.console.count(), 0);
+}
+
+/// Technical section 22: the signed bytes of a recheck, written out here, and the lower case of
+/// the nonce and of both headers.
+#[tokio::test]
+async fn a_recheck_is_signed_over_the_written_bytes_in_lower_case() {
+    const PATH: &str = "/v1/recheck";
+    let harness = Harness::start(Scenario::Success).await;
+    harness.bind().await;
+    let body = recheck_body();
+    let shown = harness.status().await["request_nonce"].clone();
+    let shown = shown.as_str().unwrap().to_owned();
+    assert_eq!(shown.len(), 64);
+    assert!(shown
+        .bytes()
+        .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(harness.status().await["request_nonce"], shown.as_str());
+    let signature = |nonce: &[u8]| {
+        let preimage = [
+            &b"tee-deploy/v1/request\x00\x04POST\x0b/v1/recheck"[..],
+            &Sha256::digest(&body),
+            nonce,
+        ]
+        .concat();
+        let signature = ed25519_dalek::Signer::sign(&owner(), &Sha256::digest(preimage));
+        hex::encode(signature.to_bytes())
+    };
+    let good = signature(&hex::decode(&shown).unwrap());
+    for refused in [signature(&[0x5c; 32]), good.to_uppercase()] {
+        let headers = [("request-nonce", shown.clone()), ("request-sig", refused)];
+        let response = harness.send(PATH, &body, &headers).await;
+        assert_error(response, 401, "bad_signature").await;
+    }
+    let headers = [("request-nonce", shown.clone()), ("request-sig", good)];
+    let response = harness.send(PATH, &body, &headers).await;
+    assert_error(response, 503, "not_ready").await;
+    assert_ne!(harness.status().await["request_nonce"], shown.as_str());
+}
+
+#[tokio::test]
+async fn a_signed_recheck_can_supply_only_the_machine_and_provider() {
+    let harness = Harness::start(Scenario::Success).await;
+    harness.activate().await;
+    let foreign = SigningKey::from_bytes(&[0x18; 32]);
+    let path = "/v1/recheck";
+    let body = recheck_body();
+    let nonce = harness.request_nonce().await;
+    let calls = (harness.console.count(), harness.miner.count());
+    assert_error(
+        harness
+            .send(path, &body, &signed(&foreign, path, &body, &nonce))
+            .await,
+        401,
+        "bad_signature",
+    )
+    .await;
+    for (field, extra) in [
+        ("address", json!("https://example.invalid")),
+        ("tls_spki_sha256", json!("01".repeat(32))),
+        ("verified", json!(true)),
+        ("url", json!("https://example.invalid")),
+        ("trust_root", json!("foreign")),
+        ("kds_url", json!("https://example.invalid")),
+        ("trust_root_der", json!("01")),
+    ] {
+        let mut data: Value = serde_json::from_slice(&body).unwrap();
+        data[field] = extra;
+        let wire = serde_json::to_vec(&data).unwrap();
+        let nonce = harness.request_nonce().await;
+        assert_error(
+            harness
+                .send(path, &wire, &signed(&owner(), path, &wire, &nonce))
+                .await,
+            400,
+            "malformed",
+        )
+        .await;
+        assert_eq!((harness.console.count(), harness.miner.count()), calls);
+    }
+    let (code, verified) = recheck(&harness).await;
+    assert_eq!(code, 200);
+    assert!(verified["deploy_cert"].is_object());
 }

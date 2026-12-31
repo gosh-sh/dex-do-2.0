@@ -20,7 +20,9 @@ The helper uses Python's standard library and the fixed root
 redirects, and never retries a mutating request automatically. There is no
 API-origin override, insecure TLS mode, token argument, SSH action or
 new-machine ordering command. Collection pagination stays on the same pinned
-collection, uses at most 50 records per page and stops after 100 pages.
+collection, uses at most 50 records per page and ends at the last page that the
+console names; a repeated page is an error. A request has no time of its own:
+it ends with its answer or, by TCP keep-alive, with its connection.
 
 Set `VPSBG_TOKEN_FILE` to a private bearer-token file outside the checkout;
 omitting `--token-file` uses `~/.config/vpsbg/api-token`. The option precedes
@@ -53,7 +55,7 @@ python3 "$helper" --token-file "$VPSBG_TOKEN_FILE" select "$SERVER_ID" \
   "$EXPERIMENT_IMAGE_ID" --expected-ip "$VM_IP" > "$API_SCRATCH/select-experiment.json"
 ```
 
-Upload validates the nonempty regular file, its size of at most 1 GiB, safe
+Upload validates the nonempty regular file, safe
 multipart basename and required SHA-256 before any API request. It sends the
 exact bytes once and requires the returned image size to match. Its output
 includes the new positive `id`, `size` and local `sha256`. Valid upload
@@ -62,11 +64,11 @@ responses use HTTP 200 or 201; other statuses fail.
 **Selecting an image restarts the chosen VM.** Before its single POST,
 `select` requires the exact server ID and expected IP, unlocked state and
 `state.amd_sev_level == 3`. It then polls the same server until the selected
-image ID matches, the server is unlocked and `state.running` is true. The
-default is at most 150 polls with a 4-second interval; use `--max-polls N` and
-`--poll-interval S` to set positive N and finite nonnegative S. Every poll
-must retain the expected server ID, IP and SNP state. A timeout or target
-change fails without a second selection POST.
+image ID matches, the server is unlocked and `state.running` is true. It
+asks after 1 second (or `--poll-interval S`), then one second later each time, for as long as that
+takes; the person who started the command ends it. Every poll must retain the
+expected server ID, IP and SNP state. A poll without an answer is repeated; a
+refusal or a target change fails without a second selection POST.
 
 Successful selection returns `status: "api-state-confirmed"` and
 `attestation_verified: false`. It confirms provider API state only. Guest
@@ -87,16 +89,12 @@ It first inspects the server and requires the exact server ID, expected IP and
 false, it sends no stop request and returns `already_stopped: true`. Otherwise
 it sends one `POST /servers/{id}/stop` without a body, requires HTTP 200 and
 the same server ID in the acknowledgement, and polls the same server until
-`state.running` is false; the acknowledgement itself confirms nothing. The
-default is at most 45 polls with a 4-second interval; use `--max-polls N` and
-`--poll-interval S` to set positive N of at most 45 and finite nonnegative S.
-One 180-second monotonic deadline covers the inspection, the stop request,
-every wait and every poll, and caps each request timeout. The urllib timeout
-applies to each socket operation, so a slow transfer can exceed the 180
-seconds; the stop then ends in an error. Every inspection requires `locked` to
+`state.running` is false; the acknowledgement itself confirms nothing. It
+asks after 1 second (or `--poll-interval S`), then one second later each time, for as long as that
+takes, and repeats a poll without an answer. Every inspection requires `locked` to
 be a JSON boolean, and every poll must retain the expected server ID, IP and
-SNP state. A wrong ID, IP or SNP state, a malformed running state, a failed
-request or an exhausted bound fails without a second stop request. There is no
+SNP state. A wrong ID, IP or SNP state, a malformed running state or a
+refused request fails without a second stop request. There is no
 force-poweroff fallback, and `stop` never deletes a server, disk or image.
 
 Successful stop returns `status: "api-state-confirmed"` and `already_stopped`.
@@ -132,7 +130,7 @@ port and address:
 
 ```sh
 python3 "$helper" --token-file "$VPSBG_TOKEN_FILE" firewall "$SERVER_ID" --expected-ip "$VM_IP" \
-  --rule 8700="$BASTION_IP" --rule 80=any > "$API_SCRATCH/firewall.json"
+  --rule 8700="$BASTION_IP" > "$API_SCRATCH/firewall.json"
 python3 "$helper" --token-file "$VPSBG_TOKEN_FILE" firewall-rules "$SERVER_ID" > "$API_SCRATCH/firewall-rules.json"
 python3 "$helper" --token-file "$VPSBG_TOKEN_FILE" delete-firewall "$FIREWALL_ID" > "$API_SCRATCH/firewall-delete.json"
 ```
@@ -147,8 +145,7 @@ request fails, the new firewall filters nothing and the error names its ID for
 in force on the server. `delete-firewall` finds the one listed firewall with
 the ID, detaches it from every server with one `PUT /firewalls/{id}` without
 rules or servers, polls the listing until it shows it unattached (the detach
-is asynchronous; `--max-polls` 45 at most, default 45, and `--poll-interval`,
-default 4 seconds, as for `stop`), sends one
+is asynchronous; `--poll-interval` as for `stop`), sends one
 `DELETE /firewalls/{id}` and then requires the listing to show it gone or
 `deleting` without servers. VPSBG answers the DELETE of an attached firewall
 with 202 and keeps it active on its servers, so the order matters. It prints
@@ -164,21 +161,24 @@ under the fixed `/v1` root.
 
 ### Daughter R2 locator
 
-`python3 deploy/uki/daughter_launch.py OPERATOR_HEX R2_ORDER_NUMBER SERVER_NUMBER` emits the
+`python3 deploy/uki/daughter_launch.py OPERATOR_HEX R2_ORDER_NUMBER SERVER_NUMBER PORT` emits the
 exact frame used by the measured VPSBG adapter. It consists of these four
 LF-separated lines, with the final closing brace as the last byte.
 
 ```text
 #cloud-config
-# gosh-sandbox-r2-locator-v2
-# <96 lowercase hex characters>
+# gosh-sandbox-r2-locator-v3
+# <100 lowercase hex characters>
 {}
 ```
 
 The hex decodes to the 32-byte operator account ID followed by the original R2
 number and the nonzero console server number, each as an unsigned 64-bit
-big-endian value. The empty mapping satisfies VPSBG's cloud-config validation. The frame carries no directives or other
+big-endian value, and the TCP port of the installation, from 1024, as an unsigned
+16-bit big-endian value. The empty mapping satisfies VPSBG's cloud-config validation. The frame carries no directives or other
 fields. A stock provider cloud-config is never executed by the measured init.
+The module sends this frame at every installation, of a miner and of a Sandbox, with
+a new random port.
 Init accepts exactly one locator across NoCloud `user-data` and `vendor-data`.
 Duplicate or malformed locator frames are refused.
 
@@ -217,7 +217,7 @@ python3 -m unittest discover -s deploy/uki -p 'test_vpsbg*.py' -v
 ```
 
 The suite checks observable requests, origin/TLS guards, pagination,
-upload bytes, selection/polling, stop/polling with its deadline, deletion and
+upload bytes, selection/polling, stop/polling, deletion and
 credential redaction. Its result does not establish a new live provider run or
 AWS module qualification.
 

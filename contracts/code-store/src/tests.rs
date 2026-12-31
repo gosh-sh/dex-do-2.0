@@ -6,12 +6,24 @@ use tee_market_api::{Address, MinerRelease, Release};
 
 const NOW: u32 = 9_000;
 
+fn funded_call(to: AccountAddress, from: Caller, method: u64, body: Vec<u8>, time: u32) -> Call {
+    let mut c = Call::new(to, from, method, body, time);
+    c.balance = vec![(tee_market_api::SHELL_CURRENCY_ID, 1_000_000_000_000_000_000)];
+    if method == crate::ORDER_DAUGHTER_DELIVERED {
+        c.value = vec![(
+            tee_market_api::SHELL_CURRENCY_ID,
+            tee_market_api::CODE_STORE_DAUGHTER_FORWARD_FUNDING,
+        )];
+    }
+    c
+}
+
 fn me() -> Address {
     k1::code_store(&shared())
 }
 
 fn deploy_with(package: [u8; 32], owner: [u8; 32], init: &[u8]) -> MessageOutput {
-    testing::init::<CodeStore>(Call::new(
+    testing::init::<CodeStore>(funded_call(
         avm(me()),
         Caller::Internal(multisig()),
         0xd3,
@@ -64,7 +76,7 @@ fn release(snapshot: u8, platforms: &[u8]) -> AddArgs {
 fn add(state: &[u8], from: Caller, a: &AddArgs) -> MessageOutput {
     testing::call::<CodeStore>(
         state,
-        Call::new(avm(me()), from, method::CODE_STORE_ADD, a.to_body(), NOW),
+        funded_call(avm(me()), from, method::CODE_STORE_ADD, a.to_body(), NOW),
     )
 }
 
@@ -114,7 +126,7 @@ fn deploy_checks_the_k1_identity() {
     let other = testing::state(&deploy_with(ids().packages.code_store, [1; 32], &init));
     assert_eq!(store_init(&other).gosh, [1; 32]);
     assert_eq!(store_init(&other).ids, ids());
-    let again = Call::new(
+    let again = funded_call(
         avm(me()),
         Caller::Internal(multisig()),
         0xd3,
@@ -128,65 +140,25 @@ fn deploy_checks_the_k1_identity() {
 }
 
 #[test]
-fn upgraded_legacy_store_keeps_its_layout_and_routes() {
+fn old_ten_id_store_states_are_refused() {
     let ids = k1::shared_init(&shared());
-    let old_ids = &ids[..320];
-    let legacy_shared = k1::shared(&DAPP, &k1::legacy_ids_of(old_ids).unwrap());
-    let legacy_store = avm(k1::code_store(&legacy_shared));
-    // The old layout is role, GOSH, ten IDs, lock, and four empty fields.
-    let mut legacy = vec![6];
-    legacy.extend(DAPP);
-    legacy.extend(old_ids);
-    legacy.extend([0; 17]);
-    assert_eq!(Account::from_bytes(&legacy).unwrap().to_bytes(), legacy);
-
-    let call = |method, body| {
-        let mut call = Call::new(
-            legacy_store,
-            Caller::Internal(multisig()),
-            method,
-            body,
-            NOW,
-        );
-        call.mode = StateOutputMode::DataPatchList;
-        call
-    };
-    let mut upgrade = b"ACUG".to_vec();
-    upgrade.extend([33; 32]);
-    upgrade.extend([44; 32]);
-    upgrade.extend([0; 4]);
-    let upgraded = testing::call::<CodeStore>(&legacy, call(method::CODE_UPGRADE, upgrade.clone()));
-    assert_eq!(upgraded.status_code, 0);
-    assert!(upgraded.code_upgrade_intent.is_some());
-    assert_eq!(testing::applied(&legacy, &upgraded), legacy);
-
-    let publication = release(1, &[platform::TDX]);
-    let added =
-        testing::call::<CodeStore>(&legacy, call(method::CODE_STORE_ADD, publication.to_body()));
-    assert_eq!(added.status_code, 0);
-    let old_nitro = k1::account_id(
-        &shared().ids.packages.nitro,
-        &DAPP,
-        b"tee.verifier.nitro",
-        old_ids,
+    let mut old = vec![6];
+    old.extend(DAPP);
+    old.extend(&ids[..320]);
+    old.extend([0; 17]);
+    assert!(Account::from_bytes(&old).is_err());
+    let mut call = funded_call(
+        avm(me()),
+        Caller::Internal(multisig()),
+        method::CODE_STORE_ADD,
+        release(1, &[platform::TDX]).to_body(),
+        NOW,
     );
+    call.mode = StateOutputMode::DataPatchList;
     assert_eq!(
-        added.outbound_intents[0].destination,
-        avm(Address::new(DAPP, old_nitro))
+        testing::call::<CodeStore>(&old, call).status_code,
+        status::MALFORMED
     );
-    let updated = testing::applied(&legacy, &added);
-    assert_eq!(&updated[..354], &legacy[..354]);
-    assert_eq!(releases(&updated), [publication]);
-
-    let locked = testing::call::<CodeStore>(
-        &updated,
-        call(method::LOCK_CODE, tee_market_api::RECEIVE_BODY.to_vec()),
-    );
-    let mut expected = updated.clone();
-    expected[353] = 1;
-    assert_eq!(testing::applied(&updated, &locked), expected);
-    let refused = testing::call::<CodeStore>(&expected, call(method::CODE_UPGRADE, upgrade));
-    assert_eq!(refused.status_code, status::UNAUTHORIZED);
 }
 
 #[test]
@@ -196,7 +168,7 @@ fn k4_lock_code_is_multisig_only_idempotent_and_blocks_upgrade() {
     let body = tee_market_api::RECEIVE_BODY.to_vec();
     let unauthorized = testing::call::<CodeStore>(
         &s,
-        Call::new(
+        funded_call(
             avm(me()),
             Caller::Internal(testing::at(7)),
             method::LOCK_CODE,
@@ -207,7 +179,7 @@ fn k4_lock_code_is_multisig_only_idempotent_and_blocks_upgrade() {
     assert_eq!(unauthorized.status_code, status::UNAUTHORIZED);
     let locked = testing::call::<CodeStore>(
         &s,
-        Call::new(
+        funded_call(
             avm(me()),
             Caller::Internal(multisig()),
             method::LOCK_CODE,
@@ -226,7 +198,7 @@ fn k4_lock_code_is_multisig_only_idempotent_and_blocks_upgrade() {
     let locked_state = testing::state(&locked);
     let repeated = testing::call::<CodeStore>(
         &locked_state,
-        Call::new(
+        funded_call(
             avm(me()),
             Caller::Internal(multisig()),
             method::LOCK_CODE,
@@ -236,13 +208,14 @@ fn k4_lock_code_is_multisig_only_idempotent_and_blocks_upgrade() {
     );
     assert_eq!(repeated.status_code, 0);
     assert!(repeated.event_intents.is_empty());
+    assert_eq!(testing::applied(&locked_state, &repeated), locked_state);
     let mut upgrade = b"ACUG".to_vec();
     upgrade.extend([33; 32]);
     upgrade.extend([44; 32]);
     upgrade.extend([0; 4]);
     let refused = testing::call::<CodeStore>(
         &locked_state,
-        Call::new(
+        funded_call(
             avm(me()),
             Caller::Internal(multisig()),
             method::CODE_UPGRADE,
@@ -262,7 +235,7 @@ fn only_the_multisig_deploys_the_code_store() {
     // DApp; the GOSH multisig does not deploy into another DApp.
     let foreign = avm(Address::new([5; 32], [6; 32]));
     let by = |from: AccountAddress| {
-        testing::init::<CodeStore>(Call::new(
+        testing::init::<CodeStore>(funded_call(
             foreign,
             Caller::Internal(from),
             0xd3,
@@ -281,9 +254,14 @@ fn only_the_multisig_deploys_the_code_store() {
 }
 
 #[test]
+fn anyone_tops_up_the_code_store() {
+    testing::anyone_tops_up::<CodeStore>(avm(me()), &fresh());
+}
+
+#[test]
 fn an_external_deploy_is_an_unused_copy_with_the_ids_init() {
     let deploy = |init: &[u8]| {
-        testing::init::<CodeStore>(Call::new(
+        testing::init::<CodeStore>(funded_call(
             avm(me()),
             Caller::External([3; 32]),
             0xd3,
@@ -341,11 +319,12 @@ fn only_the_multisig_adds_a_release_and_each_verifier_and_the_order_contract_lea
     assert_eq!(
         admit(1),
         format!(
-            "{{\"release_id\":\"{}\",\"measurements\":{{\"os\":0}},\"csp_ids\":[\"cloud-a\"],\"module\":false}}",
+            "{{\"csp_ids\":[\"cloud-a\"],\"measurements\":{{\"os\":0}},\"module\":false,\"release_id\":\"{0}\"}}",
             "01".repeat(32)
         )
     );
-    assert!(admit(3).ends_with(",\"csp_ids\":[],\"module\":false}"));
+    assert!(admit(3).starts_with("{\"csp_ids\":[],\"measurements\":"));
+    assert!(admit(3).contains(",\"module\":false,\"release_id\":"));
     assert!(admit(0).contains(&format!("\"pcr0\":[\"{}\"]", "01".repeat(48))));
     assert_eq!(out.event_intents[0].event_name, event::RELEASE_ADDED);
     let again = testing::state(&add(&s2, Caller::Internal(multisig()), &r));
@@ -385,7 +364,7 @@ fn releases_are_bounded_by_state_bytes_not_by_count() {
     let available = (MAX_STATE - s.len()) / encoded_len;
     for n in 0..=available {
         publication.snapshot_hash[..4].copy_from_slice(&(n as u32).to_le_bytes());
-        let mut c = Call::new(
+        let mut c = funded_call(
             avm(me()),
             Caller::Internal(multisig()),
             method::CODE_STORE_ADD,
@@ -419,8 +398,56 @@ fn drain(
     let (mut events, mut messages, mut calls) = (Vec::new(), Vec::new(), 1);
     let mut out = first;
     loop {
+        // Every continuation has an empty body.
+        for own in out
+            .outbound_intents
+            .iter()
+            .filter(|o| o.method_id == method::CODE_STORE_ADD)
+        {
+            assert_eq!(
+                (own.destination, &own.body),
+                (avm(me()), &k1::abi_bytes(&[]))
+            );
+        }
         assert_eq!(out.status_code, 0, "{out:?}");
         assert!(out.event_intents.len() <= 256);
+        assert!(out
+            .event_intents
+            .iter()
+            .all(|e| testing::event_size(e) <= 500));
+        for (admitted, message) in out
+            .event_intents
+            .iter()
+            .filter(|e| e.event_name == event::RELEASE_ADMITTED)
+            .zip(
+                out.outbound_intents
+                    .iter()
+                    .filter(|m| m.method_id == method::TEE_ADMIT),
+            )
+        {
+            let id = testing::fields(admitted)
+                .into_iter()
+                .find(|f| f.0 == "release_id")
+                .unwrap()
+                .1;
+            let ordinal = testing::field(admitted, "admission").unwrap();
+            let parts: Vec<_> = out
+                .event_intents
+                .iter()
+                .filter(|e| {
+                    e.event_name == "tee.release.body"
+                        && testing::field(e, "admission") == Some(ordinal)
+                        && testing::fields(e)
+                            .iter()
+                            .any(|f| f.0 == "release_id" && f.1 == id)
+                })
+                .cloned()
+                .collect();
+            assert_eq!(
+                testing::joined_numbered(&parts, "tee.release.body", "data"),
+                &message.body[4..]
+            );
+        }
         assert!(out.outbound_intents.len() <= 1024);
         assert!(encode_message_output(&out).unwrap().len() <= 1_048_576);
         if let Some(StateUpdate::DataPatchList(p)) = &out.state_update {
@@ -444,7 +471,7 @@ fn drain(
         if !again {
             return (s, events, messages, calls);
         }
-        let mut c = Call::new(
+        let mut c = funded_call(
             avm(me()),
             Caller::Internal(avm(me())),
             method::CODE_STORE_ADD,
@@ -499,12 +526,18 @@ fn a_thousand_miner_releases_are_admitted_by_self_calls() {
         (1, avm(me()), common::FUEL)
     );
     let (s, events, messages, calls) = drain(s, out);
-    assert_eq!(calls, 1_001usize.div_ceil(ADMIT_BATCH));
+    assert_eq!(calls, 1 + (1_001usize - 127).div_ceil(128));
     assert_eq!(events.len(), 1_001);
     assert_eq!(messages.len(), 1 + 2 * 1_000);
     let ids: Vec<_> = events
         .iter()
-        .map(|e| testing::fields(e)[2].1.clone())
+        .map(|e| {
+            testing::fields(e)
+                .into_iter()
+                .find(|f| f.0 == "release_id")
+                .unwrap()
+                .1
+        })
         .collect();
     assert_eq!(ids[0], r.module.release_id);
     for (i, m) in r.miner_releases.iter().enumerate() {
@@ -514,7 +547,7 @@ fn a_thousand_miner_releases_are_admitted_by_self_calls() {
     assert_eq!((st.next_release, st.next_item), (1, 0));
     assert_eq!(st.releases, vec![r]);
     // A stray continuation after the end does nothing.
-    let mut c = Call::new(
+    let mut c = funded_call(
         avm(me()),
         Caller::Internal(avm(me())),
         method::CODE_STORE_ADD,
@@ -535,7 +568,7 @@ fn only_the_store_or_the_multisig_continues_admissions() {
     let continue_from = |who| {
         testing::call::<CodeStore>(
             &s,
-            Call::new(
+            funded_call(
                 avm(me()),
                 who,
                 method::CODE_STORE_ADD,
@@ -550,7 +583,14 @@ fn only_the_store_or_the_multisig_continues_admissions() {
     for who in [Caller::Internal(avm(me())), Caller::Internal(multisig())] {
         let out = continue_from(who);
         assert_eq!(out.status_code, 0);
-        assert_eq!(out.event_intents.len(), 301 - ADMIT_BATCH);
+        assert_eq!(out.event_intents.len(), 256);
+        assert_eq!(
+            out.event_intents
+                .iter()
+                .filter(|e| e.event_name == event::RELEASE_ADMITTED)
+                .count(),
+            128
+        );
     }
 }
 
@@ -568,11 +608,18 @@ fn publications_are_admitted_in_order() {
         .event_intents
         .iter()
         .filter(|e| e.event_name == event::RELEASE_ADMITTED)
-        .map(|e| testing::fields(e)[2].1.clone())
+        .map(|e| {
+            testing::fields(e)
+                .into_iter()
+                .find(|f| f.0 == "release_id")
+                .unwrap()
+                .1
+        })
         .collect();
-    assert_eq!(admitted.len(), 251 - ADMIT_BATCH + 4);
-    assert_eq!(admitted[251 - ADMIT_BATCH], second.module.release_id);
-    let (_, _, messages, _) = drain(s, out);
+    assert_eq!(admitted.len(), 127);
+    assert_eq!(admitted[251 - 127], second.module.release_id);
+    let (_, remaining, messages, _) = drain(s, out);
+    assert_eq!(remaining.len(), 251 - 127 + 4);
     assert!(messages.len() < 2 * 254);
 }
 
@@ -649,9 +696,12 @@ fn raw_abi_batches_are_not_limited_by_an_arbitrary_add_body_cap() {
     for _ in 0..2 {
         let out = add(&s, Caller::Internal(multisig()), &r);
         assert_eq!(out.status_code, 0);
-        assert_eq!(out.event_intents.len(), 42);
-        assert_eq!(out.outbound_intents.len(), 81);
+        assert!(out.event_intents.len() <= 256);
         assert!(out.outbound_intents.iter().all(|m| m.body.len() <= 65_536));
+        let (_, events, messages, calls) = drain(s.clone(), out);
+        assert_eq!(events.len(), 41);
+        assert_eq!(messages.len(), 81);
+        assert!(calls > 1);
         let raw = &mut r.miner_releases[0].release.measurements;
         raw.insert(raw.len() - 2, b'a');
     }
@@ -675,7 +725,7 @@ fn the_code_upgrade_reads_only_the_state_prefix_and_is_multisig_only() {
     let upgrade = |state: &[u8], who: Caller, body: Vec<u8>| {
         testing::call::<CodeStore>(
             state,
-            Call::new(avm(me()), who, method::CODE_UPGRADE, body, NOW),
+            funded_call(avm(me()), who, method::CODE_UPGRADE, body, NOW),
         )
     };
     for who in [Caller::Internal(testing::at(7)), Caller::External(DAPP)] {
@@ -710,10 +760,10 @@ fn admission_events_hash_the_exact_measurements_sent_and_have_no_effects_on_inva
     let s = fresh();
     let mut r = release(1, &[platform::TDX; 20]);
     r.module.measurements = br#" { "pcr0" : [] } "#.to_vec();
-    r.miner_releases[0].release.measurements = br#" { "z" : 1, "a" : 2 } "#.to_vec();
+    r.miner_releases[0].release.measurements = br#" { "a" : 2, "z" : 1 } "#.to_vec();
     let out = add(&s, Caller::Internal(multisig()), &r);
     assert_eq!(out.status_code, 0);
-    assert_eq!(out.event_intents.len(), 22);
+    assert_eq!(out.event_intents.len(), 43);
     let added = testing::fields(&out.event_intents[0]);
     assert_eq!(
         added.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(),
@@ -723,7 +773,7 @@ fn admission_events_hash_the_exact_measurements_sent_and_have_no_effects_on_inva
         .chain(r.miner_releases.iter().map(|r| (&r.release, r.platform)))
         .enumerate()
     {
-        let ev = &out.event_intents[index + 1];
+        let ev = &out.event_intents[1 + 2 * index];
         assert_eq!(ev.event_name, "tee.release.admitted");
         let fields = testing::fields(ev);
         assert_eq!(
@@ -747,8 +797,16 @@ fn admission_events_hash_the_exact_measurements_sent_and_have_no_effects_on_inva
         assert!(body
             .windows(release.measurements.len())
             .any(|bytes| bytes == release.measurements));
+        assert_eq!(
+            testing::joined_numbered(
+                &out.event_intents[2 + 2 * index..3 + 2 * index],
+                "tee.release.body",
+                "data"
+            ),
+            body
+        );
     }
-    for bad in [b"[]".as_slice(), b"{bad}", b"null"] {
+    for bad in [b"[]".as_slice(), b"{bad}", b"null", br#"{"z":1,"a":2}"#] {
         r.miner_releases.last_mut().unwrap().release.measurements = bad.to_vec();
         let out = add(&s, Caller::Internal(multisig()), &r);
         assert_eq!(out.status_code, status::MALFORMED);
@@ -772,7 +830,7 @@ fn all_entry_points_refuse_foreign_value_without_effects() {
         ),
     ];
     for (method, body) in &methods {
-        let mut c = Call::new(
+        let mut c = funded_call(
             avm(me()),
             Caller::Internal(multisig()),
             *method,
@@ -782,12 +840,16 @@ fn all_entry_points_refuse_foreign_value_without_effects() {
         c.balance = vec![(2, tee_market_api::BOOK_START)];
         assert_eq!(
             testing::call::<CodeStore>(&s, c).status_code,
-            0,
+            if *method == method::RECEIVE {
+                0
+            } else {
+                status::NOT_COVERED
+            },
             "method {method}"
         );
     }
     for value in [vec![(2, 1), (7, 1)], vec![(7, 0)]] {
-        let mut c = Call::new(
+        let mut c = funded_call(
             avm(me()),
             Caller::Internal(multisig()),
             0,
@@ -808,7 +870,7 @@ fn all_entry_points_refuse_foreign_value_without_effects() {
                 && out.outbound_intents.is_empty()
         );
         for (method, body) in &methods {
-            let mut c = Call::new(
+            let mut c = funded_call(
                 avm(me()),
                 Caller::Internal(multisig()),
                 *method,
@@ -835,7 +897,7 @@ fn resource_vectors_near_the_state_bound() {
         return;
     };
     let call = |body: Vec<u8>, from: Caller, mode| {
-        let mut c = Call::new(avm(me()), from, method::CODE_STORE_ADD, body, NOW);
+        let mut c = funded_call(avm(me()), from, method::CODE_STORE_ADD, body, NOW);
         c.mode = mode;
         c
     };
@@ -893,10 +955,7 @@ fn publications_are_read_without_decoding_them() {
         (store.next_release, store.next_item),
         (want.next_release, want.next_item)
     );
-    assert_eq!(
-        (store.next_release, store.next_item),
-        (2, ADMIT_BATCH as u32)
-    );
+    assert_eq!((store.next_release, store.next_item), (2, 127));
     let mut broken = s.clone();
     broken.truncate(s.len() - 1);
     assert!(read(&broken).is_err());
@@ -905,7 +964,7 @@ fn publications_are_read_without_decoding_them() {
 fn retire_call(state: &[u8], from: Caller, release_id: [u8; 32], retire_at: u64) -> MessageOutput {
     testing::call::<CodeStore>(
         state,
-        Call::new(
+        funded_call(
             avm(me()),
             from,
             method::CODE_STORE_RETIRE,
@@ -1002,7 +1061,7 @@ fn continuation_authentication_requires_the_full_store_or_multisig_address() {
     ] {
         let out = testing::call::<CodeStore>(
             &s,
-            Call::new(
+            funded_call(
                 avm(store),
                 Caller::Internal(avm(who)),
                 method::CODE_STORE_ADD,
@@ -1044,7 +1103,7 @@ fn every_governance_method_rejects_multisig_lookalikes_and_external_keys() {
         ] {
             let out = testing::call::<CodeStore>(
                 &s,
-                Call::new(avm(me()), who, method, k1::abi_bytes(&[1]), NOW),
+                funded_call(avm(me()), who, method, k1::abi_bytes(&[1]), NOW),
             );
             assert_eq!(out.status_code, status::UNAUTHORIZED, "method {method}");
             assert!(
@@ -1059,7 +1118,7 @@ fn every_governance_method_rejects_multisig_lookalikes_and_external_keys() {
 }
 
 fn retire_patched(state: &[u8], id: Hash, time: u64) -> MessageOutput {
-    let mut c = Call::new(
+    let mut c = funded_call(
         avm(me()),
         Caller::Internal(multisig()),
         method::CODE_STORE_RETIRE,
@@ -1187,7 +1246,7 @@ fn retirement_count_is_bounded_only_by_the_state() {
     assert_eq!(retired(&replaced)[1..], retired(&full)[1..]);
 
     let publication = release(6, &[platform::TDX]);
-    let mut c = Call::new(
+    let mut c = funded_call(
         avm(me()),
         Caller::Internal(multisig()),
         method::CODE_STORE_ADD,
@@ -1267,7 +1326,7 @@ fn a_retirement_cannot_be_rescheduled_after_its_cutoff() {
     for now in [NOW, NOW + 1] {
         let late = testing::call::<CodeStore>(
             &retired_state,
-            Call::new(
+            funded_call(
                 avm(me()),
                 Caller::Internal(multisig()),
                 method::CODE_STORE_RETIRE,
@@ -1295,7 +1354,7 @@ fn upgrade_refuses_zero_self_hash_and_nonempty_migration_fields() {
         body[range].fill(value);
         let out = testing::call::<CodeStore>(
             &fresh(),
-            Call::new(
+            funded_call(
                 avm(me()),
                 Caller::Internal(multisig()),
                 method::CODE_UPGRADE,
@@ -1318,11 +1377,26 @@ fn unsorted_or_repeated_adapter_digests_are_malformed() {
 }
 
 #[test]
-fn a_configured_root_metadata_round_trips_without_changing_the_default_store_layout() {
+fn explicit_root_metadata_is_not_a_current_store_state() {
+    let mut bytes = fresh();
+    bytes[0] |= 0x40;
+    assert!(Account::from_bytes(&bytes).is_err());
+}
+
+mod table_cases;
+mod top_ups_and_events;
+
+#[test]
+fn anchored_store_keeps_exact_market_constructor_in_state() {
     let Account::Store(mut store) = Account::from_bytes(&fresh()).unwrap();
-    store.init.root_account = [0x63; 32];
-    let account = Account::Store(store);
-    let bytes = account.to_bytes();
-    assert_eq!(bytes[0], ROLE_CATALOG_CODE_STORE | 0x40);
-    assert_eq!(Account::from_bytes(&bytes).unwrap(), account);
+    let legacy = Account::Store(store.clone()).to_bytes();
+    store.init.root_account = [0x73; 32];
+    let anchored = Account::Store(store.clone()).to_bytes();
+    assert_eq!(anchored[0], legacy[0] | 0x40);
+    assert_eq!(anchored.len(), legacy.len() + 32);
+    assert_eq!(store_init(&anchored), store.init);
+    assert_eq!(Account::from_bytes(&anchored).unwrap().to_bytes(), anchored);
+    let mut invalid = anchored.clone();
+    invalid[1 + 32 + k1::IDS_LEN..1 + 32 + k1::IDS_LEN + 32].fill(0);
+    assert!(Account::from_bytes(&invalid).is_err());
 }

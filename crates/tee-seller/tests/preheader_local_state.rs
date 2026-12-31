@@ -63,6 +63,9 @@ impl Node {
 
 #[async_trait]
 impl Chain for Node {
+    async fn wallet_binding(&self, _: [u8; 64]) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        Ok((WALLET, Some(WALLET)))
+    }
     fn wallet_public_key(&self, wallet: &[u8]) -> Result<[u8; 32], String> {
         if wallet != b"LOCAL TEST-ONLY WALLET FORMAT" {
             return Err("bad test wallet".into());
@@ -80,12 +83,6 @@ impl Chain for Node {
     }
     async fn stream_balance(&self, stream: [u8; 64]) -> Option<u128> {
         self.balances.of(&stream)
-    }
-    async fn lookup_deal(&self, _: [u8; 64]) -> Result<ChainUpdate, String> {
-        Ok(ChainUpdate {
-            events: vec![],
-            block_time_ms: self.block_time_ms().await?,
-        })
     }
     async fn wallet_send(
         &self,
@@ -194,6 +191,7 @@ async fn infer(State(state): State<Arc<HeaderGatedMinerDouble>>) -> Response<Bod
 fn event(source: [u8; 64], name: &str, data: Value) -> Event {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     Event {
+        chain_order: String::new(),
         id: NEXT.fetch_add(1, Ordering::SeqCst).to_be_bytes().to_vec(),
         source,
         name: name.into(),
@@ -268,7 +266,9 @@ impl Harness {
                     wait_for_newer(&headers, 1).await;
                     Response::builder()
                         .header("Miner-Seq", "1")
-                        .body(Body::from(b"LOCAL TEST-ONLY WALLET FORMAT".as_slice()))
+                        .body(Body::from(
+                            [&WALLET[..], b"LOCAL TEST-ONLY WALLET FORMAT"].concat(),
+                        ))
                         .unwrap()
                 }),
             )
@@ -373,13 +373,14 @@ impl Harness {
         node.events.lock().unwrap().extend([
             event(PARAMETERS, "tee.params.tuning", json!({"tuning":tuning()})),
             event(PARAMETERS, "tee.params.market", json!({"market":market()})),
-            event(SELLER_WALLET, "tee.registration", reg),
+            event(SELLER_WALLET, "tee.registration_v2", reg),
             event(
                 BOOK,
                 "tee.book.created",
-                json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0}),
+                json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0,"model_name":MODEL}),
             ),
             event(BOOK, "tee.stream.deployed", pack(&deal)),
+            event(BOOK, "tee.stream.rates", rates(&deal)),
             event(STREAM, "tee.stream.funded", json!({"amount":211})),
             event(STREAM, "tee.stream.handover", handover()),
         ]);
@@ -403,9 +404,7 @@ impl Harness {
             .https_only(true)
             .http1_only()
             .pool_max_idle_per_host(0)
-            .min_tls_version(reqwest::tls::Version::TLS_1_3)
-            .max_tls_version(reqwest::tls::Version::TLS_1_3)
-            .add_root_certificate(reqwest::Certificate::from_der(&cert).unwrap())
+            .use_preconfigured_tls(buyer_tls(&cert))
             .build()
             .unwrap();
         Self {
@@ -527,6 +526,24 @@ async fn p10_transport_failure_releases_reserve_and_preserves_used_n_while_chain
     // 210 funding minus deal fees (2 rent + 3 payout) leaves exactly 205:
     // reserve 200 plus one request's network fees 2 + 3.
     let h = Harness::start(1, 1).await;
+    // T §10.6: a refusal after the reservation releases the number.
+    // The following failures must still reach inference with the chain stalled.
+    let reads = h.miner.status_reads.load(Ordering::SeqCst);
+    h.miner.refused_not_ready.store(true, Ordering::SeqCst);
+    assert_eq!(h.request(1).await.status(), 503);
+    assert_eq!(h.miner.infer_calls.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let changed = h.miner.status_changed.notified();
+            if h.miner.status_reads.load(Ordering::SeqCst) >= reads + 2 {
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("the refusal is classified");
+    h.miner.refused_not_ready.store(false, Ordering::SeqCst);
     h.tasks[0].abort();
     h.node.stall.store(true, Ordering::SeqCst);
     let first = tokio::time::timeout(Duration::from_secs(1), h.request(1))

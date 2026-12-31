@@ -98,6 +98,6 @@ fn full_tdx_verification_still_takes_the_chain_from_the_quote() {
     let call = call();
     let chain = pem_chain(&call.submission.evidence.attestation);
     for collateral in [with_chain(&call, None), with_chain(&call, Some(chain))] {
-        assert_eq!(cold_code(&call, &collateral), VerifyError::InvalidBinding);
+        assert_eq!(cold_code(&call, &collateral), VerifyError::InvalidManifest);
     }
 }

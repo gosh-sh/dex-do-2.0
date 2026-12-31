@@ -3,7 +3,6 @@
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ChainIo {
     EventView,
-    DealEvents([u8; 64]),
     Balance([u8; 64]),
     Eligibility,
     MessageStatus,
@@ -13,16 +12,12 @@ pub(super) enum ChainIo {
     WalletWrite([u8; 64], String, Option<u64>),
 }
 
-/// M09 / Market P9–P10. The fixture supplies both missing facts in one event
-/// lookup. Its account-read method is a separate observation point.
-pub(super) fn p10_reads(request: &[ChainIo], missing_fact: Option<[u8; 64]>) -> Result<(), String> {
-    let allowed: Vec<_> = missing_fact.into_iter().map(ChainIo::DealEvents).collect();
-    if request == allowed {
+/// P10: a request starts no chain operation.
+pub(super) fn p10_reads(request: &[ChainIo]) -> Result<(), String> {
+    if request.is_empty() {
         Ok(())
     } else {
-        Err(format!(
-            "request chain I/O {request:?}, allowed {allowed:?}"
-        ))
+        Err(format!("request chain I/O {request:?}"))
     }
 }
 
@@ -100,12 +95,9 @@ fn p8_terminal_oracle_rejects_pending_and_stale_representatives() {
 #[test]
 fn p10_oracle_rejects_an_extra_balance_read_with_identical_response() {
     let stream = [0x44; 64];
-    let expected = [ChainIo::DealEvents(stream)];
-    assert!(p10_reads(&expected, Some(stream)).is_ok());
-    let extra = [expected[0].clone(), ChainIo::Balance(stream)];
-    assert!(p10_reads(&extra, Some(stream)).is_err());
-    assert!(p10_reads(&[], None).is_ok());
-    assert!(p10_reads(&[], Some(stream)).is_err());
+    assert!(p10_reads(&[ChainIo::EventView]).is_err());
+    assert!(p10_reads(&[ChainIo::Balance(stream)]).is_err());
+    assert!(p10_reads(&[]).is_ok());
     let refusal = br#"{"error":{"code":"not_covered","message":"Insufficient confirmed balance"}}"#;
     assert!(p10_uncovered(402, refusal, false).is_ok());
     assert!(p10_uncovered(402, refusal, true).is_err());

@@ -1425,6 +1425,7 @@ version = "0.1.0"
 dependencies = [
  "avm-contract-sdk",
  "blake3",
+ "common",
  "sandbox-records",
  "serde",
  "serde_json",
@@ -2327,6 +2328,7 @@ version = "1.0.0"
 dependencies = [
  "avm-contract-sdk",
  "blake3",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2382,6 +2384,7 @@ dependencies = [
  "tee-market-api",
  "tee-miner-verifier",
  "tee-miner-verifier-avm",
+ "wallet",
 ]
 
 [[package]]
@@ -2553,6 +2556,16 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "wallet"
+version = "0.1.0"
+dependencies = [
+ "avm-contract-sdk",
+ "common",
+ "ed25519-dalek",
+ "tee-market-api",
+]
 
 [[package]]
 name = "wasi"

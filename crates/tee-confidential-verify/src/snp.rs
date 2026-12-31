@@ -7,7 +7,8 @@ use ring::signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED};
 use sev::{firmware::guest::AttestationReport, parser::ByteParser, Generation};
 use tee_miner_verifier::{
     prepare_collateral, snp_host_refused, snp_row_applies, Collateral, EvidenceEnvelope,
-    SnpCollateral, SnpKeyType, SnpProduct, VerificationPolicy,
+    GovernedTcbStatus, SnpCollateral, SnpKeyType, SnpPlatformPolicy, SnpProduct, SnpTcb,
+    VerificationPolicy,
 };
 use x509_cert::der::Decode;
 
@@ -21,6 +22,8 @@ pub(crate) struct SnpFacts {
     pub(crate) report_data: [u8; 64],
     pub(crate) measurement: [u8; 48],
     pub(crate) host_data: [u8; 32],
+    /// The earliest end of the ARK, ASK, VCEK and CRL that were checked.
+    pub(crate) valid_until: u64,
 }
 
 /// Authenticate an SNP quote against the caller's Genoa trust and policy.
@@ -53,13 +56,12 @@ pub(crate) fn appraise_report(
     if admitted_rows.clone().next().is_none() {
         return Err(Reject::UnknownRoot);
     }
-    let rows = admitted_rows.filter(|row| {
+    let mut rows = admitted_rows.filter(|row| {
         snp_row_applies(&report, row)
             && row.guest_policy == Some(report.policy.into())
             && row.vmpl == report.vmpl
-            && row.allowed_report_versions.contains(&report.version)
     });
-    if rows.clone().next().is_none() || snp_host_refused(&report, rows, &policy.tcb, now_seconds) {
+    if !rows.any(|row| host_admitted(&report, row, policy, now_seconds)) {
         return Err(Reject::Policy);
     }
 
@@ -117,7 +119,7 @@ pub(crate) fn appraise_report(
         key_manifest: Vec::new(),
         attestation: rmp_serde::to_vec_named(&carrier).map_err(|_| Reject::Malformed)?,
     };
-    prepare_collateral(
+    let prepared = prepare_collateral(
         &evidence,
         &Collateral::Snp(collateral.clone()),
         policy,
@@ -128,7 +130,38 @@ pub(crate) fn appraise_report(
         report_data: report.report_data,
         measurement: report.measurement,
         host_data: report.host_data,
+        valid_until: prepared.collateral_expires_at,
     })
+}
+
+/// Whether `row`, which applies to `report`, admits its host. The core's
+/// `snp_host_refused` serves a caller that acts on a refusal, so it refuses
+/// nothing when the policy decides nothing. Such a policy admits nothing here
+/// (technical specification section 20.2): a guest policy with debug or
+/// migration, a VMPL that no guest has, an FMC on one side only, no single
+/// minimum of the product and stepping, or two `OutOfDate` rules.
+fn host_admitted(
+    report: &AttestationReport,
+    row: &SnpPlatformPolicy,
+    policy: &VerificationPolicy,
+    now_seconds: u64,
+) -> bool {
+    let same_fmc = |tcb: &SnpTcb| tcb.fmc.is_some() == report.reported_tcb.fmc.is_some();
+    let mut platforms = policy.snp.platforms.iter();
+    let rules = policy.tcb.rules.iter();
+    !report.policy.debug_allowed()
+        && !report.policy.migrate_ma_allowed()
+        && row.vmpl <= 3
+        && same_fmc(&row.min_reported_tcb)
+        && row.up_to_date_tcb.as_ref().is_some_and(same_fmc)
+        && platforms.all(|other| {
+            !snp_row_applies(report, other) || other.up_to_date_tcb == row.up_to_date_tcb
+        })
+        && rules
+            .filter(|rule| rule.status == GovernedTcbStatus::OutOfDate)
+            .count()
+            <= 1
+        && !snp_host_refused(report, [row], &policy.tcb, now_seconds)
 }
 
 pub(crate) fn signed_report(raw: &[u8], vcek_der: &[u8]) -> Result<AttestationReport> {

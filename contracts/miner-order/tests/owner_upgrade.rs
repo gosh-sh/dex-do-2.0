@@ -131,3 +131,42 @@ fn malformed_owner_upgrade_never_produces_application_or_upgrade_effects() {
         refused(&output, 1002);
     }
 }
+
+#[test]
+fn r5_each_call_emits_its_one_event_and_the_other_calls_none() {
+    let release = format!(r#"{{"release_id":"{RELEASE}"}}"#);
+    let retire = format!(r#"{{"release_id":"{RELEASE}","retire_at":2000}}"#);
+    let order = format!(r#"{{"provider":7,"release_id":"{RELEASE}"}}"#);
+    let list = r#"{"hosting":[{"name":"dummy","number":7,"price":100}]}"#;
+    let names = |output: &avm_contract_sdk::MessageOutput| -> Vec<String> {
+        assert_eq!(output.status_code, 0);
+        let events = output.event_intents.iter();
+        events.map(|e| e.event_name.clone()).collect()
+    };
+    let deployed = invoke(&deployment(), true);
+    assert_eq!(names(&deployed), ["miner.order.hosting"]);
+    let mut f = Fixture::new();
+    for (sender, name, body, emitted) in [
+        (
+            OWNER,
+            "miner.order.set_hosting",
+            list,
+            "miner.order.hosting",
+        ),
+        (STORE, "miner.order.admit", release.as_str(), ""),
+        (WALLET, "miner.order.order", order.as_str(), "deploy.order"),
+        (OWNER, "miner.order.transfer", r#"{"amount":1}"#, ""),
+        (STORE, "miner.order.retire", retire.as_str(), ""),
+        (WALLET, "receive", "{}", ""),
+        (OWNER, "upgrade", "", "tee.code.selected"),
+        (OWNER, "lock_code", "{}", "tee.code.locked"),
+    ] {
+        let output = if name == "upgrade" {
+            upgrade(&f.state, sender, false, &upgrade_body())
+        } else {
+            f.call(sender, name, body, 100)
+        };
+        let expected: Vec<&str> = [emitted].into_iter().filter(|e| !e.is_empty()).collect();
+        assert_eq!(names(&output), expected, "{name}");
+    }
+}

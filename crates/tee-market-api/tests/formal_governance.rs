@@ -170,21 +170,20 @@ fn mk11_184_07_p06_record_and_ownership_bytes_follow_the_canon_layout() {
     assert_eq!(BOOSTS_MIGRATION_RENT_BYTES, 306);
 }
 
-/// MK-06.184.08.P02, Market W1: Wallet Init sends one native deploy to its
-/// canonical Boosts with the child value and funds its one paid route, so
-/// `WALLET_BOOSTS_FUNDING` = `BOOSTS_DEPLOY_FUNDING + MINING_ROUTE` =
-/// 5,000,100,011 base units; there is no self-message and no callback unit.
+/// MK-06.184.08.P02, Market W1: Wallet Init sends one native deploy,
+/// including the child value and its startup-specific paid route. AVM1.2
+/// prices fixed native fees in whole SHELL; no self-message or callback.
 #[test]
 fn mk06_184_08_p02_wallet_init_funding_follows_the_fixed_constants() {
     use tee_market_api::{
-        BOOSTS_DEPLOY_FUNDING, CALLBACK_FEE, INIT_FEE, MINING_ROUTE, WALLET_BOOSTS_FUNDING,
+        BOOSTS_DEPLOY_FUNDING, BOOSTS_INIT_ROUTE, CALLBACK_FEE, INIT_FEE, ROOT_INITIAL_JOIN_FUEL,
+        ROOT_INITIAL_JOIN_ROUTE, WALLET_BOOSTS_FUNDING,
     };
-    // Canon literals: native Init fee 10, callback fee 1, paid route 100,001,
-    // child value 5,000,000,010 leaving 5 SHELL (5,000,000,000) after Init.
-    assert_eq!(INIT_FEE, 10);
-    assert_eq!(CALLBACK_FEE, 1);
-    assert_eq!(MINING_ROUTE, 100_001);
-    assert_eq!(BOOSTS_DEPLOY_FUNDING, 5_000_000_010);
-    assert_eq!(WALLET_BOOSTS_FUNDING, 5_000_000_010 + 100_001);
-    assert_eq!(WALLET_BOOSTS_FUNDING, 5_000_100_011);
+    assert_eq!(INIT_FEE, 10_000_000_000);
+    assert_eq!(CALLBACK_FEE, 1_000_000_000);
+    assert_eq!(BOOSTS_INIT_ROUTE, 2_000_000_000);
+    assert_eq!(ROOT_INITIAL_JOIN_FUEL, 1_000_000_000);
+    assert_eq!(ROOT_INITIAL_JOIN_ROUTE, 2_000_000_000);
+    assert_eq!(BOOSTS_DEPLOY_FUNDING, 26_000_000_000);
+    assert_eq!(WALLET_BOOSTS_FUNDING, 28_000_000_000);
 }

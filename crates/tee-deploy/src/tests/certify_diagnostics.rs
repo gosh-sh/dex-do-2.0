@@ -29,6 +29,7 @@ fn machine() -> Machine {
         address: MACHINE_ADDRESS.into(),
         running: true,
         image_id: None,
+        launch_sha256: None,
     }
 }
 
@@ -45,6 +46,7 @@ async fn diagnostics_off_flag_emits_nothing_and_default_has_no_sink() {
                 "vpsbg",
                 &crate::tests::support::unused_session(),
                 machine(),
+                8700,
                 None
             )
             .await
@@ -91,6 +93,7 @@ async fn diagnostics_exact_refusal_and_public_inputs_replay_same_verifier_error(
                     "vpsbg",
                     &crate::tests::support::unused_session(),
                     machine(),
+                    8700,
                     None
                 )
                 .await
@@ -135,6 +138,7 @@ async fn diagnostics_unavailable_sink_preserves_certification_result() {
                 "vpsbg",
                 &crate::tests::support::unused_session(),
                 machine(),
+                8700,
                 None
             )
             .await
@@ -166,16 +170,12 @@ async fn diagnostics_connected_json_and_body_limit_remain_hard_refusals() {
                 ),
             })
             .await;
-        let mut transport = crate::HttpsMinerTransport::new_for_test(
-            vec![fixture.root_der.clone()],
-            peer.address.port(),
-        )
-        .unwrap();
+        let mut transport = crate::HttpsMinerTransport::new(None, None).unwrap();
         let sink = Diagnostics::manual(reqwest::Client::new(), endpoint, true).unwrap();
         transport.diagnostics = Some(sink.clone());
         assert_eq!(
             transport
-                .attest("127.0.0.1", [0x5a; 32])
+                .attest(peer.address, [0x5a; 32])
                 .await
                 .err()
                 .unwrap(),
@@ -203,13 +203,13 @@ async fn diagnostics_terminal_replay_survives_more_than_256_transient_readiness_
         sink.record(
             "transport_status",
             [0x5a; 32],
-            json!({"status":503,"body_length":index}),
+            || json!({"status":503,"body_length":index}),
         );
         sink.flush().await;
     }
     let fixture = target_fixture();
     let response = fixture.response([0x5a; 32], ManifestVersion::V2, ReportCase::WrongNonce);
-    sink.record("verify_initial", [0x5a;32], json!({"result":"invalid_binding",
+    sink.record("verify_initial", [0x5a;32], || json!({"result":"invalid_binding",
         "now_seconds":TARGET_NOW,"evidence":response.evidence,"peer_certificate":hex::encode(response.peer_certificate)}));
     sink.flush().await;
     let received = records.lock().unwrap();
@@ -246,17 +246,33 @@ async fn diagnostics_terminal_replay_survives_more_than_256_transient_readiness_
 }
 
 #[tokio::test]
+async fn a_record_without_a_place_in_the_queue_is_not_made() {
+    let (endpoint, _records, task) = collector().await;
+    let sink = Diagnostics::manual(reqwest::Client::new(), endpoint, true).unwrap();
+    let made = std::cell::Cell::new(0);
+    // No await: the worker cannot drain the queue of 8.
+    for _ in 0..10 {
+        sink.record("release_rejected", [0x5a; 32], || {
+            made.set(made.get() + 1);
+            json!({})
+        });
+    }
+    assert_eq!(made.get(), 8);
+    task.abort();
+}
+
+#[tokio::test]
 async fn diagnostics_reports_actual_queue_and_size_drops() {
     let (endpoint, records, task) = collector().await;
     let sink = Diagnostics::manual(reqwest::Client::new(), endpoint, true).unwrap();
     // No await: the current-thread worker cannot drain this deliberately full queue.
     for _ in 0..10 {
-        sink.record("release_rejected", [0x5a; 32], json!({}));
+        sink.record("release_rejected", [0x5a; 32], || json!({}));
     }
     sink.record(
         "verify_initial",
         [0x5a; 32],
-        json!({"body":"x".repeat(4 << 20)}),
+        || json!({"body":"x".repeat(4 << 20)}),
     );
     sink.flush().await;
     let received = records.lock().unwrap();
@@ -301,11 +317,28 @@ async fn diagnostics_summary_counts_failed_sink_rpc_after_processing() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let sink = Diagnostics::manual(reqwest::Client::new(), endpoint, true).unwrap();
-    sink.record("release_rejected", [0x5a; 32], json!({}));
+    sink.record("release_rejected", [0x5a; 32], || json!({}));
     sink.flush().await;
     let received = records.lock().unwrap();
     let summary = received.last().unwrap();
     assert_eq!(summary["stage"], "diagnostic_summary");
     assert_eq!(summary["sink_failures"], 1);
     task.abort();
+}
+
+/// Technical section 22.1: an answer that breaks off is a transport failure, which the next
+/// readiness round repeats, and not the refusal of a connected machine.
+#[tokio::test]
+async fn an_answer_that_breaks_off_is_no_refusal() {
+    let fixture = target_fixture();
+    let peer = crate::tests::tls::TlsPeer::start(fixture.server_config(), |_| Reply {
+        status: 200,
+        headers: vec![("transfer-encoding".to_owned(), "chunked".to_owned())],
+        body: b"40\r\n{\"evidence\":".to_vec(),
+    })
+    .await;
+    let transport = crate::HttpsMinerTransport::new(None, None).unwrap();
+    let attested = transport.attest(peer.address, [0x5a; 32]).await;
+    assert_ne!(attested.err().unwrap(), crate::INVALID_CONNECTED_RESPONSE);
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
 }

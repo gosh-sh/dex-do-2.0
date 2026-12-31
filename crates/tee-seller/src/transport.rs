@@ -1,7 +1,10 @@
 use crate::{
     calls::offer_request,
-    evidence::{self, Connection, Handoff},
-    state::{decode_hex, strict_json, BookStep, Shared, REQUEST_BODY, UNPAID},
+    client_key::Known,
+    evidence::{self, Handoff},
+    mining,
+    sandbox::Rent,
+    state::{decode_hex, provider_digest, strict_json, BookStep, Shared, REQUEST_BODY, UNPAID},
     Action, Admission, BookAccount, BuyerRequest, Event, GuestClock, Seller, SellerError,
     WalletCall,
 };
@@ -23,13 +26,14 @@ use sandbox_records::Record as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
     fmt,
+    net::Ipv4Addr,
     path::PathBuf,
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -40,8 +44,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify, Semaphore},
-    task::JoinSet,
-    time::Instant,
+    task::{AbortHandle, JoinSet},
 };
 use zeroize::Zeroizing;
 
@@ -100,9 +103,11 @@ impl fmt::Display for SendError {
     }
 }
 
-/// An initialized account's native balances and data.
+/// An initialized account's code, native balances and data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeAccount {
+    /// The hash of the code that the account runs.
+    pub code: [u8; 32],
     pub shell: u128,
     pub nackl: u128,
     pub data: Vec<u8>,
@@ -118,7 +123,35 @@ pub struct NativeAccount {
 #[async_trait]
 pub trait Chain: Send + Sync {
     fn wallet_public_key(&self, wallet: &[u8]) -> Result<[u8; 32], String>;
-    /// K1, W3: the address of the wallet of this public key on this adapter's network; `None`
+    /// W7: actual Boosts rent and liabilities, when supported by the adapter.
+    async fn working_balance(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// K1, W1: read both the stable ID and current signing authority from one account.
+    async fn wallet_binding(
+        &self,
+        address: [u8; 64],
+    ) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        use tee_market_api::{wallet_account::WalletAccount, Decode};
+        let native = self
+            .native_account(address)
+            .await?
+            .ok_or("seller Wallet not initialized")?;
+        let account =
+            WalletAccount::from_bytes(&native.data).map_err(|_| "invalid seller Wallet")?;
+        let WalletAccount::MultisigWallet(wallet, authority) = account else {
+            return Err("expected an account-owned seller Wallet".into());
+        };
+        if self.wallet_address(&wallet.key) != Some(address) {
+            return Err("seller Wallet identity mismatch".into());
+        }
+        Ok((
+            wallet.key,
+            (authority.operational_key != [0; 32]).then_some(authority.operational_key),
+        ))
+    }
+    /// K1, W3: the address of the wallet of this stable ID on this adapter's network; `None`
     /// when the adapter does not derive it.
     fn wallet_address(&self, _key: &[u8; 32]) -> Option<[u8; 64]> {
         None
@@ -139,7 +172,7 @@ pub trait Chain: Send + Sync {
     ) {
     }
     /// K1: the canonical Book address of this model on the adapter's network, if known.
-    fn book_address(&self, _model: &str) -> Option<[u8; 64]> {
+    fn book_address(&self, _model: &str, _method: u64) -> Option<[u8; 64]> {
         None
     }
     /// X1: the Wallet's native SHELL balance from the authenticated account read.
@@ -147,33 +180,91 @@ pub trait Chain: Send + Sync {
     async fn wallet_balance(&self, _wallet: [u8; 64]) -> Option<u128> {
         None
     }
+    /// W1: confirmed funding shortage of a signed send, including wallet storage when known.
+    async fn wallet_shortfall(
+        &self,
+        wallet: [u8; 64],
+        cost: u128,
+    ) -> Result<Option<(u128, u128)>, String> {
+        Ok(self
+            .wallet_balance(wallet)
+            .await
+            .filter(|held| *held < cost)
+            .map(|held| (cost, held)))
+    }
+    /// G8: the accounts besides the Books that the seller wallet `wallet` of the key `key` owns.
+    fn owned_accounts(&self, wallet: &[u8; 64], _key: &[u8; 32]) -> Vec<[u8; 64]> {
+        boosts_account(self.market(), wallet).into_iter().collect()
+    }
+    /// The balance and recorded debt of an initialized account, none for any other account.
+    async fn active_balance(&self, _address: [u8; 64]) -> Result<Option<(u128, u128)>, String> {
+        Ok(None)
+    }
+    /// P19: whether the chain shows that the call `nonce` of `wallet` to `to` did not run and no
+    /// longer can.
+    async fn never_ran(&self, _wallet: &[u8; 64], _nonce: u64, _to: &[u8; 64]) -> bool {
+        false
+    }
+    /// 3.1: wake the event reader on a send and return to idle after its effect.
+    fn waiting_for_effect(&self, _waiting: bool) {}
+    /// 3.1: the source advanced every cursor and suppresses old events.
+    fn cursors_advanced(&self) -> bool {
+        false
+    }
+    /// P10: how long ago the last read of the event view got its newest block.
+    fn newest_block_age(&self) -> Duration {
+        Duration::ZERO
+    }
+    /// 3.1: whether the last read of the event view lacks events that no Block Manager which
+    /// answers has. They come with a later read.
+    fn incomplete(&self) -> bool {
+        false
+    }
     /// P3, P19: recover ingress facts omitted from the initial Wallet
     /// history for the nonces of certificates restored from sealed state.
     async fn restored_calls(&self, _nonces: &[u64]) -> Result<Vec<Event>, String> {
         Ok(Vec::new())
     }
-    /// Reads a batch for startup, before the runtime serves deal lookups.
     async fn next_events(&self) -> Result<ChainUpdate, String>;
-    /// Applies one batch to the running event view. The network adapter advances the cursors
-    /// used by a deal lookup once `apply` returns (3.1, P10).
-    async fn read_view(&self, apply: &mut (dyn FnMut(ChainUpdate) + Send)) -> Result<(), String> {
+    /// Signal the start after any wait for the next block, before fetching the view.
+    async fn read_view(
+        &self,
+        started: &mut (dyn FnMut() + Send),
+        apply: &mut (dyn FnMut(ChainUpdate) + Send),
+    ) -> Result<(), String> {
+        started();
         apply(self.next_events().await?);
         Ok(())
     }
-    async fn lookup_deal(&self, deal: [u8; 64]) -> Result<ChainUpdate, String>;
     /// G8, X1: the native SHELL balance of the stream account `stream` in the
     /// authenticated account read; none when unknown.
     async fn stream_balance(&self, _stream: [u8; 64]) -> Option<u128> {
         None
     }
-    /// P19: whether the account `account` is frozen in the authenticated account read; none when
-    /// unknown.
-    async fn frozen(&self, _account: [u8; 64]) -> Option<bool> {
+    /// P7, P19: the money and the storage rent of the account `account` in one authenticated
+    /// account read; none when unknown.
+    async fn funds(&self, _account: [u8; 64]) -> Option<Funds> {
         None
     }
-    /// B §2 and §5: the confirmed Mining Root covers this endpoint's whole idle interval.
-    async fn idle_boost_eligible(&self, _endpoint: [u8; 32], _from: u64, _through: u64) -> bool {
-        false
+    /// P15: the money of a `close` of the deal `stream` at the chain time `now`, from one
+    /// authenticated account read (`stream_opening::close_funding`); none when unknown.
+    async fn close_funding(&self, _stream: [u8; 64], _now: u64) -> Option<u128> {
+        Some(0)
+    }
+    /// B §2 and §5: whether an admission of this endpoint to the mining list covers a part of the
+    /// idle interval, which Boosts then credits. `None` while the events of the provider cannot be
+    /// read whole.
+    async fn idle_boost_eligible(
+        &self,
+        endpoint: [u8; 32],
+        from: u64,
+        through: u64,
+    ) -> Option<bool> {
+        let Some(market) = self.market() else {
+            return Some(false);
+        };
+        let history = mining::admissions(self, &market, &endpoint).await.ok()?;
+        Some(mining::covers_part(&history, from, through))
     }
     /// P7, B5: the view also follows the book of a model that a `config`
     /// selects, from its first row.
@@ -186,8 +277,28 @@ pub trait Chain: Send + Sync {
         nonce_ms: u64,
         call: WalletCall,
     ) -> Result<(), SendError>;
+    /// G6: adapters that sign wallet calls use the reserve of the checked attempt.
+    async fn wallet_send_with_fuel(
+        &self,
+        wallet: &[u8],
+        nonce: u64,
+        call: WalletCall,
+        _fuel: u128,
+    ) -> Result<(), SendError> {
+        self.wallet_send(wallet, nonce, call).await
+    }
     /// W1: operator calls report the actual nonce, including after a
     /// definitive refusal. The network adapter waits for a new block.
+    async fn operator_send_funded(
+        &self,
+        wallet: &[u8],
+        nonce: u64,
+        call: WalletCall,
+        _fuel: u128,
+    ) -> (u64, Result<(), SendError>) {
+        self.operator_send(wallet, nonce, call).await
+    }
+
     async fn operator_send(
         &self,
         wallet: &[u8],
@@ -197,14 +308,38 @@ pub trait Chain: Send + Sync {
         (nonce, self.wallet_send(wallet, nonce, call).await)
     }
 
+    /// K4: the external message with this ingress nonce with which the wallet's owner moves `to`,
+    /// the wallet itself or its Boosts, to `code`; its result comes as for `wallet_send`.
+    async fn code_upgrade(
+        &self,
+        _wallet: &[u8],
+        _nonce_ms: u64,
+        _to: [u8; 64],
+        _code: &tee_market_api::StreamCode,
+    ) -> Result<(), SendError> {
+        Err(SendError::Refused("no network node".into()))
+    }
     /// P19, AVM SDK `statuses-and-errors.md`: one `network-status` read of the message
     /// `message_hash` at `node`, the node that queued it; the node's text when the message left
     /// the queue without being consumed. Any other answer decides nothing.
     async fn message_status(&self, _node: &str, _message_hash: &str) -> Option<String> {
         None
     }
+    /// K4: the executable of `selected`, which the contract `verifier` runs; none while the network
+    /// has not given it yet.
+    async fn selected_code(
+        &self,
+        _verifier: [u8; 64],
+        _selected: crate::network::code::Selected,
+    ) -> Option<Arc<[u8]>> {
+        None
+    }
+    /// K4: `selected_code` for a selection that a later one has replaced.
+    async fn earlier_code(&self, _selected: crate::network::code::Selected) -> Option<Arc<[u8]>> {
+        None
+    }
     /// P7, K1: the actual native account at the K1 address of the model's book.
-    async fn book_account(&self, _model: &str) -> Result<BookAccount, String> {
+    async fn book_account(&self, _model: &str, _method: u64) -> Result<BookAccount, String> {
         Err("no network node".into())
     }
     /// K1: the published packages of the market on this adapter's network, if known.
@@ -235,14 +370,45 @@ pub trait Chain: Send + Sync {
     async fn initialized(&self, _account: [u8; 64]) -> Result<bool, String> {
         Err("no network node".into())
     }
-    /// P7, K2: the approved fixed amount to fund an absent Book.
+    /// P7, K2: the approved fixed opening funding of a Book.
     async fn book_init_funding(&self) -> Result<u128, String> {
         Err("no network node".into())
     }
     /// P7, K1, K2: the external deploy of the model's book, signed with the seller's key.
-    async fn deploy_book(&self, _wallet: &[u8], _model: &str) -> Result<(), SendError> {
+    async fn deploy_book(
+        &self,
+        _wallet: &[u8],
+        _model: &str,
+        _method: u64,
+    ) -> Result<(), SendError> {
         Err(SendError::Refused("no network node".into()))
     }
+}
+
+/// P7, P19: what one authenticated account read gives of an account's money.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Funds {
+    pub shell: u128,
+    pub rent: Rent,
+    /// B2: the offers' money that a Book holds; 0 in any other account.
+    pub held: u128,
+}
+impl Funds {
+    pub fn new(shell: u128, rent: Rent, data: &[u8]) -> Self {
+        let book = data.strip_prefix(&[tee_market_api::ROLE_BOOK]);
+        let book = book.and_then(|book| tee_market_api::book::Header::decode_control(book).ok());
+        let held = book.map_or(0, |book| book.liabilities);
+        Self { shell, rent, held }
+    }
+}
+
+/// K1: the Boosts account of the wallet `wallet`, on a network whose packages are known.
+pub(crate) fn boosts_account(
+    market: Option<tee_market_api::Shared>,
+    wallet: &[u8; 64],
+) -> Option<[u8; 64]> {
+    let wallet = tee_market_api::Address(*wallet);
+    market.map(|market| tee_market_api::k1::boosts(&market, &wallet).0)
 }
 
 /// The seller's TLS key; it persists only in the seller program's own state
@@ -296,29 +462,26 @@ impl TlsIdentity {
     /// it there with `PUT /v1/tool/state` (T §10.12).
     pub async fn load(miner_socket: PathBuf) -> Result<(Self, Value), String> {
         let miner = miner_client(miner_socket)?;
-        let response = miner
-            .get("http://miner/v1/tool/state")
-            .send()
-            .await
-            .map_err(|_| "seller state unavailable")?;
-        if response.status() == http::StatusCode::NOT_FOUND {
+        let mut pause = 0;
+        let bytes = loop {
+            let (status, bytes) = start_answer(&miner, "http://miner/v1/tool/state").await;
+            if status.is_success() {
+                break bytes;
+            }
+            if status != http::StatusCode::NOT_FOUND {
+                return Err("seller state unavailable".into());
+            }
             let identity = Self::generate()?;
             let state = json!({"unsent":[]});
-            put_state(&miner, &identity, &state)
-                .await
-                .map_err(|_| "cannot keep the seller TLS key")?;
-            return Ok((identity, state));
-        }
-        if !response.status().is_success() {
-            return Err("seller state unavailable".into());
-        }
-        let bytes = Zeroizing::new(
-            response
-                .bytes()
-                .await
-                .map_err(|_| "seller state unavailable")?
-                .to_vec(),
-        );
+            match put_state(&miner, &identity, &state, 0).await {
+                Ok(()) => return Ok((identity, state)),
+                Err(error) if error.status == 413 => {
+                    return Err("cannot keep the seller TLS key".into());
+                }
+                // The write may have happened: the state is read again before a new key.
+                Err(_) => start_pause(&mut pause, "PUT /v1/tool/state").await,
+            }
+        };
         let mut state = strict_json(&bytes).map_err(|_| "malformed seller state")?;
         let Some(Value::String(text)) = state.as_object_mut().and_then(|o| o.remove("tls")) else {
             return Err("malformed seller state".into());
@@ -337,7 +500,8 @@ impl TlsIdentity {
     pub fn certificate_der(&self) -> Vec<u8> {
         self.certificate.clone()
     }
-    fn acceptor(&self) -> Result<tokio_rustls::TlsAcceptor, String> {
+    /// P9: only a buyer that `runtime` knows gets a connection.
+    fn acceptor(&self, runtime: Arc<Runtime>) -> Result<tokio_rustls::TlsAcceptor, String> {
         // The certificate is self-signed; buyers authenticate its attested SPKI.
         let certified = Arc::new(CertifiedKey::new(
             vec![self.certificate.clone().into()],
@@ -351,7 +515,7 @@ impl TlsIdentity {
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| "cannot configure seller TLS")?
-        .with_no_client_auth()
+        .with_client_cert_verifier(Arc::new(Known(move |key: &_| runtime.knows_buyer(key))))
         .with_cert_resolver(Arc::new(CertificateResolver(certified)));
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         config.send_tls13_tickets = 0;
@@ -429,6 +593,8 @@ struct LocalData {
     wallet: Option<Zeroizing<Vec<u8>>>,
 }
 struct Completion {
+    // P12, P13: capture this at completion, before waiting for a wallet drain.
+    completed_ms: u64,
     admission: Admission,
     certificate: Option<Value>,
     certified: bool,
@@ -437,12 +603,11 @@ struct Completion {
     /// X6: the proved C2 buyer key of a protected request, whose package is
     /// kept until acknowledged.
     protected: Option<[u8; 32]>,
+    incomplete: bool,
 }
 
 struct PendingReceipt {
     id: String,
-    stored: bool,
-    sent: bool,
     /// X6.2: the core keeps a protected package until the buyer's verified
     /// acknowledgement; only then may it be deleted. X6.2: it keeps the
     /// proved C2 buyer key of its deal, which authorizes only the read and
@@ -452,9 +617,16 @@ struct PendingReceipt {
     /// it with an empty id while its deal lasts, so an identical
     /// acknowledgement stays idempotent.
     acked: Option<[u8; 32]>,
+    /// X6: the core gave its final record without a complete package. Nothing
+    /// can acknowledge it, so it is kept only while its deal lasts.
+    incomplete: bool,
 }
 
 type Receipts = HashMap<([u8; 64], u64), PendingReceipt>;
+
+/// The certificate, `certified`, the receipt envelope, and whether protected
+/// evidence is incomplete.
+type ReceiptRead = (Option<Value>, bool, Option<Value>, bool);
 
 /// The parts of the seller program's Sandbox run (GOSH Sandbox §§1-5). Its module route is
 /// `module_hosting::ModuleHosting`.
@@ -462,37 +634,53 @@ pub struct SandboxRun {
     pub lifecycle: crate::sandbox_run::Lifecycle,
     pub market: Arc<dyn crate::sandbox_run::Market>,
     pub hosting: Arc<dyn crate::sandbox_run::Hosting>,
-    pub appraiser: Arc<dyn crate::daughter::Appraiser>,
+    pub authorization: Arc<dyn crate::daughter::Authorization>,
 }
 
 pub struct Runtime {
     seller: Shared,
     miner: reqwest::Client,
+    miner_socket: PathBuf,
     chain: Arc<dyn Chain>,
     tls: TlsIdentity,
     local: AsyncMutex<LocalData>,
     /// T §10.7: receipt IDs by stream and request number, owned by the dispatcher.
+    store: Arc<AsyncMutex<()>>,
     dispatch: AsyncMutex<Receipts>,
+    /// X6.2: the C2 buyers of the protected receipts that `dispatch` keeps, also of ended deals.
+    readers: Mutex<HashSet<[u8; 32]>>,
+    /// T §10.7: the finished receipts that the miner is still to delete.
+    deletes: Mutex<Vec<String>>,
     /// P18: wakes the one task that drains the wallet write queue.
     wake: Notify,
-    /// T §10.4: wakes a tool-data read after its failure at the next read of its event view.
+    /// Every read of the event view: T §10.4 wakes a tool-data read after its failure, and
+    /// `viewed` looks at the deals of the running requests again.
     chain_read: Notify,
+    drained: Notify,
     refresh_lock: AsyncMutex<()>,
+    /// Requests missing a handover subscribe to the next background read.
+    next_view: Mutex<watch::Sender<Option<bool>>>,
     writes: Mutex<VecDeque<WalletCall>>,
+    /// P19: suppress repeated reports while the same queued work awaits funding.
+    shortages: Mutex<HashSet<([u8; 64], String, u128)>>,
     completions: Mutex<VecDeque<Completion>>,
     controls: Mutex<VecDeque<Action>>,
     nonce: AsyncMutex<u64>,
+    observed_nonce: std::sync::atomic::AtomicU64,
     /// P13: the guest clock the seller program reads and sets.
     clock: Arc<dyn GuestClock>,
+    /// P2: wakes the buyer listener after a `config` was applied.
+    configured: Notify,
     /// P17, T §6.1: a body made the miner start fresh with new keys.
     fresh: Notify,
     /// X6: the qualifications obtained for buyers.
     qualifications: evidence::Qualifications,
-    /// The network, registration digest and evidence profile a test supplies.
+    /// The protected facts a test supplies.
     #[cfg(test)]
-    test_identities: Mutex<Option<evidence::Signed>>,
-    /// T §10.6: the buyer sockets held now, from accept until close.
-    buyers: Arc<AtomicUsize>,
+    test_facts: Mutex<Option<evidence::ProtectedFacts>>,
+    /// T §10.6, X6.2: the buyer sockets held now, from accept until close, and
+    /// the qualifications.
+    buyers: Arc<Buyers>,
     /// T §10.6: the descriptors this process held when it began to serve.
     descriptors_at_serve: AtomicUsize,
 }
@@ -506,13 +694,18 @@ impl Runtime {
         clock: Arc<dyn GuestClock>,
     ) -> Result<Arc<Self>, String> {
         let seller = seller.0;
+        // The standalone facade supplies its own store. Here only the miner
+        // can tell whether a complete replacement will fit (T §6.1).
+        seller.signer_paused.store(true, Ordering::SeqCst);
+        seller.room.store(0, Ordering::SeqCst);
         if seller.identities.tls_spki_sha256 != tls.spki_sha256() {
             return Err("seller TLS identity does not match the generated key".into());
         }
-        let miner = miner_client(miner_socket)?;
+        let miner = miner_client(miner_socket.clone())?;
         Ok(Arc::new(Self {
             seller,
             miner,
+            miner_socket,
             chain,
             tls,
             local: AsyncMutex::new(LocalData {
@@ -522,20 +715,28 @@ impl Runtime {
                 policy_seq: None,
                 wallet: None,
             }),
+            store: Arc::new(AsyncMutex::new(())),
             dispatch: AsyncMutex::new(Receipts::new()),
+            readers: Mutex::default(),
+            deletes: Mutex::default(),
             wake: Notify::new(),
             chain_read: Notify::new(),
+            drained: Notify::new(),
             refresh_lock: AsyncMutex::new(()),
+            next_view: Mutex::new(watch::Sender::new(None)),
             writes: Mutex::new(VecDeque::new()),
+            shortages: Mutex::default(),
             completions: Mutex::new(VecDeque::new()),
             controls: Mutex::new(VecDeque::new()),
             nonce: AsyncMutex::new(0),
+            observed_nonce: Default::default(),
             clock,
+            configured: Notify::new(),
             fresh: Notify::new(),
             qualifications: evidence::Qualifications::default(),
             #[cfg(test)]
-            test_identities: Mutex::new(None),
-            buyers: Arc::new(AtomicUsize::new(0)),
+            test_facts: Mutex::new(None),
+            buyers: Arc::default(),
             descriptors_at_serve: AtomicUsize::new(0),
         }))
     }
@@ -562,6 +763,7 @@ impl Runtime {
     ) -> Result<Arc<Self>, String> {
         let miner = miner_client(miner_socket.clone())?;
         let wallet = restored_wallet(&miner, &*chain).await?;
+        let wallet_after_body = wallet.is_none();
         let view = seller([0; 32], wallet.unwrap_or([0; 32]), [0; 32])?.0;
         let (mut events, mut ids) = (Vec::new(), HashSet::new());
         let mut pause = 0;
@@ -577,7 +779,10 @@ impl Runtime {
             )
             .await
             {
-                break sent;
+                // T §6.1, §10.13: a cleared release view makes no keys, so a new miner still waits.
+                if sent.1["critical_at"].is_u64() || miner_sign_key(&miner).await.is_some() {
+                    break sent;
+                }
             }
         };
         // P1, P7: the miner's tool data answers only after that first body;
@@ -645,6 +850,23 @@ impl Runtime {
             .flatten()
             .filter_map(|v| v["nonce"].as_u64())
             .collect();
+        // P1, P19: after a handoff the first view had no wallet. Replay its
+        // deals before the recovered invoice outcomes, as on a restart.
+        if wallet_after_body && !nonces.is_empty() {
+            loop {
+                match chain.next_events().await {
+                    Ok(update) => {
+                        read = update.block_time_ms;
+                        keep_once(&mut events, &mut ids, update.events);
+                        pause = 0;
+                        break;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(failed_read_pause(&mut pause, &view, &*clock)).await
+                    }
+                }
+            }
+        }
         // M §5.8: a failed Wallet page is a failed startup read.
         let calls = loop {
             match chain.restored_calls(&nonces).await {
@@ -652,12 +874,7 @@ impl Runtime {
                 Err(_) => tokio::time::sleep(failed_read_pause(&mut pause, &view, &*clock)).await,
             }
         };
-        for call in calls.into_iter().rev() {
-            if ids.insert(call.id.clone()) {
-                let at = events.partition_point(|event| event.block_time < call.block_time);
-                events.insert(at, call);
-            }
-        }
+        finish_history(&mut events, &mut ids, calls);
         let runtime = Self::new(seller, miner_socket, chain, tls, clock)?;
         runtime.local.lock().await.tls_declared = declared;
         // P13: the read that gave the delivered body. That
@@ -668,68 +885,206 @@ impl Runtime {
         // known before the events of this start apply; the first refresh
         // installs the config as usual (T §10.4).
         know_config(&runtime.miner, &runtime.seller, &*runtime.chain).await;
-        let _ = runtime.seller.apply_update(read, events, &*runtime.clock);
+        let _ = runtime.apply_update(ChainUpdate {
+            block_time_ms: read,
+            events,
+        });
+        runtime.open_selection().await;
         // P17: that body was this start's.
         runtime.seller.admitted_delivered(delivered);
+        runtime.read_owned().await;
         Ok(runtime)
     }
-    /// P3, T §10.7: stores unsent certificates with the TLS key and marks
-    /// the tracked certificates as stored. A `413 too_large` stops admission
-    /// until the state shrinks and a store succeeds (T §15, P10); it still
-    /// permits sending certificates from memory only when the miner does not
-    /// seal (M P10, T §10.7).
-    async fn save_state(&self, receipts: &mut Receipts) -> bool {
+    /// P3, T §10.7: stores unsent certificates with the TLS key. A failed store stops admission
+    /// until one succeeds, after a `413 too_large` once the state shrinks
+    /// (T §15, P10); a `413` still permits sending certificates from memory
+    /// only when the miner does not seal (M P10, T §10.7).
+    async fn save_state(&self) -> bool {
+        self.store_snapshot(false).await
+    }
+
+    pub(crate) fn assignments(&self) -> &crate::sandbox_run::Assignments {
+        &self.seller.assignments
+    }
+
+    pub(crate) async fn save_assignments(&self) -> bool {
+        self.store_snapshot(true).await
+    }
+
+    async fn store_snapshot(&self, assignment: bool) -> bool {
+        // A later snapshot must never be overwritten by an older admission.
+        let _store = self.store.lock().await;
         // M P10: a withheld send tries the store again until it fits.
-        if self.seller.withholding() {
+        if assignment || self.seller.withholding() {
             self.seller.retry_state();
         }
         let Some(state) = self.seller.take_state() else {
             return !self.seller.withholding();
         };
-        match put_state(&self.miner, &self.tls, &state).await {
+        let bytes = self.seller.keep_room();
+        match put_state(&self.miner, &self.tls, &state, bytes).await {
             Ok(()) => {
                 self.seller.state_refused(false);
-                // Only this dispatcher adds tracked certificates. A snapshot
-                // includes each one unless its stream recorded it or ended.
-                for receipt in receipts.values_mut() {
-                    receipt.stored = true;
-                }
                 true
             }
-            Err(error) if error.status == 413 => {
+            Err(error) => {
                 self.seller.state_refused(true);
-                !self.seller.withholding()
-            }
-            Err(_) => {
-                self.seller.unsent_failed();
-                false
+                if error.status == 413 && !assignment {
+                    !self.seller.withholding()
+                } else {
+                    self.seller.unsent_failed();
+                    false
+                }
             }
         }
     }
-    fn receipt_sent(receipts: &mut Receipts, call: &WalletCall) {
-        if !matches!(call.method.as_str(), "invoice" | "refusal") {
-            return;
+    /// P10: only an accepted PUT measures space beside the other tools.
+    /// Grow with the actual outstanding work. At the disk edge ask for
+    /// exactly one more certificate, without changing the last good state
+    /// or marking any existing send refused when the probe fails.
+    async fn reserve_record(&self) -> Option<usize> {
+        let held = self.seller.held_bytes();
+        let need = held + self.seller.record_size();
+        if self.seller.room.load(Ordering::SeqCst) >= need {
+            return Some(self.seller.room.load(Ordering::SeqCst));
         }
-        if let Some(receipt) = call.body["n"]
-            .as_u64()
-            .and_then(|n| receipts.get_mut(&(call.to, n)))
-        {
-            receipt.sent = true;
+        let state = self.seller.snapshot();
+        // Extend the working set geometrically, but do not allocate a
+        // snapshot larger than T §6.1 even for a rejected probe.
+        let grow = (held + need).min(crate::state::SEALED_STATE);
+        if need > grow {
+            return None;
+        }
+        let room = match put_state(&self.miner, &self.tls, &state, grow).await {
+            Ok(()) => grow,
+            Err(error) if error.status == 413 && grow > need => {
+                if put_state(&self.miner, &self.tls, &state, need)
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
+                need
+            }
+            Err(_) => return None,
+        };
+        Some(room)
+    }
+
+    /// G8, X1: each deal's actual native balance, read after the event view;
+    /// P19: so is the state of each frozen contract that refused a call; B §2: so is whether each
+    /// new version earns; W1: so is the key of a paused seller.
+    async fn read_accounts(&self) {
+        self.read_signer().await;
+        futures_util::stream::iter(self.seller.streams())
+            .for_each_concurrent(None, |stream| async move {
+                // P12: the finalized native S1 replay bits cover both #13 and #14,
+                // including a lost Book report. Keep a single balance observation.
+                if self.seller.read_settlements(&stream) {
+                    if let Ok(Some(account)) = self.chain.native_account(stream).await {
+                        self.seller.finalized_account(&stream, &account);
+                        self.seller.stream_balance(&stream, Some(account.shell));
+                        return;
+                    }
+                }
+                let balance = self.chain.stream_balance(stream).await;
+                self.seller.stream_balance(&stream, balance);
+            })
+            .await;
+        self.read_owned().await;
+        for account in self.seller.unpaid_accounts() {
+            self.funded(account).await;
+        }
+        for (model, provider, signed_at) in self.seller.unread_versions() {
+            if let Some(earns) = self.earns(&model, &provider, signed_at).await {
+                self.seller
+                    .version_earns(&model, &provider, signed_at, earns);
+            }
         }
     }
 
-    /// G8, X1: each deal's actual native balance, read after the event view; P19: so is the state
-    /// of each frozen contract that refused a call.
-    async fn read_accounts(&self) {
-        for stream in self.seller.streams() {
-            let balance = self.chain.stream_balance(stream).await;
-            self.seller.stream_balance(&stream, balance);
-        }
-        for account in self.seller.frozen_accounts() {
-            if self.chain.frozen(account).await == Some(false) {
-                self.seller.unfrozen(&account);
+    /// P19: whether a call without an outcome never ran. G8: the finalized balance of each account
+    /// of the seller wallet whose read is due. A read without an answer stays due.
+    async fn read_owned(&self) {
+        let identities = &self.seller.identities;
+        let wallet = &identities.wallet_address;
+        for (nonce, to) in self.seller.unresolved_calls() {
+            if self.chain.never_ran(wallet, nonce, &to).await {
+                self.seller.never_ran(nonce);
+            } else if self.seller.withdrawal_pending(nonce) {
+                if let Ok(Some(book)) = self.chain.native_account(to).await {
+                    self.seller.reconcile_withdrawal(nonce, &book);
+                }
             }
         }
+        let others = self.chain.owned_accounts(wallet, &identities.wallet);
+        let due = self.seller.due_accounts(&others);
+        futures_util::stream::iter(due)
+            .for_each_concurrent(None, |account| async move {
+                if self.seller.book_model(&account).is_some() {
+                    self.funded(account).await;
+                    return;
+                }
+                if Some(account) == boosts_account(self.chain.market(), wallet) {
+                    let boost = async {
+                        let native = self.chain.native_account(account).await.ok()??;
+                        let state = crate::mining::Boosts::read(&native.data).ok()?;
+                        let (balance, rent) = self.chain.active_balance(account).await.ok()??;
+                        let floor = state.working_floor(rent).ok()?;
+                        let available = balance.min(native.shell);
+                        if let Ok(Some(message)) | Err(message) =
+                            state.working_balance(available, rent)
+                        {
+                            eprintln!("Boosts working balance: {message}");
+                        }
+                        self.seller.restore_boosts(account, available, floor);
+                        Some(())
+                    };
+                    if boost.await.is_none() {
+                        self.seller.account_unread(&account);
+                    }
+                    return;
+                }
+                match self.chain.active_balance(account).await {
+                    Ok(Some((balance, debt))) => {
+                        self.seller.restore_account(account, balance, debt)
+                    }
+                    Ok(None) => {}
+                    Err(_) => self.seller.account_unread(&account),
+                }
+            })
+            .await;
+    }
+
+    /// B §2, §3: whether the version `signed_at` of this offer earns idle credit: its Book stored
+    /// it as eligible and the mining list held its endpoint then. None until the Book's account
+    /// shows this version, and while an account cannot be read.
+    async fn earns(&self, model: &str, provider: &str, signed_at: u64) -> Option<bool> {
+        let (wallet, endpoint) = (
+            self.seller.identities.wallet_address,
+            provider_digest(provider),
+        );
+        let book = self.chain.native_account(self.seller.book(model)).await;
+        let book = book.ok()??.data;
+        let (eligible, at) = mining::stored_version(&book, &wallet, &endpoint, signed_at)?;
+        if !eligible {
+            return Some(false);
+        }
+        self.chain.idle_boost_eligible(endpoint, at, at + 1).await
+    }
+
+    async fn open_selection(&self) {
+        open_selection(&self.seller, &*self.chain).await;
+    }
+
+    /// P7, P19, G8: whether the account has its fixed minimum; an unknown state holds nothing.
+    /// What a Book lacks is on its way then.
+    async fn funded(&self, account: [u8; 64]) -> bool {
+        let funds = self.chain.funds(account).await;
+        if funds.is_none() {
+            self.seller.account_unread(&account);
+        }
+        funds.is_none_or(|funds| self.seller.account_funds(&account, &funds))
     }
 
     pub async fn refresh(&self) -> Result<(), SellerError> {
@@ -737,11 +1092,12 @@ impl Runtime {
         let local = self.refresh_local(true).await;
         let mut clock = Ok(());
         self.chain
-            .read_view(&mut |update| clock = self.apply_update(update))
+            .read_view(&mut || {}, &mut |update| clock = self.apply_update(update))
             .await
             .map_err(|_| SellerError::not_ready())?;
+        self.open_selection().await;
         self.read_accounts().await;
-        self.dispatch_actions().await?;
+        self.dispatch_actions(None).await?;
         local?;
         clock
     }
@@ -800,17 +1156,30 @@ impl Runtime {
                 .map_err(|_| SellerError::not_ready())?
                 .to_vec();
             if name == "wallet" {
-                let wallet = Zeroizing::new(bytes);
+                let mut wallet = Zeroizing::new(bytes);
+                let id = wallet_id(&wallet, &*self.chain).ok_or_else(SellerError::not_ready)?;
+                if id != self.seller.identities.wallet {
+                    return Err(SellerError::not_ready());
+                }
+                wallet.drain(..32);
                 let key = self
                     .chain
                     .wallet_public_key(&wallet)
                     .map_err(|_| SellerError::not_ready())?;
-                if key != self.seller.identities.wallet {
-                    return Err(SellerError::not_ready());
+                self.declare("wallet_id", id).await?;
+                // GOSH Sandbox §3: a miner that restarted learns the keys of the open rentals again.
+                // The current key is the last.
+                if local.wallet_seq.is_none() {
+                    for kept in self.assignments().order_keys() {
+                        let kept = kept.verifying_key().to_bytes();
+                        self.declare("wallet_ed25519", kept).await?;
+                    }
                 }
                 self.declare("wallet_ed25519", key).await?;
                 local.wallet = Some(wallet);
                 local.wallet_seq = Some(seq);
+                // The last answer was about the key before this one.
+                self.seller.signer_paused.store(true, Ordering::SeqCst);
                 changed = true;
             } else if name == "policy" {
                 // K4, T §15: the operator's resend is an untrusted public
@@ -843,9 +1212,12 @@ impl Runtime {
                 }
                 self.seller.capacity_applied(seq, observation);
                 local.config_seq = Some(seq);
+                self.configured.notify_one();
                 changed = true;
             }
         }
+        self.authorized(local.wallet.as_deref().map(Vec::as_slice))
+            .await;
         drop(local);
         if changed || refresh_status {
             self.refresh_status().await
@@ -907,8 +1279,27 @@ impl Runtime {
         self.seller.update_status_from_read(read, value)
     }
     fn apply_update(&self, update: ChainUpdate) -> Result<(), SellerError> {
-        self.seller
-            .apply_update(update.block_time_ms, update.events, &*self.clock)
+        // W1: the owner client may have advanced this same Wallet in another process.
+        let wallet = self.seller.identities.wallet_address;
+        let observed = update
+            .events
+            .iter()
+            .filter(|e| e.source == wallet && e.name == "tee.wallet.sent")
+            .filter_map(|e| e.data["nonce"].as_u64())
+            .max()
+            .unwrap_or_default();
+        self.observed_nonce
+            .fetch_max(observed, std::sync::atomic::Ordering::Relaxed);
+        if self.chain.cursors_advanced() {
+            self.seller.seen_turn();
+        }
+        let age = self.chain.newest_block_age();
+        self.seller.view_incomplete(self.chain.incomplete());
+        let result =
+            self.seller
+                .apply_read_update(update.block_time_ms, update.events, &*self.clock, age);
+        self.seller.update_event_pace(&*self.chain);
+        result
     }
     /// P13: the guest time in seconds at a use of the clock.
     fn now(&self) -> u64 {
@@ -919,29 +1310,110 @@ impl Runtime {
         self.clock.monotonic_ms()
     }
 
-    async fn dispatch_actions(&self) -> Result<(), SellerError> {
+    /// P12. One serialized producer creates the signed lists before taking
+    /// any wallet lock. An unresolved ingress cannot restart the queue clock.
+    async fn prepare_lists(&self) -> Result<(), SellerError> {
+        let replies = self.seller.due_invoices(self.clock.now_ms(), false);
+        if replies.is_empty() {
+            return Ok(());
+        }
+        // A wallet event can release just one nonce. Reuse each signed
+        // list still waiting for ingress instead of serially signing the
+        // entire backlog before every send. P12 fixes the original for
+        // each (stream, n). Regrouping changes the ordered numbers.
+        let mut ready = self
+            .writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|call| call.body.get("list").is_some())
+            .map(|call| (call.to, call.numbers()))
+            .collect::<HashSet<_>>();
+        let mut failed = false;
+        for rows in replies {
+            let stream = rows[0].to;
+            let Some((model, core)) = self.seller.issue_key(&stream) else {
+                continue;
+            };
+            let originals = rows
+                .iter()
+                .map(|record| {
+                    let n = record.body["n"]
+                        .as_u64()
+                        .ok_or_else(SellerError::malformed)?;
+                    let cert = crate::calls::certificate(&record.body)?;
+                    Ok((n, cert))
+                })
+                .collect::<Result<Vec<_>, SellerError>>()?;
+            let numbers = originals.iter().map(|(n, _)| *n).collect();
+            if ready.remove(&(stream, numbers)) {
+                continue;
+            }
+            match crate::sign_invoice(&self.miner, stream, model, core, &originals).await {
+                Ok(signed) => self
+                    .writes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(signed),
+                Err(_) => {
+                    failed = true;
+                }
+            }
+        }
+        // A later completion or settlement can change a waiting group.
+        // Leave unchanged calls in wallet order, including an unpaid head.
+        if !ready.is_empty() {
+            self.writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|call| {
+                    call.body.get("list").is_none() || !ready.contains(&(call.to, call.numbers()))
+                });
+        }
+        if failed {
+            Err(SellerError::not_ready())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// P18: `aside` takes the offers to sign and the steps of the books (`run_aside`); without one
+    /// each runs in its turn.
+    async fn dispatch_actions(
+        &self,
+        aside: Option<&mpsc::UnboundedSender<Action>>,
+    ) -> Result<(), SellerError> {
         let mut receipts = self.dispatch.lock().await;
         let mut failed = false;
         // T section 10.9: each held probe claim asks for its group's outcome
         // once in each dispatch, so its slots return as soon as it ended.
         self.seller.claims_due();
-        // X6: a deal's qualifications end with the deal.
-        self.qualifications
-            .forget(|deal| self.seller.deal_parties(deal).is_none());
+        // X6, X6.2: a deal's qualifications end with the deal, and their core
+        // routes once they can authorize no request.
+        self.qualifications.forget(
+            |deal| self.seller.deal_parties(deal).is_none(),
+            |deal| {
+                let (_, _, provider, model) = self.seller.deal_parties(deal)?;
+                self.protected_facts(deal, &provider, &model)
+            },
+        );
         // P3, T §15: each finished certificate goes into the kept unsent
         // certificates whatever the clock; sending decides the rest.
         let completions =
             std::mem::take(&mut *self.completions.lock().unwrap_or_else(|e| e.into_inner()));
         // T §10.7: a receipt without a kept certificate can be deleted.
-        let mut deletes = Vec::new();
+        // One without the miner's answer is deleted again.
+        let mut deletes =
+            std::mem::take(&mut *self.deletes.lock().unwrap_or_else(|e| e.into_inner()));
         for completion in completions {
             let key = (completion.admission.deal, completion.admission.n);
-            let protected = completion.protected;
-            match self.seller.finish(
+            let (protected, incomplete) = (completion.protected, completion.incomplete);
+            match self.seller.finish_at(
                 &completion.admission,
                 completion.certificate,
                 completion.certified,
                 completion.receipt,
+                completion.completed_ms,
             ) {
                 Ok(calls) => {
                     if let Some(id) = completion.request_id {
@@ -950,15 +1422,13 @@ impl Runtime {
                         } else {
                             // X6.2: a protected receipt without a kept
                             // certificate waits only for its acknowledgement.
-                            let kept = !calls.is_empty();
                             receipts.insert(
                                 key,
                                 PendingReceipt {
                                     id,
-                                    stored: !kept,
-                                    sent: !kept,
                                     protected,
                                     acked: None,
+                                    incomplete,
                                 },
                             );
                         }
@@ -969,11 +1439,16 @@ impl Runtime {
                         .extend(calls)
                 }
                 Err(_) => {
+                    self.seller.unknown_result(&completion.admission);
                     deletes.extend(completion.request_id);
                     failed = true
                 }
             }
         }
+        *self.readers.lock().unwrap_or_else(|e| e.into_inner()) = receipts
+            .values()
+            .filter_map(|receipt| receipt.protected)
+            .collect();
         // A failing control action is tried again in the next dispatch; the
         // others still run (P16).
         let mut retry = Vec::new();
@@ -996,6 +1471,13 @@ impl Runtime {
                 }
             }
             for action in controls {
+                let action = match (aside, action) {
+                    (Some(aside), action @ (Action::SignOffer { .. } | Action::Book { .. })) => {
+                        let _ = aside.send(action);
+                        continue;
+                    }
+                    (_, action) => action,
+                };
                 if self.run_control(&action).await.is_err() {
                     retry.push(action);
                     failed = true;
@@ -1006,17 +1488,43 @@ impl Runtime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .extend(retry);
+        // Completions and restart replay only wake this dispatcher. Only
+        // a G4 signed list can be submitted by the seller wallet.
+        self.writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|call| {
+                !matches!(call.method.as_str(), "invoice" | "refusal")
+                    || call.body.get("list").is_some()
+            });
+        if self.prepare_lists().await.is_err() {
+            failed = true;
+        }
+        self.writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .make_contiguous()
+            .sort_by_cached_key(|call| self.seller.send_rank(call));
         // T §15, §10.12: try to store the certificate before sending it.
         // After a failed `PUT` other than `413`, the next dispatch saves again.
-        let can_send = self.save_state(&mut receipts).await;
+        let can_send = self.save_state().await;
         // P19: an unpaid wallet sends nothing before a newer block.
+        {
+            let writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+            self.shortages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(to, method, _)| {
+                    writes.iter().any(|c| &c.to == to && &c.method == method)
+                });
+        }
         let count = if self.seller.wallet_unpaid() {
             0
         } else {
             self.writes.lock().unwrap_or_else(|e| e.into_inner()).len()
         };
         for _ in 0..count {
-            let Some(call) = self
+            let Some(mut call) = self
                 .writes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1045,8 +1553,26 @@ impl Runtime {
                 }
                 continue;
             }
+            if matches!(call.method.as_str(), "invoice" | "refusal") && call.value > 0 {
+                // G6, P12: keep the signed group queued before allocating a
+                // nonce if the wallet cannot fund this list and its report.
+                if let Some(balance) = self
+                    .chain
+                    .wallet_balance(self.seller.identities.wallet_address)
+                    .await
+                {
+                    if balance < call.invoice_budget()? {
+                        self.writes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(call);
+                        continue;
+                    }
+                }
+            }
             // P8, P16: the next `sell` of an offer, or handover of a deal, waits
             // for the outcome of the one before.
+            let fuel = self.seller.call_fuel(&call);
             if !self.seller.flight_free(&call) {
                 self.writes
                     .lock()
@@ -1054,8 +1580,34 @@ impl Runtime {
                     .push_back(call);
                 continue;
             }
+            // P15: a close brings what the deal lacks now. Without the account's state it waits.
+            if call.method == "close" {
+                let now = self.seller.newest_block_s();
+                let Some(value) = self.chain.close_funding(call.to, now).await else {
+                    self.writes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(call);
+                    failed = true;
+                    continue;
+                };
+                call.value = value;
+            }
+            if !self.can_pay(&call, fuel).await {
+                self.writes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(call);
+                continue;
+            }
             let mut nonce = self.nonce.lock().await;
-            let Ok(next_nonce) = wallet_nonce(*nonce, self.clock.now_ms()) else {
+            let Ok(next_nonce) = wallet_nonce(
+                (*nonce).max(
+                    self.observed_nonce
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                ),
+                self.clock.now_ms(),
+            ) else {
                 self.writes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1064,7 +1616,10 @@ impl Runtime {
                 continue;
             };
             let local = self.local.lock().await;
-            let Some(wallet) = local.wallet.as_ref() else {
+            let active = self
+                .authorized(local.wallet.as_deref().map(Vec::as_slice))
+                .await;
+            let Some(wallet) = local.wallet.as_ref().filter(|_| active) else {
                 self.writes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1083,8 +1638,7 @@ impl Runtime {
             }
             // M P10, P19: a sealing miner stores the nonce with the
             // certificate before the send that uses it.
-            if self.seller.record_nonce(&call, next_nonce) && !self.save_state(&mut receipts).await
-            {
+            if call.method == "invoice" && self.seller.sealing() && !self.save_state().await {
                 self.seller.flight_unsent(next_nonce);
                 self.writes
                     .lock()
@@ -1093,15 +1647,18 @@ impl Runtime {
                 failed = true;
                 continue;
             }
+            self.seller.update_event_pace(&*self.chain);
             *nonce = next_nonce;
+            let handover = call.method == "handover";
             match self
                 .chain
-                .wallet_send(wallet, next_nonce, call.clone())
+                .wallet_send_with_fuel(wallet, next_nonce, call.clone(), fuel)
                 .await
             {
                 // P19: nothing shows that the node refused the call, which may
                 // still run, so it stays in flight with its nonce until its
-                // native outcome; it is not sent again on silence.
+                // native outcome or the chain's proof that it never ran; it is
+                // not sent again on silence.
                 Err(SendError::Unknown { .. }) => {
                     failed = true;
                 }
@@ -1111,6 +1668,7 @@ impl Runtime {
                     // this pass.
                     let unpaid = error.contains(UNPAID);
                     self.seller.flight_unsent(next_nonce);
+                    self.seller.update_event_pace(&*self.chain);
                     let mut writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
                     if unpaid {
                         writes.push_front(call);
@@ -1126,30 +1684,43 @@ impl Runtime {
                 }
                 Ok(()) => {
                     self.seller.paid();
-                    Self::receipt_sent(&mut receipts, &call);
                 }
             }
             drop(local);
             drop(nonce);
+            // P16: a deal read during this send gets its handover in the next dispatch, before the
+            // calls that still wait here. Each dispatch sends the handovers of its start and then
+            // at least one other call, so besides the calls before it a call waits for at most one
+            // handover of each new deal and for the certificates of the closing ones.
+            if !handover && self.seller.handover_waits() {
+                self.wake.notify_one();
+                break;
+            }
         }
-        self.save_state(&mut receipts).await;
-        // A wallet send after 413 leaves the receipt pending until a PUT
-        // stores its certificate or the stream records it or ends.
+        self.save_state().await;
+        // P12: the miner retains each original through settlement, including
+        // a silent W1 attempt and a rejected list awaiting a new signature.
         receipts.retain(|(stream, n), receipt| {
-            let ready = (receipt.sent && receipt.stored
-                || self.seller.kept_receipt(stream, *n).is_none())
-                && (receipt.protected.is_none() || receipt.acked.is_some());
+            let lasts = self.seller.deal_parties(stream).is_some();
+            let ready = self.seller.kept_receipt(stream, *n).is_none()
+                && (receipt.protected.is_none()
+                    || receipt.acked.is_some()
+                    || receipt.incomplete && !lasts);
             if ready && !receipt.id.is_empty() {
                 deletes.push(std::mem::take(&mut receipt.id));
             }
-            !ready || receipt.protected.is_some() && self.seller.deal_parties(stream).is_some()
+            !ready || receipt.protected.is_some() && lasts
         });
         for id in deletes {
-            let _ = self
+            let deleted = self
                 .miner
                 .delete(format!("http://miner/v1/receipts/{id}"))
                 .send()
                 .await;
+            if deleted.map_or(true, |answer| unanswered(answer.status())) {
+                let mut deletes = self.deletes.lock().unwrap_or_else(|e| e.into_inner());
+                deletes.push(id);
+            }
         }
         if failed {
             Err(SellerError::not_ready())
@@ -1158,10 +1729,46 @@ impl Runtime {
         }
     }
 
+    async fn can_pay(&self, call: &WalletCall, fuel: u128) -> bool {
+        let Ok(needed) = call.cost_with_fuel(fuel) else {
+            // The encoder reports malformed calls through the usual refusal path.
+            return true;
+        };
+        let Ok(shortfall) = self
+            .chain
+            .wallet_shortfall(self.seller.identities.wallet_address, needed)
+            .await
+        else {
+            return false;
+        };
+        let mut shortages = self.shortages.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (call.to, call.method.clone(), needed);
+        if let Some((needed, balance)) = shortfall {
+            if shortages.insert(key) {
+                println!(
+                    "{}",
+                    json!({"wallet_unpaid":{"method":call.method,"to":hex::encode(call.to),"needed":needed.to_string(),"held":balance.to_string(),"missing":(needed-balance).to_string()}})
+                );
+            }
+            return false;
+        }
+        shortages.remove(&key);
+        true
+    }
+
     /// W1, P19, GOSH Sandbox §5: one Sandbox call of the seller wallet, in the same nonce order
     /// as the market's calls. Only a node's refusal, or nothing sent, is a refusal; a lost answer
     /// is unknown and its nonce stays used.
     pub async fn sandbox_send(&self, call: WalletCall) -> crate::sandbox_run::Submission {
+        let fuel = self.seller.call_fuel(&call);
+        self.sandbox_funded(call, fuel).await
+    }
+
+    pub(crate) async fn sandbox_funded(
+        &self,
+        call: WalletCall,
+        fuel: u128,
+    ) -> crate::sandbox_run::Submission {
         use crate::sandbox::Outcome;
         use crate::sandbox_run::Submission;
         let not_sent = Submission {
@@ -1170,22 +1777,68 @@ impl Runtime {
             status: None,
         };
         let mut nonce = self.nonce.lock().await;
-        let Ok(next_nonce) = wallet_nonce(*nonce, self.clock.now_ms()) else {
+        let Ok(next_nonce) = wallet_nonce(
+            (*nonce).max(
+                self.observed_nonce
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            self.clock.now_ms(),
+        ) else {
             return not_sent;
         };
         let local = self.local.lock().await;
-        let Some(wallet) = local.wallet.as_ref() else {
+        let active = self
+            .authorized(local.wallet.as_deref().map(Vec::as_slice))
+            .await;
+        let Some(wallet) = local.wallet.as_ref().filter(|_| active) else {
             return not_sent;
         };
+        if !self.can_pay(&call, fuel).await {
+            return not_sent;
+        }
         *nonce = next_nonce;
-        let (actual, sent) = self.chain.operator_send(wallet, next_nonce, call).await;
+        let (actual, sent) = self
+            .chain
+            .operator_send_funded(wallet, next_nonce, call, fuel)
+            .await;
         *nonce = actual;
         Submission::of(actual, sent)
     }
 
     /// P1: the wallet key, once the miner's tool data gave it.
+    /// W1: checks the installed tool secret against the current Wallet state.
+    pub async fn signing_enabled(&self) -> bool {
+        self.wallet().await.is_some()
+    }
+
     pub(crate) async fn wallet(&self) -> Option<Zeroizing<Vec<u8>>> {
-        self.local.lock().await.wallet.clone()
+        let key = self.local.lock().await.wallet.clone()?;
+        self.authorized(Some(&key)).await.then_some(key)
+    }
+
+    /// Only an answer of the chain changes what is known: a read without one keeps the last answer.
+    async fn authorized(&self, key: Option<&[u8]>) -> bool {
+        let identity = &self.seller.identities;
+        let signer = key.and_then(|key| self.chain.wallet_public_key(key).ok());
+        let paused = &self.seller.signer_paused;
+        if signer.is_none() {
+            paused.store(true, Ordering::SeqCst);
+        } else if let Ok((id, current)) = self.chain.wallet_binding(identity.wallet_address).await {
+            let active = id == identity.wallet && current == signer;
+            paused.store(!active, Ordering::SeqCst);
+        }
+        !paused.load(Ordering::SeqCst)
+    }
+
+    /// W1: a paused seller has no call to send, so the event view's reader asks for the key again. While a
+    /// call holds the key, that call has just asked.
+    async fn read_signer(&self) {
+        if self.seller.signer_paused.load(Ordering::SeqCst) {
+            if let Ok(local) = self.local.try_lock() {
+                self.authorized(local.wallet.as_deref().map(Vec::as_slice))
+                    .await;
+            }
+        }
     }
 
     /// P17: the `critical_at` of the last body that the miner accepted.
@@ -1193,10 +1846,71 @@ impl Runtime {
         self.seller.accepted_critical_at()
     }
 
+    /// T §10.10: the core's answer to the offer `body`.
+    async fn sign_offer(&self, body: &Value) -> Result<reqwest::Response, SellerError> {
+        if self.wallet().await.is_none() {
+            return Err(SellerError::not_ready());
+        }
+        self.miner
+            .post("http://miner/v1/offer")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(offer_request(body)?)
+            .send()
+            .await
+            .map_err(|_| SellerError::not_ready())
+    }
+
+    /// P8, P18: signs the offers beside the wallet write queue, because the miner first reads the
+    /// evidence of a protected offer from its provider: a provider that does not answer holds up
+    /// nothing else. One signature of a pair is open at a time: the pending offer of the pair takes
+    /// the place of the one before. A failed one is asked again in the next dispatch.
+    ///
+    /// P7: the steps of a missing book run there too, one after another for each model.
+    async fn run_aside(self: Arc<Self>, mut actions: mpsc::UnboundedReceiver<Action>) {
+        let mut running = JoinSet::new();
+        let mut open = HashMap::<_, AbortHandle>::new();
+        let mut books = HashMap::<_, Arc<AsyncMutex<()>>>::new();
+        while let Some(action) = actions.recv().await {
+            while running.try_join_next().is_some() {}
+            let (model, body) = match &action {
+                Action::SignOffer { model, body } => (model, body),
+                Action::Book { model } => {
+                    let turn = books.entry(model.clone()).or_default().clone();
+                    let runtime = self.clone();
+                    running.spawn(async move {
+                        let _turn = turn.lock().await;
+                        runtime.run_one_aside(action).await;
+                    });
+                    continue;
+                }
+                _ => continue,
+            };
+            if !self.seller.pending_offer(model, body) {
+                continue;
+            }
+            let pair = (model.clone(), body["provider"].to_string());
+            if let Some(before) = open.remove(&pair) {
+                before.abort();
+            }
+            let runtime = self.clone();
+            let signature = running.spawn(async move { runtime.run_one_aside(action).await });
+            open.insert(pair, signature);
+        }
+    }
+
+    async fn run_one_aside(&self, action: Action) {
+        if self.run_control(&action).await.is_ok() {
+            self.wake.notify_one();
+        } else {
+            let mut controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            controls.push_back(action);
+        }
+    }
+
     async fn run_control(&self, action: &Action) -> Result<(), SellerError> {
         match action {
             Action::SignOffer { model, body } if !self.seller.pending_offer(model, body) => {
-                return Ok(())
+                return Ok(());
             }
             Action::Handover { stream, .. } if !self.seller.needs_handover(stream) => {
                 self.seller.handover_skipped(stream);
@@ -1298,7 +2012,7 @@ impl Runtime {
         }
         match action {
             Action::Attest { nonce } => {
-                if !self.seller.pending_attestation(nonce, self.now()) {
+                if !self.seller.pending_attestation(nonce) {
                     return Ok(());
                 }
                 let response = self
@@ -1317,16 +2031,22 @@ impl Runtime {
                         .await
                         .map_err(|_| SellerError::not_ready())?,
                 )?;
-                self.seller.attested_for(nonce, report, self.now())
+                self.seller.attested_for(nonce, report)
             }
             Action::SignOffer { model, body } => {
+                // P7, G8: a Book below its minimum is filled up before an offer goes there.
+                if !self.funded(self.seller.book(model)).await {
+                    return Err(SellerError::not_ready());
+                }
                 let mut signed = body.clone();
                 if body["boost_previous_signed_at"].as_u64().unwrap_or(0) != 0 {
                     let interval = self.seller.idle_boost_interval(model, body);
                     let eligible = if let Some((endpoint, from, through)) = interval {
+                        // An unresolved history claims nothing, and the offer is renewed.
                         self.chain
                             .idle_boost_eligible(endpoint, from, through)
                             .await
+                            == Some(true)
                     } else {
                         false
                     };
@@ -1338,15 +2058,29 @@ impl Runtime {
                         signed["boost_through"] = json!(0);
                     }
                 }
-                let response = self
-                    .miner
-                    .post("http://miner/v1/offer")
-                    .header(http::header::CONTENT_TYPE, "application/json")
-                    .body(offer_request(&signed)?)
-                    .send()
-                    .await
-                    .map_err(|_| SellerError::not_ready())?;
+                let mut response = self.sign_offer(&signed).await?;
+                // T §10.10: the core refuses a protected offer that would end after its evidence,
+                // and only a signed answer shows that end: the same offer with half of the life,
+                // until one is signed. That one is not sold.
+                let now = self.now();
+                let mut life = body["expires_at"].as_u64().unwrap_or(0).saturating_sub(now);
+                while response.status() == http::StatusCode::BAD_REQUEST
+                    && signed.get("tee_profile_sha256").is_some()
+                    && life > 1
+                {
+                    life /= 2;
+                    signed["expires_at"] = json!(now + life);
+                    response = self.sign_offer(&signed).await?;
+                }
                 if !response.status().is_success() {
+                    // X6: the evidence shows no protected route of this pair;
+                    // the next offer sells it as ordinary inference.
+                    if response.status() == http::StatusCode::UNPROCESSABLE_ENTITY
+                        && signed.get("tee_profile_sha256").is_some()
+                    {
+                        self.seller.evidence_refused(model, &signed, self.now());
+                        return Ok(());
+                    }
                     // P8: the core checks current qualification when signing.
                     // A refused renewal can expose a changed credential or route.
                     let _ = self.refresh_status().await;
@@ -1370,8 +2104,24 @@ impl Runtime {
                             .map_err(|_| SellerError::not_ready())?,
                     )?
                 };
+                let (now, mono) = (self.now(), self.mono());
+                if signed["expires_at"] != body["expires_at"] {
+                    return self.seller.evidence_ends(model, &signed, &reply, now, mono);
+                }
                 self.seller
-                    .signed_offer_for(model, body, signed, reply, self.now(), self.mono())
+                    .signed_offer_for(model, body, signed, reply, now, mono)
+            }
+            Action::Bill { stream, last } => {
+                let Some((model, core)) = self.seller.issue_key(stream) else {
+                    return Ok(());
+                };
+                let bill = crate::sign_bill(&self.miner, *stream, model, core, *last).await?;
+                self.seller.bill_signed(stream);
+                self.writes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(bill);
+                Ok(())
             }
             Action::Handover {
                 stream,
@@ -1397,18 +2147,19 @@ impl Runtime {
                 )?;
                 self.seller.handover_signed(*stream, reply, address_changes)
             }
-            // P7: the book's actual native account decides: an absent book is funded, a funded
-            // one without code is deployed, one with code exists. A failed read, a funded book
-            // that still reads absent, or a deploy without a native outcome is read again; the
-            // original deploy is awaited at its node, and only its definitive rejection lets
-            // another deploy go out.
+            // P7: the book's actual native account decides: one without code is paid what it
+            // lacks of the opening funding, then deployed; one with code exists. A failed read, a
+            // payment that the account does not show yet, or a deploy without a native outcome is
+            // read again; the original deploy is awaited at its node, and only its definitive
+            // rejection or its `expire_at` lets another deploy go out.
             Action::Book { model } => {
-                let account = self.chain.book_account(model).await;
+                let method = self.seller.method(model);
+                let account = self.chain.book_account(model, method).await;
                 self.seller.book_read(model, account.is_ok());
                 let account = account.map_err(|_| SellerError::not_ready())?;
                 let funding = match account {
-                    BookAccount::Absent => self.chain.book_init_funding().await,
-                    _ => Ok(0),
+                    BookAccount::Initialized => Ok(0),
+                    _ => self.chain.book_init_funding().await,
                 };
                 let funding = funding.map_err(|_| SellerError::not_ready())?;
                 match self.seller.book_step(model, account, funding) {
@@ -1422,13 +2173,14 @@ impl Runtime {
                         Err(SellerError::not_ready())
                     }
                     BookStep::Deploy => {
-                        let local = self.local.lock().await;
-                        let wallet = local.wallet.as_ref().ok_or_else(SellerError::not_ready)?;
-                        match self.chain.deploy_book(wallet, model).await {
+                        // P18: the deploy is no wallet send and holds none up.
+                        let wallet = self.wallet().await.ok_or_else(SellerError::not_ready)?;
+                        match self.chain.deploy_book(&wallet, model, method).await {
                             Ok(()) => return Ok(()),
                             Err(SendError::Unknown { message_hash, node }) => {
-                                self.seller
-                                    .book_deploy_pending(model, node.zip(message_hash));
+                                let now_ms = self.clock.now_ms();
+                                let status = node.zip(message_hash);
+                                self.seller.book_deploy_pending(model, now_ms, status);
                             }
                             Err(SendError::Refused(_)) => {}
                         }
@@ -1444,61 +2196,183 @@ impl Runtime {
         }
     }
 
-    /// Serves buyers until the miner starts fresh (P17, T §6.1); then it
-    /// returns the listener, and the caller repeats the start (P1) with it.
-    /// The deals made with the old keys are not served (P3).
     /// GOSH Sandbox §§1-5: `serve` and, beside it, the seller program's Sandbox run
     /// (`sandbox_run::run`) with the hosting route it is given, once `sandbox` gives it. The
     /// serving ends both.
     pub async fn serve_with_sandbox(
         self: Arc<Self>,
-        listener: TcpListener,
         sandbox: impl std::future::Future<Output = SandboxRun>,
-    ) -> Result<TcpListener, String> {
+    ) -> Result<(), String> {
         let run = async {
             let SandboxRun {
                 lifecycle,
                 market,
                 hosting,
-                appraiser,
+                authorization,
             } = sandbox.await;
-            crate::sandbox_run::run(lifecycle, &*market, &*hosting, &*appraiser).await
+            crate::sandbox_run::run(lifecycle, &*market, &*hosting, &*authorization).await
         };
         tokio::select! {
-            served = self.serve(listener) => served,
+            served = self.serve(None) => served,
             () = run => Err("the Sandbox run ended".into()),
         }
     }
 
-    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<TcpListener, String> {
-        let acceptor = self.tls.acceptor()?;
+    /// P12: a controlled stop allows the view and wallet workers to finish.
+    /// No new timer may turn uncertain delivery into permission to stop.
+    pub(crate) async fn drain_for_stop(&self) {
+        self.seller.plan_stop();
+        self.wake.notify_one();
+        loop {
+            let progressed = self.drained.notified();
+            if self.seller.drained() {
+                let _dispatch = self.dispatch.lock().await;
+                if self.seller.drained() && self.save_state().await {
+                    return;
+                }
+            }
+            progressed.await;
+        }
+    }
+
+    /// Serves buyers until the miner starts fresh (P17, T §6.1); then the caller repeats the
+    /// start (P1). The deals made with the old keys are not served (P3).
+    /// P3, P10-P12: a crash can precede even the request id header.
+    /// This task belongs to serve and never holds the dispatcher across a read.
+    async fn recover_receipt(self: Arc<Self>, stream: [u8; 64], n: u64) {
+        let context = hex::encode(crate::state::request_context(stream, n));
+        let url = format!("http://miner/v1/receipts/by-context/{context}");
+        let mut pause = 0;
+        let id = loop {
+            let (status, body) = start_answer(&self.miner, &url).await;
+            if status == http::StatusCode::NOT_FOUND {
+                return;
+            }
+            if let Some(id) = strict_json(&body)
+                .ok()
+                .and_then(|v| v["request_id"].as_str().map(str::to_owned))
+                .filter(|id| status.is_success() && decode_hex::<16>(id).is_ok())
+            {
+                break id;
+            }
+            start_pause(&mut pause, "receipt lookup").await;
+        };
+        loop {
+            let view = self.chain_read.notified();
+            if let Some(admission) = self.seller.receipt_admission(stream, n) {
+                let protected = self
+                    .seller
+                    .deal_protected_profile(&stream)
+                    .and_then(|_| self.seller.deal_parties(&stream).map(|p| p.0));
+                let Ok((certificate, certified, receipt, incomplete)) = self
+                    .receipt_read(&admission, &id, protected.is_some())
+                    .await
+                else {
+                    return;
+                };
+                // P3: a sealed invoice already owns its number and original.
+                // Reattach only the miner's deletion obligation.
+                if self.seller.reattach_receipt(&stream, n, &receipt) {
+                    self.dispatch.lock().await.insert(
+                        (stream, n),
+                        PendingReceipt {
+                            id,
+                            protected,
+                            acked: None,
+                            incomplete,
+                        },
+                    );
+                } else {
+                    self.completions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(Completion {
+                            completed_ms: self.clock.now_ms(),
+                            admission,
+                            certificate,
+                            certified,
+                            receipt,
+                            request_id: Some(id),
+                            protected,
+                            incomplete,
+                        });
+                }
+                self.wake.notify_one();
+                return;
+            }
+            view.await;
+        }
+    }
+
+    /// P2: without a `listener` it listens on the port of `config.address`, from the first
+    /// `config` on; a new port takes the next connections, and the open ones stay.
+    pub async fn serve(
+        self: Arc<Self>,
+        listener: impl Into<Option<TcpListener>>,
+    ) -> Result<(), String> {
+        let mut listener = listener.into();
+        let follows = listener.is_none();
+        let acceptor = self.tls.acceptor(self.clone())?;
         self.descriptors_at_serve
-            .store(open_descriptors(), Ordering::SeqCst);
+            .store(open_descriptors() + usize::from(follows), Ordering::SeqCst);
         let mut tasks = JoinSet::new();
+        for (stream, n) in self.seller.receipt_keys() {
+            tasks.spawn(self.clone().recover_receipt(stream, n));
+        }
+        let (aside, actions) = mpsc::unbounded_channel();
+        tasks.spawn(self.clone().run_aside(actions));
         let drain = self.clone();
         tasks.spawn(async move {
             // P18: one task drains the wallet write queue. Wake-ups that come
             // while it drains make one more drain; nothing waits for it.
             loop {
-                drain.wake.notified().await;
-                let _ = drain.dispatch_actions().await;
+                let delay = drain.seller.drain_delay(drain.clock.now_ms());
+                if let Some(ms) = delay {
+                    tokio::select! {
+                        _=drain.wake.notified()=>{},
+                        _=tokio::time::sleep(Duration::from_millis(ms))=>{},
+                    }
+                } else {
+                    drain.wake.notified().await;
+                }
+                let _ = drain.dispatch_actions(Some(&aside)).await;
+                drain.drained.notify_one();
             }
         });
         let background = self.clone();
         tasks.spawn(async move {
             let mut pause = 0;
-            let mut apply = |update| {
-                // T §10.4: a failed tool-data read or install is
-                // retried at the next read of the event view.
-                background.chain_read.notify_waiters();
-                let _ = background.apply_update(update);
-            };
             loop {
-                match background.chain.read_view(&mut apply).await {
+                let mut readers = None;
+                let mut started = || {
+                    let mut next = background.next_view.lock().unwrap();
+                    readers = Some(std::mem::replace(
+                        &mut *next,
+                        tokio::sync::watch::Sender::new(None),
+                    ));
+                };
+                let mut applied = false;
+                let mut apply = |update| {
+                    applied = background.apply_update(update).is_ok();
+                    // T §10.4: a failed tool-data read or install is
+                    // retried at the next read of the event view.
+                    background.chain_read.notify_waiters();
+                };
+                let result = background.chain.read_view(&mut started, &mut apply).await;
+                if let Some(readers) = readers {
+                    readers.send_replace(Some(result.is_ok() && applied));
+                }
+                match result {
                     Ok(()) => {
                         pause = 0;
+                        // P10: the event view waits only for the chain. P16: a new deal's
+                        // handover needs no balance; G8: until its balance is read, the deal has
+                        // no free money, so it admits no request.
+                        background.wake.notify_one();
+                        background.open_selection().await;
                         background.read_accounts().await;
-                        // P10: the event view waits only for the chain.
+                        // P7: a Book whose money is back gets its offer now, not after the next
+                        // block.
                         background.wake.notify_one();
                         // P8: while a model of `config` has no passed probe in
                         // the status read last, each read of the event view
@@ -1507,9 +2381,6 @@ impl Runtime {
                         {
                             background.wake.notify_one();
                         }
-                        // The next read starts at once; the adapter waits for
-                        // a newer block (`TEE_Market.md` §7: event delivery
-                        // that needs no frequent polling).
                     }
                     Err(_) => {
                         let wait =
@@ -1539,74 +2410,133 @@ impl Runtime {
             });
         }
         let mut connections = JoinSet::new();
+        let mut open = None;
+        let mut accept_pause = 0;
         loop {
             tokio::select! {
-                result = accept_buyer(&listener) => {
+                _ = self.configured.notified(), if follows => {
+                    let port = self.seller.buyer_port();
+                    if let Some(port) = port.filter(|_| port != open) {
+                        let bound = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await;
+                        listener = Some(bound.map_err(|_| "cannot listen on the buyer port")?);
+                        open = Some(port);
+                    }
+                }
+                result = accept_buyer(listener.as_ref()) => {
                     match result {
-                        // T §10.6: a connection beyond the budget is closed
-                        // before any of its bytes is read.
-                        Ok(stream) => if let Some(held) = self.hold_buyer() {
-                            let acceptor = acceptor.clone();
-                            let runtime = self.clone();
-                            connections.spawn(async move {
-                                let _held = held;
-                                let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await else { return; };
-                                let expired = Arc::new(Notify::new());
-                                let late = expired.clone();
-                                let bounds = Arc::new(ConnectionBounds::new());
-                                let limits = bounds.clone();
-                                let connection = Connection::new(stream);
-                                let progress = ProgressIo { stream: connection.clone(), bounds: bounds.clone() };
-                                // P9: hyper reads the next request only after the
-                                // previous response ended; the head bound runs
-                                // from the head's first byte (ConnectionBounds).
-                                let service = service_fn(move |request| {
-                                    let runtime = runtime.clone(); let late = late.clone();
-                                    let bounds = bounds.clone();
-                                    let connection = connection.clone();
-                                    async move {
-                                        let head_deadline = bounds.head_ended();
-                                        let response = runtime.handle(request, head_deadline, late, bounds.clone(), connection).await;
-                                        bounds.begin(Instant::now() + Duration::from_secs(600));
-                                        Ok::<_, Infallible>(response.map(|body| Body::new(Ending { body, bounds })))
+                        // M P9: a connection beyond the budget takes the place
+                        // of one without a purchase; without such a
+                        // one it is closed before any of its bytes is read.
+                        Ok(stream) => {
+                            accept_pause = 0;
+                            if let Some(held) = self.hold_buyer() {
+                                let acceptor = acceptor.clone();
+                                let runtime = self.clone();
+                                connections.spawn(async move {
+                                    let buyer = held.0.clone();
+                                    tokio::select! {
+                                        _ = runtime.clone().serve_buyer(acceptor, stream, buyer.clone()) => {}
+                                        _ = buyer.close.notified() => {}
                                     }
                                 });
-                                let connection = hyper::server::conn::http1::Builder::new()
-                                    .header_read_timeout(None)
-                                    .serve_connection(hyper_util::rt::TokioIo::new(progress), service);
-                                tokio::select! { _ = connection => {}, _ = expired.notified() => {}, _ = limits.expired() => {} }
-                            });
+                            }
                         }
-                        Err(error) => tokio::select! {
-                            _ = after_accept_error(&error, &mut connections) => {}
-                            _ = self.fresh.notified() => return Ok(listener),
-                        },
+                        Err(error) => {
+                            if wants_resource(&error) {
+                                self.give_way(|_| true);
+                            }
+                            tokio::select! {
+                                _ = after_accept_error(&error, &mut connections, &mut accept_pause) => {}
+                                _ = self.fresh.notified() => return Ok(()),
+                            }
+                        }
                     }
                 }
                 _ = connections.join_next(), if !connections.is_empty() => {}
                 _ = tasks.join_next(), if !tasks.is_empty() => {}
-                _ = self.fresh.notified() => return Ok(listener),
+                _ = self.fresh.notified() => return Ok(()),
             }
         }
+    }
+
+    /// Waits until a read of the event view makes `seen` true.
+    async fn viewed(&self, seen: impl Fn(&Shared) -> bool) {
+        loop {
+            let read = self.chain_read.notified();
+            if seen(&self.seller) {
+                return;
+            }
+            read.await;
+        }
+    }
+
+    /// T §10.6: asks the miner once to end the request of `context`; returns at the next read of
+    /// the event view whether the miner did so. The caller asks again while its request is open: the
+    /// miner answers the same when it does not know the request yet.
+    async fn end_request(&self, context: [u8; 32]) -> bool {
+        let mut read = std::pin::pin!(self.chain_read.notified());
+        let end = self.miner.delete("http://miner/v1/infer");
+        let end = end.query(&[("context", hex::encode(context))]).send();
+        tokio::select! {
+            answer = end => {
+                read.await;
+                answer.is_ok_and(|answer| answer.status().is_success())
+            }
+            () = read.as_mut() => false,
+        }
+    }
+
+    /// P9: serves one held buyer connection, without a time limit, until either side ends it.
+    async fn serve_buyer(
+        self: Arc<Self>,
+        acceptor: tokio_rustls::TlsAcceptor,
+        stream: TcpStream,
+        buyer: Arc<Buyer>,
+    ) {
+        // P9: the bytes of the TLS handshake count too.
+        let progress = ProgressIo {
+            stream,
+            buyer: buyer.clone(),
+        };
+        let Ok(stream) = acceptor.accept(progress).await else {
+            return;
+        };
+        let connection = Connection::new(stream);
+        let stream = connection.clone();
+        let _qualified = QualifiedHere {
+            runtime: self.clone(),
+            connection: connection.clone(),
+        };
+        // P9: hyper reads the next request only after the previous response ended.
+        let service = service_fn(move |request| {
+            let (runtime, buyer) = (self.clone(), buyer.clone());
+            let connection = connection.clone();
+            async move {
+                buyer.asked();
+                let response = runtime.handle(request, &buyer, connection).await;
+                Ok::<_, Infallible>(response.map(|body| Body::new(Ending { body, buyer })))
+            }
+        });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .header_read_timeout(None)
+            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+            .await;
     }
 
     async fn handle(
         self: Arc<Self>,
         request: Request<Incoming>,
-        head_deadline: Instant,
-        expired: Arc<Notify>,
-        bounds: Arc<ConnectionBounds>,
+        buyer: &Arc<Buyer>,
         connection: Connection,
     ) -> Response<Body> {
-        let body_deadline = Instant::now() + Duration::from_secs(30);
         // T §10.6, M P10: the body's buffer is reserved within the aggregate
         // budget before it is read; without room, the receipt-free
         // `503 not_ready` before admission, and `n` is not consumed.
-        let Some(reservation) = self.reserve_body(&request) else {
+        let Some(reservation) = self.reserve_body(&request, buyer).await else {
             return error_response(SellerError::not_ready());
         };
-        // Consume a late body before validating headers so timeout never turns
-        // into an early JSON response to a peer that has not sent its request.
+        // The body is read before the headers are checked, so a peer that has
+        // not sent its request gets no early answer.
         let (parts, body) = request.into_parts();
         // T §10.6: the body is read into the one buffer that its reservation
         // covers, without a second copy.
@@ -1623,13 +2553,8 @@ impl Runtime {
             }
             Ok(bytes)
         };
-        let bytes = match tokio::time::timeout_at(body_deadline, read).await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => return error_response(SellerError::new(413, "too_large")),
-            Err(_) => {
-                expired.notify_one();
-                return pending_response().await;
-            }
+        let Ok(bytes) = read.await else {
+            return error_response(SellerError::new(413, "too_large"));
         };
         if parts.method != http::Method::POST
             || parts.uri.query().is_some()
@@ -1637,8 +2562,8 @@ impl Runtime {
         {
             return error_response(SellerError::malformed());
         }
-        match parts.uri.path() {
-            "/v1/chat/completions" => {}
+        let operation = match parts.uri.path() {
+            "/v1/chat/completions" => None,
             path @ ("/v1/sandbox/qualify" | "/v1/sandbox/receipt") => {
                 let signature = parts
                     .headers
@@ -1651,8 +2576,17 @@ impl Runtime {
                 drop(reservation);
                 return answer.unwrap_or_else(error_response);
             }
-            _ => return error_response(SellerError::malformed()),
-        }
+            // P9: another operation of the deal (T §11.3), which the admission checks.
+            path => {
+                let path = path.strip_prefix("/v1").unwrap_or_default().to_owned();
+                let content_type = parts.headers.get(http::header::CONTENT_TYPE);
+                let content_type = content_type.and_then(|value| value.to_str().ok());
+                match content_type.filter(|_| path.starts_with('/')) {
+                    Some(content_type) => Some((path, content_type.to_owned())),
+                    None => return error_response(SellerError::malformed()),
+                }
+            }
+        };
         let header = |name: &str| -> Result<String, SellerError> {
             let mut values = parts.headers.get_all(name).iter();
             let value = values.next().ok_or_else(SellerError::malformed)?;
@@ -1673,7 +2607,7 @@ impl Runtime {
                 body: bytes,
             })
         })();
-        let incoming = match incoming {
+        let mut incoming = match incoming {
             Ok(request) => request,
             Err(e) => return error_response(e),
         };
@@ -1682,17 +2616,9 @@ impl Runtime {
             Err(e) => return error_response(e),
         };
         if !self.seller.knows_handover(&address) {
-            let Ok(Ok(update)) =
-                tokio::time::timeout_at(head_deadline, self.chain.lookup_deal(address)).await
-            else {
+            let mut view = self.next_view.lock().unwrap().subscribe();
+            if view.changed().await.is_err() || *view.borrow() != Some(true) {
                 return error_response(SellerError::not_ready());
-            };
-            // P10, G8: only the background view reads and installs balances.
-            if let Err(error) =
-                self.seller
-                    .apply_read(update.block_time_ms, update.events, &*self.clock)
-            {
-                return error_response(error);
             }
         }
         // X6: a protected request names a qualification made for this deal
@@ -1707,22 +2633,53 @@ impl Runtime {
                 Err(e) => return error_response(e),
             },
         };
-        // P13, P18: the admission takes no lock shared by other deals.
-        let admission = self.seller.admit(incoming, self.now(), self.mono());
-        let admission = match admission {
-            Ok(admission) => admission,
-            Err(e) => return error_response(e),
+        // P9: from here on the connection gives way to no other; one that
+        // already did is closing.
+        let Some(previous) = buyer.keep(address) else {
+            return std::future::pending().await;
         };
-        let deadline = Instant::now() + Duration::from_secs(600);
-        bounds.begin(deadline);
+        // P13, P18: the admission takes no lock shared by other deals.
+        let admit = |request: &mut BuyerRequest, limit| {
+            self.seller.admit_call(
+                request,
+                operation.clone(),
+                self.clock.now_ms(),
+                self.mono(),
+                limit,
+            )
+        };
+        let mut admission = admit(&mut incoming, None);
+        // Other requests can take the new space first, so it is extended until this one has its
+        // place or no space is left.
+        while matches!(admission, Ok(None)) {
+            // Serialize probes with snapshots. The task owns the guard so
+            // disconnect cannot cancel a store and let an older snapshot
+            // arrive late. Publish the extra space only after the caller
+            // takes its place, or another buyer could take it first.
+            let runtime = self.clone();
+            let reserve = tokio::spawn(async move {
+                let store = runtime.store.clone().lock_owned().await;
+                runtime.reserve_record().await.map(|room| (store, room))
+            });
+            let Ok(Some((_store, room))) = reserve.await else {
+                break;
+            };
+            admission = admit(&mut incoming, Some(room));
+            self.seller.room.store(room, Ordering::SeqCst);
+        }
+        let admission = match admission.and_then(|a| a.ok_or_else(SellerError::not_ready)) {
+            Ok(admission) => admission,
+            Err(e) => {
+                buyer.state().deal = previous;
+                return error_response(e);
+            }
+        };
         let (head, answer) = oneshot::channel();
         let runtime = self.clone();
         // Ownership transfers before the first miner await. A connection drop
         // while waiting for headers cannot cancel an already admitted request.
         tokio::spawn(async move {
-            let response = runtime
-                .start_inference(admission, deadline, protected)
-                .await;
+            let response = runtime.start_inference(admission, protected).await;
             // The body went to the miner with the request's head.
             drop(reservation);
             let _ = head.send(response);
@@ -1732,47 +2689,98 @@ impl Runtime {
             .unwrap_or_else(|_| error_response(SellerError::not_ready()))
     }
 
-    /// T §10.6: holds one buyer socket, from accept and before its TLS
-    /// handshake, within `slots.connections` until the returned value is
-    /// dropped at its close; `None` without room.
-    fn hold_buyer(&self) -> Option<BuyerConnection> {
-        let budget = self.seller.connection_budget().min(buyer_descriptors(
+    /// P9, X6.2: `key` is the buyer's key of an open deal or of a protected receipt still kept.
+    fn knows_buyer(&self, key: &[u8; 32]) -> bool {
+        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers.contains(key) || self.seller.has_buyer(key)
+    }
+
+    /// P9: a connection without a purchase among the candidates gives way. A deal that is over and
+    /// whose answers the miner has ended is no purchase any more.
+    fn give_way(&self, among: impl Fn(&Buyer) -> bool) -> bool {
+        self.buyers.give_way(|buyer| {
+            let deal = buyer.state().deal;
+            deal.is_none_or(|deal| self.seller.deal_over(&deal)) && among(buyer)
+        })
+    }
+
+    /// T §10.6: the buyer sockets that `slots.connections` and the free descriptors allow.
+    fn buyer_budget(&self) -> usize {
+        self.seller.connection_budget().min(buyer_descriptors(
             descriptor_limit(),
             self.descriptors_at_serve.load(Ordering::SeqCst),
-        ));
-        self.buyers
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
-                held.checked_add(1).filter(|total| *total <= budget)
-            })
-            .ok()?;
-        Some(BuyerConnection(self.buyers.clone()))
+        ))
+    }
+
+    /// T §10.6: holds one buyer socket, from accept and before its TLS
+    /// handshake, until the returned value is dropped at its close. Without
+    /// room another connection gives way (P9); `None` when none can.
+    fn hold_buyer(&self) -> Option<Held> {
+        let budget = self.buyer_budget();
+        let held = self.buyers.hold(budget, None);
+        held.or_else(|| {
+            let room = budget > 0 && self.give_way(|_| true);
+            room.then(|| self.buyers.hold(budget, None)).flatten()
+        })
+    }
+
+    /// X6.2: the provider connection of a qualification made for `deal` counts beside the buyer
+    /// connections until the returned value is dropped; `None` without room.
+    fn hold_route(&self, deal: [u8; 64]) -> Option<Held> {
+        self.buyers.hold(self.buyer_budget(), Some(deal))
     }
 
     /// T §10.6: reserves the buffer of `request`'s body, its declared length
-    /// or else the P9 bound, within `body_budget`; `None` without room.
-    fn reserve_body(&self, request: &Request<Incoming>) -> Option<BodyReservation> {
+    /// or else the bound of its path, within `body_budget`. Without room, a
+    /// connection that holds a buffer, has no purchase and has sent no
+    /// byte since `buyer` came gives way (P9); `None` when there is none.
+    async fn reserve_body(
+        &self,
+        request: &Request<Incoming>,
+        buyer: &Arc<Buyer>,
+    ) -> Option<BodyReservation> {
+        let bound = match request.uri().path() {
+            // GOSH Sandbox Security Protocol S4: 2 MiB on the X6 paths.
+            "/v1/sandbox/qualify" | "/v1/sandbox/receipt" => {
+                sandbox_records::protected::PACKAGE_BOUND
+            }
+            _ => REQUEST_BODY,
+        };
         let bytes = request
             .headers()
             .get(http::header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
-            .map_or(REQUEST_BODY, |length| length.min(REQUEST_BODY));
-        let budget = self.seller.body_budget();
-        self.seller
-            .bodies
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                used.checked_add(bytes).filter(|total| *total <= budget)
-            })
-            .ok()?;
-        Some(BodyReservation {
-            bytes,
-            bodies: self.seller.bodies.clone(),
-        })
+            .map_or(bound, |length| length.min(bound));
+        let since = buyer.state().since;
+        loop {
+            let freed = self.buyers.freed.notified();
+            let budget = self.seller.body_budget();
+            let reserved =
+                self.seller
+                    .bodies
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                        used.checked_add(bytes).filter(|total| *total <= budget)
+                    });
+            if reserved.is_ok() {
+                buyer.state().body = true;
+                return Some(BodyReservation {
+                    bytes,
+                    bodies: self.seller.bodies.clone(),
+                    buyer: buyer.clone(),
+                });
+            }
+            let silent =
+                |other: &Buyer| other.state().body && other.last.load(Ordering::SeqCst) < since;
+            if bytes > budget || !self.give_way(silent) {
+                return None;
+            }
+            freed.await;
+        }
     }
 
     async fn start_inference(
         self: Arc<Self>,
         mut admission: Admission,
-        deadline: Instant,
         protected: Option<([u8; 32], [u8; 32])>,
     ) -> Response<Body> {
         // Admission already debited the local slot estimate. Withdraw in the
@@ -1785,21 +2793,36 @@ impl Runtime {
             let model = admission.model.clone();
             move || runtime.qualification_current(&hash, &deal, &provider, &model)
         });
-        if delivery_guard.as_ref().is_some_and(|current| !current()) {
+        if (self.seller.sealing() && !self.save_state().await)
+            || delivery_guard.as_ref().is_some_and(|current| !current())
+        {
             self.seller.head_answered(&admission.profile);
             self.seller.refused_before_admission(&admission);
             return error_response(SellerError::not_ready());
         }
-        let upstream = self
-            .miner
-            .post("http://miner/v1/infer")
-            .query(&[
-                ("profile", admission.profile.clone()),
-                ("model", admission.model.clone()),
-                ("context", hex::encode(admission.context)),
-                ("stream", admission.stream.to_string()),
-            ])
-            .header(http::header::CONTENT_TYPE, "application/json");
+        let upstream = self.miner.post("http://miner/v1/infer").query(&[
+            ("profile", admission.profile.clone()),
+            ("model", admission.model.clone()),
+            ("context", hex::encode(admission.context)),
+            ("stream", admission.stream.to_string()),
+            ("cache_long_s", admission.sale.cache_long_s().to_string()),
+        ]);
+        // T §10.6: what the deal sells, by which the core counts the answer.
+        let upstream = upstream
+            .header(
+                "tee-rates",
+                hex::encode(tee_market_api::Encode::to_bytes(&admission.sale.rates)),
+            )
+            .header(
+                "tee-offer-text",
+                base64::engine::general_purpose::STANDARD.encode(&admission.offer_text),
+            );
+        let upstream = match &admission.operation {
+            None => upstream.header(http::header::CONTENT_TYPE, "application/json"),
+            Some((path, content_type)) => upstream
+                .query(&[("operation", path)])
+                .header(http::header::CONTENT_TYPE, content_type),
+        };
         // X6: the private headers of a protected request.
         let upstream = match &protected {
             None => upstream,
@@ -1809,7 +2832,7 @@ impl Runtime {
         };
         let protected = protected.map(|(_, buyer)| buyer);
         let upstream = upstream.body(std::mem::take(&mut admission.body)).send();
-        // The miner answers within its request limit (T section 10.6).
+        let (deal, context) = (admission.deal, admission.context);
         let response = upstream.await;
         // P8: a status read that begins from now on counts this request.
         self.seller.head_answered(&admission.profile);
@@ -1820,13 +2843,21 @@ impl Runtime {
                 // attempt, so its money is released locally before replying,
                 // independently of chain recovery. A reply lost after the
                 // request was sent is an unknown outcome: the claim stays.
-                if error.is_connect() {
+                let unknown = !error.is_connect();
+                if !unknown {
                     let _ = self.seller.finish(&admission, None, false, None);
                 }
                 let control = self.clone();
                 tokio::spawn(async move {
                     let _ = control.refresh_status().await;
                     control.wake.notify_one();
+                    if unknown {
+                        // T §10.6: the miner ends it now; without its answer it is asked again.
+                        while !control.end_request(context).await {}
+                        control.seller.unknown_result(&admission);
+                        let _ = control.refresh_status().await;
+                        control.wake.notify_one();
+                    }
                 });
                 return error_response(SellerError::not_ready());
             }
@@ -1840,11 +2871,7 @@ impl Runtime {
             }
         });
         let status = response.status();
-        let request_id = response
-            .headers()
-            .get("miner-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let request_id = miner_request_id(&response);
         // M P14: an error answer of an admitted attempt is held until it is
         // complete, so a refusal reaches the buyer with its certificate.
         let held = status != http::StatusCode::OK && request_id.is_some();
@@ -1871,9 +2898,8 @@ impl Runtime {
             let mut buyer_live = true;
             let mut ended = false;
             loop {
-                let next = tokio::time::timeout_at(deadline, stream.next()).await;
-                match next {
-                    Ok(Some(Ok(bytes))) => {
+                match stream.next().await {
+                    Some(Ok(bytes)) => {
                         let room = direct.len().saturating_add(bytes.len()) <= 4 * 1024 * 1024;
                         if (request_id.is_none() || held) && room {
                             direct.extend_from_slice(&bytes);
@@ -1885,12 +2911,20 @@ impl Runtime {
                             buyer_live = false;
                         }
                         if buyer_live && !held {
-                            match u32::try_from(bytes.len()).ok().and_then(|length| {
-                                delivery_capacity
-                                    .clone()
-                                    .try_acquire_many_owned(length)
-                                    .ok()
-                            }) {
+                            let length = u32::try_from(bytes.len()).ok();
+                            let capacity = delivery_capacity.clone();
+                            // The answer of an operation has any size: it waits for its reader,
+                            // who gives the room back also when he leaves.
+                            let permit = match (length, &admission.operation) {
+                                (Some(length), Some(_)) => {
+                                    capacity.acquire_many_owned(length).await.ok()
+                                }
+                                (Some(length), None) => {
+                                    capacity.try_acquire_many_owned(length).ok()
+                                }
+                                (None, _) => None,
+                            };
+                            match permit {
                                 Some(permit) => {
                                     if sender.send(Ok((bytes, permit))).is_err() {
                                         buyer_live = false;
@@ -1905,14 +2939,12 @@ impl Runtime {
                             }
                         }
                     }
-                    Ok(None) => {
+                    None => {
                         ended = true;
                         break;
                     }
-                    _ => {
-                        let _ = sender.send(Err(std::io::Error::other(
-                            "miner response did not finish within its bounds",
-                        )));
+                    Some(Err(_)) => {
+                        let _ = sender.send(Err(std::io::Error::other("miner response broke off")));
                         break;
                     }
                 }
@@ -1939,19 +2971,13 @@ impl Runtime {
                 if !carried {
                     // M P14 and T §10.6: open the original refusal before
                     // delivery. Retry a broken local read without waiting for
-                    // the event view, within the existing request deadline.
-                    let read = tokio::time::timeout_at(deadline, async {
-                        let read = runtime.receipt(&admission, id, protected.is_some()).await;
-                        if read.as_ref().is_err_and(|error| error.status == 503) {
-                            runtime.receipt(&admission, id, protected.is_some()).await
-                        } else {
-                            read
-                        }
-                    })
-                    .await
-                    .unwrap_or_else(|_| Err(SellerError::not_ready()));
+                    // the event view.
+                    let mut read = runtime.receipt(&admission, id, protected.is_some()).await;
+                    if read.as_ref().is_err_and(|error| error.status == 503) {
+                        read = runtime.receipt(&admission, id, protected.is_some()).await;
+                    }
                     let certificate = match &read {
-                        Ok((Some(certificate), false, _))
+                        Ok((Some(certificate), false, ..))
                             if matches!(
                                 runtime.seller.certificate_status(&admission, certificate),
                                 Ok(3..=5)
@@ -2011,16 +3037,17 @@ impl Runtime {
             drop(sender);
             // The body wrapper signals on its final poll or drop, so no wallet
             // invoice can be sent while an answer remains queued for a buyer.
-            if buyer_live
-                && tokio::time::timeout_at(deadline, delivered.notified())
-                    .await
-                    .is_ok()
-                && ended
-            {
-                // T section 10.6: the answer is fully delivered, so the
-                // request no longer runs and its slot is free for the next
-                // request of the deal; its receipt and money follow below.
-                runtime.seller.delivered(&admission);
+            // P12: the invoice of a closing deal waits for no buyer.
+            if buyer_live {
+                tokio::select! {
+                    // T section 10.6: the answer is fully delivered, so the
+                    // request no longer runs and its slot is free for the next
+                    // request of the deal; its receipt and money follow below.
+                    () = delivered.notified() => if ended {
+                        runtime.seller.delivered(&admission);
+                    },
+                    () = runtime.viewed(|seller| seller.deal_closing(&deal)) => {}
+                }
             }
             let result = if let Some(read) = early {
                 read
@@ -2032,11 +3059,11 @@ impl Runtime {
                 let certificate = strict_json(&direct)
                     .ok()
                     .and_then(|v| v["error"]["metadata"].get("certificate").cloned());
-                Ok((certificate, false, None))
+                Ok((certificate, false, None, false))
             };
             // M P14/P10: an admitted refusal without its original valid
             // refusal certificate cannot resolve financial exposure.
-            let result = result.and_then(|(certificate, certified, receipt)| {
+            let result = result.and_then(|(certificate, certified, receipt, incomplete)| {
                 if held
                     && (certified
                         || !certificate.as_ref().is_some_and(|cert| {
@@ -2048,42 +3075,45 @@ impl Runtime {
                 {
                     return Err(SellerError::malformed());
                 }
-                Ok((certificate, certified, receipt))
+                Ok((certificate, certified, receipt, incomplete))
             });
             // M P10: a receipt that cannot be read is an unknown outcome.
             let known = result.is_ok();
-            let (certificate, certified, receipt) = result.unwrap_or((None, false, None));
+            let (certificate, certified, receipt, incomplete) =
+                result.unwrap_or((None, false, None, false));
             let refused = request_id.is_none()
                 && status == http::StatusCode::SERVICE_UNAVAILABLE
                 && strict_json(&direct).is_ok_and(|v| v["error"]["code"] == "not_ready");
             if certificate.is_none() && refused {
                 // M P10, T §10.6 step 2: the receipt-free `503 not_ready`.
                 runtime.seller.refused_before_admission(&admission);
-            } else if certificate.is_none() && !known {
+            } else if certificate.is_none() && !known && !runtime.seller.deal_over(&deal) {
                 // M P10: a missing reply is not evidence of non-execution, so
-                // the claim, its exposure and its receipt stay.
+                // the claim, its exposure and its receipt stay. The miner
+                // answers a receipt read once the request ended (T §10.7).
+                runtime.seller.unknown_result(&admission);
             } else if certificate.is_none() && protected.is_none() {
                 let _ = runtime.seller.finish(&admission, None, false, None);
                 // T section 10.7: a receipt without a certificate keeps nothing.
-                if let Some(id) = request_id {
-                    let _ = runtime
-                        .miner
-                        .delete(format!("http://miner/v1/receipts/{id}"))
-                        .send()
-                        .await;
-                }
+                runtime
+                    .deletes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(request_id);
             } else {
                 runtime
                     .completions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push_back(Completion {
+                        completed_ms: runtime.clock.now_ms(),
                         admission,
                         certificate,
                         certified,
                         receipt,
                         request_id,
                         protected,
+                        incomplete,
                     });
             }
             let _ = runtime.refresh_status().await;
@@ -2135,28 +3165,18 @@ impl Runtime {
                 tee_profile_sha256,
                 network: self.chain.network_id()?,
                 registration_sha256,
-                authority: evidence::Authority::Current { profile, time },
+                authority: evidence::Authority::Current {
+                    profile: Arc::new(profile),
+                    time,
+                },
             });
         }
         #[cfg(test)]
-        if let Some((network, registration_sha256, tee_profile_sha256)) = *self
-            .test_identities
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-        {
-            if self
-                .seller
-                .deal_protected_profile(deal)
-                .is_some_and(|profile| profile != tee_profile_sha256)
-            {
-                return None;
-            }
-            return Some(evidence::ProtectedFacts {
-                tee_profile_sha256,
-                network,
-                registration_sha256,
-                authority: evidence::Authority::Fixture,
-            });
+        if let Some(facts) = self.test_facts.lock().unwrap().clone() {
+            let sold = self.seller.deal_protected_profile(deal);
+            return sold
+                .is_none_or(|profile| profile == facts.tee_profile_sha256)
+                .then_some(facts);
         }
         None
     }
@@ -2203,7 +3223,7 @@ impl Runtime {
     }
 
     /// X6, X6.2: `POST /v1/sandbox/qualify` and `POST /v1/sandbox/receipt`;
-    /// the `Tee-Evidence-Sig` is verified before any lookup, forwarding or
+    /// the `Tee-Evidence-Sig` is verified before any admission, forwarding or
     /// disclosure.
     async fn evidence_read(
         &self,
@@ -2263,10 +3283,12 @@ impl Runtime {
             let binding = connection
                 .binding(&deal)
                 .ok_or_else(SellerError::malformed)?;
-            // X6: a qualification challenge is used once.
-            if !self.qualifications.claim(deal, request.challenge) {
-                return Err(SellerError::malformed());
-            }
+            // X6, X6.2: a qualification challenge is used once, and its live
+            // qualification holds a place in the connection budget.
+            self.qualifications
+                .claim(deal, request.challenge, connection, || {
+                    self.hold_route(deal)
+                })?;
             let identities = &self.seller.identities;
             let input = json!({
                 "request": request.value,
@@ -2278,8 +3300,13 @@ impl Runtime {
                 "seller_connection_sha256": hex::encode(binding),
                 "tee_profile_sha256": hex::encode(facts.tee_profile_sha256),
             });
-            let response = self
-                .miner
+            // X6.2: the core's route lives as long as this one connection.
+            let route = unix_client(self.miner_socket.clone())
+                .map_err(|_| SellerError::not_ready())?
+                .pool_idle_timeout(None)
+                .build()
+                .map_err(|_| SellerError::not_ready())?;
+            let response = route
                 .post("http://miner/v1/sandbox/qualify")
                 .json(&input)
                 .send()
@@ -2294,28 +3321,38 @@ impl Runtime {
                 let (hash, valid_until) = evidence::appraise_qualification(
                     &answer, &request, &current, identities, &binding,
                 )?;
-                self.qualifications
-                    .insert(hash, deal, binding, &current, valid_until);
+                self.qualifications.insert(
+                    hash,
+                    evidence::Qualified {
+                        made: (deal, binding),
+                        connection: connection.clone(),
+                        route: Some(route),
+                        profile: current.tee_profile_sha256,
+                        registration: current.registration_sha256,
+                        authority: current.authority,
+                        valid_until,
+                    },
+                );
             }
             return json(status, answer);
         }
         let request = evidence::receipt_request(body).ok_or_else(SellerError::malformed)?;
-        let id = self
-            .dispatch
-            .lock()
-            .await
-            .get(&(deal, request.n))
-            .filter(|pending| pending.protected.is_some())
-            .map(|pending| (pending.id.clone(), pending.acked))
-            .ok_or_else(SellerError::not_ready)?;
-        let (id, acked) = id;
+        let absent = || SellerError::new(404, "not_found");
+        let (id, acked) = match self.dispatch.lock().await.get(&(deal, request.n)) {
+            Some(pending) if pending.protected.is_some() => (pending.id.clone(), pending.acked),
+            // X6: the evidence of an admitted request is still to come.
+            None if self.seller.request_pending(&deal, request.n) => {
+                return Err(SellerError::not_ready());
+            }
+            _ => return Err(absent()),
+        };
         if id.is_empty() {
             // X6.2: released evidence; only an identical acknowledgement
             // is answered.
             return match request.ack_sha256 {
                 Some(ack) if Some(ack) == acked => json(200, b"{}".to_vec()),
                 Some(_) => Err(SellerError::malformed()),
-                None => Err(SellerError::not_ready()),
+                None => Err(absent()),
             };
         }
         let response = self
@@ -2345,20 +3382,21 @@ impl Runtime {
         json(200, b"{}".to_vec())
     }
 
-    /// Delivery may have used its entire deadline. The miner owns the
-    /// independent drain/parser deadline and answers the receipt when the
-    /// request ends (T section 10.7). A read that ends without a complete
-    /// answer is repeated at the next read of the event view (P10); the miner
-    /// keeps the receipt until then.
+    /// The miner answers the receipt when the request ends (T section 10.7).
+    /// A read that ends without a complete answer is repeated at the next read
+    /// of the event view (P10) while the deal lasts; the miner keeps the
+    /// receipt until then.
     async fn receipt_read(
         &self,
         admission: &Admission,
         id: &str,
         protected: bool,
-    ) -> Result<(Option<Value>, bool, Option<Value>), SellerError> {
+    ) -> Result<ReceiptRead, SellerError> {
         loop {
             match self.receipt(admission, id, protected).await {
-                Err(e) if e.status == 503 => self.chain_read.notified().await,
+                Err(e) if e.status == 503 && !self.seller.deal_over(&admission.deal) => {
+                    self.chain_read.notified().await
+                }
                 read => break read,
             }
         }
@@ -2369,7 +3407,7 @@ impl Runtime {
         admission: &Admission,
         id: &str,
         protected: bool,
-    ) -> Result<(Option<Value>, bool, Option<Value>), SellerError> {
+    ) -> Result<ReceiptRead, SellerError> {
         decode_hex::<16>(id)?;
         let response = self
             .miner
@@ -2377,6 +3415,9 @@ impl Runtime {
             .send()
             .await
             .map_err(|_| SellerError::not_ready())?;
+        if unanswered(response.status()) {
+            return Err(SellerError::not_ready());
+        }
         if !response.status().is_success() {
             // M P10, T section 10.7: no receipt is no evidence that the
             // admitted request did not run; its outcome stays unknown.
@@ -2394,10 +3435,14 @@ impl Runtime {
         };
         // X6: a protected handoff carries the exact native envelope; P11 and
         // P12 use it whether the protected evidence is complete or not.
-        let envelope = match evidence::handoff(&body).ok_or_else(SellerError::malformed)? {
-            Handoff::Ordinary => strict_json(&body)?,
-            Handoff::Complete { envelope, .. } | Handoff::Incomplete { envelope } => envelope,
-        };
+        let (envelope, incomplete) =
+            match evidence::handoff(&body).ok_or_else(SellerError::malformed)? {
+                // An ordinary record of a protected request is the core's busy
+                // refusal (T §10.6, step 2): it has no package either.
+                Handoff::Ordinary => (strict_json(&body)?, true),
+                Handoff::Complete { envelope, .. } => (envelope, false),
+                Handoff::Incomplete { envelope } => (envelope, true),
+            };
         let payload = STANDARD
             .decode(
                 envelope["payload"]
@@ -2432,6 +3477,7 @@ impl Runtime {
             receipt.get("certificate").filter(|v| !v.is_null()).cloned(),
             receipt["certified"] == true,
             Some(envelope),
+            incomplete,
         ))
     }
 }
@@ -2451,6 +3497,21 @@ fn policy_wasm(bytes: &[u8]) -> Option<Vec<u8>> {
     let wasm = STANDARD.decode(opening.wasm).ok()?;
     let code_hash = decode_hex::<32>(&opening.code_hash).ok()?;
     (code_hash == *blake3::hash(&wasm).as_bytes()).then_some(wasm)
+}
+
+pub(crate) fn finish_history(
+    events: &mut Vec<Event>,
+    ids: &mut HashSet<Vec<u8>>,
+    calls: Vec<Event>,
+) {
+    keep_once(events, ids, calls);
+    // P1, P19: books, streams and the wallet can enter the view at
+    // different reads. Replay their union in native order, once per id.
+    if events.iter().all(|event| !event.chain_order.is_empty()) {
+        events.sort_by(|a, b| a.chain_order.cmp(&b.chain_order));
+    } else {
+        events.sort_by_key(|event| event.block_time);
+    }
 }
 
 fn keep_once(events: &mut Vec<Event>, ids: &mut HashSet<Vec<u8>>, update: Vec<Event>) {
@@ -2487,6 +3548,21 @@ async fn bounded_tool_reply(
     Ok(body)
 }
 
+/// K4: opens the selections of the verifier, with the next read of the event view if the network has
+/// not given a code yet.
+async fn open_selection(seller: &Shared, chain: &dyn Chain) {
+    let verifier = seller.identities.verifier;
+    for (selected, current) in seller.unopened() {
+        let code = match current {
+            true => chain.selected_code(verifier, selected).await,
+            false => chain.earlier_code(selected).await,
+        };
+        if let Some(code) = code {
+            seller.verifier_executable(&code);
+        }
+    }
+}
+
 /// One read of the P17 view: applies the events it needs and, when
 /// its tick asks for a body of T §10.13, sends it. Returns the read and the
 /// delivered body once the miner accepted one.
@@ -2509,10 +3585,10 @@ async fn admitted_step(
         matches!(
             event.name.as_str(),
             "tee.release.admitted"
-                | "tee.release.added"
-                | "tee.policy"
+                | crate::daughter_chain::CODE_SELECTED
+                | crate::daughter_chain::ACCOUNT_INIT
                 | "tee.params.market"
-                | "tee.registration"
+                | "tee.registration_v2"
                 | "tee.book.created"
                 | "tee.stream.deployed"
                 | "tee.stream.extended"
@@ -2522,7 +3598,10 @@ async fn admitted_step(
                 | "tee.offer.deleted"
         )
     });
-    let _ = view.apply_update(read, needed.cloned().collect(), clock);
+    let age = chain.newest_block_age();
+    let _ = view.apply_read_update(read, needed.cloned().collect(), clock, age);
+    // K4: a release view goes out once the policy of the verifier is open.
+    open_selection(view, chain).await;
     keep_once(events, ids, update.events);
     let (mut body, mut opening) = (None, None);
     for action in view.tick(clock.now_ms() / 1000, clock.monotonic_ms()) {
@@ -2581,7 +3660,16 @@ async fn know_config(miner: &reqwest::Client, seller: &Shared, chain: &dyn Chain
         chain.follow_book(book);
     }
 }
-/// P1: the public key of the seller's tool data `seller/wallet`, once the
+/// P1: one authenticated tool-data value carries the immutable ID and replaceable key.
+fn wallet_id(data: &[u8], chain: &dyn Chain) -> Option<[u8; 32]> {
+    let (id, secret) = data.split_at_checked(32)?;
+    let id = id.try_into().ok()?;
+    chain.wallet_public_key(secret).ok()?;
+    chain.wallet_address(&id);
+    Some(id)
+}
+
+/// P1: the stable ID of the seller's tool data `seller/wallet`, once the
 /// operator has sent it.
 async fn wallet_key(miner: &reqwest::Client, chain: &dyn Chain) -> Option<[u8; 32]> {
     let response = miner
@@ -2593,34 +3681,69 @@ async fn wallet_key(miner: &reqwest::Client, chain: &dyn Chain) -> Option<[u8; 3
         return None;
     }
     let wallet = Zeroizing::new(response.bytes().await.ok()?.to_vec());
-    chain.wallet_public_key(&wallet).ok()
+    wallet_id(&wallet, chain)
 }
 
 /// P1, T §6.1: the public key of `wallet` before the first body. `None` at a
 /// start without a restored slot, where the miner answers `503 not_ready`,
-/// and at a restored slot without `seller/wallet` (`404`). Any other answer
-/// ends the start before a body is sent: an unknown wallet is not an absent
-/// one (P17).
+/// and at a restored slot without `seller/wallet` (`404`). Without an answer
+/// the wallet is unknown, not absent (P17): it is read again, and no body is
+/// sent before.
 async fn restored_wallet(
     miner: &reqwest::Client,
     chain: &dyn Chain,
 ) -> Result<Option<[u8; 32]>, String> {
     let unknown = "seller wallet unknown";
-    let response = miner
-        .get("http://miner/v1/tool/data/wallet")
-        .send()
-        .await
-        .map_err(|_| unknown)?;
-    match response.status() {
+    let (status, wallet) = start_answer(miner, "http://miner/v1/tool/data/wallet").await;
+    match status {
         http::StatusCode::SERVICE_UNAVAILABLE | http::StatusCode::NOT_FOUND => return Ok(None),
         status if !status.is_success() => return Err(unknown.into()),
         _ => {}
     }
-    let wallet = Zeroizing::new(response.bytes().await.map_err(|_| unknown)?.to_vec());
-    chain
-        .wallet_public_key(&wallet)
+    wallet_id(&wallet, chain)
         .map(Some)
-        .map_err(|_| unknown.into())
+        .ok_or_else(|| unknown.into())
+}
+
+/// P1: the miner's answer to a read at the start, asked again while there is none: no connection,
+/// a broken body, `429`, or a `5xx` other than the miner's own `503 not_ready`.
+async fn start_answer(
+    miner: &reqwest::Client,
+    url: &str,
+) -> (http::StatusCode, Zeroizing<Vec<u8>>) {
+    let mut pause = 0;
+    loop {
+        if let Ok(response) = miner.get(url).send().await {
+            let status = response.status();
+            if let Ok(body) = response.bytes().await {
+                let body = Zeroizing::new(body.to_vec());
+                let not_ready = status == http::StatusCode::SERVICE_UNAVAILABLE
+                    && strict_json(&body).is_ok_and(|v| v["error"]["code"] == "not_ready");
+                if not_ready || !unanswered(status) {
+                    return (status, body);
+                }
+            }
+        }
+        start_pause(&mut pause, url).await;
+    }
+}
+
+/// T §10.6: the id of the request's receipt.
+fn miner_request_id(response: &reqwest::Response) -> Option<String> {
+    let id = response.headers().get("miner-request-id")?;
+    id.to_str().ok().map(str::to_owned)
+}
+
+/// An answer that leaves the outcome of the request unknown.
+fn unanswered(status: http::StatusCode) -> bool {
+    status == http::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// `TEE_Market.md` §5.8: a pause of 1 s, each further one in a row 1 s longer.
+async fn start_pause(pause: &mut u64, call: &str) {
+    *pause += 1;
+    println!("the seller start waits for the miner's answer to {call}, try {pause}");
+    tokio::time::sleep(Duration::from_secs(*pause)).await;
 }
 
 /// T §6.1: the miner's `sign` key exists once it applied a body of T §10.13.
@@ -2643,12 +3766,23 @@ async fn miner_sign_key(miner: &reqwest::Client) -> Option<[u8; 32]> {
     decode_hex::<32>(status["key_manifest"]["sign"].as_str()?).ok()
 }
 
-pub(crate) fn miner_client(miner_socket: PathBuf) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+/// The miner and its socket are only on Linux.
+#[cfg(not(unix))]
+fn unix_client(_: PathBuf) -> Result<reqwest::ClientBuilder, String> {
+    Err("the miner's socket is only on Unix".into())
+}
+
+#[cfg(unix)]
+fn unix_client(miner_socket: PathBuf) -> Result<reqwest::ClientBuilder, String> {
+    Ok(reqwest::Client::builder()
         .unix_socket(miner_socket)
         .no_proxy()
         .http1_only()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none()))
+}
+
+pub(crate) fn miner_client(miner_socket: PathBuf) -> Result<reqwest::Client, String> {
+    unix_client(miner_socket)?
         .build()
         .map_err(|_| "cannot construct miner Unix client".into())
 }
@@ -2659,17 +3793,23 @@ async fn put_state(
     miner: &reqwest::Client,
     tls: &TlsIdentity,
     state: &Value,
+    room: usize,
 ) -> Result<(), SellerError> {
     let mut body = Zeroizing::new(b"{\"tls\":\"".to_vec());
     let key = Zeroizing::new(tls.key.to_bytes());
     body.extend_from_slice(Zeroizing::new(hex::encode(key.as_slice())).as_bytes());
     body.push(b'"');
+    // JSON whitespace occupies real slot bytes. The two arrays share
+    // this space as admissions become certificates and acquire nonces.
+    let reserved = body.len() + br#","unsent":[],"admissions":[]"#.len() + room;
     for (name, value) in state.as_object().ok_or_else(SellerError::malformed)? {
         body.push(b',');
         serde_json::to_writer(&mut *body, name).map_err(|_| SellerError::malformed())?;
         body.push(b':');
         serde_json::to_writer(&mut *body, value).map_err(|_| SellerError::malformed())?;
     }
+    let length = body.len().max(reserved);
+    body.resize(length, b' ');
     body.push(b'}');
     let response = miner
         .put("http://miner/v1/tool/state")
@@ -2707,9 +3847,6 @@ fn error_response(error: SellerError) -> Response<Body> {
         ))
         .expect("fixed seller response")
 }
-async fn pending_response() -> Response<Body> {
-    std::future::pending().await
-}
 
 struct DeliveryStream {
     stream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
@@ -2731,78 +3868,113 @@ impl Drop for DeliveryStream {
     }
 }
 
-/// P9: where a buyer connection is between and within its requests.
-#[derive(Clone, Copy)]
-enum Phase {
-    /// No request since this time; the connection closes 10 s later.
-    Idle(Instant),
-    /// A request head started and must end by this time.
-    Head(Instant),
-    /// The head ended; the handler bounds the body.
-    Request,
-    /// The response must end by this time.
-    Response(Instant),
-    /// The response body ended; its bytes are still being written, under the
-    /// response's bounds. The idle time starts once they are written.
-    Ended(Instant),
+/// P9: the buyer connections held now. Time closes none of them; `give_way`
+/// closes one when another needs its place or its buffer.
+#[derive(Default)]
+struct Buyers {
+    /// The number of the last event of any connection: an order, not a clock.
+    order: AtomicU64,
+    held: Mutex<BTreeMap<u64, Arc<Buyer>>>,
+    /// A body buffer became free.
+    freed: Notify,
 }
-struct ConnectionBounds {
-    phase: watch::Sender<Phase>,
+/// One held buyer connection.
+struct Buyer {
+    id: u64,
+    buyers: Arc<Buyers>,
+    /// The order of the last byte that came from it.
+    last: AtomicU64,
+    state: Mutex<BuyerState>,
+    close: Notify,
 }
-impl ConnectionBounds {
-    fn new() -> Self {
-        Self {
-            phase: watch::channel(Phase::Idle(Instant::now())).0,
-        }
+#[derive(Default)]
+struct BuyerState {
+    /// The order at which it came or its last answer was written.
+    since: u64,
+    /// The last admitted deal keeps its connection between requests (P9).
+    deal: Option<[u8; 64]>,
+    /// It holds a body buffer.
+    body: bool,
+    /// The answer's body ended; its last bytes are still being written.
+    ended: bool,
+}
+impl Buyers {
+    #[cfg(test)]
+    fn taken(&self) -> usize {
+        self.held().len()
     }
-    /// The first request byte after an idle time starts a head.
-    fn read(&self) {
-        self.phase.send_if_modified(|phase| match phase {
-            Phase::Idle(_) => {
-                *phase = Phase::Head(Instant::now() + Duration::from_secs(30));
-                true
-            }
-            _ => false,
+    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Arc<Buyer>>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn next(&self) -> u64 {
+        self.order.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    /// One more, for `deal` if it is made for one; `None` with `budget` held.
+    fn hold(self: &Arc<Self>, budget: usize, deal: Option<[u8; 64]>) -> Option<Held> {
+        let mut held = self.held();
+        if held.len() >= budget {
+            return None;
+        }
+        let id = self.next();
+        let buyer = Arc::new(Buyer {
+            id,
+            buyers: self.clone(),
+            last: AtomicU64::new(id),
+            state: Mutex::new(BuyerState {
+                since: id,
+                deal,
+                ..BuyerState::default()
+            }),
+            close: Notify::new(),
         });
+        held.insert(id, buyer.clone());
+        Some(Held(buyer))
     }
-    /// Returns the head's deadline; a head already buffered when the previous
-    /// response ended has its 30 s from now.
-    fn head_ended(&self) -> Instant {
-        match self.phase.send_replace(Phase::Request) {
-            Phase::Head(deadline) => deadline,
-            _ => Instant::now() + Duration::from_secs(30),
-        }
+    /// P9: only the longest silent connection among the candidates gives way.
+    fn give_way(&self, among: impl Fn(&Buyer) -> bool) -> bool {
+        let mut held = self.held();
+        let chosen = held
+            .values()
+            .filter(|buyer| among(buyer))
+            .min_by_key(|buyer| buyer.last.load(Ordering::SeqCst))
+            .map(|buyer| buyer.id);
+        let Some(buyer) = chosen.and_then(|id| held.remove(&id)) else {
+            return false;
+        };
+        buyer.close.notify_one();
+        true
     }
-    fn begin(&self, deadline: Instant) {
-        self.phase.send_if_modified(|phase| match phase {
-            Phase::Response(_) => false,
-            _ => {
-                *phase = Phase::Response(deadline);
-                true
-            }
-        });
+}
+impl Buyer {
+    fn state(&self) -> std::sync::MutexGuard<'_, BuyerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
-    async fn expired(&self) {
-        let mut phases = self.phase.subscribe();
-        loop {
-            let until = match *phases.borrow_and_update() {
-                Phase::Idle(since) => Some(since + Duration::from_secs(10)),
-                Phase::Head(deadline) | Phase::Response(deadline) | Phase::Ended(deadline) => {
-                    Some(deadline)
-                }
-                Phase::Request => None,
-            };
-            tokio::select! {
-                _ = tokio::time::sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => return,
-                changed = phases.changed() => if changed.is_err() { return; },
-            }
-        }
+    fn heard(&self) {
+        self.last.store(self.buyers.next(), Ordering::SeqCst);
+    }
+    /// A request head came, perhaps before the last bytes of the previous answer were written.
+    fn asked(&self) {
+        self.state().ended = false;
+    }
+    /// Protect admission against displacement. Restore the last purchase on refusal.
+    fn keep(&self, deal: [u8; 64]) -> Option<Option<[u8; 64]>> {
+        self.buyers
+            .held()
+            .get(&self.id)
+            .map(|_| self.state().deal.replace(deal))
+    }
+}
+/// T §10.6: a held buyer socket, released when it closes.
+pub(crate) struct Held(Arc<Buyer>);
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.buyers.held().remove(&self.0.id);
     }
 }
 /// A response body that marks the response ended when it is done.
 struct Ending {
     body: Body,
-    bounds: Arc<ConnectionBounds>,
+    buyer: Arc<Buyer>,
 }
 impl hyper::body::Body for Ending {
     type Data = Bytes;
@@ -2822,20 +3994,17 @@ impl hyper::body::Body for Ending {
 }
 impl Drop for Ending {
     fn drop(&mut self) {
-        self.bounds.phase.send_if_modified(|phase| match *phase {
-            Phase::Response(deadline) => {
-                *phase = Phase::Ended(deadline);
-                true
-            }
-            _ => false,
-        });
+        self.buyer.state().ended = true;
     }
 }
-struct ProgressIo<S> {
-    stream: S,
-    bounds: Arc<ConnectionBounds>,
+/// An accepted buyer connection.
+pub(crate) type Connection = evidence::Connection<tokio_rustls::server::TlsStream<ProgressIo>>;
+/// The socket of a buyer connection, below its TLS.
+pub(crate) struct ProgressIo {
+    stream: TcpStream,
+    buyer: Arc<Buyer>,
 }
-impl<S: AsyncRead + Unpin> AsyncRead for ProgressIo<S> {
+impl AsyncRead for ProgressIo {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -2844,12 +4013,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProgressIo<S> {
         let before = buffer.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(context, buffer);
         if buffer.filled().len() > before {
-            self.bounds.read();
+            self.buyer.heard();
         }
         result
     }
 }
-impl<S: AsyncWrite + Unpin> AsyncWrite for ProgressIo<S> {
+impl AsyncWrite for ProgressIo {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -2857,21 +4026,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProgressIo<S> {
     ) -> Poll<std::io::Result<usize>> {
         Pin::new(&mut self.stream).poll_write(context, bytes)
     }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(context, bytes)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
     fn poll_flush(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
         let result = Pin::new(&mut self.stream).poll_flush(context);
         // hyper flushes the stream after writing out its buffer; an ended
-        // response is then written and the connection's idle time starts.
+        // response is then written.
         if matches!(result, Poll::Ready(Ok(()))) {
-            self.bounds.phase.send_if_modified(|phase| match phase {
-                Phase::Ended(_) => {
-                    *phase = Phase::Idle(Instant::now());
-                    true
-                }
-                _ => false,
-            });
+            let mut state = self.buyer.state();
+            if state.ended {
+                state.ended = false;
+                state.since = self.buyer.buyers.next();
+            }
         }
         result
     }
@@ -2883,22 +4060,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProgressIo<S> {
     }
 }
 
+/// Whether an accept failed for want of a descriptor, buffer or memory.
+fn wants_resource(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
 /// P9: after an accept error of that connection only, the next accept follows
 /// at once; after one for want of a descriptor, buffer or memory, it follows
 /// the end of an open connection.
-async fn after_accept_error(error: &std::io::Error, connections: &mut JoinSet<()>) {
-    let resource = matches!(
-        error.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-    );
-    if !resource {
+async fn after_accept_error(
+    error: &std::io::Error,
+    connections: &mut JoinSet<()>,
+    pause: &mut u64,
+) {
+    if !wants_resource(error) {
         // ECONNABORTED, ECONNRESET, EPROTO, EPERM, EINTR and the like.
         return;
     }
     if connections.join_next().await.is_none() {
-        // No open connection whose end frees the resource: awaiting the
-        // owner's value (with the four-second question).
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        *pause += 1;
+        tokio::time::sleep(Duration::from_secs(*pause)).await;
     }
 }
 
@@ -2907,14 +4091,16 @@ async fn after_accept_error(error: &std::io::Error, connections: &mut JoinSet<()
 struct BodyReservation {
     bytes: usize,
     bodies: Arc<AtomicUsize>,
+    buyer: Arc<Buyer>,
 }
 impl Drop for BodyReservation {
     fn drop(&mut self) {
         self.bodies.fetch_sub(self.bytes, Ordering::SeqCst);
+        self.buyer.state().body = false;
+        self.buyer.buyers.freed.notify_waiters();
     }
 }
 
-/// T §10.6: one held buyer connection, released when it closes.
 /// T §10.6, §18.8: the buyer sockets that this process's own descriptor limit
 /// leaves room for. Each held buyer socket may need a second descriptor, the
 /// connection of its request to the miner, so a buyer socket is held only
@@ -2925,6 +4111,11 @@ fn buyer_descriptors(limit: usize, at_serve: usize) -> usize {
     limit.saturating_sub(at_serve) / 2
 }
 /// The soft descriptor limit of this process; unlimited if unknown.
+#[cfg(not(unix))]
+fn descriptor_limit() -> usize {
+    usize::MAX
+}
+#[cfg(unix)]
 fn descriptor_limit() -> usize {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -2941,18 +4132,25 @@ fn open_descriptors() -> usize {
     std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count)
 }
 
-struct BuyerConnection(Arc<AtomicUsize>);
-impl Drop for BuyerConnection {
+/// X6.2: the qualifications of a buyer connection end with it.
+struct QualifiedHere {
+    runtime: Arc<Runtime>,
+    connection: Connection,
+}
+impl Drop for QualifiedHere {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.runtime.qualifications.close(&self.connection);
     }
 }
 
 /// Accepts the next buyer connection (P9) with Nagle's algorithm off, so each
 /// event of a streamed response leaves when it is written instead of waiting
 /// for the buyer's acknowledgement of the previous one. A socket that refuses
-/// the option is served as it is.
-async fn accept_buyer(listener: &TcpListener) -> std::io::Result<TcpStream> {
+/// the option is served as it is. Without a listener no connection comes.
+async fn accept_buyer(listener: Option<&TcpListener>) -> std::io::Result<TcpStream> {
+    let Some(listener) = listener else {
+        return std::future::pending().await;
+    };
     let (stream, _) = listener.accept().await?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
@@ -2963,7 +4161,8 @@ async fn accept_buyer(listener: &TcpListener) -> std::io::Result<TcpStream> {
 async fn a_buyer_connection_is_accepted_with_nagle_off() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (accepted, buyer) = tokio::join!(accept_buyer(&listener), TcpStream::connect(address));
+    let (accepted, buyer) =
+        tokio::join!(accept_buyer(Some(&listener)), TcpStream::connect(address));
     buyer.unwrap();
     assert!(accepted.unwrap().nodelay().unwrap());
 }
@@ -2971,7 +4170,7 @@ async fn a_buyer_connection_is_accepted_with_nagle_off() {
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn an_accept_error_waits_only_for_a_resource_and_then_for_a_connection_to_end() {
-    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    let (_end, ended) = tokio::sync::oneshot::channel::<()>();
     let mut connections = JoinSet::new();
     connections.spawn(async move {
         let _ = ended.await;
@@ -2983,28 +4182,57 @@ async fn an_accept_error_waits_only_for_a_resource_and_then_for_a_connection_to_
         libc::EPERM,
         libc::EINTR,
     ] {
-        let started = Instant::now();
-        after_accept_error(&std::io::Error::from_raw_os_error(code), &mut connections).await;
-        assert_eq!(Instant::now(), started, "a per-connection error waited");
+        let started = tokio::time::Instant::now();
+        after_accept_error(
+            &std::io::Error::from_raw_os_error(code),
+            &mut connections,
+            &mut 0,
+        )
+        .await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            started,
+            "a per-connection error waited"
+        );
     }
     assert_eq!(connections.len(), 1);
+    // Want of a descriptor, a buffer or memory: each waits for the end of a connection.
+    let mut accept_pause = 0;
+    for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let mut connections = JoinSet::new();
+        connections.spawn(async move {
+            let _ = ended.await;
+        });
+        let error = std::io::Error::from_raw_os_error(code);
+        let mut wait = Box::pin(after_accept_error(
+            &error,
+            &mut connections,
+            &mut accept_pause,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3600), wait.as_mut())
+                .await
+                .is_err(),
+            "a resource error did not wait for a connection to end: {error}"
+        );
+        end.send(()).unwrap();
+        wait.await;
+        assert!(connections.is_empty());
+    }
     let error = std::io::Error::from_raw_os_error(libc::EMFILE);
-    let mut wait = Box::pin(after_accept_error(&error, &mut connections));
-    assert!(
-        tokio::time::timeout(Duration::from_secs(3600), wait.as_mut())
-            .await
-            .is_err(),
-        "a resource error did not wait for a connection to end"
-    );
-    end.send(()).unwrap();
-    wait.await;
-    assert!(connections.is_empty());
+    let start = tokio::time::Instant::now();
+    for _ in 0..3 {
+        after_accept_error(&error, &mut JoinSet::new(), &mut accept_pause).await;
+    }
+    assert!(start.elapsed() >= Duration::from_secs(6));
 }
 
 #[cfg(test)]
 #[test]
 fn the_start_keeps_a_replayed_event_once() {
     let event = |id: u8| Event {
+        chain_order: String::new(),
         id: vec![id],
         source: [0; 64],
         name: "other.event".into(),
@@ -3024,6 +4252,7 @@ fn the_start_keeps_a_replayed_event_once() {
     // A replaying chain gives its whole history at every read.
     let history: Vec<_> = (0..100_000u32)
         .map(|n| Event {
+            chain_order: String::new(),
             id: n.to_be_bytes().to_vec(),
             ..event(0)
         })

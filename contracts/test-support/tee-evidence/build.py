@@ -29,8 +29,9 @@ def build(work, sdk):
     os.environ['RUSTUP_TOOLCHAIN'] = '1.99.1'
     os.environ['CARGO_NET_OFFLINE'] = 'true'
     sdk_manifest = json.loads((sdk / 'home/current/BUILD-MANIFEST.json').read_text())
-    if sdk_manifest['bundle_version'] != '0.7.2' or sdk_manifest['sdk_commit'] != '5f7d218ca7d947fb60c00ca772c006674ea427f7':
-        raise ValueError('requires the pinned AVM SDK 0.7.2 revision')
+    pin = json.loads((ROOT / 'contracts/avm-sdk.json').read_text())
+    if any(sdk_manifest[name] != pin[name] for name in ('bundle_version', 'sdk_commit')):
+        raise ValueError('requires the pinned AVM SDK bundle')
     prepare = load('tee_evidence_prepare', ROOT / 'contracts/tee-verifier/tests/runtime/prepare.py')
     artifacts = {}
     identity = source_identity()
@@ -121,7 +122,7 @@ def build(work, sdk):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work', type=Path, default=Path(tempfile.gettempdir()) / 'tee-evidence-work')
-    parser.add_argument('--sdk', type=Path, default=Path(os.environ.get('MARKET_SDK', Path.home() / '.cache/avm-sdk-072')))
+    parser.add_argument('--sdk', type=Path, default=Path(os.environ.get('MARKET_SDK', Path.home() / '.cache/avm-sdk')))
     args = parser.parse_args()
     for platform, artifact in build(args.work, args.sdk).items():
         print(platform + ': ' + str(artifact))

@@ -6,12 +6,25 @@ use alloc::{vec, vec::Vec};
 use avm_contract_sdk::*;
 use common::{addr, amount_of, args, internal_caller, respond, Out, Result};
 use tee_market_api::{
-    event, k1, method, proposal_acceptance, status, Address, Decode, DecodeError, Encode,
-    MiningVoteDecision, MiningVoteInit, Reader, Reclaim, Shared, Vote, VoteResult, ACTION_ADMIT,
-    ACTION_REMOVE, CHOICE_NO, CHOICE_YES, MINING_FUEL, MINING_ROUTE,
+    event, k1, method, proposal_acceptance, proposal_early_acceptance, status, Address, Decode,
+    DecodeError, Encode, MiningVoteDecision, MiningVoteInit, Reader, Reclaim, Shared, Vote,
+    VoteResult, ACTION_ADMIT, ACTION_REMOVE, CHOICE_NO, CHOICE_YES, MINING_FUEL, MINING_ROUTE,
     MINING_VOTE_OPENED_EVENT_CLASS, MIN_BALLOT, NACKL_CURRENCY_ID, ROLE_MINING_VOTE,
     ROLE_PUBLICATION, ROOT_FEE, ROOT_REPLY, SHELL_CURRENCY_ID, VOTE_FINALIZE_FUNDING,
 };
+
+#[cfg(feature = "provider-eligibility-prototype")]
+const RESULT_FUEL: u128 = tee_market_api::provider_funding::DECISION_RECEIVER_FUEL;
+#[cfg(not(feature = "provider-eligibility-prototype"))]
+const RESULT_FUEL: u128 = MINING_FUEL;
+const RESULT_ROUTE: u128 = RESULT_FUEL + tee_market_api::DELIVERY_FEE;
+#[cfg(feature = "provider-eligibility-prototype")]
+const POPULATION_FUEL: u128 = tee_market_api::provider_funding::POPULATION_RECEIVER_FUEL;
+#[cfg(not(feature = "provider-eligibility-prototype"))]
+const POPULATION_FUEL: u128 = MINING_FUEL;
+const FINALIZE_FUNDING: u128 =
+    VOTE_FINALIZE_FUNDING + (RESULT_FUEL - MINING_FUEL) + (POPULATION_FUEL - MINING_FUEL);
+const EARLY_FINALIZE_FUNDING: u128 = ROOT_FEE + RESULT_ROUTE + tee_market_api::CALLBACK_FEE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct State {
@@ -105,8 +118,7 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
         return Err(status::MALFORMED);
     }
     let me = addr(input.destination);
-    let mut shared = k1::shared(&me.dapp_id(), &terms.ids);
-    shared.root_account = terms.root_account;
+    let shared = k1::shared_with_root(&me.dapp_id(), &terms.ids, &terms.root_account);
     let root = k1::mining_root(&shared);
     if addr(sender) != root
         || deploy.owner_id() != root.account_id()
@@ -228,11 +240,12 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
     let mut state = State::from_bytes(raw).map_err(|_| status::MALFORMED)?;
     if input.message.is_callback() {
         let me = addr(input.destination);
-        let mut shared = k1::shared(&me.dapp_id(), &state.terms.ids);
-        shared.root_account = state.terms.root_account;
+        let shared =
+            k1::shared_with_root(&me.dapp_id(), &state.terms.ids, &state.terms.root_account);
         let mut out = Out::new();
-        root_callback(input, &mut out, &mut state, k1::mining_root(&shared))?;
-        return Ok(finish(out, &state));
+        let root = k1::mining_root(&shared);
+        root_callback(input, &mut out, &mut state, root)?;
+        return Ok(finish_with_admission(out, &state, root));
     }
     let method = input.message.method_id();
     if method == method::RECEIVE {
@@ -244,8 +257,7 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
     let mut out = Out::new();
     let sender = internal_caller(input, status::UNAUTHORIZED)?;
     let me = addr(input.destination);
-    let mut shared = k1::shared(&me.dapp_id(), &state.terms.ids);
-    shared.root_account = state.terms.root_account;
+    let shared = k1::shared_with_root(&me.dapp_id(), &state.terms.ids, &state.terms.root_account);
     match method {
         method::MINING_VOTE_VOTE => {
             let ballot: Vote = args(input.message.body())?;
@@ -269,7 +281,36 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
         }
         _ => return Err(status::MALFORMED),
     }
-    Ok(finish(out, &state))
+    Ok(finish_with_admission(out, &state, k1::mining_root(&shared)))
+}
+
+fn finish_with_admission(out: Out, state: &State, _root: Address) -> MessageOutput {
+    let output = finish(out, state);
+    #[cfg(feature = "provider-eligibility-prototype")]
+    let output = {
+        let mut output = output;
+        use tee_market_api::provider_admission::{EVENT_CLASS, PROVIDER_ELIGIBILITY_PACKAGE};
+
+        for (index, send) in output.outbound_intents.iter().enumerate() {
+            if matches!(
+                send.method_id,
+                method::ROOT_VOTE_DECIDED | method::ROOT_VOTE_EARLY_DECIDED
+            ) {
+                let provider = common::crypto::sha256(&state.terms.endpoint);
+                let source =
+                    k1::provider_eligibility(&_root, &PROVIDER_ELIGIBILITY_PACKAGE, &provider);
+                output.outbound_event_reads.push(EventReadEntry {
+                    outbound_index: index as u32,
+                    reads: vec![avm_contract_sdk::InternalEventReadRequest {
+                        source: common::avm(source),
+                        event_class: EVENT_CLASS,
+                    }],
+                });
+            }
+        }
+        output
+    };
+    output
 }
 
 fn check_boosts(shared: &Shared, sender: Address, key: &[u8; 32]) -> Result<()> {
@@ -281,7 +322,7 @@ fn check_boosts(shared: &Shared, sender: Address, key: &[u8; 32]) -> Result<()> 
 }
 
 fn funded_reply(input: &MessageInput<'_>) -> Result<()> {
-    if amount_of(input.message.extra(), SHELL_CURRENCY_ID) < ROOT_REPLY {
+    if amount_of(input.message.extra(), SHELL_CURRENCY_ID) < tee_market_api::ROOT_REPLY_FUNDING {
         return Err(status::NOT_COVERED);
     }
     Ok(())
@@ -296,6 +337,11 @@ fn vote(
 ) -> Result<()> {
     if input.context.block_time >= state.terms.closes_at || state.decided {
         return Err(status::CLOSED);
+    }
+    // An early decision in flight carries the exact immutable tally. Only
+    // its authenticated native outcome may close or reopen that tally.
+    if state.awaiting_result {
+        return Err(status::NOT_READY);
     }
     let extra = input.message.extra();
     if extra
@@ -395,13 +441,19 @@ fn return_ballot(
         if accepted { reclaim.amount } else { 0 },
     );
     if accepted && state.held == 0 && state.result_applied {
-        sweep(input, out, root, reclaim.amount, MINING_ROUTE);
+        sweep(
+            input,
+            out,
+            root,
+            reclaim.amount,
+            tee_market_api::ROOT_REPLY_FUNDING,
+        );
     }
     Ok(())
 }
 
 fn reply(out: &mut Out, to: Address, method: u64, result: VoteResult, nackl: u128) {
-    let value = if nackl > 0 {
+    let mut value = if nackl > 0 {
         vec![CurrencyAmount {
             currency_id: NACKL_CURRENCY_ID,
             amount: nackl,
@@ -409,7 +461,97 @@ fn reply(out: &mut Out, to: Address, method: u64, result: VoteResult, nackl: u12
     } else {
         Vec::new()
     };
+    // Transfer the already funded reply tariff to the Boosts settling custody.
+    // The original caller attachment and receiver reserve are unchanged.
+    value.push(CurrencyAmount {
+        currency_id: SHELL_CURRENCY_ID,
+        amount: ROOT_REPLY,
+    });
     out.send_with_fuel(to, method, value, result.to_body(), MINING_FUEL);
+}
+
+/// A complete authenticated Root snapshot at the start of this receiver's
+/// block. It is a precheck only; the Root rechecks its actual committed
+/// total_locked atomically when the early decision reaches it.
+fn observed_total_locked(input: &MessageInput<'_>, root: Address) -> Result<u128> {
+    let reads = input
+        .internal_event_reads()
+        .map_err(|_| status::MALFORMED)?;
+    let (_, events) = reads
+        .into_iter()
+        .find(|(request, _)| {
+            request.source == common::avm(root)
+                && request.event_class == tee_market_api::ROOT_TOTAL_LOCKED_CLASS
+        })
+        .ok_or(status::NOT_READY)?;
+    let mut latest = None;
+    for observed in events {
+        if observed.event_class != tee_market_api::ROOT_TOTAL_LOCKED_CLASS
+            || observed.event_name != event::ROOT_TOTAL_LOCKED
+            || observed.topics != [root.0.as_slice()]
+            || observed.time > input.context.block_time
+            || latest.is_some_and(|(time, _)| time > observed.time)
+        {
+            return Err(status::MALFORMED);
+        }
+        let fields = decode_event_fields(observed.fields_binary).map_err(|_| status::MALFORMED)?;
+        let [EventField {
+            name,
+            value: EventValue::U128(locked),
+        }] = fields.as_slice()
+        else {
+            return Err(status::MALFORMED);
+        };
+        if name != "total_locked" {
+            return Err(status::MALFORMED);
+        }
+        latest = Some((observed.time, *locked));
+    }
+    latest.map(|(_, locked)| locked).ok_or(status::NOT_READY)
+}
+
+/// The ordinary explicit finalize caller funds only the existing result
+/// route. No automatic ballot charge, population query, or custody change.
+fn finalize_early(
+    input: &MessageInput<'_>,
+    out: &mut Out,
+    state: &mut State,
+    root: Address,
+) -> Result<()> {
+    if state.population.is_some() || state.result_dispatched || state.result_applied {
+        return Err(status::MALFORMED);
+    }
+    let locked = observed_total_locked(input, root)?;
+    if !proposal_early_acceptance(locked, state.yes, state.no).ok_or(status::FULL)? {
+        return Err(status::NOT_READY);
+    }
+    if amount_of(input.message.extra(), SHELL_CURRENCY_ID) < EARLY_FINALIZE_FUNDING
+        || amount_of(input.extra, SHELL_CURRENCY_ID) < EARLY_FINALIZE_FUNDING
+    {
+        return Err(status::NOT_COVERED);
+    }
+    let supply = locked.max(state.yes.checked_add(state.no).ok_or(status::FULL)?);
+    state.callback_attempt = state.callback_attempt.checked_add(1).ok_or(status::FULL)?;
+    state.awaiting_result = true;
+    // Undecided + awaiting_result is the native early attempt. The Root's
+    // actual successful acknowledgment, not a local snapshot, closes it.
+    out.send_with_handler(
+        root,
+        method::ROOT_VOTE_EARLY_DECIDED,
+        common::shell(ROOT_FEE),
+        MiningVoteDecision {
+            terms: state.terms.clone(),
+            id: state.id,
+            accepted: true,
+            yes: state.yes,
+            no: state.no,
+            supply,
+        }
+        .to_body(),
+        RESULT_FUEL,
+        state.callback_attempt,
+    );
+    Ok(())
 }
 
 fn finalize(
@@ -430,13 +572,13 @@ fn finalize(
         // use this path. Actual operating funds fund this attempt.
         return dispatch_result(input, out, state, root);
     }
+    if state.awaiting_result || state.awaiting_population {
+        return Err(status::NOT_READY);
+    }
     if input.context.block_time < state.terms.closes_at {
-        return Err(status::NOT_READY);
+        return finalize_early(input, out, state, root);
     }
-    if state.awaiting_population {
-        return Err(status::NOT_READY);
-    }
-    if amount_of(input.message.extra(), SHELL_CURRENCY_ID) < VOTE_FINALIZE_FUNDING {
+    if amount_of(input.message.extra(), SHELL_CURRENCY_ID) < FINALIZE_FUNDING {
         return Err(status::NOT_COVERED);
     }
     state.callback_attempt = state.callback_attempt.checked_add(1).ok_or(status::FULL)?;
@@ -458,7 +600,7 @@ fn finalize(
             supply: 0,
         }
         .to_body(),
-        MINING_FUEL,
+        POPULATION_FUEL,
         state.callback_attempt,
     );
     Ok(())
@@ -486,6 +628,38 @@ fn root_callback(
         return Err(status::UNAUTHORIZED);
     }
     if state.awaiting_result {
+        if !state.decided {
+            if state.awaiting_population
+                || state.population.is_some()
+                || state.result_dispatched
+                || state.result_applied
+            {
+                return Err(status::MALFORMED);
+            }
+            if header.status_code != 0 {
+                if !message.body.is_empty() {
+                    return Err(status::MALFORMED);
+                }
+                state.awaiting_result = false;
+                return Ok(());
+            }
+            let current: tee_market_api::VotePopulation = args(message.body)?;
+            if current.id != state.id
+                || !proposal_early_acceptance(current.locked, state.yes, state.no)
+                    .ok_or(status::FULL)?
+            {
+                return Err(status::UNAUTHORIZED);
+            }
+            state.population = Some(current.locked);
+            state.decided = true;
+            state.awaiting_result = false;
+            state.result_dispatched = true;
+            state.result_applied = true;
+            if state.held == 0 {
+                sweep(input, out, root, 0, 0);
+            }
+            return Ok(());
+        }
         if !message.body.is_empty() {
             return Err(status::MALFORMED);
         }
@@ -521,7 +695,7 @@ fn root_callback(
     state.decided = true;
     // Preserve the valid population even if the result cannot be funded yet.
     if amount_of(input.extra, SHELL_CURRENCY_ID)
-        >= ROOT_FEE + MINING_ROUTE + tee_market_api::CALLBACK_FEE
+        >= ROOT_FEE + RESULT_ROUTE + tee_market_api::CALLBACK_FEE
         && state.callback_attempt < u64::MAX
     {
         dispatch_result(input, out, state, root)?;
@@ -539,7 +713,7 @@ fn dispatch_result(
         return Err(status::NOT_READY);
     }
     if amount_of(input.extra, SHELL_CURRENCY_ID)
-        < ROOT_FEE + MINING_ROUTE + tee_market_api::CALLBACK_FEE
+        < ROOT_FEE + RESULT_ROUTE + tee_market_api::CALLBACK_FEE
     {
         return Err(status::NOT_COVERED);
     }
@@ -562,7 +736,7 @@ fn dispatch_result(
             supply,
         }
         .to_body(),
-        MINING_FUEL,
+        RESULT_FUEL,
         state.callback_attempt,
     );
     Ok(())

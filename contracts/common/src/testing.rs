@@ -232,34 +232,60 @@ pub fn state(out: &MessageOutput) -> Vec<u8> {
 /// The raw guest ABI input of an internal call `c` on `state`, as the
 /// runtime passes it, for replaying with `avm-local-stand check-contract-tests`.
 pub fn raw_input(state: &[u8], c: &Call) -> Vec<u8> {
-    let Caller::Internal(from) = c.from else {
-        panic!("internal call")
+    let (kind, from, key) = match c.from {
+        Caller::Internal(from) => (0, from, [0; 32]),
+        Caller::External(key) => (
+            1,
+            AccountAddress {
+                dapp_id: [0; 32],
+                account_id: [0; 32],
+            },
+            key,
+        ),
     };
-    let mut msg = vec![0; 176];
+    let external = kind == 1;
+    let mut msg = vec![0; if external { 192 } else { 176 }];
+    msg[0] = kind;
+    msg[1] = kind;
     msg[2..4].copy_from_slice(&(c.value.len() as u16).to_le_bytes());
     msg[4..8].copy_from_slice(&(c.body.len() as u32).to_le_bytes());
     msg[8..16].copy_from_slice(&c.method.to_le_bytes());
     msg[16..32].copy_from_slice(&c.fuel.to_le_bytes());
-    msg[32..40].copy_from_slice(&c.created_lt.to_le_bytes());
-    msg[40..44].copy_from_slice(&c.time.to_le_bytes());
-    msg[48..80].copy_from_slice(&from.dapp_id);
-    msg[80..112].copy_from_slice(&from.account_id);
-    msg[112..144].copy_from_slice(&c.to.dapp_id);
-    msg[144..176].copy_from_slice(&c.to.account_id);
+    if external {
+        msg[32..40].copy_from_slice(&c.nonce.to_le_bytes());
+        msg[40..44].copy_from_slice(&c.time.to_le_bytes());
+        msg[44..48].copy_from_slice(&(c.time + 300).to_le_bytes());
+        msg[48..80].copy_from_slice(&c.to.dapp_id);
+        msg[80..112].copy_from_slice(&c.to.account_id);
+        msg[112..144].copy_from_slice(&key);
+        msg[144..146].copy_from_slice(&64u16.to_le_bytes());
+    } else {
+        msg[32..40].copy_from_slice(&c.created_lt.to_le_bytes());
+        msg[40..44].copy_from_slice(&c.time.to_le_bytes());
+        msg[48..80].copy_from_slice(&from.dapp_id);
+        msg[80..112].copy_from_slice(&from.account_id);
+        msg[112..144].copy_from_slice(&c.to.dapp_id);
+        msg[144..176].copy_from_slice(&c.to.account_id);
+    }
     for (id, amount) in &c.value {
         msg.extend_from_slice(&id.to_le_bytes());
         msg.extend_from_slice(&amount.to_le_bytes());
     }
     msg.extend_from_slice(&c.body);
+    if external {
+        // The network checks the signature before the contract runs.
+        msg.extend_from_slice(&[0; 64]);
+    }
     let mut raw = b"ACMI".to_vec();
     raw.extend_from_slice(&1u64.to_le_bytes());
     raw.extend_from_slice(&c.time.to_le_bytes());
     raw.extend_from_slice(&c.seq_no.to_le_bytes());
     raw.extend_from_slice(&c.rand);
-    raw.extend_from_slice(&[0; 8]);
+    raw.push(kind);
+    raw.extend_from_slice(&[0; 7]);
     raw.extend_from_slice(&from.dapp_id);
     raw.extend_from_slice(&from.account_id);
-    raw.extend_from_slice(&[0; 32]);
+    raw.extend_from_slice(&key);
     raw.extend_from_slice(&c.to.dapp_id);
     raw.extend_from_slice(&c.to.account_id);
     raw.extend_from_slice(&[8; 32]);
@@ -354,13 +380,33 @@ pub fn shared() -> tee_market_api::Shared {
 pub fn values() -> tee_market_api::MarketValues {
     tee_market_api::MarketValues {
         offer_lifetime_s: 300,
-        closing_s: 1_200,
-        stream_idle_s: 3_600,
+        invoice_s: 60,
         book_keep: 1_000_000,
         top_up: 100_000,
         commission_bp: 50,
         referral_bp: 0,
     }
+}
+
+/// TEE_Market.md §2: a contract compares whole addresses. The addresses nearest to `right`: its account in
+/// another DApp, and another account of its DApp.
+pub fn halves(right: Address) -> [Address; 2] {
+    let other = [0xee; 32];
+    [
+        Address::new(other, right.account_id()),
+        Address::new(right.dapp_id(), other),
+    ]
+}
+
+/// The nearest foreign callers of a method that only `right` may call: both `halves`, and an external
+/// message signed with its account id.
+pub fn foreign_callers(right: AccountAddress) -> [Caller; 3] {
+    let [dapp, account] = halves(addr(right)).map(crate::avm);
+    [
+        Caller::Internal(dapp),
+        Caller::Internal(account),
+        Caller::External(right.account_id),
+    ]
 }
 
 pub fn multisig() -> AccountAddress {
@@ -377,12 +423,29 @@ pub fn only_the_multisig_deploys<C: Contract>(to: AccountAddress, deploy: &[u8])
     let ms = multisig();
     let call =
         |from: Caller, body: &[u8]| init::<C>(Call::new(to, from, 0xd3, body.to_vec(), 1_000));
-    let out = call(Caller::Internal(at(77)), deploy);
-    assert_eq!(out.status_code, tee_market_api::status::UNAUTHORIZED);
-    assert!(out.state_update.is_none() && out.event_intents.is_empty());
+    let [dapp, account] = halves(addr(ms)).map(crate::avm);
+    for who in [at(77), dapp, account] {
+        let out = call(Caller::Internal(who), deploy);
+        assert_eq!(out.status_code, tee_market_api::status::UNAUTHORIZED);
+        assert!(out.state_update.is_none() && out.event_intents.is_empty());
+    }
     assert_eq!(call(Caller::Internal(ms), deploy).status_code, 0);
     for from in [Caller::External([1; 32]), Caller::External(ms.account_id)] {
         assert_eq!(call(from, deploy).status_code, 0, "{from:?}");
+    }
+}
+
+/// G6: anyone tops a contract up by an ordinary `receive`, which changes no state and sends nothing.
+pub fn anyone_tops_up<C: Contract>(to: AccountAddress, state: &[u8]) {
+    for from in [Caller::Internal(at(77)), Caller::External([7; 32])] {
+        let body = tee_market_api::RECEIVE_BODY.to_vec();
+        let mut top_up = Call::new(to, from, tee_market_api::method::RECEIVE, body, 9_000);
+        top_up.value = vec![(tee_market_api::SHELL_CURRENCY_ID, 5)];
+        top_up.balance = top_up.value.clone();
+        let out = call::<C>(state, top_up);
+        assert_eq!(applied(state, &out), state, "{from:?}");
+        assert!(out.event_intents.is_empty() && out.outbound_intents.is_empty());
+        assert!(out.callback_intents.is_empty());
     }
 }
 
@@ -421,6 +484,27 @@ pub fn event_size(e: &EventIntent) -> usize {
             .iter()
             .map(|(n, v)| n.len() + v.len())
             .sum::<usize>()
+}
+
+/// Join the exact numbered parts in execution order; assert the protocol bounds.
+pub fn joined_numbered(events: &[EventIntent], name: &str, data_name: &str) -> Vec<u8> {
+    let parts: Vec<_> = events.iter().filter(|e| e.event_name == name).collect();
+    assert!(!parts.is_empty());
+    assert!(events.len() <= crate::MAX_EVENTS_PER_CALL);
+    let mut data = Vec::new();
+    for (i, event) in parts.iter().enumerate() {
+        assert!(event_size(event) <= crate::MAX_EVENT_BYTES);
+        assert_eq!(field(event, "part"), Some((i + 1) as u128));
+        assert_eq!(field(event, "parts"), Some(parts.len() as u128));
+        data.extend(
+            fields(event)
+                .into_iter()
+                .find(|(k, _)| k == data_name)
+                .unwrap()
+                .1,
+        );
+    }
+    data
 }
 
 /// Supply real native events retained from prior contract outputs, rather than

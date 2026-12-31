@@ -10,7 +10,6 @@
 use crate::{
     admitted_input, handoff,
     seal::{self, Disk, Found},
-    tls::CertificateState,
     Admitted, ApiError, Miner, Seed,
 };
 use axum::{
@@ -39,15 +38,8 @@ use tokio::sync::{mpsc, watch, Mutex, Notify, OwnedRwLockReadGuard, RwLock as As
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_service::Service;
 
-/// A new miner with new keys, its certificate state, and the task that keeps
-/// its IP certificate until its stop signal.
-pub(crate) type Started = (
-    Arc<Miner>,
-    Arc<CertificateState>,
-    BoxFuture<'static, Result<(), String>>,
-);
-pub(crate) type Start =
-    dyn Fn(Seed, watch::Receiver<bool>) -> Result<Started, String> + Send + Sync;
+/// Makes a new miner with new or restored keys.
+pub(crate) type Start = dyn Fn(Seed) -> Result<Arc<Miner>, String> + Send + Sync;
 
 /// Runs `future` until a greater `critical_at` retires its keys: every poll is
 /// ordered with the retirement (section 6.1).
@@ -202,7 +194,8 @@ impl HttpBody for HandoffBody {
 /// One set of keys and the miner state that depends on them.
 pub(crate) struct Generation {
     pub(crate) miner: Arc<Miner>,
-    certificates: Arc<CertificateState>,
+    /// The self-signed certificate of its TLS key (section 8.1).
+    certificate: Arc<CertifiedKey>,
     sign_mark: u64,
     stop: watch::Sender<bool>,
     /// Orders each handler poll before retirement, without recursively
@@ -317,11 +310,10 @@ impl fmt::Debug for KeyMark {
 
 impl KeyMark {
     /// A restored state starts its generation at once. The receiver gets the
-    /// error of a generation that cannot start or of its certificate task; the
-    /// miner then stops.
+    /// error of a generation that cannot start; the miner then stops.
     pub(crate) fn new(
         found: Found,
-        start: impl Fn(Seed, watch::Receiver<bool>) -> Result<Started, String> + Send + Sync + 'static,
+        start: impl Fn(Seed) -> Result<Arc<Miner>, String> + Send + Sync + 'static,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
         let (failed, receiver) = mpsc::unbounded_channel();
         let (current, _) = watch::channel(None);
@@ -335,8 +327,7 @@ impl KeyMark {
         });
         if let Some(state) = found.state {
             let generation = key_mark.generation(state.sign_mark, Some(state));
-            if let Ok((generation, certificate_task)) = generation {
-                tokio::spawn(certificate_task);
+            if let Ok(generation) = generation {
                 key_mark.current.send_replace(Some(generation));
             }
         }
@@ -347,22 +338,11 @@ impl KeyMark {
         self.current.borrow().clone()
     }
 
-    /// Waits until the current keys have their IP certificate (section 6,
-    /// start step 4). Keys replaced before theirs is issued are not waited for.
+    /// Waits for the first keys (section 6, start step 4).
     pub(crate) async fn wait_ready(&self) -> Result<(), String> {
         let mut current = self.current.subscribe();
-        loop {
-            let generation = current
-                .wait_for(Option::is_some)
-                .await
-                .map_err(|_| "key mark stopped".to_owned())?
-                .clone()
-                .ok_or("key mark stopped")?;
-            tokio::select! {
-                ready = generation.certificates.wait_ready() => return ready,
-                changed = current.changed() => changed.map_err(|_| "key mark stopped".to_owned())?,
-            }
-        }
+        let ready = current.wait_for(Option::is_some).await;
+        ready.map(|_| ()).map_err(|_| "key mark stopped".to_owned())
     }
 
     pub(crate) fn shutdown(&self) {
@@ -436,21 +416,20 @@ impl KeyMark {
     }
 
     /// Makes the keys of `restored`, or new keys with `sign_mark`, current. New
-    /// keys are sealed before any use, the certificate task included; where
-    /// that fails, they stay in memory only.
+    /// keys are sealed before any use; where that fails, they stay in memory
+    /// only.
     async fn begin(
         &self,
         sign_mark: u64,
         restored: Option<Box<seal::State>>,
     ) -> Result<Arc<Generation>, ApiError> {
         let fresh = restored.is_none();
-        let (generation, certificate_task) = self.generation(sign_mark, restored)?;
+        let generation = self.generation(sign_mark, restored)?;
         if fresh && generation.miner.seal().await.is_err() {
             if let Some(disk) = &self.disk {
                 disk.stop();
             }
         }
-        tokio::spawn(certificate_task);
         self.current.send_replace(Some(generation.clone()));
         Ok(generation)
     }
@@ -499,14 +478,11 @@ impl KeyMark {
         Ok(Json(json!({})).into_response())
     }
 
-    /// A generation and its certificate task, which starts once its keys are
-    /// sealed.
     fn generation(
         &self,
         sign_mark: u64,
         restored: Option<Box<seal::State>>,
-    ) -> Result<(Arc<Generation>, BoxFuture<'static, ()>), ApiError> {
-        let (stop, receiver) = watch::channel(false);
+    ) -> Result<Arc<Generation>, ApiError> {
         let seed = Seed {
             sign_mark,
             disk: self.disk.clone().filter(|disk| disk.sealing()),
@@ -516,16 +492,14 @@ impl KeyMark {
             #[cfg(test)]
             budgets: None,
         };
-        let failed = self.failed.clone();
-        let (miner, certificates, maintain) = (self.start)(seed, receiver).map_err(|error| {
-            let _ = failed.send(error);
+        let started = (self.start)(seed).and_then(|miner| {
+            let certificate = miner.tls_identity().self_signed()?;
+            Ok((miner, certificate))
+        });
+        let (miner, certificate) = started.map_err(|error| {
+            let _ = self.failed.send(error);
             ApiError::internal()
         })?;
-        let certificate_task = Box::pin(async move {
-            if let Err(error) = maintain.await {
-                let _ = failed.send(error);
-            }
-        });
         let tools = miner
             .identity
             .read()
@@ -538,19 +512,18 @@ impl KeyMark {
             .into_iter()
             .map(|tool| (tool.clone(), miner.clone().tool_router(&tool)))
             .collect();
-        let generation = Arc::new(Generation {
+        Ok(Arc::new(Generation {
             operator: miner.clone().operator_router(),
             tools,
             miner,
-            certificates,
+            certificate,
             sign_mark,
-            stop,
+            stop: watch::channel(false).0,
             poll_gate: RwLock::new(()),
             handoff_gate: Arc::new(AsyncRwLock::new(())),
             #[cfg(test)]
             response_ready_hook: std::sync::Mutex::new(None),
-        });
-        Ok((generation, certificate_task))
+        }))
     }
 
     /// `PUT /v1/tool/admitted` is handled here, so a panic in it is caught
@@ -615,15 +588,15 @@ async fn operator_request(
     }
 }
 
-/// The TLS server presents the IP certificate of the current keys; once they
-/// retire, it presents none, as without a valid certificate (section 8.1).
+/// The TLS server presents the certificate of the current keys; once they
+/// retire, it presents none (section 8.1).
 impl ResolvesServerCert for KeyMark {
-    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let generation = self.current()?;
         let retired = &generation.miner.retired;
         if *retired.read().unwrap_or_else(|e| e.into_inner()) {
             return None;
         }
-        generation.certificates.resolve(hello)
+        Some(generation.certificate.clone())
     }
 }

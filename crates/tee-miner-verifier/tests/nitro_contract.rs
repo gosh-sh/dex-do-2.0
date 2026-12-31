@@ -134,30 +134,36 @@ fn nitro_vectors_freeze_verification_outcomes() {
         );
     }
     let mut failures = Vec::new();
-    let mut tcb_status: Option<Value> = None;
     for case in vectors["cases"].as_array().unwrap() {
         let expect = &case["expect"];
         let encoded = run(&vectors, case);
         assert_eq!(encoded, run(&vectors, case), "{} repeats", case["name"]);
         let actual: Value = serde_json::from_slice(&encoded).unwrap();
-        let matched = match expect.get("ok") {
-            Some(fields) => {
-                let verified = &actual["verified"];
-                // hw_identity carries no identity; tcb_status is one fixed value whose
-                // encoding the implementation chooses.
-                actual["ok"] == true
-                    && verified["v"] == 1
-                    && verified["platform"] == "nitro"
-                    && verified["hw_identity"] == json!({"kind": "nitro"})
-                    && fields
-                        .as_object()
-                        .unwrap()
-                        .iter()
-                        .all(|(key, value)| &verified[key] == value)
-                    && *tcb_status.get_or_insert_with(|| verified["tcb_status"].clone())
-                        == verified["tcb_status"]
+        // Original signed v1 captures are retained, but no longer admit a miner.
+        let manifest_v1 = matches!(
+            case["name"].as_str(),
+            Some("genuine-manifest-v1" | "genuine-manifest-substituted")
+        );
+        let matched = if manifest_v1 {
+            actual == json!({"v": 1, "ok": false, "error": "invalid_manifest"})
+        } else {
+            match expect.get("ok") {
+                Some(fields) => {
+                    let verified = &actual["verified"];
+                    // Section 20.3: hw_identity carries no identity and tcb_status no level.
+                    actual["ok"] == true
+                        && verified["v"] == 1
+                        && verified["platform"] == "nitro"
+                        && verified["hw_identity"] == json!({"kind": "nitro"})
+                        && fields
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .all(|(key, value)| &verified[key] == value)
+                        && verified["tcb_status"] == "NotApplicable"
+                }
+                None => actual == json!({"v": 1, "ok": false, "error": expect["error"]}),
             }
-            None => actual == json!({"v": 1, "ok": false, "error": expect["error"]}),
         };
         if !matched {
             failures.push(format!("{}: {actual}", case["name"]));
@@ -239,4 +245,80 @@ fn builds_without_nitro_reject_nitro_evidence() {
         String::from_utf8(run(&vectors, genuine_prod_n1(&vectors))).unwrap(),
         UNSUPPORTED,
     );
+}
+
+/// Technical section 20.4: the root that the policy pins by its hash is not checked by its own
+/// signature too. Every later certificate is checked by the signature of the one before it.
+#[cfg(feature = "nitro")]
+#[test]
+fn a_pinned_root_is_not_checked_by_its_own_signature() {
+    use p384::ecdsa::{signature::Signer, Signature, SigningKey};
+    /// The public test key `leaf` of `generate.py`.
+    const LEAF: &str = "f84c23c99ae1e5dc34e2d7ddb655a79122f3eac999324a66b9d3ae7e4ea1490e34548712a4fac5614e0f55ccc82ad60b";
+    let leaf = SigningKey::from_slice(&hex::decode(LEAF).unwrap()).unwrap();
+    let vectors = vectors();
+    let cases = vectors["cases"].as_array().unwrap();
+    let case = cases
+        .iter()
+        .find(|case| case["name"] == "test-root-control")
+        .unwrap();
+    let document = fixture(case["document"].as_str().unwrap());
+    // A certificate of the bundle: a byte string with a two-byte length.
+    let certificate = |head: usize| {
+        let length = u16::from_be_bytes([document[head + 1], document[head + 2]]);
+        head + 3..head + 3 + usize::from(length)
+    };
+    let bundle = document
+        .windows(8)
+        .position(|name| name == b"cabundle")
+        .unwrap();
+    let root = certificate(bundle + 9);
+    let next = certificate(root.end);
+    // Protected header, unprotected header, payload and signature; the signature is the end.
+    let signature = document.len() - 96;
+    for (changed, error) in [
+        (None, None),
+        (Some(root.end - 1), None),
+        (Some(next.end - 1), Some("invalid_nitro_evidence")),
+    ] {
+        let mut document = document.clone();
+        if let Some(last_byte_of_a_signature) = changed {
+            document[last_byte_of_a_signature] ^= 1;
+        }
+        // RFC 9052 section 4.4: the signature covers the protected header and the payload.
+        let mut signed = b"\x84\x6aSignature1".to_vec();
+        signed.extend_from_slice(&document[1..6]);
+        signed.push(0x40);
+        signed.extend_from_slice(&document[7..signature - 2]);
+        let value: Signature = leaf.sign(&signed);
+        document[signature..].copy_from_slice(&value.to_bytes());
+
+        let mut call = call(&vectors, case);
+        call["submission"]["evidence"]["attestation"] = json!(hex::encode(&document));
+        call["policy"]["nitro"]["root_sha256"] =
+            json!(hex::encode(Sha256::digest(&document[root.clone()])));
+        let call = decode_call(&serde_json::to_vec(&call).unwrap());
+        let now = case["now"].as_u64().unwrap();
+        let outcome = encode_result(call.and_then(|call| verify_call(&call, now)));
+        let outcome: Value = serde_json::from_slice(&outcome).unwrap();
+        assert_eq!(outcome["ok"], error.is_none(), "{outcome}");
+        assert_eq!(outcome.get("error").and_then(Value::as_str), error);
+    }
+}
+
+/// Technical Specification section 7.3: the signature and the certificate chain of a Nitro document
+/// are verified with `p384`, `x509-cert` and `der`, the crates that the SNP backend already uses.
+#[test]
+fn nitro_uses_only_crates_of_the_snp_backend() {
+    let crates = |backend: &str| -> Vec<String> {
+        let line = include_str!("../Cargo.toml")
+            .lines()
+            .find_map(|line| line.strip_prefix(backend)?.strip_prefix(" = "))
+            .unwrap();
+        serde_json::from_str(line).unwrap()
+    };
+    assert_eq!(crates("nitro"), ["dep:p384", "dep:x509-cert", "dep:der"]);
+    for name in crates("nitro") {
+        assert!(crates("snp").contains(&name), "{name}");
+    }
 }

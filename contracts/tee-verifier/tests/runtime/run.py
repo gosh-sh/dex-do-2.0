@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 def native_vector(row, code_hash):
@@ -122,6 +123,45 @@ def corpus_complete(batches, observed_counts, declared_counts):
     return bool(batches) and all(batch["count"] > 0 for batch in batches) and observed_counts == declared_counts
 
 
+def software_multiplication(manifest, provenance, output, run):
+    """Technical specification section 20.4: big numbers do not call the software multiplication `__multi3`. The module has no
+    function names, so the builder's command and flags compile the crates once more, each of them to assembly too."""
+    record = dict(line.split(": ", 1) for line in provenance.read_text().splitlines() if ": " in line)
+    environment = os.environ | {"RUSTFLAGS": record["rustflags"] + " --emit=asm", "AVM_GUEST_ARENA_BYTES": record["arena_bytes"]}
+    with tempfile.TemporaryDirectory(dir=output) as target:
+        command = ["cargo", "build", "--release", "--locked", "--offline", "--target", "wasm32-unknown-unknown",
+                   "--target-dir", target, "--manifest-path", str(manifest)]
+        if run("assembly", command, env=environment):
+            raise ValueError("the verifier's assembly was not built")
+        crates = Path(target).glob("wasm32-unknown-unknown/release/deps/*.s")
+        assembly = "".join(crate.read_text() for crate in crates)
+    if "i64.mul_wide_u" not in assembly or "__multi3" in assembly:
+        raise ValueError("compiled verifier multiplies some of its big numbers in software")
+
+
+def scalar_fuel(stand, profile, wasm, manifest, output, cases):
+    """The FUEL of the calls of tests/one_pass.rs, from the receipts of a replay on a paid route, as
+    .github/outbound-reserves.py takes them."""
+    payment = {"fuel_budget": 10**9, "memory_payment": {"reserve_shells": "1000", "route": "paid", "remainder": "burn"}}
+    path = output / "scalars.jsonl"
+    path.write_text("".join(json.dumps(case | payment) + "\n" for case in cases))
+    process = subprocess.run([stand, "check-contract-tests", "--wasm", str(wasm), "--manifest-path", str(manifest), "--tests",
+                              str(path), "--wasmtime-profile", profile, "--memory-payment"], capture_output=True, text=True)
+    (output / "scalars.stdout").write_text(process.stdout)
+    report = json.loads(process.stdout)
+    receipts = [receipt["memory_payment"] for receipt in report["memory_payment_preview"]["receipts"]]
+    if process.returncode or not report["passed"] or len(receipts) != len(cases):
+        raise ValueError("the calls with chosen scalars did not run")
+    return [receipt["compute_fuel_used"] for receipt in receipts]
+
+
+def one_pass(fuel: dict[str, int]) -> bool:
+    """Technical specification section 20.4: whether both scalar products of a signature are added in one pass. The doublings
+    are the larger part of one long scalar, so a second one that costs less than half of the first adds no doublings."""
+    longer, shorter = max(fuel["first long"], fuel["second long"]), min(fuel["first long"], fuel["second long"])
+    return 2 * (fuel["both long"] - longer) < shorter - fuel["none long"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest-path", type=Path)
@@ -166,8 +206,14 @@ def main():
     wasm = manifest.parent / "target/avm/contract.wasm"
     if wasm.stat().st_size > 3_145_440:
         raise ValueError("compiled verifier exceeds the pinned runtime code cap")
+    # Technical specification section 20.4: the 64-bit limbs of P-384 are multiplied with `i64.mul_wide_u` (0xfc 0x16),
+    # which the module holds hundreds of times, and not with the software `__multi3`.
+    if wasm.read_bytes().count(b"\xfc\x16") < 100:
+        raise ValueError("compiled verifier multiplies its big numbers in software")
     provenance = manifest.parent / "target/avm-build-provenance.txt"
     (output / "build-provenance.txt").write_bytes(provenance.read_bytes())
+    if not args.for_testing:
+        software_multiplication(manifest, provenance, output, run)
     config = manifest.parent / "tests/runtime/config.json"
     if config.exists():
         raise ValueError("runtime configuration already exists")
@@ -187,7 +233,7 @@ def main():
     vectors = sorted((output / "transitions").glob("vectors-*.jsonl"))
     declared_counts = {path.stem.removeprefix("count-"): json.loads(path.read_text())
                        for path in (output / "transitions").glob("count-*.json")}
-    observed_counts, batches = {}, []
+    observed_counts, batches, scalars = {}, [], {}
     code = native_code
     for index, vector in enumerate(vectors):
         count = 0
@@ -199,6 +245,8 @@ def main():
                 case = json.loads(line)
                 count += 1
                 own_code += int(case["case"] == "own-code-init")
+                if case["case"].startswith("scalars: "):
+                    scalars[case["case"].removeprefix("scalars: ")] = case
         process_id = vector.stem.split("-")[1]
         observed_counts[process_id] = observed_counts.get(process_id, 0) + count
         command = [stand, "check-contract-tests", "--wasm", str(wasm), "--manifest-path", str(manifest),
@@ -228,9 +276,16 @@ def main():
         print("runtime replay corpus is empty or incomplete: "
               f"{len(batches)} batches, recorded {declared_counts}, replayed {observed_counts}", file=sys.stderr)
     code = code or (0 if complete else 1)
+    fuel = {}
+    if not args.for_testing and code == 0:
+        fuel = dict(zip(scalars, scalar_fuel(stand, profile, wasm, manifest, output, scalars.values())))
+        if not one_pass(fuel):
+            print(f"the verifier computes the two scalar products of a signature one after the other: {fuel}", file=sys.stderr)
+            code = 1
     receipt = {"passed": code == 0, "native_assertions_passed": native_code == 0,
                "all_vectors_replayed": complete, "recorded_counts": declared_counts,
                "checked_counts": observed_counts, "batches": batches, "commands": commands,
+               "scalar_fuel": fuel,
                "wasm_sha256": hashlib.sha256(wasm.read_bytes()).hexdigest(),
                "wasm_bytes": wasm.stat().st_size,
                "descriptor_sha256": hashlib.sha256(wasm.with_name("contract.descriptor").read_bytes()).hexdigest(),

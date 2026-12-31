@@ -1,9 +1,8 @@
 use avm_contract_sdk::{decode_event_fields, EventField, EventValue, MessageInput};
 use common::json;
-use tee_market_api::{
-    event, k1, BookInit, EligibilityWindow, MarketValues, BOOK_CODE_EVENT_CLASS,
-    ELIGIBILITY_EVENT_CLASS,
-};
+use tee_market_api::{event, k1, BookInit, MarketValues, BOOK_CODE_EVENT_CLASS};
+#[cfg(any(test, not(feature = "provider-eligibility-prototype")))]
+use tee_market_api::{EligibilityWindow, ELIGIBILITY_EVENT_CLASS};
 
 /// AVM event ID of `tee.params.market`.
 const MARKET_EVENT_CLASS: u64 = 0x0fdd_0f8e_b92c_016d;
@@ -34,12 +33,13 @@ pub(super) fn latest(input: &MessageInput<'_>, book: &BookInit) -> Option<Market
     if name != "market" {
         return None;
     }
-    let market = json::parse(bytes)?;
+    // The authenticated Parameters event has the same strict six-field schema.
+    let market = json::parse_ordered(bytes)?;
     let fields = match &market.kind {
         json::Kind::Obj(fields) => fields,
         _ => return None,
     };
-    if fields.len() != 6 && fields.len() != 7 {
+    if fields.len() != 6 {
         return None;
     }
     let value = |name: &[u8]| {
@@ -48,23 +48,19 @@ pub(super) fn latest(input: &MessageInput<'_>, book: &BookInit) -> Option<Market
             .find(|(key, _)| key.as_slice() == name)
             .map(|(_, value)| value)
     };
+    let invoice = value(b"invoice_s")?;
     let offer = value(b"offer_lifetime_s")?;
-    let closing = value(b"closing_s")?;
-    let idle = value(b"stream_idle_s")?;
     let keep = value(b"book_keep")?;
     let top_up = value(b"top_up")?;
     let commission = value(b"commission_bp")?;
-    let referral = value(b"referral_bp");
+    let referral = value(b"referral_bp")?;
     Some(MarketValues {
+        invoice_s: invoice.u32_at_least(1).filter(|s| *s <= 60)?,
         offer_lifetime_s: offer.u32_at_least(1)?,
-        closing_s: closing.u32_at_least(900)?,
-        stream_idle_s: idle.u32_at_least(1)?,
         book_keep: keep.num()?,
         top_up: top_up.num()?,
         commission_bp: commission.u32_at_least(0).filter(|bp| *bp <= 10_000)?,
-        referral_bp: referral.map_or(Some(0), |value| {
-            value.u32_at_least(0).filter(|bp| *bp <= 10_000)
-        })?,
+        referral_bp: referral.u32_at_least(0).filter(|bp| *bp <= 10_000)?,
     })
 }
 
@@ -107,6 +103,7 @@ pub(super) fn book_code(input: &MessageInput<'_>, book: &BookInit) -> Option<([u
 /// B §5: the root's eligibility changes visible in the message's snapshot,
 /// oldest first, as `(seq, window)`. `None` when the message declares no
 /// read of the root's ring; a malformed event ends the list there.
+#[cfg(not(feature = "provider-eligibility-prototype"))]
 pub(super) fn eligibility(
     input: &MessageInput<'_>,
     book: &BookInit,
@@ -175,9 +172,7 @@ pub(super) mod tests {
         avm,
         testing::{raw_input, values, Call},
     };
-    use tee_market_api::{
-        method, status, Address, ClosedArgs, ClosedEntry, Encode, OFFER_DEAL_FEE,
-    };
+    use tee_market_api::{method, status, Address, ClosedEntry, Encode, OFFER_DEAL_FEE};
 
     fn result(event_class: u64, topic: Address, snapshots: &[Vec<u8>]) -> Vec<u8> {
         let mut result = vec![1, 0, 0, 0, 0, 0, snapshots.len() as u8, 0];
@@ -328,6 +323,7 @@ pub(super) mod tests {
 
     /// `call` reading the market `values` and the root's eligibility
     /// `changes`.
+    #[cfg(not(feature = "provider-eligibility-prototype"))]
     pub(crate) fn with_market_and_eligibility(
         state: &[u8],
         call: &Call,
@@ -370,6 +366,87 @@ pub(super) mod tests {
                 ),
             ],
         )
+    }
+
+    #[cfg(feature = "provider-eligibility-prototype")]
+    pub(crate) fn with_market_and_eligibility(
+        state: &[u8],
+        call: &Call,
+        market: &MarketValues,
+        changes: &[(u64, EligibilityWindow)],
+    ) -> Vec<u8> {
+        use tee_market_api::{
+            book::RetainedBookRecord,
+            method,
+            provider_admission::PROVIDER_ELIGIBILITY_PACKAGE,
+            provider_admission::{Admission, EVENT_CLASS, EVENT_NAME, FIELD_NAME},
+            BookState, ClosedArgs, Decode,
+        };
+        let params = tests::params();
+        let mut reads = vec![(
+            avm(params),
+            MARKET_EVENT_CLASS,
+            ring_part(
+                MARKET_EVENT_CLASS,
+                event::PARAMS_MARKET,
+                params,
+                &[encode_event_fields(&[EventField {
+                    name: "market".into(),
+                    value: EventValue::Data(market_json(market)),
+                }])
+                .unwrap()],
+            ),
+        )];
+        // Ordinary preexisting pricing/accounting tests explicitly seed a
+        // synthetic listed endpoint with the old mining() fixture. Supply a
+        // canonical binary admission event for THAT fixture; production
+        // never interprets these old retained rows as eligibility.
+        if call.method == method::MARKET_CLOSED {
+            if let (Ok(report), Some(book)) = (
+                ClosedArgs::from_body(&call.body),
+                state
+                    .get(1..)
+                    .and_then(|raw| BookState::from_bytes(raw).ok()),
+            ) {
+                let provider = report.provider_id;
+                let epoch = u64::from(call.seq_no) / tee_market_api::REWARD_EPOCH_BLOCKS
+                    * tee_market_api::REWARD_EPOCH_BLOCKS;
+                let legacy_fixture = book.retained.iter().any(|r| {
+                    matches!(r,
+                    RetainedBookRecord::MiningEligibility{endpoint,admitted_epoch,removed_epoch}
+                    if *endpoint==provider && *admitted_epoch<=epoch && epoch<*removed_epoch)
+                });
+                let supplied_fixture = changes
+                    .iter()
+                    .rev()
+                    .find(|(_, w)| w.endpoint == provider)
+                    .is_some_and(|(_, w)| w.eligible(epoch));
+                if legacy_fixture || supplied_fixture {
+                    let authority = k1::provider_eligibility(
+                        &k1::mining_root(&book.init.shared),
+                        &PROVIDER_ELIGIBILITY_PACKAGE,
+                        &provider,
+                    );
+                    let fields = common::event_fields(&[(
+                        FIELD_NAME,
+                        EventValue::Data(
+                            Admission {
+                                provider,
+                                revision: 1,
+                                admitted: true,
+                            }
+                            .to_bytes(),
+                        ),
+                    )]);
+                    reads.push((
+                        avm(authority),
+                        EVENT_CLASS,
+                        ring_part(EVENT_CLASS, EVENT_NAME, authority, &[fields]),
+                    ));
+                }
+            }
+        }
+        input_reads(state, call, &reads)
     }
 
     pub(crate) fn with_market_read(
@@ -456,7 +533,7 @@ pub(super) mod tests {
             assert_eq!(offer.expires_at, u64::from(NOW + lifetime));
         }
         assert!(out.callback_intents.is_empty());
-        let worst = economics::worst_reserve(&PRICES, CTX).unwrap();
+        let worst = economics::worst_reserve(&tests::single_rates(PRICES, CTX)).unwrap();
         let buyer_money = tests::money() - economics::commission(worst)
             + economics::commission_for(worst, live.commission_bp);
         let mut order = tests::to(
@@ -470,6 +547,112 @@ pub(super) mod tests {
         let out = call(&state, &order, &published);
         assert_eq!(out.status_code, 0);
         assert_eq!(tests::dealt(&out).terms.commission_bp, live.commission_bp);
+    }
+
+    #[test]
+    fn market_names_are_exact_and_all_six_are_required() {
+        let state = tests::ready();
+        let parameters = tests::params();
+        let call = tests::to(
+            tests::wallet(SELLER),
+            method::MARKET_SELL,
+            tests::sell(SELLER, NOW.into()),
+            OFFER_DEAL_FEE,
+            NOW,
+        );
+        let six = market_json(&values());
+        let check = |bytes: &[u8], valid| {
+            let events = result(MARKET_EVENT_CLASS, parameters, &[bytes.to_vec()]);
+            let raw = input(&state, &call, avm(parameters), MARKET_EVENT_CLASS, &events);
+            let decoded = decode_message_input(&raw).unwrap();
+            let book = crate::State::open(&state).unwrap();
+            assert_eq!(latest(&decoded, &book.init).is_some(), valid);
+            if !valid {
+                assert_not_ready(&raw);
+            }
+        };
+        check(&six, true);
+        for field in [
+            b"book_keep".as_slice(),
+            b"commission_bp",
+            b"invoice_s",
+            b"offer_lifetime_s",
+            b"referral_bp",
+            b"top_up",
+        ] {
+            let mut five = json::parse(&six).unwrap();
+            let json::Kind::Obj(ref mut fields) = five.kind else {
+                panic!("market object")
+            };
+            fields.retain(|(name, _)| name.as_slice() != field);
+            check(&five.canonical(), false);
+        }
+        let mut unknown = json::parse(&six).unwrap();
+        let json::Kind::Obj(ref mut fields) = unknown.kind else {
+            panic!("market object")
+        };
+        fields.retain(|(name, _)| name != b"referral_bp");
+        fields.push((
+            b"unexpected".to_vec(),
+            json::Value {
+                kind: json::Kind::Num(0),
+            },
+        ));
+        let unknown = unknown.canonical();
+        // Exactly six sorted names, but one is not a market parameter.
+        assert!(json::parse_ordered(&unknown).is_some());
+        for invalid in [
+            unknown,
+            br#"{"book_keep":0,"commission_bp":50,"invoice_s":60,"offer_lifetime_s":300,"referral_bp":0,"top_up":0,"top_up":0}"#.to_vec(),
+            br#"{"book_keep":0,"commission_bp":50,"invoice_s":60,"offer_lifetime_s":300,"referral_bp":10001,"top_up":0}"#.to_vec(),
+            // The old two fields are refused individually and together,
+            // even when a correctly authenticated event has sorted names.
+            br#"{"book_keep":0,"closing_s":1200,"commission_bp":50,"invoice_s":60,"offer_lifetime_s":300,"referral_bp":0,"top_up":0}"#.to_vec(),
+            br#"{"book_keep":0,"commission_bp":50,"invoice_s":60,"offer_lifetime_s":300,"referral_bp":0,"stream_idle_s":3600,"top_up":0}"#.to_vec(),
+            br#"{"book_keep":0,"closing_s":1200,"commission_bp":50,"invoice_s":60,"offer_lifetime_s":300,"referral_bp":0,"stream_idle_s":3600,"top_up":0}"#.to_vec(),
+        ] {
+            check(&invalid, false);
+        }
+    }
+
+    #[test]
+    fn old_parameters_field_order_is_refused_and_current_order_trades() {
+        // Only the current canonical ordering is accepted in a fresh market.
+        let historical = br#"{"offer_lifetime_s":300,"book_keep":0,"top_up":0,"commission_bp":50,"invoice_s":60,"referral_bp":0}"#;
+        assert!(json::parse_ordered(historical).is_none());
+        let ordered = json::parse(historical).unwrap().canonical();
+        for snapshot in [historical.as_slice(), ordered.as_slice()] {
+            let state = tests::ready();
+            let parameters = tests::params();
+            let events = result(MARKET_EVENT_CLASS, parameters, &[snapshot.to_vec()]);
+            let sell = tests::to(
+                tests::wallet(SELLER),
+                method::MARKET_SELL,
+                tests::sell(SELLER, NOW.into()),
+                3 * OFFER_DEAL_FEE,
+                NOW,
+            );
+            let raw = input(&state, &sell, avm(parameters), MARKET_EVENT_CLASS, &events);
+            let sold = Book::process_message(decode_message_input(&raw).unwrap());
+            if snapshot == historical.as_slice() {
+                assert_eq!(sold.status_code, status::NOT_READY);
+                assert!(sold.outbound_intents.is_empty());
+                continue;
+            }
+            assert_eq!(sold.status_code, 0, "{sold:?}");
+            let state = common::testing::applied(&state, &sold);
+            let order = tests::to(
+                tests::wallet(BUYER),
+                method::MARKET_ORDER,
+                tests::order_body(PRICES, CTX),
+                tests::money(),
+                NOW,
+            );
+            let raw = input(&state, &order, avm(parameters), MARKET_EVENT_CLASS, &events);
+            let bought = Book::process_message(decode_message_input(&raw).unwrap());
+            assert_eq!(bought.status_code, 0, "{bought:?}");
+            assert_eq!(tests::dealt(&bought).terms.commission_bp, 50);
+        }
     }
 
     #[test]
@@ -569,29 +752,32 @@ pub(super) mod tests {
         let state = tests::ready();
         let seller_wallet = tests::wallet(SELLER);
         let stream = Address::new(tests::me().dapp_id(), [22; 32]);
-        let call = tests::to(
+        let mut call = tests::to(
             stream,
             method::MARKET_CLOSED,
-            ClosedArgs {
-                n: 1,
-                entry: ClosedEntry {
+            crate::tests::closed_report(
+                1,
+                ClosedEntry {
                     status: 4,
                     code: 429,
                     input: 0,
                     cached: 0,
+                    write_short: 0,
+                    write_long: 0,
                     output: 0,
                     first_token_ms: 0,
                     generation_ms: 0,
                     amount: 0,
                 },
                 seller_wallet,
-                prices: tests::PRICES,
-                provider_id: [0x9d; 32],
-            }
+                tests::single_rates(tests::PRICES, tests::CTX),
+                [0x9d; 32],
+            )
             .to_body(),
-            2_000_000,
+            0,
             NOW,
         );
+        call.balance = vec![(2, tee_market_api::PAYOUT_FEE + 2_000_000)];
         let run = |bytes: Vec<u8>| -> MessageOutput {
             let out = Book::process_message(decode_message_input(&bytes).unwrap());
             assert_eq!(out.status_code, 0);
@@ -657,5 +843,82 @@ pub(super) mod tests {
         let parameters = k1::parameters(&tests::book(state).init.shared);
         let bytes = book_code_input(state, call, parameters, parameters, &[selected]);
         Book::process_message(decode_message_input(&bytes).unwrap())
+    }
+
+    /// N2/N4: the six-field event has exact numeric values.
+    /// Each value is read at its bound and refused beyond it or as another type.
+    #[test]
+    fn a_stored_market_event_is_read_by_its_exact_numbers() {
+        let state = tests::ready();
+        let parameters = tests::params();
+        let call = tests::to(
+            tests::wallet(SELLER),
+            method::MARKET_SELL,
+            tests::sell(SELLER, NOW.into()),
+            OFFER_DEAL_FEE,
+            NOW,
+        );
+        let raw = |text: &str| {
+            let events = result(MARKET_EVENT_CLASS, parameters, &[text.as_bytes().to_vec()]);
+            input(&state, &call, avm(parameters), MARKET_EVENT_CLASS, &events)
+        };
+        let read = |text: &str| {
+            let raw = raw(text);
+            let book = crate::State::open(&state).unwrap();
+            latest(&decode_message_input(&raw).unwrap(), &book.init)
+        };
+        let expected = MarketValues {
+            invoice_s: 3,
+            offer_lifetime_s: 301,
+            book_keep: 7,
+            top_up: 9,
+            commission_bp: 51,
+            referral_bp: 52,
+        };
+        let six = r#"{"book_keep":7,"commission_bp":51,"invoice_s":3,"offer_lifetime_s":301,"referral_bp":52,"top_up":9}"#;
+        assert_eq!(read(six), Some(expected));
+        // One name less, and the same names in another order.
+        let missing_referral = six.replace(r#""referral_bp":52,"#, "");
+        let other = r#"{"offer_lifetime_s":301,"book_keep":7,"top_up":9,"commission_bp":51,"invoice_s":3,"referral_bp":52}"#;
+        assert_eq!((read(&missing_referral), read(other)), (None, None));
+        let missing_invoice = six.replace(r#""invoice_s":3,"#, "");
+        assert_eq!(read(&missing_invoice), None);
+        for (field, value, least, most) in [
+            ("invoice_s", 3u64, 1u64, 60u64),
+            ("offer_lifetime_s", 301u64, 1u64, u64::from(u32::MAX)),
+            ("commission_bp", 51, 0, 10_000),
+            ("referral_bp", 52, 0, 10_000),
+        ] {
+            let with = |new: String| {
+                let member = format!(r#""{field}":{value}"#);
+                assert_eq!(six.matches(&member).count(), 1);
+                six.replace(&member, &format!(r#""{field}":{new}"#))
+            };
+            for good in [least, most] {
+                assert!(read(&with(good.to_string())).is_some(), "{field} {good}");
+            }
+            let below = least.checked_sub(1).map(|v| v.to_string());
+            for bad in below.into_iter().chain([
+                (most + 1).to_string(),
+                format!(r#""{value}""#),
+                format!("{value}.5"),
+            ]) {
+                let text = with(bad);
+                assert_eq!(read(&text), None, "{text}");
+                assert_not_ready(&raw(&text));
+            }
+        }
+        for (field, value) in [("book_keep", 7), ("top_up", 9)] {
+            let member = format!(r#""{field}":{value}"#);
+            let with = |new: &str| six.replace(&member, &format!(r#""{field}":{new}"#));
+            for good in ["0", "18446744073709551615"] {
+                assert!(read(&with(good)).is_some());
+            }
+            for bad in ["-1", "18446744073709551616", r#""1""#, "1.5"] {
+                let text = with(bad);
+                assert_eq!(read(&text), None, "{text}");
+                assert_not_ready(&raw(&text));
+            }
+        }
     }
 }

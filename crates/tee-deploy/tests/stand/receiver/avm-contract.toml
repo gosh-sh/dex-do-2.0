@@ -24,7 +24,7 @@ name = "stand.event"
 input_type_id = 1
 
 [[abi.methods]]
-name = "tee.deploy_answer"
+name = "tee.deploy_answer_v2"
 input_type_id = 1
 
 [[abi.methods]]

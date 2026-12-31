@@ -1,7 +1,9 @@
 use super::*;
 use common::avm;
 use common::testing::{self, envelope, multisig, shared, Call, DAPP};
-use tee_market_api::{k1, status};
+use tee_market_api::{codec::Fixed, k1, status};
+
+mod bounds;
 
 const NOW: u32 = 1_000;
 
@@ -112,9 +114,8 @@ fn init_sets_the_starting_values_of_section_6() {
     assert_eq!(
         market,
         MarketValues {
-            offer_lifetime_s: 300,
-            closing_s: 1_200,
-            stream_idle_s: 3_600,
+            offer_lifetime_s: 20_000,
+            invoice_s: 60,
             book_keep: 0,
             top_up: 0,
             commission_bp: 50,
@@ -122,6 +123,23 @@ fn init_sets_the_starting_values_of_section_6() {
         }
     );
     assert_eq!(tuning, START_TUNING);
+    // V5 stores precisely the six values, with the old two u32 slots absent.
+    let expected = [
+        20_000u32.to_le_bytes().as_slice(),
+        60u32.to_le_bytes().as_slice(),
+        0u64.to_le_bytes().as_slice(),
+        0u64.to_le_bytes().as_slice(),
+        50u32.to_le_bytes().as_slice(),
+        0u32.to_le_bytes().as_slice(),
+    ]
+    .concat();
+    assert_eq!(expected.len(), 32);
+    assert_eq!(MarketValues::LEN, expected.len());
+    assert_eq!(
+        s.len(),
+        2 + Shared::LEN + 4 + START_TUNING.len() + 4 + START_MARKET.len() + 32
+    );
+    assert_eq!(&s[s.len() - 32..], expected.as_slice());
     let names: Vec<_> = out
         .event_intents
         .iter()
@@ -153,7 +171,11 @@ fn only_the_multisig_changes_values_or_approves_book_code() {
         assert_eq!(refused(&s, from(stranger, m, &j)), status::UNAUTHORIZED);
         let wallet = avm(k1::wallet(&shared(), &[7; 32]));
         assert_eq!(refused(&s, from(wallet, m, &j)), status::UNAUTHORIZED);
-        let book = avm(k1::book(&shared(), &[3; 32], 0));
+        let book = avm(k1::book(
+            &shared(),
+            &tee_market_api::ModelName::new(b"model").unwrap(),
+            0,
+        ));
         assert_eq!(refused(&s, from(book, m, &j)), status::UNAUTHORIZED);
         // K1: the multisig is `{own dapp, own dapp}`, nothing else of the
         // GOSH DApp's id.
@@ -177,19 +199,38 @@ fn only_the_multisig_changes_values_or_approves_book_code() {
 #[test]
 fn n1_retired_listing_methods_are_unknown() {
     let (s, _) = deployed();
-    for name in [
-        "tee.params.set_pair",
-        "tee.params.set_providers",
-        "tee.params.set_book",
-        "tee.params.request_market",
+    let book = avm(k1::book(
+        &shared(),
+        &tee_market_api::ModelName::new(b"model").unwrap(),
+        0,
+    ));
+    // The complete historical call of each method, names in order, by the two callers it once obeyed.
+    for (name, call) in [
+        (
+            "tee.params.set_pair",
+            r#"{"model":"gpt-oss-120b","params":{"context_length":131072,"input_modalities":["text"],"knowledge_cutoff":"2025-06-01","max_completion_tokens":32768,"max_prompt_tokens":null,"output_modalities":["text"],"prompt_cache":{"min_tokens":1024,"ttl_s":300},"provider_model":"gpt-oss-120b","quantization":null,"reference_prices":null,"reported":["gpt-oss-120b"],"retire_at":null,"supported_parameters":["temperature","tools"],"tee_profile_sha256":null,"tokenizer":"o200k","tool_calling":true},"provider":"example"}"#,
+        ),
+        (
+            "tee.params.set_providers",
+            r#"{"profile":{"adapter":"openai-chat-completions","base_url":"https://api.example.com","data_policy":"unspecified","region":null,"request_overrides":{}},"provider":"example"}"#,
+        ),
+        (
+            "tee.params.set_book",
+            r#"{"flags":0,"listed":true,"model":"gpt-oss-120b"}"#,
+        ),
+        (
+            "tee.params.request_market",
+            r#"{"flags":0,"model_hash":"0303030303030303030303030303030303030303030303030303030303030303"}"#,
+        ),
     ] {
-        let book = avm(k1::book(&shared(), &[3; 32], 0));
         for who in [multisig(), book] {
-            assert_eq!(
-                refused(&s, from(who, method_id(name), "{}")),
-                status::MALFORMED,
-                "{name}"
-            );
+            for body in ["{}", call] {
+                assert_eq!(
+                    refused(&s, from(who, method_id(name), body)),
+                    status::MALFORMED,
+                    "{name}"
+                );
+            }
         }
     }
 }
@@ -262,7 +303,7 @@ fn set_tuning_checks_its_form() {
     let (s, _) = deployed();
     let tuning = core::str::from_utf8(START_TUNING)
         .unwrap()
-        .replace("\"deal_ahead\":10", "\"deal_ahead\":3");
+        .replace("\"rank_window_s\":1800", "\"rank_window_s\":3");
     let (s, _) = ok(
         &s,
         from(
@@ -272,8 +313,11 @@ fn set_tuning_checks_its_form() {
         ),
     );
     assert_eq!(state(&s).1, tuning.as_bytes());
+    let least = tuning.replace("\"rank_window_s\":3", "\"rank_window_s\":1");
+    let body = format!(r#"{{"tuning":{least}}}"#);
+    let (s, _) = ok(&s, from(multisig(), method::PARAMS_SET_TUNING, &body));
+    assert_eq!(state(&s).1, least.as_bytes());
     for (from_v, to_v) in [
-        ("\"deal_ahead\":10", "\"deal_ahead\":0"),
         (
             "\"recovery_share_percent\":5",
             "\"recovery_share_percent\":101",
@@ -294,6 +338,71 @@ fn set_tuning_checks_its_form() {
             ),
             status::MALFORMED
         );
+    }
+}
+
+/// #342: the old canonical fourth member is rejected, not silently ignored.
+#[test]
+fn removed_deal_ahead_is_rejected_and_other_tuning_is_unchanged() {
+    let (s, _) = deployed();
+    let start = core::str::from_utf8(START_TUNING).unwrap();
+    let changed = start.replace("1800", "60").replace(
+        "\"recovery_share_percent\":5",
+        "\"recovery_share_percent\":9",
+    );
+    let mut vectors = String::new();
+    for (name, tuning, expected) in [
+        ("three_members", start.to_owned(), 0),
+        ("three_members_changed", changed, 0),
+        (
+            "obsolete_fourth_member",
+            format!(r#"{{"deal_ahead":10,{}"#, &start[1..]),
+            status::MALFORMED,
+        ),
+        (
+            "obsolete_fourth_member_one",
+            format!(r#"{{"deal_ahead":1,{}"#, &start[1..]),
+            status::MALFORMED,
+        ),
+        (
+            "missing_rank_window",
+            start.replace(r#""rank_window_s":1800,"#, ""),
+            status::MALFORMED,
+        ),
+        (
+            "invalid_rank_window",
+            start.replace("1800", "0"),
+            status::MALFORMED,
+        ),
+    ] {
+        let call = from(
+            multisig(),
+            method::PARAMS_SET_TUNING,
+            &format!(r#"{{"tuning":{tuning}}}"#),
+        );
+        let out = testing::call::<Parameters>(&s, call.clone());
+        assert_eq!(out.status_code, expected, "{name}");
+        assert!(out.outbound_intents.is_empty());
+        assert!(out.callback_intents.is_empty());
+        if expected == 0 {
+            let new_state = testing::state(&out);
+            let (_, actual_tuning, actual_market) = state(&new_state);
+            assert_eq!(actual_tuning, tuning.as_bytes());
+            assert_eq!(actual_market, state(&s).2);
+            assert_eq!(out.event_intents.len(), 1);
+            assert_eq!(out.event_intents[0].event_name, event::PARAMS_TUNING);
+            assert_eq!(
+                testing::fields(&out.event_intents[0])[0].1,
+                tuning.as_bytes()
+            );
+        } else {
+            assert!(out.state_update.is_none());
+            assert!(out.event_intents.is_empty());
+        }
+        vectors.push_str(&testing::vector::<Parameters>(name, &s, &call));
+    }
+    if let Some(path) = std::env::var_os("PARAMETERS_TUNING_VECTORS") {
+        std::fs::write(path, vectors).unwrap();
     }
 }
 
@@ -339,7 +448,7 @@ fn assert_market_ring_event(e: &EventIntent, market: &[u8]) {
 #[test]
 fn set_market_publishes_one_ring_event() {
     let (s, _) = deployed();
-    let market = r#"{"offer_lifetime_s":9,"closing_s":900,"stream_idle_s":1,"book_keep":123,"top_up":456,"commission_bp":789,"referral_bp":0}"#;
+    let market = r#"{"book_keep":123,"commission_bp":789,"invoice_s":60,"offer_lifetime_s":9,"referral_bp":0,"top_up":456}"#;
     let (after, out) = ok(
         &s,
         from(
@@ -355,6 +464,31 @@ fn set_market_publishes_one_ring_event() {
 }
 
 #[test]
+fn parameter_updates_reject_out_of_order_names_before_effects() {
+    let (s, _) = deployed();
+    for (selector, raw) in [
+        (
+            method::PARAMS_SET_MARKET,
+            r#"{"market":{"commission_bp":4,"book_keep":2,"invoice_s":60,"offer_lifetime_s":9,"referral_bp":5,"top_up":3}}"#,
+        ),
+        (
+            method::PARAMS_SET_TUNING,
+            r#"{"tuning":{"pause_threshold":{"min_requests":10,"margin_points":5,"ratio_percent":200},"rank_window_s":1800,"recovery_share_percent":5}}"#,
+        ),
+    ] {
+        let sorted = json::parse(raw.as_bytes()).unwrap().canonical();
+        ok(
+            &s,
+            from(multisig(), selector, core::str::from_utf8(&sorted).unwrap()),
+        );
+        assert_eq!(
+            refused(&s, from(multisig(), selector, raw)),
+            status::MALFORMED
+        );
+    }
+}
+
+#[test]
 fn only_the_multisig_deploys_the_parameters_contract() {
     let s = shared();
     let pkg = s.ids.packages.parameters;
@@ -367,7 +501,7 @@ fn only_the_multisig_deploys_the_parameters_contract() {
     // wallet (the first contract of its own DApp) or a book is refused.
     for who in [
         k1::wallet(&s, &[7; 32]),
-        k1::book(&s, &[3; 32], 0),
+        k1::book(&s, &tee_market_api::ModelName::new(b"model").unwrap(), 0),
         tee_market_api::Address::new([7; 32], DAPP),
     ] {
         let out = by(Caller::Internal(avm(who)), &deploy);
@@ -395,11 +529,62 @@ fn only_the_multisig_deploys_the_parameters_contract() {
 }
 
 #[test]
+fn anyone_tops_up_the_parameters_contract() {
+    testing::anyone_tops_up::<Parameters>(me(), &deployed().0);
+}
+
+/// Exact native entrypoint vectors for the fresh six-field market and legacy rejection.
+#[test]
+fn fixed_market_sdk_vectors() {
+    let (s, _) = deployed();
+    let market = core::str::from_utf8(START_MARKET).unwrap();
+    let updated = market.replace(r#""top_up":0"#, r#""top_up":7"#);
+    let old = market
+        .replace(r#""book_keep":0,"#, r#""book_keep":0,"closing_s":1200,"#)
+        .replace(r#""top_up":0"#, r#""stream_idle_s":3600,"top_up":0"#);
+    let mut vectors = String::new();
+    for (name, who, source, expected) in [
+        ("six-field-market", multisig(), updated.as_str(), 0),
+        (
+            "old-eight-field-market",
+            multisig(),
+            old.as_str(),
+            status::MALFORMED,
+        ),
+        (
+            "foreign-six-field-market",
+            common::testing::at(0x75),
+            market,
+            status::UNAUTHORIZED,
+        ),
+    ] {
+        let c = from(
+            who,
+            method::PARAMS_SET_MARKET,
+            &format!(r#"{{"market":{source}}}"#),
+        );
+        vectors.push_str(&testing::vector::<Parameters>(name, &s, &c));
+        let out = testing::call::<Parameters>(&s, c);
+        assert_eq!(out.status_code, expected, "{name}");
+        if expected == 0 {
+            assert_eq!(state(&testing::state(&out)).2.top_up, 7);
+            assert_eq!(out.event_intents.len(), 1);
+        } else {
+            assert!(out.state_update.is_none() && out.event_intents.is_empty());
+        }
+        assert!(out.outbound_intents.is_empty());
+    }
+    if let Some(path) = std::env::var_os("PARAMETERS_MARKET_VECTORS") {
+        std::fs::write(path, vectors).unwrap();
+    }
+}
+
+#[test]
 fn market_and_tuning_hold_exactly_the_n2_fields() {
     let (s, _) = deployed();
     let set = |m: u64, body: String| from(multisig(), m, &body);
     let market = core::str::from_utf8(START_MARKET).unwrap();
-    // N2: `market` has no `view_lag_s`, so no bound ties it to `closing_s`.
+    // N2: the old timing fields and view_lag_s are not market parameters.
     let (_, out) = ok(
         &s,
         set(
@@ -419,28 +604,23 @@ fn market_and_tuning_hold_exactly_the_n2_fields() {
         ),
         1002
     );
-    let short = market.replace("\"closing_s\":1200", "\"closing_s\":899");
-    assert_eq!(
-        refused(
-            &s,
-            set(
-                method::PARAMS_SET_MARKET,
-                format!(r#"{{"market":{short}}}"#)
-            )
-        ),
-        1002
-    );
-    let shortest = market.replace("\"closing_s\":1200", "\"closing_s\":900");
-    let (_, out) = ok(
-        &s,
-        set(
-            method::PARAMS_SET_MARKET,
-            format!(r#"{{"market":{shortest}}}"#),
-        ),
-    );
-    assert_eq!(out.status_code, 0);
-    // N2: `tuning` is pause_threshold, recovery_share_percent, deal_ahead
-    // and rank_window_s; any other field is malformed.
+    for old in [
+        market.replace(r#""book_keep":0,"#, r#""book_keep":0,"closing_s":1200,"#),
+        market.replace(r#""top_up":0"#, r#""stream_idle_s":3600,"top_up":0"#),
+        market
+            .replace(r#""book_keep":0,"#, r#""book_keep":0,"closing_s":1200,"#)
+            .replace(r#""top_up":0"#, r#""stream_idle_s":3600,"top_up":0"#),
+    ] {
+        assert_eq!(
+            refused(
+                &s,
+                set(method::PARAMS_SET_MARKET, format!(r#"{{"market":{old}}}"#))
+            ),
+            1002
+        );
+    }
+    // N2: `tuning` is pause_threshold, recovery_share_percent and rank_window_s;
+    // any other field is malformed.
     let tuning = core::str::from_utf8(START_TUNING).unwrap();
     let (_, out) = ok(
         &s,
@@ -575,57 +755,83 @@ fn all_entry_points_refuse_foreign_value_without_effects() {
 }
 
 #[test]
-fn n3_set_market_accepts_the_historical_six_fields_as_referral_zero() {
+fn n3_set_market_requires_exactly_six_fields() {
     let (s, _) = deployed();
-    let seven = r#"{"offer_lifetime_s":9,"closing_s":900,"stream_idle_s":1,"book_keep":2,"top_up":3,"commission_bp":4,"referral_bp":5}"#;
-    let (s, _) = ok(
-        &s,
+    let six = r#"{"book_keep":2,"commission_bp":4,"invoice_s":60,"offer_lifetime_s":9,"referral_bp":5,"top_up":3}"#;
+    let write = |market: &str| {
         from(
             multisig(),
             method::PARAMS_SET_MARKET,
-            &format!(r#"{{"market":{seven}}}"#),
-        ),
-    );
+            &format!(r#"{{"market":{market}}}"#),
+        )
+    };
+    let (s, _) = ok(&s, write(six));
     assert_eq!(state(&s).2.referral_bp, 5);
-    let six = r#"{"offer_lifetime_s":9,"closing_s":900,"stream_idle_s":1,"book_keep":2,"top_up":3,"commission_bp":4}"#;
-    let (after, out) = ok(
-        &s,
-        from(
-            multisig(),
-            method::PARAMS_SET_MARKET,
-            &format!(r#"{{"market":{six}}}"#),
-        ),
-    );
-    assert_market_ring_event(&out.event_intents[0], six.as_bytes());
-    assert_eq!(
-        state(&after).2,
-        MarketValues {
-            offer_lifetime_s: 9,
-            closing_s: 900,
-            stream_idle_s: 1,
-            book_keep: 2,
-            top_up: 3,
-            commission_bp: 4,
-            referral_bp: 0,
-        }
-    );
-    for bad in [
-        r#"{"offer_lifetime_s":9,"closing_s":900,"stream_idle_s":1,"book_keep":2,"top_up":3}"#,
-        r#"{"offer_lifetime_s":9,"closing_s":900,"stream_idle_s":1,"book_keep":2,"top_up":3,"referral_bp":0}"#,
-        r#"{"offer_lifetime_s":9,"closing_s":900,"stream_idle_s":1,"book_keep":2,"top_up":3,"commission_bp":4,"referral_bp":10001}"#,
-        r#"{"offer_lifetime_s":9,"closing_s":900,"stream_idle_s":1,"book_keep":2,"top_up":3,"commission_bp":4,"referral_bp":"1"}"#,
+    // Each retained member is mandatory independently.
+    for field in [
+        b"book_keep".as_slice(),
+        b"commission_bp",
+        b"invoice_s",
+        b"offer_lifetime_s",
+        b"referral_bp",
+        b"top_up",
     ] {
+        let mut missing = json::parse(six.as_bytes()).unwrap();
+        let json::Kind::Obj(ref mut fields) = missing.kind else {
+            panic!("market object")
+        };
+        fields.retain(|(name, _)| name.as_slice() != field);
+        let five = missing.canonical();
         assert_eq!(
-            refused(
-                &after,
-                from(
-                    multisig(),
-                    method::PARAMS_SET_MARKET,
-                    &format!(r#"{{"market":{bad}}}"#)
-                )
-            ),
-            status::MALFORMED,
-            "{bad}"
+            refused(&s, write(core::str::from_utf8(&five).unwrap())),
+            status::MALFORMED
         );
     }
+    for number in [0, 61] {
+        let bad = six.replace(r#""invoice_s":60"#, &format!(r#""invoice_s":{number}"#));
+        assert_eq!(refused(&s, write(&bad)), status::MALFORMED);
+    }
+    for bad in [
+        r#"{"book_keep":2,"offer_lifetime_s":9,"top_up":3}"#,
+        r#"{"book_keep":2,"offer_lifetime_s":9,"referral_bp":0,"top_up":3}"#,
+        r#"{"book_keep":2,"commission_bp":4,"invoice_s":60,"offer_lifetime_s":9,"referral_bp":10001,"top_up":3}"#,
+        r#"{"book_keep":2,"commission_bp":4,"invoice_s":60,"offer_lifetime_s":9,"referral_bp":"1","top_up":3}"#,
+    ] {
+        assert_eq!(refused(&s, write(bad)), status::MALFORMED, "{bad}");
+    }
+}
+
+mod strict_forms;
+
+#[test]
+fn the_previous_market_state_version_is_not_a_current_state() {
+    let (mut state, _) = deployed();
+    state[1] = STATE_VERSION - 1;
+    let call = from(
+        multisig(),
+        method::PARAMS_SET_MARKET,
+        &format!(
+            r#"{{"market":{}}}"#,
+            core::str::from_utf8(START_MARKET).unwrap()
+        ),
+    );
+    assert_eq!(refused(&state, call.clone()), status::MALFORMED);
+
+    // Reconstruct the genuine old eight-field V4 encoding independently;
+    // a version tag alone cannot turn that old layout into the new one.
+    let mut old = vec![ROLE_PARAMETERS, STATE_VERSION - 1];
+    shared().encode(&mut old);
+    START_TUNING.to_vec().encode(&mut old);
+    br#"{"book_keep":0,"closing_s":1200,"commission_bp":50,"invoice_s":60,"offer_lifetime_s":20000,"referral_bp":0,"stream_idle_s":3600,"top_up":0}"#.to_vec().encode(&mut old);
+    20_000u32.encode(&mut old);
+    1_200u32.encode(&mut old);
+    60u32.encode(&mut old);
+    3_600u32.encode(&mut old);
+    0u64.encode(&mut old);
+    0u64.encode(&mut old);
+    50u32.encode(&mut old);
+    0u32.encode(&mut old);
+    assert_eq!(refused(&old, call.clone()), status::MALFORMED);
+    old[1] = STATE_VERSION;
+    assert_eq!(refused(&old, call), status::MALFORMED);
 }

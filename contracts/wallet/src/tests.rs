@@ -1,6 +1,9 @@
 use super::*;
 use common::testing::{self, a, envelope, Call, DAPP};
 
+mod multisig_authority;
+mod passed_on;
+
 /// The test ids with the package of this wallet's Boosts literals (K1).
 fn ids() -> tee_market_api::Ids {
     let mut ids = testing::ids();
@@ -16,7 +19,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use proptest::prelude::*;
 use sha2::Digest;
 use tee_market_api::status;
-use tee_market_api::{Address, Amount, OwnerBinding, StreamTerms, TeeResult, ROLE_WALLET};
+use tee_market_api::{Address, Amount, OwnerBinding, StreamTerms, TeeResult};
 
 const NOW: u32 = 5_000;
 const OWNER_SEED: [u8; 32] = [1; 32];
@@ -39,48 +42,69 @@ fn me() -> Address {
     k1::wallet(&shared(), &key())
 }
 
+fn prepared_read(root: Address) -> InternalEventReadRequest {
+    InternalEventReadRequest {
+        source: avm(root),
+        event_class: tee_market_api::ROOT_EPOCH_PREPARED_CLASS,
+    }
+}
+
 fn verifier(p: u8) -> Address {
     k1::verifier(&shared(), p).unwrap()
 }
 
-fn deploy_with(package: [u8; 32], owner: [u8; 32], salt: &[u8], init: &[u8]) -> MessageOutput {
-    deploy_from(Caller::External(key()), package, owner, salt, init)
-}
-
-fn deploy_from(
-    from: Caller,
-    package: [u8; 32],
-    owner: [u8; 32],
-    salt: &[u8],
-    init: &[u8],
-) -> MessageOutput {
-    testing::init::<Wallet>(Call::new(
-        avm(me()),
-        from,
-        0,
-        envelope(package, owner, salt, init),
-        NOW,
-    ))
-}
-
-/// K1: owner `gosh`, salt the key, init `ids`.
-fn wallet_deploy() -> MessageOutput {
-    deploy_with(
-        ids().packages.wallet,
-        DAPP,
-        &key(),
-        &k1::shared_init(&shared()),
+/// Explicit historical role4 fixture for compatibility of already-stored
+/// accounts. No fresh constructor produces this state.
+fn historical_wallet(shared: Shared, key: PublicKey, migrate_boosts: bool) -> Vec<u8> {
+    Account::from_parts(
+        Box::new(WalletState {
+            shared,
+            key,
+            nonce: 0,
+            registration: None,
+            machine: None,
+            proven_hw: None,
+            module: None,
+            boosts_at: NOW.into(),
+            boosts_portions: [0; 3],
+            boosts_epoch: 0,
+            boosts_offers: 0,
+            boosts_deals: 0,
+            boosts_counts_due: false,
+            boosts_purchase_receipts: 0,
+            pending_deployment: None,
+            paid_deployment: None,
+            migrate_boosts,
+        }),
+        Authority::Single,
     )
+    .to_bytes()
 }
 
+/// Historical contract-state fixtures are never used as fresh product deployment proof.
 fn fresh() -> Vec<u8> {
-    testing::state(&wallet_deploy())
+    historical_wallet(shared(), key(), false)
+}
+
+fn owner_init_for(shared: &Shared, migrate: bool) -> (Address, Hash, MessageOutput) {
+    let owner = Address::new([0x51; 32], [0x52; 32]);
+    let nonce = [0x53; 32];
+    let id = wallet_account::multisig_identity(owner, &nonce, migrate);
+    let address = k1::wallet(shared, &id);
+    let code = k1::child_code_in_package(&shared.ids.packages.wallet, &[0x41; 32], &[0x42; 32]);
+    let body = wallet_account::multisig_deploy_body(&code, shared, owner, &nonce, migrate).unwrap();
+    let out = testing::init::<Wallet>(Call::new(
+        avm(address),
+        Caller::External(key()),
+        method::WALLET_INIT_MULTISIG,
+        body,
+        NOW,
+    ));
+    (address, id, out)
 }
 
 fn wallet(s: &[u8]) -> WalletState {
-    match Account::from_bytes(s).unwrap() {
-        Account::Wallet(w) => *w,
-    }
+    *Account::from_bytes(s).unwrap().into_parts().0
 }
 
 #[test]
@@ -104,6 +128,19 @@ fn send_args(to: Address, method: u64, body: Vec<u8>) -> SendArgs {
     }
 }
 
+fn one_row(input: u64, cached: u64, output: u64, up_to: u32) -> tee_market_api::Rates {
+    tee_market_api::Rates::from_chat(vec![tee_market_api::RateRow {
+        up_to,
+        prices: tee_market_api::Prices {
+            input,
+            cached,
+            write_short: input,
+            write_long: input,
+            output,
+        },
+    }])
+}
+
 /// G12: a `sell` payload (without its outer ABI length) naming `provider`;
 /// the wallet overwrites its key and registration.
 fn sell_payload(provider: &[u8]) -> Vec<u8> {
@@ -118,13 +155,9 @@ fn sell_payload(provider: &[u8]) -> Vec<u8> {
             expires_at: 0,
         },
         offer: tee_market_api::Offer {
-            prices: tee_market_api::Prices {
-                input: 1,
-                cached: 1,
-                output: 1,
-            },
+            rates: one_row(1, 1, 1, 4_096),
             provider: provider.to_vec(),
-            context_length: 4_096,
+            text: Vec::new(),
         },
         signed_at: 1,
         boost_previous_signed_at: 0,
@@ -323,7 +356,7 @@ fn answer_body(
         signed.extend([u8::from(success) * 0x0b; 32]);
     }
     signed.extend([0, u8::from(!success)]);
-    let extra = if success {
+    let (hardware, epoch_field) = if success {
         signed.extend(
             tee_market_api::DeployCertFields {
                 module_pubkey: key,
@@ -340,20 +373,20 @@ fn answer_body(
             signed.push(field.len() as u8);
             signed.extend(field);
         }
-        format!(
-            r#","hw_identity":"{}","nitro_epoch":{epoch}"#,
-            deployment_hex(&hw)
+        (
+            format!(r#","hw_identity":"{}""#, deployment_hex(&hw)),
+            format!(r#","nitro_epoch":{epoch}"#),
         )
     } else {
         let mut code = [0; 32];
         code[..14].copy_from_slice(b"provider_error");
         signed.extend(code);
         signed.extend([1, 0, 0]);
-        String::new()
+        (String::new(), String::new())
     };
     let signature = miner().sign(&sha256(&signed));
     k1::abi_bytes(format!(
-        r#"{{"order":{order},"operator":"{}","module_pubkey":"{}","answer":"{}","answer_sig":"{}"{extra}}}"#,
+        r#"{{"answer":"{2}","answer_sig":"{3}"{hardware},"module_pubkey":"{1}"{epoch_field},"operator":"{0}","order":{order}}}"#,
         deployment_hex(&DEPLOY_OPERATOR), deployment_hex(&key), deployment_hex(&signed), deployment_hex(&signature.to_bytes()),
     ).as_bytes())
 }
@@ -444,196 +477,282 @@ fn status(out: &MessageOutput) -> u32 {
 }
 
 #[test]
-fn deploy_takes_ids_from_init_gosh_from_owner_and_the_key_from_salt() {
-    let m = ids().packages;
-    let w = wallet(&fresh());
-    assert_eq!(
-        (w.key, w.nonce, w.registration, w.proven_hw, w.shared),
-        (key(), 0, None, None, shared())
+fn wallet_k2_publication_is_inert_and_new_owner_wallet_deploys_boosts() {
+    // Guest-only structural fixture for the stock inline-code publication;
+    // the separate native host fixture validates genuine code registration.
+    let mut body = envelope(
+        ids().packages.wallet,
+        DAPP,
+        WALLET_PUBLICATION_SALT,
+        &k1::shared_init(&shared()),
     );
-    let init = k1::shared_init(&shared());
-    assert_eq!(init.len(), k1::IDS_LEN);
-    // The salt is the 32-byte key.
-    for salt in [&b"wallet"[..], &key()[..31], &[&key()[..], &[0]].concat()] {
+    let code = b"\0asm\x01\0\0\0";
+    body[272..276].copy_from_slice(&(code.len() as u32).to_le_bytes());
+    body.extend_from_slice(code);
+    let publication_id = k1::account_id(
+        &ids().packages.wallet,
+        &DAPP,
+        WALLET_PUBLICATION_SALT,
+        &k1::shared_init(&shared()),
+    );
+    let publication = testing::init::<Wallet>(Call::new(
+        avm(Address::new(publication_id, publication_id)),
+        Caller::External(key()),
+        0,
+        body,
+        NOW,
+    ));
+    assert_eq!(publication.status_code, 0);
+    assert_eq!(
+        testing::state(&publication),
+        vec![tee_market_api::ROLE_PUBLICATION]
+    );
+    assert!(publication.outbound_intents.is_empty() && publication.event_intents.is_empty());
+    for migrate in [false, true] {
+        let (address, id, out) = owner_init_for(&shared(), migrate);
+        assert_eq!(out.status_code, 0);
+        let raw = testing::state(&out);
+        assert_eq!(raw[0], wallet_account::ROLE_MULTISIG_WALLET);
+        assert_eq!(wallet(&raw).key, id);
+        assert_eq!(out.event_intents[0].event_name, event::WALLET_CREATED_V2);
         assert_eq!(
-            status(&deploy_with(m.wallet, DAPP, salt, &init)),
-            status::MALFORMED
+            testing::fields(&out.event_intents[0]),
+            vec![("wallet_id".into(), id.to_vec())]
         );
-    }
-    // The init is exactly the raw package IDs.
-    let mut longer = init.clone();
-    longer.push(0);
-    for bad in [
-        longer,
-        init[1..].to_vec(),
-        vec![9],
-        vec![tee_market_api::ROLE_PUBLICATION],
-        Vec::new(),
-    ] {
+        assert_eq!(wallet(&raw).migrate_boosts, migrate);
+        assert_eq!(out.outbound_intents.len(), 1);
         assert_eq!(
-            status(&deploy_with(m.wallet, DAPP, &key(), &bad)),
-            status::MALFORMED
+            out.outbound_intents[0].destination,
+            avm(k1::boosts(&shared(), &address))
         );
-    }
-    // The ABI/JSON init of before (K1 JSON) and the binary one before it.
-    let json = k1::abi_bytes(&init);
-    let mut binary = vec![ROLE_WALLET];
-    shared().encode(&mut binary);
-    binary.extend_from_slice(&key());
-    for bad in [json, binary] {
         assert_eq!(
-            status(&deploy_with(m.wallet, DAPP, &key(), &bad)),
-            status::MALFORMED
+            out.outbound_intents[0].method_id,
+            k1::wallet_deploy_method(migrate)
         );
-    }
-    // The owner is `gosh`: another owner gives an ordinary wallet of another
-    // `gosh`, outside its K1 place (K2 line 14), not a refusal.
-    let other = wallet(&testing::state(&deploy_with(
-        m.wallet,
-        [3; 32],
-        &key(),
-        &init,
-    )));
-    assert_eq!(other.shared, k1::shared(&[3; 32], &ids()));
-    let created = wallet_deploy();
-    assert_eq!(created.event_intents.len(), 1);
-    assert_eq!(created.event_intents[0].event_name, event::WALLET_CREATED);
-    assert_eq!(
-        testing::fields(&created.event_intents[0]),
-        vec![("pubkey".into(), key().to_vec())]
-    );
-    // No deploy makes a publication any more; a publication state is inert.
-    let publication = vec![tee_market_api::ROLE_PUBLICATION];
-    let s = send_args(a(9), 1, vec![]);
-    assert_eq!(
-        status(&send(&publication, Caller::External(key()), 1, &s, NOW)),
-        status::MALFORMED
-    );
-    assert_eq!(fresh()[0], ROLE_WALLET);
-}
-
-#[test]
-fn only_the_wallet_key_can_deploy_a_wallet() {
-    let m = ids().packages;
-    let init = k1::shared_init(&shared());
-    let other_key = [8; 32];
-    assert_eq!(
-        status(&deploy_from(
-            Caller::External(other_key),
-            m.wallet,
-            DAPP,
-            &other_key,
-            &init,
-        )),
-        0
-    );
-    for from in [
-        Caller::External([9; 32]),
-        Caller::External(other_key),
-        Caller::External(DAPP),
-        Caller::Internal(avm(a(77))),
-        Caller::Internal(testing::multisig()),
-        Caller::Internal(avm(me())),
-    ] {
-        let out = deploy_from(from, m.wallet, DAPP, &key(), &init);
-        assert_eq!(status(&out), status::UNAUTHORIZED, "{from:?}");
-        assert!(
-            out.outbound_intents.is_empty()
-                && out.event_intents.is_empty()
-                && out.state_update.is_none()
-        );
+        assert_eq!(out.outbound_event_reads.len(), usize::from(migrate));
     }
 }
 
-#[test]
-fn wallet_init_rejects_unknown_selectors_and_reinitialization() {
-    let key = key();
-    let shared = shared();
-    let init_body = envelope(
-        shared.ids.packages.wallet,
-        shared.gosh,
-        &key,
-        &k1::shared_init(&shared),
+/// A canonical signed external Init fixture with the public deterministic
+/// test keys only. The guest SDK receives a host-verified Caller; verify the
+/// actual synthetic signature locally as well, never send a network message.
+fn fixed_package_signed_init(
+    shared: &tee_market_api::Shared,
+    signer: &SigningKey,
+    method: u64,
+    malformed_metadata: bool,
+) -> (Vec<u8>, MessageOutput) {
+    let signer_key = signer.verifying_key().to_bytes();
+    let migrate = method == method::INIT_WITH_MIGRATION;
+    let multisig = Address::new([0x51; 32], [0x52; 32]);
+    let nonce = [0x53; 32];
+    let salt = wallet_account::multisig_identity(multisig, &nonce, migrate);
+    let to = k1::wallet(shared, &salt);
+    let code = k1::child_code_in_package(&shared.ids.packages.wallet, &[0x41; 32], &[0x42; 32]);
+    let mut body =
+        wallet_account::multisig_deploy_body(&code, shared, multisig, &nonce, migrate).unwrap();
+    let method = method::WALLET_INIT_MULTISIG;
+    if malformed_metadata {
+        // The declared metadata trailer is absent; the deploy shape is invalid.
+        body[284..286].copy_from_slice(&1u16.to_le_bytes());
+    }
+    let mut msg = vec![0u8; 192];
+    msg[0] = 1; // external
+    msg[1] = 3; // signed + deploy
+    msg[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    msg[8..16].copy_from_slice(&method.to_le_bytes());
+    msg[16..32].copy_from_slice(&(12 * tee_market_api::FEE_UNIT).to_le_bytes());
+    msg[32..40].copy_from_slice(&1u64.to_le_bytes());
+    msg[40..44].copy_from_slice(&NOW.to_le_bytes());
+    msg[44..48].copy_from_slice(&(NOW + 100).to_le_bytes());
+    msg[48..112].copy_from_slice(&to.0);
+    msg[112..144].copy_from_slice(&signer_key);
+    msg[144..146].copy_from_slice(&64u16.to_le_bytes());
+    msg.extend_from_slice(&body);
+    // SDK external committed-code message signs the canonical unsigned bytes
+    // with an explicit synthetic network id, not an actual network.
+    let digest = tee_market_api::blake3::hash(
+        &[
+            b"AVM_EXTERNAL_SIGNED_PAYLOAD".as_slice(),
+            &[0u8; 32],
+            msg.as_slice(),
+        ]
+        .concat(),
     );
-    let init = |selector| {
-        Call::new(
-            avm(me()),
-            Caller::External(key),
-            selector,
-            init_body.clone(),
-            NOW,
-        )
+    let signature = signer.sign(&digest);
+    signer
+        .verifying_key()
+        .verify_strict(&digest, &signature)
+        .unwrap();
+    msg.extend_from_slice(&signature.to_bytes());
+    let mut input = b"ACMI".to_vec();
+    input.extend_from_slice(&1u64.to_le_bytes());
+    input.extend_from_slice(&NOW.to_le_bytes());
+    input.extend_from_slice(&1u32.to_le_bytes());
+    input.extend_from_slice(&[0; 32]);
+    input.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]); // external Caller
+    input.extend_from_slice(&[0; 64]);
+    input.extend_from_slice(&signer_key);
+    input.extend_from_slice(&to.0);
+    input.extend_from_slice(&code.selected_code_id);
+    input.extend_from_slice(&[0; 8]); // FullReplace
+    input.extend_from_slice(&1u16.to_le_bytes());
+    input.extend_from_slice(&SHELL_CURRENCY_ID.to_le_bytes());
+    input.extend_from_slice(&(100 * tee_market_api::FEE_UNIT).to_le_bytes());
+    input.extend_from_slice(&0u32.to_le_bytes()); // fresh state
+    input.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+    input.extend_from_slice(&msg);
+    input.extend_from_slice(&0u32.to_le_bytes());
+    let guest = avm_contract_sdk::decode_message_input(&input).unwrap();
+    assert_eq!(guest.caller, Caller::External(signer_key));
+    assert!(guest.message.is_deploy());
+    let CanonicalMessage::External(decoded) = guest.message else {
+        panic!("external Init");
     };
-    let rejects = |out: MessageOutput| {
-        assert_eq!(out.status_code, status::MALFORMED);
-        assert!(out.outbound_intents.is_empty() && out.event_intents.is_empty());
-        assert!(out.state_update.is_none());
-    };
-    let modes = [0, method::INIT_WITH_MIGRATION];
-    for mode in modes {
-        let state = testing::state(&testing::init::<Wallet>(init(mode)));
-        for repeated_mode in modes {
-            rejects(testing::init_on::<Wallet>(&state, init(repeated_mode)));
+    assert_eq!(decoded.signature, signature.to_bytes());
+    let out = Wallet::init(guest);
+    (input, out)
+}
+
+#[test]
+fn wallet_init_selects_pinned_boosts_version_in_original_k1_package() {
+    // Exact original deployed Boosts package derived from the d8ac0fdc
+    // artifact; other fields/owner keys are ordinary local test fixtures.
+    let old_package = k1::hex32("4f78bf541aafd916a67bba7c261408fc4ce286d0fe66ce04c794d76627f99d31");
+    let mut old = shared();
+    old.ids.packages.boosts = old_package;
+    old.ids.packages.wallet =
+        k1::hex32("827f15cb3c6c878e0b0c89e87752e19922af020baa4553fe051bf0d4a7faa9be");
+    assert_ne!(old_package, boosts_code().package_id);
+    let fresh = shared();
+    let mut vectors = String::new();
+    for (name, shared) in [("fresh", fresh), ("fixed-old", old)] {
+        let package = shared.ids.packages.boosts;
+        let selection = tee_market_api::blake3::hash(
+            &[
+                b"AVM_CODE_SELECTION".as_slice(),
+                package.as_slice(),
+                BOOSTS_WASM_HASH.as_slice(),
+                BOOSTS_DESCRIPTOR_HASH.as_slice(),
+            ]
+            .concat(),
+        );
+        let selected = boosts_code_for(&shared);
+        assert_eq!(selected.package_id, package);
+        assert_eq!(selected.selected_code_id, selection);
+        if name == "fresh" {
+            assert_eq!(selected, boosts_code());
+        }
+        for (mode, method) in [("ordinary", 0), ("migration", method::INIT_WITH_MIGRATION)] {
+            let migrate = method == method::INIT_WITH_MIGRATION;
+            let id = wallet_account::multisig_identity(
+                Address::new([0x51; 32], [0x52; 32]),
+                &[0x53; 32],
+                migrate,
+            );
+            let wallet_address = k1::wallet(&shared, &id);
+            let child_address = k1::boosts(&shared, &wallet_address);
+            let mut expected = k1::deploy_envelope(
+                &selected,
+                &wallet_address.account_id(),
+                &k1::boosts_salt(),
+                &k1::boosts_init(&shared),
+            );
+            let metadata = common::event_fields(&[("wallet_key", EventValue::Data(id.to_vec()))]);
+            expected[284..286].copy_from_slice(&(metadata.len() as u16).to_le_bytes());
+            expected.extend_from_slice(&metadata);
+            let (raw, out) = fixed_package_signed_init(&shared, &owner(), method, false);
+            assert_eq!(out.status_code, 0, "{name}-{mode}");
+            let [child] = out.outbound_intents.as_slice() else {
+                panic!("one child");
+            };
+            assert_eq!(child.destination, avm(child_address));
+            assert_eq!(child.body, expected);
+            assert_eq!(&child.body[40..72], &package);
+            assert_eq!(&child.body[8..40], &selection);
+            assert_eq!(&child.body[72..104], &BOOSTS_WASM_HASH);
+            assert_eq!(&child.body[104..136], &BOOSTS_DESCRIPTOR_HASH);
+            assert_eq!(child.method_id, method);
+            assert_eq!(
+                child.extra,
+                common::shell(tee_market_api::BOOSTS_DEPLOY_FUNDING)
+            );
+            assert_eq!(child.fuel_fee_shells, tee_market_api::BOOSTS_INIT_FUEL);
+            assert!(out.callback_intents.is_empty());
+            let state_bytes = testing::state(&out);
+            let saved = wallet(&state_bytes);
+            assert_eq!(saved.shared, shared);
+            assert_eq!(saved.key, id);
+            assert_eq!(saved.migrate_boosts, method == method::INIT_WITH_MIGRATION);
+            if saved.migrate_boosts {
+                assert_eq!(
+                    out.outbound_event_reads,
+                    vec![EventReadEntry {
+                        outbound_index: 0,
+                        reads: vec![InternalEventReadRequest {
+                            source: avm(k1::mining_root(&shared)),
+                            event_class: tee_market_api::BOOST_PUBLIC_KEY_EVENT_CLASS,
+                        }],
+                    }]
+                );
+            } else {
+                assert!(out.outbound_event_reads.is_empty());
+            }
+
+            let (_, malformed) = fixed_package_signed_init(&shared, &owner(), method, true);
+            assert_eq!(status(&malformed), status::MALFORMED);
+            if std::env::var_os("WALLET_FIXED_PACKAGE_INIT_VECTORS").is_some() {
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                let encoded = avm_contract_sdk::encode_message_output(&out).unwrap();
+                vectors += &format!(
+                    r#"{{"name":"wallet-{name}-{mode}","entrypoint":"init","input":"{}","output":"{}","vm_status":0,"fuel_budget":12000000,"output_cap":1048576,"direct":true,"memory_payment":{{"reserve_shells":"12","route":"paid","remainder":"burn"}}}}"#,
+                    hex(&raw),
+                    hex(&encoded)
+                );
+                vectors.push('\n');
+            }
         }
     }
-    for unknown in [1, method::WALLET_SEND, u64::MAX] {
-        rejects(testing::init::<Wallet>(init(unknown)));
+    let mut zero = shared();
+    zero.ids.packages.boosts = [0; 32];
+    for method in [0, method::INIT_WITH_MIGRATION] {
+        let (_, out) = fixed_package_signed_init(&zero, &owner(), method, false);
+        assert_eq!(status(&out), status::MALFORMED);
+    }
+    if let Some(path) = std::env::var_os("WALLET_FIXED_PACKAGE_INIT_VECTORS") {
+        std::fs::write(path, vectors).unwrap();
     }
 }
 
 #[test]
-fn migration_init_keeps_the_same_child_and_declares_its_root_key_read() {
-    let shared = shared();
-    let key = key();
-    let destination = k1::wallet(&shared, &key);
-    let init = |from, method| {
-        testing::init::<Wallet>(Call::new(
-            avm(destination),
-            from,
-            method,
-            envelope(
-                shared.ids.packages.wallet,
-                shared.gosh,
-                &key,
-                &k1::shared_init(&shared),
-            ),
-            NOW,
-        ))
-    };
-    let ordinary = init(Caller::External(key), 0);
-    let migration = init(Caller::External(key), method::INIT_WITH_MIGRATION);
-    assert_eq!(ordinary.status_code, 0);
-    assert_eq!(migration.status_code, 0);
-    let [ordinary_child] = ordinary.outbound_intents.as_slice() else {
-        panic!("ordinary child")
-    };
-    let [migration_child] = migration.outbound_intents.as_slice() else {
-        panic!("migration child")
-    };
-    assert_eq!(migration_child.destination, ordinary_child.destination);
-    assert_eq!(migration_child.body, ordinary_child.body);
-    assert_eq!(migration_child.extra, ordinary_child.extra);
-    assert_eq!(migration_child.fuel_fee_shells, MINING_FUEL);
-    assert!(ordinary.callback_intents.is_empty() && migration.callback_intents.is_empty());
-    assert_eq!(ordinary_child.method_id, 0);
-    assert_eq!(migration_child.method_id, method::INIT_WITH_MIGRATION);
-    assert!(ordinary.outbound_event_reads.is_empty());
-    assert_eq!(
-        migration.outbound_event_reads,
-        vec![EventReadEntry {
-            outbound_index: 0,
-            reads: vec![InternalEventReadRequest {
-                source: avm(k1::mining_root(&shared)),
-                event_class: tee_market_api::BOOST_PUBLIC_KEY_EVENT_CLASS,
-            }],
-        }]
-    );
-    assert!(!wallet(&testing::state(&ordinary)).migrate_boosts);
-    assert!(wallet(&testing::state(&migration)).migrate_boosts);
-    for mode in [0, method::INIT_WITH_MIGRATION] {
-        let out = init(Caller::External([8; 32]), mode);
-        assert_eq!(out.status_code, status::UNAUTHORIZED);
-        assert!(out.outbound_intents.is_empty() && out.state_update.is_none());
+fn ordinary_forwarded_answer_plain_hex_and_generic_json_are_identical() {
+    // All bodies come from the existing deterministic signed module fixture.
+    // The alternate JSON spelling changes no field or signed answer byte.
+    let pending = testing::state(&buy_machine(&fresh(), 1));
+    for (success, daughter) in [
+        (true, None),
+        (false, None),
+        (true, Some(0)),
+        (true, Some(1)),
+        (false, Some(0)),
+    ] {
+        let canonical = answer_body(7, HW, 17, 10, success, daughter, b"machine");
+        let text = core::str::from_utf8(&canonical[4..]).unwrap();
+        let escaped = text.replacen("\"answer\":\"5", "\"answer\":\"\\u0035", 1);
+        let spaced = format!(" {{ {}", &text[1..]);
+        let (_, plain) = deploy_answer_json(&canonical).unwrap();
+        assert!(plain.is_some());
+        let ordinary = nitro_answer(&pending, success, canonical.clone());
+        assert_eq!(ordinary.status_code, 0);
+        for alternate in [escaped, spaced] {
+            let alternate = k1::abi_bytes(alternate.as_bytes());
+            assert!(deploy_answer_json(&alternate).unwrap().1.is_none());
+            assert_eq!(
+                deploy_answer(&alternate, me(), success),
+                deploy_answer(&canonical, me(), success)
+            );
+            assert_eq!(nitro_answer(&pending, success, alternate), ordinary);
+        }
     }
 }
 
@@ -687,9 +806,10 @@ fn r2_and_w6_join_the_original_order_in_either_arrival_order() {
     };
     let nitro = |state: &[u8]| {
         let body = order_success(HW, 17);
-        let mut json = body[4..body.len() - 1].to_vec();
-        json.extend(br#","extra":false}"#);
-        nitro_answer(state, true, k1::abi_bytes(&json))
+        let json = core::str::from_utf8(&body[4..])
+            .unwrap()
+            .replace(",\"hw_identity\":", ",\"extra\":false,\"hw_identity\":");
+        nitro_answer(state, true, k1::abi_bytes(json.as_bytes()))
     };
     let early = testing::state(&nitro(&pending));
     assert!(wallet(&early).machine.is_none());
@@ -707,89 +827,68 @@ fn r2_and_w6_join_the_original_order_in_either_arrival_order() {
     }
 }
 
-/// W6, V12: a TDA2 mode 0 delivery joins its R2 callback in either arrival order like TDA1; a
-/// mode 1 recheck of the delivered daughter, with its original nonzero order, updates the
-/// original paid deployment without a new order, never another identity, order or an older
-/// certificate or epoch, and an exact replay changes nothing.
+/// W6, V12: the shared wallet's TDA2 delivery/recheck remains independent
+/// of its ordinary machine, including the early-success/callback join.
 #[test]
-fn w6_daughter_delivery_and_recheck_update_the_original_paid_deployment() {
+fn w6_daughter_notifications_do_not_displace_ordinary_success() {
     let pending = testing::state(&buy_machine(&fresh(), 1));
-    let tda2 = |mode, order, hw, epoch, at, machine: &[u8]| {
-        answer_body(order, hw, epoch, at, true, Some(mode), machine)
-    };
-    let r2 = |state: &[u8]| {
-        order_callback(
-            state,
+    let ordinary = order_success(HW, 17);
+    let daughter =
+        |mode, success| answer_body(8, [0x31; 32], 18, 11, success, Some(mode), b"daughter");
+    for daughter_first in [false, true] {
+        let mut state = pending.clone();
+        let delivery = daughter(0, true);
+        let answers = if daughter_first {
+            [delivery, ordinary.clone()]
+        } else {
+            [ordinary.clone(), delivery]
+        };
+        for body in answers {
+            let out = nitro_answer(&state, true, body);
+            assert_eq!(out.status_code, 0);
+            assert!(out.event_intents.is_empty());
+            state = testing::state(&out);
+        }
+        let early = wallet(&state).pending_deployment.unwrap().early.unwrap();
+        assert_eq!(early.order, 7);
+        let out = order_callback(
+            &state,
             order_destination(),
             1,
             0,
             7u64.to_le_bytes().to_vec(),
-        )
-    };
-    let delivery = tda2(0, 7, HW, 17, 10, b"machine");
-    let early = testing::state(&nitro_answer(&pending, true, delivery.clone()));
-    assert!(wallet(&early).machine.is_none());
-    let assigned = testing::state(&r2(&pending));
-    let mut delivered = Vec::new();
-    for last in [r2(&early), nitro_answer(&assigned, true, delivery.clone())] {
-        let state = wallet(&testing::state(&last));
-        assert_eq!(state.machine, Some((HW, 17)));
-        assert!(state.pending_deployment.is_none());
-        assert_eq!(state.paid_deployment.unwrap().order, 7);
-        assert_eq!(last.event_intents.len(), 1);
-        assert_eq!(last.event_intents[0].event_name, event::MACHINE);
-        delivered = testing::state(&last);
+        );
+        let ordinary_paid = testing::state(&out);
+        let paid = wallet(&ordinary_paid);
+        assert_eq!(paid.machine, Some((HW, 17)));
+        assert_eq!(paid.paid_deployment.unwrap().order, 7);
+        assert!(paid.pending_deployment.is_none());
+        assert_eq!(out.event_intents[0].event_name, event::MACHINE);
+        // Delivery, recheck and failure all retain ordinary state and emit no machine.
+        for (success, body) in [
+            (true, daughter(0, true)),
+            (true, daughter(1, true)),
+            (false, daughter(0, false)),
+        ] {
+            let out = nitro_answer(&ordinary_paid, success, body);
+            assert_eq!(testing::state(&out), ordinary_paid);
+            assert!(out.event_intents.is_empty());
+        }
+        assert_eq!(
+            status(&nitro_answer(&ordinary_paid, false, daughter(1, false))),
+            1002
+        );
+        // Keep validating the original forwarded TDA2 evidence even though it has no W6 effect.
+        let mut body = daughter(1, true);
+        let field = format!(r#""hw_identity":"{}""#, deployment_hex(&[0x31; 32]));
+        let at = body
+            .windows(field.len())
+            .position(|w| w == field.as_bytes())
+            .unwrap();
+        let forged = format!(r#""hw_identity":"{}""#, deployment_hex(&[0x33; 32]));
+        body[at..at + field.len()].copy_from_slice(forged.as_bytes());
+        assert_eq!(status(&nitro_answer(&ordinary_paid, true, body)), 1002);
     }
-    // A failed mode 0 delivery leaves the order pending; a mode 1 answer is never a failure.
-    let failed = answer_body(7, HW, 17, 10, false, Some(0), b"machine");
-    assert_eq!(
-        testing::state(&nitro_answer(&assigned, false, failed)),
-        assigned
-    );
-    let failed = answer_body(7, HW, 17, 10, false, Some(1), b"machine");
-    assert_eq!(status(&nitro_answer(&delivered, false, failed)), 1002);
-    // Before any paid deployment a recheck changes nothing.
-    let recheck = tda2(1, 7, [0x31; 32], 18, 11, b"machine");
-    let out = nitro_answer(&pending, true, recheck.clone());
-    assert_eq!(testing::state(&out), pending);
-    // The recheck of the same identity: new hardware and epoch, the original order.
-    let out = nitro_answer(&delivered, true, recheck.clone());
-    let rechecked = testing::state(&out);
-    let state = wallet(&rechecked);
-    assert_eq!(state.machine, Some(([0x31; 32], 18)));
-    let paid = state.paid_deployment.unwrap();
-    assert_eq!(
-        (paid.operator, paid.order, paid.deployed_at),
-        (DEPLOY_OPERATOR, 7, 11)
-    );
-    assert!(state.pending_deployment.is_none());
-    assert_eq!(out.event_intents.len(), 1);
-    assert_eq!(out.event_intents[0].event_name, event::MACHINE);
-    assert!(out.outbound_intents.is_empty());
-    // Exact replay, another order, another machine, an older certificate or epoch: nothing.
-    for body in [
-        recheck,
-        tda2(1, 8, [0x32; 32], 18, 12, b"machine"),
-        tda2(1, 6, [0x32; 32], 18, 12, b"machine"),
-        tda2(1, 7, [0x32; 32], 18, 12, b"another"),
-        tda2(1, 7, [0x32; 32], 18, 11, b"machine"),
-        tda2(1, 7, [0x32; 32], 17, 12, b"machine"),
-    ] {
-        let out = nitro_answer(&rechecked, true, body);
-        assert_eq!(status(&out), 0);
-        assert_eq!(testing::state(&out), rechecked);
-        assert!(out.event_intents.is_empty());
-    }
-    // The forwarded hardware must be the certificate's.
-    let mut body = tda2(1, 7, [0x32; 32], 18, 12, b"machine");
-    let field = format!(r#""hw_identity":"{}""#, deployment_hex(&[0x32; 32]));
-    let at = body
-        .windows(field.len())
-        .position(|w| w == field.as_bytes())
-        .unwrap();
-    let forged = format!(r#""hw_identity":"{}""#, deployment_hex(&[0x33; 32]));
-    body[at..at + field.len()].copy_from_slice(forged.as_bytes());
-    assert_eq!(status(&nitro_answer(&rechecked, true, body)), 1002);
 }
 
 #[test]
@@ -1043,7 +1142,11 @@ fn an_invoice_gets_only_the_registration_and_never_the_key() {
 #[test]
 fn market_sends_declare_the_exact_parameters_and_eligibility_reads() {
     let state = registered(evidence::VLEK);
-    let book = k1::book(&shared(), &[40; 32], 0);
+    let book = k1::book(
+        &shared(),
+        &tee_market_api::ModelName::new(b"model").unwrap(),
+        0,
+    );
     let stream = Address::new(book.dapp_id(), [9; 32]);
     let boosts = k1::boosts(&shared(), &me());
     let parameters = k1::parameters(&shared());
@@ -1054,8 +1157,7 @@ fn market_sends_declare_the_exact_parameters_and_eligibility_reads() {
         provider: vec![0xD1; 32],
         buyer_pubkey: [9; 32],
         buyer_box_pubkey: [7; 32],
-        prices: deal_terms(me(), me()).seller.prices,
-        context_length: 4_096,
+        rates: deal_terms(me(), me()).seller.rates,
         covered: None,
         protected: None,
     };
@@ -1077,7 +1179,7 @@ fn market_sends_declare_the_exact_parameters_and_eligibility_reads() {
         ),
         (stream, method::STREAM_REFUSAL, common::abi_bytes(&[]), true),
         (stream, method::RECEIVE, receive.clone(), false),
-        (stream, method::STREAM_CLOSE, common::abi_bytes(&[0]), false),
+        (stream, method::STREAM_CLOSE, common::abi_bytes(&[]), false),
         (boosts, method::RECEIVE, receive.clone(), false),
         (parameters, method::RECEIVE, receive.clone(), false),
         (me(), method::RECEIVE, receive, false),
@@ -1246,12 +1348,7 @@ fn the_binding_network_is_the_wallets_gosh() {
     // A wallet of another `gosh` takes that `gosh`'s bindings, from that
     // `gosh`'s verifiers, and refuses this one's.
     let theirs = k1::shared(&other_gosh, &ids());
-    let s = testing::state(&deploy_with(
-        ids().packages.wallet,
-        other_gosh,
-        &key(),
-        &k1::shared_init(&theirs),
-    ));
+    let s = historical_wallet(theirs, key(), false);
     let from = k1::verifier(&theirs, platform::SNP).unwrap();
     let ours = verified_args(platform::SNP, evidence::VLEK);
     assert_eq!(status(&verified(&s, from, &ours)), status::BAD_BINDING);
@@ -1459,6 +1556,77 @@ fn receive_accepts_any_sender_with_an_empty_json_body_and_changes_no_state() {
     assert_eq!(status(&unknown), status::MALFORMED);
 }
 
+/// Native assertions and the same exact input/output bytes for the pinned SDK WASM.
+#[test]
+fn standard_wallet_receive_accepts_bridge_value_and_emits_existing_receipt() {
+    let state = registered(evidence::VLEK);
+    let sender = AccountAddress {
+        dapp_id: [0xAB; 32],
+        account_id: [0xCD; 32],
+    };
+    let mut vectors = String::new();
+    for (name, method_id, body, value) in [
+        ("bridge_shell", WALLET_RECEIVE, vec![], vec![(2, 123)]),
+        ("bridge_nackl", WALLET_RECEIVE, vec![], vec![(1, 456)]),
+        (
+            "bridge_mixed",
+            WALLET_RECEIVE,
+            vec![],
+            vec![(1, 123), (2, 456), (3, 789)],
+        ),
+        (
+            "market_receive",
+            method::RECEIVE,
+            tee_market_api::RECEIVE_BODY.to_vec(),
+            vec![(2, 123)],
+        ),
+        (
+            "bridge_arbitrary_body",
+            WALLET_RECEIVE,
+            vec![1],
+            vec![(2, 123)],
+        ),
+        (
+            "bridge_abi_body",
+            WALLET_RECEIVE,
+            tee_market_api::RECEIVE_BODY.to_vec(),
+            vec![(2, 123)],
+        ),
+    ] {
+        let mut call = Call::new(avm(me()), Caller::Internal(sender), method_id, body, NOW);
+        let expected = value
+            .iter()
+            .flat_map(|(id, amount): &(u32, u128)| {
+                [id.to_le_bytes().as_slice(), amount.to_le_bytes().as_slice()].concat()
+            })
+            .collect::<Vec<_>>();
+        call.value = value;
+        call.fuel = 100_000;
+        call.balance = vec![(2, 10_000_000_000)];
+        let out = testing::call::<Wallet>(&state, call.clone());
+        assert_eq!(status(&out), 0);
+        assert_eq!(testing::state(&out), state);
+        assert!(out.outbound_intents.is_empty());
+        assert!(out.callback_intents.is_empty());
+        assert_eq!(names(&out), [event::RECEIVED]);
+        let receipt = &out.event_intents[0];
+        assert_eq!(receipt.topics, vec![me().0.to_vec()]);
+        let fields = testing::fields(receipt);
+        assert_eq!(
+            fields.iter().find(|f| f.0 == "from").unwrap().1,
+            addr(sender).0.to_vec()
+        );
+        assert_eq!(
+            fields.iter().find(|f| f.0 == "amounts").unwrap().1,
+            expected
+        );
+        vectors.push_str(&testing::vector::<Wallet>(name, &state, &call));
+    }
+    if let Some(path) = std::env::var_os("WALLET_BRIDGE_VECTORS") {
+        std::fs::write(path, vectors).unwrap();
+    }
+}
+
 #[test]
 fn fuel_is_whatever_the_key_holder_signs() {
     let mut x = send_args(a(9), 1, vec![]);
@@ -1516,15 +1684,24 @@ fn the_declared_key_slot_holds_the_wallet_key_in_every_state() {
     assert_eq!(owner_key(&[tee_market_api::ROLE_PUBLICATION], slot), None);
 }
 
-const MODEL: [u8; 32] = [5; 32];
+const MODEL: [u8; 32] = [
+    147, 114, 196, 112, 238, 173, 213, 236, 217, 195, 199, 76, 43, 60, 182, 51, 248, 226, 242, 250,
+    215, 153, 37, 10, 15, 112, 214, 82, 182, 184, 37, 228,
+];
 
 fn book() -> Address {
-    k1::book(&shared(), &MODEL, 0)
+    k1::book(
+        &shared(),
+        &tee_market_api::ModelName::new(b"model").unwrap(),
+        0,
+    )
 }
 
 fn deal_terms(buyer: Address, seller: Address) -> StreamTerms {
     StreamTerms {
         model_hash: MODEL,
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
+        flags: 0,
         buyer_wallet: buyer,
         buyer_pubkey: [0xb0; 32],
         buyer_box_pubkey: [0xbc; 32],
@@ -1532,16 +1709,10 @@ fn deal_terms(buyer: Address, seller: Address) -> StreamTerms {
             wallet: seller,
             miner_pubkey: [3; 32],
             tls_spki_sha256: [7; 32],
-            prices: tee_market_api::Prices {
-                input: 2_000_000,
-                cached: 500_000,
-                output: 8_000_000,
-            },
-            context_length: 4_096,
+            rates: one_row(2_000_000, 500_000, 8_000_000, 4_096),
+
             provider: ENDPOINT.to_vec(),
         },
-        closing_s: 1_200,
-        stream_idle_s: 3_600,
         commission_bp: 50,
         deal_money: 50_000_000,
         handover_backing: 50_000_000,
@@ -1552,7 +1723,7 @@ fn deal_terms(buyer: Address, seller: Address) -> StreamTerms {
 
 /// The deal's stream: in its book's DApp, owner the book, salt the counter.
 fn stream_of(terms: &StreamTerms) -> Address {
-    let book = k1::book(&shared(), &terms.model_hash, 0);
+    let book = k1::book(&shared(), &terms.model_name, terms.flags);
     k1::stream(&book, &testing::stream_code().package_id, 7, terms)
 }
 
@@ -1560,8 +1731,10 @@ fn opened_body(role: u8, terms: &StreamTerms, money: u128) -> Vec<u8> {
     DealOpenedArgs {
         role,
         model_hash: terms.model_hash,
+        model_name: terms.model_name,
+        flags: terms.flags,
         money,
-        prices: terms.seller.prices,
+        rates: terms.seller.rates.clone(),
     }
     .to_body()
 }
@@ -1570,6 +1743,8 @@ fn ended_body(role: u8, terms: &StreamTerms, refunded: u128, paid_total: u128) -
     DealEndedArgs {
         role,
         model_hash: terms.model_hash,
+        model_name: terms.model_name,
+        flags: terms.flags,
         refunded,
         paid_total,
         opened: true,
@@ -1581,7 +1756,7 @@ fn from_stream(s: &[u8], from: Address, method: u64, body: Vec<u8>) -> MessageOu
     // G6: the wallet funds one Boosts message, which AVM debits within its
     // DApp too.
     let mut c = Call::new(avm(me()), Caller::Internal(avm(from)), method, body, NOW);
-    c.balance = vec![(SHELL_CURRENCY_ID, tee_market_api::MINING_ROUTE)];
+    c.balance = vec![(SHELL_CURRENCY_ID, tee_market_api::BOOSTS_CREDIT_ROUTE)];
     testing::call::<Wallet>(s, c)
 }
 
@@ -1594,12 +1769,8 @@ fn an_order_sent_through_the_wallet_is_announced() {
         provider: vec![0xD1; 32],
         buyer_pubkey: [9; 32],
         buyer_box_pubkey: [0xbc; 32],
-        prices: tee_market_api::Prices {
-            input: 1,
-            cached: 1,
-            output: 1,
-        },
-        context_length: 4_096,
+        rates: one_row(1, 1, 1, 4_096),
+
         covered: None,
         protected: None,
     };
@@ -1656,12 +1827,15 @@ fn deal_open_and_end_are_taken_only_from_a_stream_in_the_books_dapp() {
         counted.boosts_deals = u32::from(role == DEAL_SELLER);
         assert_eq!(wallet(&testing::state(&out)), counted);
         assert!(out.event_intents.is_empty());
+        let opened = testing::state(&out);
         let out = from_stream(
-            &s,
+            &opened,
             stream,
             method::WALLET_DEAL_ENDED,
             ended_body(role, &terms, 300, 600),
         );
+        assert_eq!(out.status_code, 0);
+        assert_eq!(wallet(&testing::state(&out)).boosts_deals, 0);
         let e = &out.event_intents[0];
         assert_eq!(e.event_name, event::DEAL_ENDED);
         assert_eq!(e.topics, vec![me().0.to_vec()]);
@@ -1676,8 +1850,11 @@ fn deal_open_and_end_are_taken_only_from_a_stream_in_the_books_dapp() {
         // one of its streams (only the book deploys there).
         let sibling = k1::stream(&book(), &testing::stream_code().package_id, 8, &terms);
         let mut other_model = terms.clone();
-        other_model.model_hash = [6; 32];
+        other_model.model_name = tee_market_api::ModelName::new(b"other").unwrap();
+        other_model.model_hash = common::crypto::sha256(other_model.model_name.as_bytes());
         let foreign = stream_of(&other_model);
+        let mut mismatched = terms.clone();
+        mismatched.model_name = other_model.model_name;
         for method in [method::WALLET_DEAL_OPENED, method::WALLET_DEAL_ENDED] {
             let body = |t: &StreamTerms, r: u8| {
                 if method == method::WALLET_DEAL_OPENED {
@@ -1696,6 +1873,7 @@ fn deal_open_and_end_are_taken_only_from_a_stream_in_the_books_dapp() {
                 (book(), body(&terms, role), status::UNAUTHORIZED),
                 (foreign, body(&terms, role), status::UNAUTHORIZED),
                 (stream, body(&other_model, role), status::UNAUTHORIZED),
+                (stream, body(&mismatched, role), status::UNAUTHORIZED),
                 (stream, body(&terms, 2), status::MALFORMED),
                 (stream, vec![1, 2, 3], status::MALFORMED),
             ] {
@@ -1745,7 +1923,7 @@ fn a_deal_signal_from_another_dapp_or_from_the_book_itself_is_refused() {
                 paid_body(&terms, 5),
                 NOW + 100,
                 funding,
-                10u128.pow(9),
+                10u128.pow(12),
             ),
         );
         assert_eq!(status(&out), status::UNAUTHORIZED, "{from:?}");
@@ -1757,7 +1935,7 @@ fn a_deal_signal_from_another_dapp_or_from_the_book_itself_is_refused() {
             paid_body(&terms, 5),
             NOW + 100,
             funding,
-            10u128.pow(9),
+            10u128.pow(12),
         ),
     );
     assert_eq!(status(&out), 0);
@@ -1765,41 +1943,28 @@ fn a_deal_signal_from_another_dapp_or_from_the_book_itself_is_refused() {
 
 #[test]
 fn wallet_deploys_canonical_local_boosts_and_owner_can_address_it() {
-    let deployed = wallet_deploy();
+    let (address, id, deployed) = owner_init_for(&shared(), false);
     assert!(deployed.callback_intents.is_empty());
-    let boosts = k1::boosts(&shared(), &me());
-    assert_eq!(boosts.dapp_id(), me().dapp_id());
+    let child = k1::boosts(&shared(), &address);
     let intent = &deployed.outbound_intents[0];
-    assert_eq!(intent.destination, avm(boosts));
-    assert_eq!(intent.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(intent.destination, avm(child));
+    assert_eq!(intent.fuel_fee_shells, tee_market_api::BOOSTS_INIT_FUEL);
     assert_eq!(
         intent.extra,
         common::shell(tee_market_api::BOOSTS_DEPLOY_FUNDING)
     );
-    assert_eq!(
-        intent.extra[0].amount - tee_market_api::INIT_FEE,
-        5_000_000_000
+    let mut expected = k1::deploy_envelope(
+        &boosts_code(),
+        &address.account_id(),
+        &k1::boosts_salt(),
+        &k1::boosts_init(&shared()),
     );
-    // K1: owner the wallet's account id, salt `market.boosts`, init the
-    // mining root's and the mamaboard catalog's addresses.
-    assert_eq!(k1::boosts_salt(), b"market.boosts".to_vec());
-    assert_eq!(
-        k1::boosts_init(&shared()),
-        [
-            k1::mining_root(&shared()).0.as_slice(),
-            k1::mamaboard_catalog(&shared()).0.as_slice()
-        ]
-        .concat()
-    );
-    assert_eq!(
-        intent.body,
-        k1::deploy_envelope(
-            &boosts_code(),
-            &me().account_id(),
-            &k1::boosts_salt(),
-            &k1::boosts_init(&shared())
-        )
-    );
+    let metadata = common::event_fields(&[("wallet_key", EventValue::Data(id.to_vec()))]);
+    expected[284..286].copy_from_slice(&(metadata.len() as u16).to_le_bytes());
+    expected.extend_from_slice(&metadata);
+    assert_eq!(intent.body, expected);
+    // Existing historical account scope of the following command checks.
+    let boosts = k1::boosts(&shared(), &me());
     let out = send(
         &fresh(),
         Caller::External(key()),
@@ -1829,18 +1994,26 @@ fn wallet_deploys_canonical_local_boosts_and_owner_can_address_it() {
 fn only_k1_book_can_forward_offer_counters_to_local_boosts() {
     let s = fresh();
     let notice = OfferNotice {
-        model_hash: [5; 32],
+        model_hash: [
+            147, 114, 196, 112, 238, 173, 213, 236, 217, 195, 199, 76, 43, 60, 182, 51, 248, 226,
+            242, 250, 215, 153, 37, 10, 15, 112, 214, 82, 182, 184, 37, 228,
+        ],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
         flags: 0,
         earned_from: 0,
         earned_to: 0,
         endpoint: [0x9d; 32],
     };
-    let book = k1::book(&shared(), &notice.model_hash, 0);
+    let book = k1::book(&shared(), &notice.model_name, 0);
     for (method, offers) in [(method::WALLET_OFFER_ON, 1), (method::WALLET_OFFER_OFF, 0)] {
         for caller in [
             a(9),
             me(),
-            k1::book(&shared(), &[6; 32], 0),
+            k1::book(
+                &shared(),
+                &tee_market_api::ModelName::new(b"other").unwrap(),
+                0,
+            ),
             Address::new([7; 32], book.account_id()),
         ] {
             let out = from_stream(&s, caller, method, notice.to_body());
@@ -1852,7 +2025,7 @@ fn only_k1_book_can_forward_offer_counters_to_local_boosts() {
         let target = &out.outbound_intents[0];
         assert_eq!(target.destination, avm(k1::boosts(&shared(), &me())));
         assert_eq!(target.method_id, method::BOOSTS_COUNTS);
-        assert_eq!(target.fuel_fee_shells, MINING_FUEL);
+        assert_eq!(target.fuel_fee_shells, tee_market_api::BOOSTS_CREDIT_FUEL);
         assert_eq!(target.body, counts(offers, 0));
         assert!(target.extra.is_empty());
         assert_eq!(wallet(&testing::state(&out)).boosts_offers, offers);
@@ -1863,13 +2036,17 @@ fn only_k1_book_can_forward_offer_counters_to_local_boosts() {
 fn local_boosts_calls_combine_only_accrued_rent_with_the_actual_message() {
     let s = fresh();
     let notice = OfferNotice {
-        model_hash: [5; 32],
+        model_hash: [
+            147, 114, 196, 112, 238, 173, 213, 236, 217, 195, 199, 76, 43, 60, 182, 51, 248, 226,
+            242, 250, 215, 153, 37, 10, 15, 112, 214, 82, 182, 184, 37, 228,
+        ],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
         flags: 0,
         earned_from: 0,
         earned_to: 0,
         endpoint: [0x9d; 32],
     };
-    let book = k1::book(&shared(), &notice.model_hash, 0);
+    let book = k1::book(&shared(), &notice.model_name, 0);
     let rate = tee_market_api::BOOSTS_RENT_BYTES;
     let mut c = Call::new(
         avm(me()),
@@ -1878,14 +2055,17 @@ fn local_boosts_calls_combine_only_accrued_rent_with_the_actual_message() {
         notice.to_body(),
         NOW + 100,
     );
-    c.balance = vec![(SHELL_CURRENCY_ID, 1_000_000_000)];
+    c.balance = vec![(
+        SHELL_CURRENCY_ID,
+        tee_market_api::BOOSTS_CREDIT_ROUTE + rate * 100,
+    )];
     let out = testing::call::<Wallet>(&s, c.clone());
     assert_eq!(out.status_code, 0);
     assert_eq!(out.outbound_intents.len(), 1);
     let top_up = &out.outbound_intents[0];
     assert_eq!(top_up.method_id, method::BOOSTS_COUNTS);
     assert_eq!(top_up.extra[0].amount, rate * 100);
-    assert_eq!(top_up.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(top_up.fuel_fee_shells, tee_market_api::BOOSTS_CREDIT_FUEL);
     // The first real notification itself funds native precharge. No extra
     // receive or advance is emitted; the paid-through clock is in the state.
     assert!(out.event_intents.is_empty());
@@ -1911,7 +2091,10 @@ fn local_boosts_calls_combine_only_accrued_rent_with_the_actual_message() {
         assert!(w.boosts_counts_due);
     }
     // G6: the counts message's own fixed funding comes on top of the rent.
-    c.balance = vec![(SHELL_CURRENCY_ID, rate * 100 + tee_market_api::MINING_ROUTE)];
+    c.balance = vec![(
+        SHELL_CURRENCY_ID,
+        rate * 100 + tee_market_api::BOOSTS_CREDIT_ROUTE,
+    )];
     let out = testing::call::<Wallet>(&s, c.clone());
     assert_eq!(out.outbound_intents[0].extra[0].amount, rate * 100);
     assert_eq!(out.outbound_intents[0].method_id, method::BOOSTS_COUNTS);
@@ -1938,7 +2121,7 @@ fn local_boosts_calls_combine_only_accrued_rent_with_the_actual_message() {
         NOW + 100,
     );
     // The separate Boosts rent allocation preserves the fixed reserve.
-    let kept = 50_000 + CALLBACK_FEE + MINING_FUEL;
+    let kept = 50_000 + CALLBACK_FEE + tee_market_api::MINING_ROUTE;
     c.balance = vec![(SHELL_CURRENCY_ID, kept + rate * 110)];
     let out = testing::call::<Wallet>(&s, c.clone());
     assert_eq!(out.status_code, 0);
@@ -1965,13 +2148,17 @@ fn a_boosts_operation_after_a_long_idle_gap_pays_only_accrued_rent() {
     // Same-second operations have no rent advance or repeated payment.
     let rate = tee_market_api::BOOSTS_RENT_BYTES;
     let notice = OfferNotice {
-        model_hash: [5; 32],
+        model_hash: [
+            147, 114, 196, 112, 238, 173, 213, 236, 217, 195, 199, 76, 43, 60, 182, 51, 248, 226,
+            242, 250, 215, 153, 37, 10, 15, 112, 214, 82, 182, 184, 37, 228,
+        ],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
         flags: 0,
         earned_from: 0,
         earned_to: 0,
         endpoint: [0x9d; 32],
     };
-    let book = k1::book(&shared(), &notice.model_hash, 0);
+    let book = k1::book(&shared(), &notice.model_name, 0);
     let call = |state: &[u8], at: u32, m: u64| {
         let mut c = Call::new(
             avm(me()),
@@ -1994,7 +2181,7 @@ fn a_boosts_operation_after_a_long_idle_gap_pays_only_accrued_rent() {
     let late = call(&paid, NOW + gap, method::WALLET_OFFER_OFF);
     let top_up = &late.outbound_intents[0];
     assert_eq!(top_up.method_id, method::BOOSTS_COUNTS);
-    assert_eq!(top_up.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(top_up.fuel_fee_shells, tee_market_api::BOOSTS_CREDIT_FUEL);
     assert_eq!(top_up.extra[0].amount, rate * u128::from(gap));
     assert_eq!(late.outbound_intents.len(), 1);
     let after = testing::state(&late);
@@ -2006,13 +2193,15 @@ fn a_boosts_operation_after_a_long_idle_gap_pays_only_accrued_rent() {
 
 #[test]
 fn boosts_rent_is_sized_to_the_bounded_fixed_state() {
-    assert_eq!(tee_market_api::BOOSTS_RENT_BYTES, 580);
+    assert_eq!(tee_market_api::BOOSTS_RENT_BYTES, 640);
     assert_eq!(tee_market_api::BOOSTS_PORTION_BYTES, 49);
 }
 
 fn paid_body(terms: &StreamTerms, amount: u128) -> Vec<u8> {
     PaidArgs {
         model_hash: terms.model_hash,
+        model_name: terms.model_name,
+        flags: terms.flags,
         totals: tee_market_api::EpochTotals {
             epoch: 9,
             input: 100,
@@ -2060,12 +2249,12 @@ fn a_delivery_combines_fixed_funding_and_only_pre_operation_accrued_rent() {
     let work = &out.outbound_intents[0];
     assert_eq!(work.destination, avm(boosts));
     assert_eq!(work.method_id, method::BOOSTS_PAID);
-    assert_eq!(work.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(work.fuel_fee_shells, tee_market_api::BOOSTS_PAID_FUEL);
     assert_eq!(work.extra.len(), 1);
     // New portion bytes have no elapsed rent or separate deposit yet.
     assert_eq!(
         work.extra[0].amount,
-        tee_market_api::BOOSTS_ROOT_FUNDING + rate * u128::from(gap)
+        tee_market_api::BOOSTS_PAID_ATTACHMENT + rate * u128::from(gap)
     );
     assert!(out.callback_intents.is_empty());
     let p = BoostsPaidArgs::from_body(&work.body).unwrap();
@@ -2094,7 +2283,7 @@ fn a_delivery_combines_fixed_funding_and_only_pre_operation_accrued_rent() {
     assert_eq!(out.outbound_intents.len(), 1);
     assert_eq!(
         out.outbound_intents[0].extra[0].amount,
-        tee_market_api::BOOSTS_ROOT_FUNDING + (rate + tee_market_api::BOOSTS_PORTION_BYTES) * 60
+        tee_market_api::BOOSTS_PAID_ATTACHMENT + (rate + tee_market_api::BOOSTS_PORTION_BYTES) * 60
     );
     let out = testing::call::<Wallet>(
         &s,
@@ -2105,7 +2294,7 @@ fn a_delivery_combines_fixed_funding_and_only_pre_operation_accrued_rent() {
     assert_eq!(out.outbound_intents[0].method_id, method::BOOSTS_PAID);
     assert_eq!(
         out.outbound_intents[0].extra[0].amount,
-        tee_market_api::BOOSTS_ROOT_FUNDING + rate * 10
+        tee_market_api::BOOSTS_PAID_ATTACHMENT + rate * 10
     );
 }
 
@@ -2119,8 +2308,8 @@ fn rent_component(o: &OutboundIntent) -> u128 {
         .map(|v| v.amount)
         .sum();
     shell.saturating_sub(match o.method_id {
-        method::BOOSTS_PAID => tee_market_api::BOOSTS_ROOT_FUNDING,
-        method::BOOSTS_BUY => tee_market_api::BOOSTS_BUY_FUNDING,
+        method::BOOSTS_PAID => tee_market_api::BOOSTS_PAID_ATTACHMENT,
+        method::BOOSTS_BUY => tee_market_api::BOOSTS_BUY_ATTACHMENT,
         _ => 0,
     })
 }
@@ -2209,8 +2398,11 @@ fn a_delivery_from_anyone_but_a_stream_in_the_books_dapp_is_refused() {
     let terms = deal_terms(other, me());
     let stream = stream_of(&terms);
     let mut other_model = terms.clone();
-    other_model.model_hash = [6; 32];
+    other_model.model_name = tee_market_api::ModelName::new(b"other").unwrap();
+    other_model.model_hash = common::crypto::sha256(other_model.model_name.as_bytes());
     let foreign = stream_of(&other_model);
+    let mut mismatched = terms.clone();
+    mismatched.model_name = other_model.model_name;
     let foreign_book = k1::stream(&a(60), &testing::stream_code().package_id, 7, &terms);
     let boosts = k1::boosts(&shared(), &me());
     let funding = 0; // The stream paid carries no money.
@@ -2226,13 +2418,16 @@ fn a_delivery_from_anyone_but_a_stream_in_the_books_dapp_is_refused() {
         (book(), paid_body(&terms, 5), status::UNAUTHORIZED),
         (foreign, paid_body(&terms, 5), status::UNAUTHORIZED),
         (stream, paid_body(&other_model, 5), status::UNAUTHORIZED),
+        (stream, paid_body(&mismatched, 5), status::UNAUTHORIZED),
         (foreign_book, paid_body(&terms, 5), status::UNAUTHORIZED),
         (stream, paid_body(&terms, 0), status::MALFORMED),
         (stream, no_work(0), status::MALFORMED),
         (stream, vec![1, 2, 3], status::MALFORMED),
     ] {
-        let out =
-            testing::call::<Wallet>(&s, paid_call(from, body, NOW + 100, funding, 10u128.pow(9)));
+        let out = testing::call::<Wallet>(
+            &s,
+            paid_call(from, body, NOW + 100, funding, 10u128.pow(12)),
+        );
         assert_eq!(status(&out), code);
         assert!(out.outbound_intents.is_empty() && out.state_update.is_none());
     }
@@ -2264,14 +2459,14 @@ fn a_paid_signal_requires_exact_length_framing_and_has_no_tag() {
         for from in [stream, a(9)] {
             let out = testing::call::<Wallet>(
                 &s,
-                paid_call(from, malformed.clone(), NOW + 100, funding, 10u128.pow(9)),
+                paid_call(from, malformed.clone(), NOW + 100, funding, 10u128.pow(12)),
             );
             assert_eq!(status(&out), status::MALFORMED);
         }
     }
     let out = testing::call::<Wallet>(
         &s,
-        paid_call(stream, body, NOW + 100, funding, 10u128.pow(9)),
+        paid_call(stream, body, NOW + 100, funding, 10u128.pow(12)),
     );
     assert_eq!(status(&out), 0);
 }
@@ -2474,7 +2669,10 @@ fn sales_and_invoices_without_an_actual_boosts_message_do_not_pay_or_advance_ren
             send_args(a(77), m, body).to_body(),
             NOW + 10,
         );
-        c.balance = vec![(SHELL_CURRENCY_ID, 1_000_000_000)];
+        c.balance = vec![(
+            SHELL_CURRENCY_ID,
+            10_000_000_000 + tee_market_api::BOOSTS_CREDIT_ROUTE,
+        )];
         let out = testing::call::<Wallet>(&initial, c.clone());
         assert_eq!(out.status_code, 0);
         assert_eq!(out.outbound_intents.len(), 1);
@@ -2677,13 +2875,17 @@ fn reach(b: &mut BoostsModel, out: &MessageOutput, time: u32, block: u32) {
 
 fn book_call(m: u64, at: u32, seq: u32, balance: u128) -> Call {
     let notice = OfferNotice {
-        model_hash: [5; 32],
+        model_hash: [
+            147, 114, 196, 112, 238, 173, 213, 236, 217, 195, 199, 76, 43, 60, 182, 51, 248, 226,
+            242, 250, 215, 153, 37, 10, 15, 112, 214, 82, 182, 184, 37, 228,
+        ],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
         flags: 0,
         earned_from: 0,
         earned_to: 0,
         endpoint: [0x9d; 32],
     };
-    let book = k1::book(&shared(), &notice.model_hash, 0);
+    let book = k1::book(&shared(), &notice.model_name, 0);
     let mut c = Call::new(
         avm(me()),
         Caller::Internal(avm(book)),
@@ -2913,11 +3115,17 @@ fn paid_needs_only_accrued_rent_and_actual_delivery_funding() {
     let gap = 100;
     let later = NOW + gap;
     let rent = tee_market_api::BOOSTS_RENT_BYTES * u128::from(gap);
-    let attached = rent + tee_market_api::BOOSTS_ROOT_FUNDING;
+    let attached = rent + tee_market_api::BOOSTS_PAID_ATTACHMENT;
+    // Paid reports fund only the immediate Root tap and fixed business tariff.
+    // Future claims are reserved from separately funded Boosts working balance.
+    assert_eq!(
+        attached,
+        rent + tee_market_api::ROOT_GET_TAP_ROUTE + 30_000_000
+    );
     // G6: the delivery's own fixed funding, debited within the DApp too.
-    let needed = attached + tee_market_api::MINING_ROUTE;
+    let needed = attached + tee_market_api::BOOSTS_PAID_ROUTE;
     // The rent and the actual delivery funding must both be covered.
-    for balance in [0, tee_market_api::BOOSTS_ROOT_FUNDING, needed - 1] {
+    for balance in [0, tee_market_api::BOOSTS_PAID_ATTACHMENT, needed - 1] {
         let out = testing::call::<Wallet>(
             &s,
             paid_call(stream, paid_body(&terms, 5), later, 0, balance),
@@ -2939,7 +3147,7 @@ fn paid_needs_only_accrued_rent_and_actual_delivery_funding() {
     assert_eq!(paid.extra[0].amount, attached);
     // G6: the fixed funding covers the reserve and the delivery fee if AVM
     // selects a paid route after a split.
-    assert_eq!(paid.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(paid.fuel_fee_shells, tee_market_api::BOOSTS_PAID_FUEL);
     let local = attached + paid.fuel_fee_shells;
     assert_eq!(local, needed - common::DELIVERY_FEE);
     assert_eq!(local + common::DELIVERY_FEE, needed);
@@ -3192,7 +3400,8 @@ fn every_executed_send_and_every_receive_is_announced() {
     let e = out.event_intents.last().unwrap();
     assert_eq!(e.event_name, event::WALLET_SENT);
     assert_eq!(e.topics, vec![me().0.to_vec()]);
-    assert_eq!(testing::field(e, "method"), None);
+    assert_eq!(testing::field(e, "method"), Some(0x1234));
+    assert!(testing::fields(e).contains(&("body_sha256".into(), sha256(b"payload").to_vec())));
     assert_eq!(testing::field(e, "nonce"), Some(1_700_000_000_123));
     assert_eq!(testing::field(e, "value"), Some(500));
     assert_eq!(
@@ -3630,11 +3839,13 @@ fn a_module_registration_is_stored_and_announced_only_from_nitro() {
         "a module record is not a registration"
     );
     assert_eq!(names(&out), ["tee.module.active"]);
+    assert_eq!(testing::event_size(&out.event_intents[0]), 227);
     assert_eq!(
         testing::field(&out.event_intents[0], "nitro_epoch"),
         Some(1_860_000_000)
     );
-    // Every binding check refuses with bad_binding.
+    // Every binding check refuses with bad_binding and leaves the record.
+    let s = testing::state(&out);
     let cases: Vec<fn(&mut VerifiedArgs)> = vec![
         |v| v.tee.miner_pubkey = [3; 32],
         |v| {
@@ -3667,46 +3878,28 @@ fn a_module_registration_is_stored_and_announced_only_from_nitro() {
 }
 
 #[test]
-fn a_deploy_answer_carries_the_stored_module_registration() {
+fn a_historical_module_registration_survives_unrelated_sends() {
     let answer = k1::abi_bytes(br#"{"order":1}"#);
     let mut body = vec![0xee; MODULE_REGISTRATION_LEN];
     body.extend_from_slice(&answer);
-    let x = send_args(
+    let s = testing::state(&verified(
+        &fresh(),
         verifier(platform::NITRO),
-        method::TEE_DEPLOY_ANSWER,
-        body.clone(),
-    );
-    // W4: without a module record the wallet refuses, and keeps its nonce.
-    let s = fresh();
-    assert_eq!(
-        refusal(&send(&s, Caller::External(key()), 1, &x, NOW), 1),
-        status::NOT_ACTIVE
-    );
-    let s = testing::state(&verified(&s, verifier(platform::NITRO), &module_args()));
-    let short = send_args(
-        verifier(platform::NITRO),
-        method::TEE_DEPLOY_ANSWER,
-        vec![0; MODULE_REGISTRATION_LEN - 1],
-    );
-    assert_eq!(
-        refusal(&send(&s, Caller::External(key()), 1, &short, NOW), 1),
-        status::MALFORMED
-    );
-    let out = send(&s, Caller::External(key()), 1, &x, NOW);
-    assert_eq!(status(&out), 0);
-    let sent = &out.outbound_intents[0];
-    assert_eq!(sent.method_id, method::TEE_DEPLOY_ANSWER);
-    let module = wallet(&s).module.unwrap().to_bytes();
-    assert_eq!(&sent.body[..MODULE_REGISTRATION_LEN], module.as_slice());
-    assert_eq!(&sent.body[MODULE_REGISTRATION_LEN..], answer.as_slice());
-    // Another method's body is the caller's own.
+        &module_args(),
+    ));
+    let module = wallet(&s).module;
+    assert!(module.is_some());
+    // An ordinary unrelated send still preserves the caller's body and the
+    // historical module record; no new V1 work is required to read it.
     let other = send_args(
         verifier(platform::NITRO),
         method::VERIFIER_VERIFY,
         body.clone(),
     );
     let out = send(&s, Caller::External(key()), 2, &other, NOW);
+    assert_eq!(status(&out), 0);
     assert_eq!(out.outbound_intents[0].body, body);
+    assert_eq!(wallet(&testing::state(&out)).module, module);
 }
 
 #[test]
@@ -3729,7 +3922,7 @@ fn boosts_purchase_forwards_actual_funding_and_the_authoritative_wallet_key() {
     for amount in [
         0,
         tee_market_api::BOOSTS_ROUTE,
-        tee_market_api::BOOSTS_BUY_FUNDING - 1,
+        tee_market_api::BOOSTS_BUY_ATTACHMENT - 1,
     ] {
         a.value[0].amount = amount;
         // The Boosts knows whether this is a replay or a real transition.
@@ -3742,7 +3935,7 @@ fn boosts_purchase_forwards_actual_funding_and_the_authoritative_wallet_key() {
             .iter()
             .any(|o| o.method_id == method::BOOSTS_BUY));
     }
-    a.value[0].amount = tee_market_api::BOOSTS_BUY_FUNDING;
+    a.value[0].amount = tee_market_api::BOOSTS_BUY_ATTACHMENT;
     let mut c = Call::new(
         avm(me()),
         Caller::External(key()),
@@ -3750,7 +3943,7 @@ fn boosts_purchase_forwards_actual_funding_and_the_authoritative_wallet_key() {
         a.to_body(),
         NOW,
     );
-    c.balance = vec![(SHELL_CURRENCY_ID, 2 * tee_market_api::BOOSTS_BUY_FUNDING)];
+    c.balance = vec![(SHELL_CURRENCY_ID, 2 * tee_market_api::BOOSTS_BUY_ATTACHMENT)];
     let out = testing::call::<Wallet>(&s, c.clone());
     assert_eq!(out.status_code, 0);
     assert_eq!(wallet(&testing::state(&out)).nonce, 1);
@@ -3770,18 +3963,21 @@ fn boosts_purchase_forwards_actual_funding_and_the_authoritative_wallet_key() {
             expected_generation: 0x1234_5678,
         }
     );
-    assert_eq!(sent.extra[0].amount, tee_market_api::BOOSTS_BUY_FUNDING);
+    assert_eq!(sent.extra[0].amount, tee_market_api::BOOSTS_BUY_ATTACHMENT);
     let source = avm(k1::mamaboard_catalog(&shared()));
+    let mut reads = [1, 2]
+        .map(|series| InternalEventReadRequest {
+            source,
+            event_class: series_class(series),
+        })
+        .to_vec();
+    reads.push(prepared_read(k1::mining_root(&shared())));
+    reads.sort_by_key(|r| (r.source.dapp_id, r.source.account_id, r.event_class));
     assert_eq!(
         out.outbound_event_reads,
         [EventReadEntry {
             outbound_index: sent_index as u32,
-            reads: [1, 2]
-                .map(|series| InternalEventReadRequest {
-                    source,
-                    event_class: series_class(series)
-                })
-                .to_vec(),
+            reads
         }]
     );
     // Wrong destination, malformed body, non-SHELL or nonlocal reserve are refused too.
@@ -3806,7 +4002,7 @@ fn series_iv_receipt_rent_is_reserved_only_for_series_iv_and_survives_retries() 
         method: method::BOOSTS_BUY,
         value: vec![Amount {
             currency_id: SHELL_CURRENCY_ID,
-            amount: tee_market_api::BOOSTS_BUY_FUNDING,
+            amount: tee_market_api::BOOSTS_BUY_ATTACHMENT,
         }],
         fuel: 0,
         body: tee_market_api::BoostsBuyArgs {
@@ -3837,7 +4033,7 @@ fn series_iv_receipt_rent_is_reserved_only_for_series_iv_and_survives_retries() 
     assert_eq!(boosts_rate(&w), first_rate);
     assert_eq!(
         first.outbound_intents[0].extra[0].amount,
-        tee_market_api::BOOSTS_BUY_FUNDING + tee_market_api::BOOSTS_RENT_BYTES * 100
+        tee_market_api::BOOSTS_BUY_ATTACHMENT + tee_market_api::BOOSTS_RENT_BYTES * 100
     );
     let repeat = send(&first_state, Caller::External(key()), 2, &buy(72), at);
     assert_eq!(repeat.status_code, 0);
@@ -3881,7 +4077,7 @@ fn series_iv_receipt_rent_is_reserved_only_for_series_iv_and_survives_retries() 
     // The separate Boosts rent allocation preserves the purchase reserve.
     c.balance = vec![(
         SHELL_CURRENCY_ID,
-        tee_market_api::BOOSTS_BUY_FUNDING + CALLBACK_FEE + MINING_FUEL,
+        tee_market_api::BOOSTS_BUY_ATTACHMENT + CALLBACK_FEE + MINING_FUEL,
     )];
     let out = testing::call::<Wallet>(&initial, c.clone());
     assert_eq!(out.status_code, 0);
@@ -3945,7 +4141,7 @@ fn registration_and_deployment_answers_require_the_verifiers_full_address() {
     let v = verified_args(platform::SNP, evidence::VLEK);
     let failure = common::abi_bytes(
         format!(
-            r#"{{"order":7,"module_pubkey":"{}","answer":"failure","answer_sig":"{}"}}"#,
+            r#"{{"answer":"failure","answer_sig":"{1}","module_pubkey":"{0}","order":7}}"#,
             "11".repeat(32),
             "22".repeat(64)
         )
@@ -3985,12 +4181,13 @@ fn every_wallet_notice_rejects_external_and_foreign_address_impersonation() {
     let stream = stream_of(&terms);
     let notice = OfferNotice {
         model_hash: terms.model_hash,
+        model_name: terms.model_name,
         flags: 0,
         earned_from: 0,
         earned_to: 0,
         endpoint: [0x9d; 32],
     };
-    let book = k1::book(&shared(), &terms.model_hash, 0);
+    let book = k1::book(&shared(), &terms.model_name, terms.flags);
     for (method_id, authority, body) in [
         (method::WALLET_OFFER_ON, book, notice.to_body()),
         (method::WALLET_OFFER_OFF, book, notice.to_body()),
@@ -4058,12 +4255,8 @@ fn g12_withdraw_and_order_name_the_digest_and_sell_the_canonical_endpoint() {
         provider,
         buyer_pubkey: [9; 32],
         buyer_box_pubkey: [7; 32],
-        prices: tee_market_api::Prices {
-            input: 1,
-            cached: 1,
-            output: 1,
-        },
-        context_length: 4_096,
+        rates: one_row(1, 1, 1, 4_096),
+
         covered: None,
         protected: None,
     };
@@ -4249,12 +4442,8 @@ fn x11_a_covered_order_carries_the_signed_w1_nonce_and_goes_out_unchanged() {
         provider: vec![0xD1; 32],
         buyer_pubkey: [9; 32],
         buyer_box_pubkey: [7; 32],
-        prices: tee_market_api::Prices {
-            input: 1,
-            cached: 1,
-            output: 1,
-        },
-        context_length: 4_096,
+        rates: one_row(1, 1, 1, 4_096),
+
         covered: None,
         protected: None,
     }
@@ -4309,12 +4498,8 @@ fn g11_each_business_send_is_reconciled_by_its_own_ingress_nonce() {
         provider: vec![0xD1; 32],
         buyer_pubkey: [9; 32],
         buyer_box_pubkey: [7; 32],
-        prices: tee_market_api::Prices {
-            input: 1,
-            cached: 1,
-            output: 1,
-        },
-        context_length: 4_096,
+        rates: one_row(1, 1, 1, 4_096),
+
         covered: None,
         protected: None,
     };
@@ -4388,7 +4573,7 @@ fn a_refused_combined_purchase_keeps_native_paid_rent_without_double_charging_re
     // These are boundary inputs to Wallet, not a replacement AVM execution.
     let boosts = k1::boosts(&shared(), &me());
     let rent = tee_market_api::BOOSTS_RENT_BYTES * 100;
-    let fixed = tee_market_api::BOOSTS_BUY_FUNDING;
+    let fixed = tee_market_api::BOOSTS_BUY_ATTACHMENT;
     let buy = SendArgs {
         to: boosts,
         method: method::BOOSTS_BUY,
@@ -4552,6 +4737,7 @@ fn boosts_vote_and_reclaim_carry_the_wallets_own_key() {
                     source: avm(proposal),
                     event_class: tee_market_api::MINING_VOTE_OPENED_EVENT_CLASS,
                 },
+                prepared_read(root),
             ];
             reads.sort_by_key(|r| (r.source.dapp_id, r.source.account_id, r.event_class));
             assert_eq!(entry.reads, reads);
@@ -4563,7 +4749,10 @@ fn boosts_vote_and_reclaim_carry_the_wallets_own_key() {
                 }
             );
         } else {
-            assert!(out.outbound_event_reads.is_empty());
+            let [entry] = out.outbound_event_reads.as_slice() else {
+                panic!("reclaim prepared proof")
+            };
+            assert_eq!(entry.reads, vec![prepared_read(root)]);
             assert_eq!(
                 tee_market_api::BoostsVoteReclaim::from_body(&sent.body).unwrap(),
                 tee_market_api::BoostsVoteReclaim {
@@ -4645,7 +4834,21 @@ fn governance_and_eligibility_sends_use_the_fixed_receiver_reserve() {
             };
             assert_eq!(sent.method_id, command.method);
             assert_eq!(
-                sent.fuel_fee_shells, MINING_FUEL,
+                sent.fuel_fee_shells,
+                if command.method == method::BOOK_ELIGIBILITY_SYNC {
+                    tee_market_api::BOOK_ELIGIBILITY_SYNC_FUEL
+                } else if matches!(
+                    command.method,
+                    method::BOOSTS_BUY
+                        | method::BOOSTS_GET_REWARD
+                        | method::BOOSTS_VOTE
+                        | method::BOOSTS_VOTE_RECLAIM
+                        | method::BOOSTS_WITHDRAW
+                ) {
+                    signed_reserve.max(MINING_FUEL)
+                } else {
+                    MINING_FUEL
+                },
                 "method {:#x}",
                 command.method
             );
@@ -4670,7 +4873,13 @@ fn migration_check_key_declares_the_root_read_on_its_own_message_after_counts() 
             fuel,
             body: common::abi_bytes(&[]),
         };
-        let out = owner_call(&state, command, NOW + 100, 5, 5_000_000_000);
+        let out = owner_call(
+            &state,
+            command,
+            NOW + 100,
+            5,
+            10_000_000_000 + tee_market_api::BOOSTS_CREDIT_ROUTE,
+        );
         assert_eq!(out.status_code, 0);
         let [counts, check] = out.outbound_intents.as_slice() else {
             panic!("counts and key check expected");
@@ -4682,13 +4891,22 @@ fn migration_check_key_declares_the_root_read_on_its_own_message_after_counts() 
         assert_eq!(out.callback_intents.len(), usize::from(fuel != 0));
         assert_eq!(
             out.outbound_event_reads,
-            [EventReadEntry {
-                outbound_index: 1,
-                reads: vec![InternalEventReadRequest {
-                    source: root,
-                    event_class: tee_market_api::BOOST_PUBLIC_KEY_EVENT_CLASS,
-                }],
-            }]
+            [
+                EventReadEntry {
+                    outbound_index: 0,
+                    reads: vec![InternalEventReadRequest {
+                        source: root,
+                        event_class: tee_market_api::ROOT_EPOCH_PREPARED_CLASS
+                    }]
+                },
+                EventReadEntry {
+                    outbound_index: 1,
+                    reads: vec![InternalEventReadRequest {
+                        source: root,
+                        event_class: tee_market_api::BOOST_PUBLIC_KEY_EVENT_CLASS,
+                    }],
+                }
+            ]
         );
     }
 }
@@ -4700,7 +4918,7 @@ fn pending_counts_carry_rent_before_a_purchase_without_changing_its_fixed_fundin
     w.boosts_offers = 1;
     let s = Account::Wallet(Box::new(w)).to_bytes();
     let rent = tee_market_api::BOOSTS_RENT_BYTES * 100;
-    let fixed = tee_market_api::BOOSTS_BUY_FUNDING;
+    let fixed = tee_market_api::BOOSTS_BUY_ATTACHMENT;
     let buy = SendArgs {
         to: k1::boosts(&shared(), &me()),
         method: method::BOOSTS_BUY,
@@ -4719,14 +4937,14 @@ fn pending_counts_carry_rent_before_a_purchase_without_changing_its_fixed_fundin
     };
     // The separate Boosts rent allocation preserves the purchase reserve and
     // the counts message's own fixed funding (G6).
-    let counts_funding = tee_market_api::MINING_ROUTE;
+    let counts_funding = tee_market_api::BOOSTS_CREDIT_ROUTE;
     for (balance, succeeds) in [
         (
-            fixed + CALLBACK_FEE + MINING_FUEL + counts_funding + rent - 1,
+            fixed + CALLBACK_FEE + tee_market_api::MINING_ROUTE + counts_funding + rent - 1,
             false,
         ),
         (
-            fixed + CALLBACK_FEE + MINING_FUEL + counts_funding + rent,
+            fixed + CALLBACK_FEE + tee_market_api::MINING_ROUTE + counts_funding + rent,
             true,
         ),
     ] {
@@ -4787,7 +5005,7 @@ fn owner_cannot_deploy_another_boosts_or_fund_another_wallets_migration() {
             body: common::abi_bytes(&[]),
         },
     ] {
-        let out = owner_call(&state, command, NOW + 100, 5, 5_000_000_000);
+        let out = owner_call(&state, command, NOW + 100, 5, 10_000_000_000);
         assert_eq!(out.status_code, status::UNAUTHORIZED);
         assert!(out.outbound_intents.is_empty() && out.event_intents.is_empty());
         assert!(out.state_update.is_none());
@@ -4865,4 +5083,778 @@ fn the_largest_state_of_an_ordering_wallet() {
     };
     let state = Account::Wallet(Box::new(largest)).to_bytes();
     assert_eq!(state.len(), 897);
+}
+
+#[test]
+fn paid_forward_declares_root_reward_readiness_on_the_exact_outbound() {
+    let s = fresh();
+    let terms = deal_terms(a(50), me());
+    let out = testing::call::<Wallet>(
+        &s,
+        paid_call(
+            stream_of(&terms),
+            paid_body(&terms, 500),
+            NOW + 100,
+            0,
+            10u128.pow(12),
+        ),
+    );
+    assert_eq!(out.status_code, 0);
+    let (index, paid) = out
+        .outbound_intents
+        .iter()
+        .enumerate()
+        .find(|(_, send)| send.method_id == method::BOOSTS_PAID)
+        .unwrap();
+    assert_eq!(paid.destination, avm(k1::boosts(&shared(), &me())));
+    let root = k1::mining_root(&shared());
+    let mut reads = vec![
+        InternalEventReadRequest {
+            source: avm(root),
+            event_class: tee_market_api::ROOT_REWARD_READY_CLASS,
+        },
+        prepared_read(root),
+    ];
+    reads.sort_by_key(|r| (r.source.dapp_id, r.source.account_id, r.event_class));
+    assert_eq!(
+        out.outbound_event_reads,
+        vec![EventReadEntry {
+            outbound_index: index as u32,
+            reads,
+        }]
+    );
+}
+
+#[cfg(feature = "provider-eligibility-prototype")]
+#[test]
+fn paid_provider_read_binds_the_actual_authenticated_delivery_after_counts() {
+    use tee_market_api::{
+        provider_admission::EVENT_CLASS,
+        provider_admission::PROVIDER_ELIGIBILITY_PACKAGE,
+        provider_minutes::{MinuteBuckets, MinuteTotals, PaidMinutes, PaidPacket},
+    };
+    let mut w = wallet(&fresh());
+    w.boosts_counts_due = true;
+    let state = Account::Wallet(Box::new(w)).to_bytes();
+    let root = k1::mining_root(&shared());
+    let mut previous_source = None;
+    for endpoint in [
+        b"https://provider-a.example".as_slice(),
+        b"https://provider-b.example".as_slice(),
+    ] {
+        let mut terms = deal_terms(a(50), me());
+        terms.seller.provider = endpoint.to_vec();
+        let provider_id = sha256(endpoint);
+        let mut args = PaidArgs::from_body(&paid_body(&terms, 500)).unwrap();
+        args.provider_id = provider_id;
+        let original_totals = args.totals;
+        let start = u64::from(args.totals.epoch) * tee_market_api::MINING_EPOCH_S;
+        let covered_through = u32::try_from(start + tee_market_api::MINING_EPOCH_S).unwrap();
+        let mut minutes = MinuteBuckets::default();
+        minutes
+            .record(
+                args.totals.epoch,
+                start + 1,
+                MinuteTotals::from_epoch(&args.totals),
+            )
+            .unwrap();
+        let packet = PaidMinutes::new(args, covered_through, minutes).unwrap();
+        let out = testing::call::<Wallet>(
+            &state,
+            paid_call(
+                stream_of(&terms),
+                packet.to_body(),
+                NOW + 100,
+                0,
+                10u128.pow(12),
+            ),
+        );
+        assert_eq!(out.status_code, 0);
+        let [counts, paid] = out.outbound_intents.as_slice() else {
+            panic!("existing counts and paid only");
+        };
+        assert_eq!(counts.method_id, method::BOOSTS_COUNTS);
+        assert_eq!(paid.method_id, method::BOOSTS_PAID);
+        assert_eq!(paid.destination, avm(k1::boosts(&shared(), &me())));
+        assert_eq!(paid.fuel_fee_shells, tee_market_api::BOOSTS_PAID_FUEL);
+        assert_eq!(paid.extra, common::shell(BOOSTS_PAID_ATTACHMENT));
+        let PaidPacket::Minutes(delivered) =
+            PaidPacket::<BoostsPaidArgs>::from_body(&paid.body).unwrap()
+        else {
+            panic!("minute envelope must be preserved");
+        };
+        assert_eq!(delivered.report.provider_id, provider_id);
+        assert_eq!(delivered.report.stream, stream_of(&terms));
+        assert_eq!(delivered.report.totals, original_totals);
+        assert_eq!(delivered.covered_through, covered_through);
+        assert_eq!(delivered.minutes, minutes);
+        let provider_source = avm(k1::provider_eligibility(
+            &root,
+            &PROVIDER_ELIGIBILITY_PACKAGE,
+            &provider_id,
+        ));
+        assert_ne!(previous_source, Some(provider_source));
+        previous_source = Some(provider_source);
+        let [counts_entry, entry] = out.outbound_event_reads.as_slice() else {
+            panic!("existing counts and paid each declare reads");
+        };
+        assert_eq!(counts_entry.outbound_index, 0);
+        assert_eq!(counts_entry.reads, vec![prepared_read(root)]);
+        assert_eq!(entry.outbound_index, 1);
+        let mut expected = vec![
+            InternalEventReadRequest {
+                source: avm(root),
+                event_class: tee_market_api::ROOT_REWARD_READY_CLASS,
+            },
+            InternalEventReadRequest {
+                source: provider_source,
+                event_class: EVENT_CLASS,
+            },
+            prepared_read(root),
+        ];
+        expected.sort_by_key(|r| (r.source.dapp_id, r.source.account_id, r.event_class));
+        assert_eq!(entry.reads, expected);
+    }
+}
+
+#[test]
+fn transfer_order_to_an_unrelated_contract_keeps_signed_value_and_fuel() {
+    let target = Address::new([0x42; 32], [0x57; 32]);
+    let mut args = send_args(
+        target,
+        method::MINER_ORDER_TRANSFER,
+        common::abi_bytes(br#"{"order":7}"#),
+    );
+    args.value[0].amount = 5;
+    args.fuel = 900_000;
+    let output = send(&fresh(), Caller::External(key()), 7, &args, NOW);
+    assert_eq!(output.status_code, 0, "{output:?}");
+    assert_eq!(output.outbound_intents.len(), 1);
+    let sent = &output.outbound_intents[0];
+    assert_eq!(sent.destination, avm(target));
+    assert_eq!(sent.body, args.body);
+    assert_eq!(
+        sent.extra,
+        vec![CurrencyAmount {
+            currency_id: SHELL_CURRENCY_ID,
+            amount: 5
+        }]
+    );
+    assert_eq!(sent.fuel_fee_shells, 900_000);
+    assert_eq!(output.callback_intents.len(), 1);
+    assert_eq!(output.callback_intents[0].handler_method_id, 7);
+}
+
+#[test]
+fn generic_transfer_forms_keep_the_owner_signed_send_semantics() {
+    let target = Address::new(shared().gosh, [0x57; 32]);
+    for (selector, body) in [
+        (method::MINER_ORDER_TRANSFER, br#"{"amount":7}"#.as_slice()),
+        (
+            method::MINER_ORDER_TRANSFER,
+            br#"{"module_generation":1,"order":7}"#.as_slice(),
+        ),
+        (method::MINER_ORDER_TRANSFER, br#"{"order":"7"}"#.as_slice()),
+        (0x1234, br#"{"order":7}"#.as_slice()),
+    ] {
+        for fuel in [0, 123] {
+            let mut args = send_args(target, selector, common::abi_bytes(body));
+            args.fuel = fuel;
+            let output = send(&fresh(), Caller::External(key()), 9, &args, NOW);
+            assert_eq!(output.status_code, 0, "{output:?}");
+            let sent = &output.outbound_intents[0];
+            assert_eq!(sent.body, args.body);
+            assert_eq!(sent.extra[0].amount, args.value[0].amount);
+            assert_eq!(sent.fuel_fee_shells, fuel);
+            assert_eq!(output.callback_intents.len(), usize::from(fuel != 0));
+        }
+    }
+}
+
+mod authority;
+mod batch_invoice;
+mod boosts_deployment;
+mod business_records;
+mod deployment_answer;
+mod exact_forms;
+mod offer_off;
+mod purchase_lineage;
+mod registration_stamp;
+mod whole_cases;
+
+/// Reproduce the pinned SDK external ACMI frame for direct production-WASM
+/// guest replay. Native execution authenticates W1 before passing this frame;
+/// the zero signature here is a synthetic guest-only fixture, not ingress.
+fn capture_pricing_wallet(name: &str, state: &[u8], nonce: u64, args: &SendArgs) {
+    let Some(path) = std::env::var_os("WALLET_PRICING_VECTORS") else {
+        return;
+    };
+    use std::io::Write;
+    let to = me();
+    let body = args.to_body();
+    let mut msg = vec![0u8; 192];
+    msg[0] = 1;
+    msg[1] = 1;
+    msg[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    msg[8..16].copy_from_slice(&method::WALLET_SEND.to_le_bytes());
+    msg[32..40].copy_from_slice(&nonce.to_le_bytes());
+    msg[40..44].copy_from_slice(&NOW.to_le_bytes());
+    msg[44..48].copy_from_slice(&(NOW + 100).to_le_bytes());
+    msg[48..112].copy_from_slice(&to.0);
+    msg[112..144].copy_from_slice(&key());
+    msg[144..146].copy_from_slice(&64u16.to_le_bytes());
+    msg.extend_from_slice(&body);
+    msg.extend_from_slice(&[0; 64]);
+    let mut input = b"ACMI".to_vec();
+    input.extend_from_slice(&1u64.to_le_bytes());
+    input.extend_from_slice(&NOW.to_le_bytes());
+    input.extend_from_slice(&1u32.to_le_bytes());
+    input.extend_from_slice(&[0; 32]);
+    input.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+    input.extend_from_slice(&[0; 64]);
+    input.extend_from_slice(&key());
+    input.extend_from_slice(&to.0);
+    input.extend_from_slice(&[8; 32]);
+    input.extend_from_slice(&[0; 8]);
+    input.extend_from_slice(&1u16.to_le_bytes());
+    input.extend_from_slice(&SHELL_CURRENCY_ID.to_le_bytes());
+    input.extend_from_slice(&1_000_000_000_000u128.to_le_bytes());
+    input.extend_from_slice(&(state.len() as u32).to_le_bytes());
+    input.extend_from_slice(state);
+    input.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+    input.extend_from_slice(&msg);
+    input.extend_from_slice(&0u32.to_le_bytes());
+    let result = Wallet::process_message(avm_contract_sdk::decode_message_input(&input).unwrap());
+    let output = avm_contract_sdk::encode_message_output(&result).unwrap();
+    let hex = |b: &[u8]| {
+        b.iter()
+            .map(|x| alloc::format!("{x:02x}"))
+            .collect::<alloc::string::String>()
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .unwrap();
+    writeln!(f,"{{\"name\":\"{name}\",\"entrypoint\":\"process_message\",\"input\":\"{}\",\"output\":\"{}\",\"vm_status\":0,\"fuel_budget\":1031871955,\"output_cap\":1048576,\"direct\":true}}",hex(&input),hex(&output)).unwrap();
+}
+
+#[test]
+fn v4_orders_are_forwarded_exactly_and_validate_the_original_covered_nonce() {
+    use tee_market_api::{CoveredOrder, OrderArgs, Prices, Protected, RateRow, Rates};
+    let s = registered(evidence::VLEK);
+    let nonce = wallet(&s).nonce + 3;
+    let mut args = OrderArgs {
+        seller_wallet: a(41),
+        provider: vec![0xd1; 32],
+        buyer_pubkey: [9; 32],
+        buyer_box_pubkey: [7; 32],
+        rates: Rates::from_chat(vec![RateRow {
+            up_to: 4096,
+            prices: Prices {
+                input: 4,
+                cached: 1,
+                write_short: 5,
+                write_long: 10,
+                output: 20,
+            },
+        }]),
+        protected: Some(Protected {
+            tee_profile_sha256: [0x61; 32],
+            offer_evidence_sha256: [0x62; 32],
+        }),
+        covered: Some(CoveredOrder {
+            authorization_id: [0x71; 32],
+            expected_w1_nonce: nonce,
+        }),
+    };
+    for row in 1..=3 {
+        if row > 1 {
+            args.rates = Rates::from_chat(
+                (1..=row)
+                    .map(|i| RateRow {
+                        up_to: 4096 * i,
+                        prices: Prices {
+                            input: 4,
+                            cached: 1,
+                            write_short: 5,
+                            write_long: 10,
+                            output: 20,
+                        },
+                    })
+                    .collect(),
+            );
+        }
+        let body = args.to_body();
+        capture_pricing_wallet(
+            &alloc::format!("v4_order_{row}"),
+            &s,
+            nonce,
+            &send_args(a(40), method::MARKET_ORDER, body.clone()),
+        );
+        let out = send(
+            &s,
+            Caller::External(key()),
+            nonce,
+            &send_args(a(40), method::MARKET_ORDER, body.clone()),
+            NOW,
+        );
+        assert_eq!(status(&out), 0);
+        assert_eq!(out.outbound_intents.last().unwrap().body, body);
+        let mut wrong = args.clone();
+        wrong.covered.as_mut().unwrap().expected_w1_nonce = nonce - 1;
+        capture_pricing_wallet(
+            &alloc::format!("v4_wrong_nonce_{row}"),
+            &s,
+            nonce,
+            &send_args(a(40), method::MARKET_ORDER, wrong.to_body()),
+        );
+        let out = send(
+            &s,
+            Caller::External(key()),
+            nonce,
+            &send_args(a(40), method::MARKET_ORDER, wrong.to_body()),
+            NOW,
+        );
+        assert_eq!(refusal(&out, nonce), status::UNAUTHORIZED);
+    }
+    args.rates.lines.insert(0, args.rates.lines[0]);
+    capture_pricing_wallet(
+        "v5_order_reject_duplicate",
+        &s,
+        nonce,
+        &send_args(a(40), method::MARKET_ORDER, args.to_body()),
+    );
+    let out = send(
+        &s,
+        Caller::External(key()),
+        nonce,
+        &send_args(a(40), method::MARKET_ORDER, args.to_body()),
+        NOW,
+    );
+    assert_eq!(refusal(&out, nonce), status::MALFORMED);
+}
+
+#[test]
+fn v4_sell_stamps_only_actual_key_and_registration_and_preserves_rates_and_signature() {
+    use tee_market_api::{Offer, Prices, RateRow, Rates, SellArgs};
+    let s = registered(evidence::VLEK);
+    let state = wallet(&s);
+    let mut sell = SellArgs {
+        wallet_pubkey: [0xff; 32],
+        registration: state.registration.unwrap(),
+        offer: Offer {
+            rates: Rates::from_chat(vec![RateRow {
+                up_to: 4096,
+                prices: Prices {
+                    input: 10,
+                    cached: 1,
+                    write_short: 15,
+                    write_long: 25,
+                    output: 50,
+                },
+            }]),
+            text: Vec::new(),
+            provider: ENDPOINT.to_vec(),
+        },
+        signed_at: NOW.into(),
+        boost_previous_signed_at: 0,
+        boost_through: 0,
+        add_slots: 1,
+        slot_backing: 1,
+        expires_at: (NOW + 100).into(),
+        offer_sig: [0x77; 64],
+        protected: None,
+    };
+    sell.registration.miner_pubkey = [0xee; 32];
+    let raw = sell.to_body();
+    capture_pricing_wallet(
+        "v4_sell_stamp",
+        &s,
+        1,
+        &send_args(a(40), method::MARKET_SELL, raw.clone()),
+    );
+    let out = send(
+        &s,
+        Caller::External(key()),
+        1,
+        &send_args(a(40), method::MARKET_SELL, raw.clone()),
+        NOW,
+    );
+    assert_eq!(status(&out), 0);
+    let body = &out.outbound_intents.last().unwrap().body;
+    assert_eq!(
+        &body[4 + 32 + REGISTRATION_LEN..],
+        &raw[4 + 32 + REGISTRATION_LEN..]
+    );
+    let stamped = SellArgs::from_body(body).unwrap();
+    assert_eq!(stamped.wallet_pubkey, key());
+    assert_eq!(stamped.registration, state.registration.unwrap());
+    assert_eq!(stamped.offer, sell.offer);
+    assert_eq!(stamped.offer_sig, sell.offer_sig);
+}
+
+#[test]
+fn only_an_exact_machine_order_callback_can_resolve_the_purchase() {
+    let pending = testing::state(&buy_machine(&fresh(), 41));
+    let source = order_destination();
+    let number = [7, 0, 0, 0, 0, 0, 0, 0];
+    let accepted = order_callback(&pending, source, 41, 0, number.to_vec());
+    let mut expected = wallet(&pending).pending_deployment.unwrap();
+    expected.order = Some(7);
+    assert_eq!(
+        wallet(&testing::state(&accepted)).pending_deployment,
+        Some(expected)
+    );
+
+    for (from, nonce, body) in [
+        (source, 41, number[..7].to_vec()),
+        (source, 41, [number.as_slice(), &[0]].concat()),
+        (source, 41, vec![0; 8]),
+        (a(77), 41, number.to_vec()),
+        (source, 42, number.to_vec()),
+    ] {
+        let out = order_callback(&pending, from, nonce, 0, body);
+        assert_eq!(testing::state(&out), pending);
+        assert!(out.outbound_intents.is_empty());
+    }
+    let failure = order_callback(&pending, source, 41, status::MALFORMED, vec![]);
+    let released = testing::state(&failure);
+    assert!(wallet(&released).pending_deployment.is_none());
+    assert_eq!(status(&buy_machine(&released, 42)), 0);
+}
+
+#[test]
+fn the_two_live_wallet_notifications_require_the_full_model_name() {
+    let terms = deal_terms(a(50), me());
+    let stream = stream_of(&terms);
+    let book = k1::book(&shared(), &terms.model_name, terms.flags);
+    let opened = testing::state(&testing::call::<Wallet>(
+        &fresh(),
+        seller_opened(&terms, NOW, 1, 1_000_000_000),
+    ));
+    let notice = OfferNotice {
+        model_hash: terms.model_hash,
+        model_name: terms.model_name,
+        flags: 0,
+        earned_from: 0,
+        earned_to: 0,
+        endpoint: [0x9d; 32],
+    };
+    let stored = from_stream(&opened, book, method::WALLET_OFFER_ON, notice.to_body());
+    let state = testing::state(&stored);
+    assert_eq!(wallet(&state).boosts_offers, 1);
+    for (sender, method, body) in [
+        (stream, method::WALLET_PAID, paid_body(&terms, 5)),
+        (book, method::WALLET_OFFER_ON, notice.to_body()),
+    ] {
+        let mut old = body[4..].to_vec();
+        assert_eq!(&old[32..37], b"model");
+        old.drain(32..160);
+        let emit = |body| {
+            if method == method::WALLET_PAID {
+                testing::call::<Wallet>(&state, paid_call(sender, body, NOW + 1, 0, 10u128.pow(12)))
+            } else {
+                from_stream(&state, sender, method, body)
+            }
+        };
+        let refused = emit(common::abi_bytes(&old));
+        assert_eq!(refused.status_code, status::MALFORMED);
+        assert!(refused.state_update.is_none());
+        assert!(refused.outbound_intents.is_empty());
+        let valid = emit(body);
+        assert_eq!(valid.status_code, 0);
+        assert!(!valid.outbound_intents.is_empty());
+    }
+}
+
+#[test]
+fn refusal_after_a_paid_send_cannot_publish_or_commit_a_second_intent() {
+    let payment = send_args(a(9), 0x1234, b"prior".to_vec());
+    let sent = send(&fresh(), Caller::External(key()), 71, &payment, NOW);
+    let history = testing::state(&sent);
+    let foreign = Caller::External([5; 32]);
+    let denied = send(&history, foreign, 72, &payment, NOW + 1);
+    assert_eq!(denied.status_code, status::UNAUTHORIZED);
+    assert!(denied.state_update.is_none());
+    assert!(denied.outbound_intents.is_empty());
+    assert!(denied.callback_intents.is_empty());
+    assert!(denied.event_intents.is_empty());
+    let again = send(&history, Caller::External(key()), 73, &payment, NOW + 2);
+    assert_eq!(again.status_code, 0);
+    assert_eq!(again.outbound_intents.len(), 1);
+    assert_eq!(wallet(&testing::state(&again)).nonce, 73);
+}
+
+/// #337: even a one-way Boosts command carries the external nonce, but W1
+/// commits the exact signed body before its field rewrite and nonce stamp.
+#[test]
+fn one_way_boosts_command_stamps_nonce_without_adding_callbacks() {
+    let boosts = k1::boosts(&shared(), &me());
+    let original = common::abi_bytes(&[]);
+    let nonce = 12_345u64;
+    for requested_fuel in [0, 1] {
+        let args = SendArgs {
+            to: boosts,
+            method: method::BOOSTS_WITHDRAW,
+            value: vec![],
+            fuel: requested_fuel,
+            body: original.clone(),
+        };
+        if requested_fuel == 0 {
+            capture_pricing_wallet("337-wallet-one-way-stamp", &fresh(), nonce, &args);
+        }
+        let out = send(&fresh(), Caller::External(key()), nonce, &args, NOW);
+        assert_eq!(out.status_code, 0, "{out:?}");
+        let messages: Vec<_> = out
+            .outbound_intents
+            .iter()
+            .filter(|m| m.method_id == method::BOOSTS_WITHDRAW)
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].body,
+            [key().to_body(), nonce.to_le_bytes().to_vec()].concat()
+        );
+        let record = out
+            .event_intents
+            .iter()
+            .find(|e| e.event_name == event::WALLET_SENT)
+            .unwrap();
+        assert_eq!(testing::field(record, "nonce"), Some(nonce.into()));
+        assert!(
+            testing::fields(record).contains(&("body_sha256".into(), sha256(&original).to_vec()))
+        );
+        assert_eq!(out.callback_intents.len(), usize::from(requested_fuel != 0));
+        if let Some(cb) = out.callback_intents.first() {
+            assert_eq!(cb.handler_method_id, nonce);
+        }
+    }
+}
+
+#[test]
+fn pricing_method_is_part_of_every_native_book_and_stream_authority() {
+    use tee_market_api::{RateLine, Rates};
+    let original = fresh();
+    for (flags, kind) in [
+        (0, 4),
+        (1, 15),
+        (2, 17),
+        (3, 19),
+        (4, 21),
+        (5, 22),
+        (6, 23),
+        (7, 24),
+    ] {
+        let mut terms = deal_terms(a(41), me());
+        terms.flags = flags;
+        terms.seller.rates = Rates {
+            text_sha256: sha256(&[]),
+            lines: vec![RateLine {
+                kind,
+                size: 0,
+                variant: 0,
+                up_to: u32::MAX,
+                price: 1_000_000,
+            }],
+        };
+        let correct_book = k1::book(&shared(), &terms.model_name, flags);
+        let stream = stream_of(&terms);
+        let wrong_book = k1::book(&shared(), &terms.model_name, (flags + 1) % 8);
+        let wrong_stream = Address::new(wrong_book.dapp_id(), stream.account_id());
+        let notice = OfferNotice {
+            model_name: terms.model_name,
+            model_hash: terms.model_hash,
+            flags,
+            earned_from: 0,
+            earned_to: 0,
+            endpoint: [0; 32],
+        };
+        for method in [method::WALLET_OFFER_ON, method::WALLET_OFFER_OFF] {
+            assert_eq!(
+                from_stream(&original, correct_book, method, notice.to_body()).status_code,
+                0
+            );
+            assert_eq!(
+                from_stream(&original, wrong_book, method, notice.to_body()).status_code,
+                status::UNAUTHORIZED
+            );
+        }
+        let opened = from_stream(
+            &original,
+            stream,
+            method::WALLET_DEAL_OPENED,
+            opened_body(DEAL_SELLER, &terms, 1_000),
+        );
+        assert_eq!(opened.status_code, 0);
+        let opened = testing::state(&opened);
+        assert_eq!(wallet(&opened).boosts_deals, 1);
+        let paid = from_stream(&opened, stream, method::WALLET_PAID, paid_body(&terms, 100));
+        assert_eq!(paid.status_code, 0);
+        let ended = from_stream(
+            &opened,
+            stream,
+            method::WALLET_DEAL_ENDED,
+            ended_body(DEAL_SELLER, &terms, 0, 100),
+        );
+        assert_eq!(ended.status_code, 0);
+        assert_eq!(wallet(&testing::state(&ended)).boosts_deals, 0);
+        for (method, body) in [
+            (
+                method::WALLET_DEAL_OPENED,
+                opened_body(DEAL_SELLER, &terms, 1000),
+            ),
+            (method::WALLET_PAID, paid_body(&terms, 100)),
+            (
+                method::WALLET_DEAL_ENDED,
+                ended_body(DEAL_SELLER, &terms, 0, 100),
+            ),
+        ] {
+            for sender in [wrong_stream, correct_book] {
+                let rejected = from_stream(&opened, sender, method, body.clone());
+                assert_eq!(rejected.status_code, status::UNAUTHORIZED);
+                assert!(rejected.state_update.is_none() && rejected.outbound_intents.is_empty());
+            }
+        }
+        let mut false_notice = notice;
+        false_notice.flags = 8;
+        assert_eq!(
+            from_stream(
+                &original,
+                correct_book,
+                method::WALLET_OFFER_ON,
+                false_notice.to_body()
+            )
+            .status_code,
+            status::MALFORMED
+        );
+        let mut false_terms = terms.clone();
+        false_terms.flags = 8;
+        for (method, body) in [
+            (
+                method::WALLET_DEAL_OPENED,
+                opened_body(DEAL_SELLER, &false_terms, 1000),
+            ),
+            (method::WALLET_PAID, paid_body(&false_terms, 100)),
+            (
+                method::WALLET_DEAL_ENDED,
+                ended_body(DEAL_SELLER, &false_terms, 0, 100),
+            ),
+        ] {
+            assert_ne!(from_stream(&opened, stream, method, body).status_code, 0);
+        }
+    }
+}
+
+#[cfg(feature = "provider-eligibility-prototype")]
+#[test]
+fn idle_provider_read_binds_existing_authenticated_book_counts_only() {
+    use tee_market_api::provider_admission::PROVIDER_ELIGIBILITY_PACKAGE;
+    let root = k1::mining_root(&shared());
+    let model_name = tee_market_api::ModelName::new(b"model").unwrap();
+    let book = k1::book(&shared(), &model_name, 0);
+    let mut previous_source = None;
+    for provider_id in [[0x9d; 32], [0x9e; 32]] {
+        let notice = OfferNotice {
+            model_hash: sha256(model_name.as_bytes()),
+            model_name,
+            flags: 0,
+            earned_from: u64::from(NOW),
+            earned_to: u64::from(NOW + 100),
+            endpoint: provider_id,
+        };
+        let mut call = Call::new(
+            avm(me()),
+            Caller::Internal(avm(book)),
+            method::WALLET_OFFER_ON,
+            notice.to_body(),
+            NOW + 100,
+        );
+        call.balance = vec![(SHELL_CURRENCY_ID, 10u128.pow(12))];
+        let out = testing::call::<Wallet>(&fresh(), call.clone());
+        assert_eq!(out.status_code, 0);
+        let [counts] = out.outbound_intents.as_slice() else {
+            panic!("only the existing counters message is sent");
+        };
+        assert_eq!(counts.destination, avm(k1::boosts(&shared(), &me())));
+        assert_eq!(counts.method_id, method::BOOSTS_COUNTS);
+        assert_eq!(counts.fuel_fee_shells, tee_market_api::BOOSTS_CREDIT_FUEL);
+        assert_eq!(
+            counts.extra,
+            common::shell(100 * tee_market_api::BOOSTS_RENT_BYTES)
+        );
+        let body = BoostsCounts::from_body(&counts.body).unwrap();
+        assert_eq!(body.endpoint, provider_id);
+        assert_eq!(
+            (body.earned_from, body.earned_to),
+            (notice.earned_from, notice.earned_to)
+        );
+        assert_eq!(body.wallet_key, key());
+        assert_eq!(body.offers, 1);
+        let source = avm(k1::provider_eligibility(
+            &root,
+            &PROVIDER_ELIGIBILITY_PACKAGE,
+            &provider_id,
+        ));
+        assert_ne!(previous_source, Some(source));
+        previous_source = Some(source);
+        let mut reads = vec![
+            InternalEventReadRequest {
+                source,
+                event_class: tee_market_api::provider_admission::EVENT_CLASS,
+            },
+            InternalEventReadRequest {
+                source: avm(root),
+                event_class: tee_market_api::provider_code_approval::EVENT_CLASS,
+            },
+            prepared_read(root),
+        ];
+        reads.sort_by_key(|r| (r.source.dapp_id, r.source.account_id, r.event_class));
+        assert_eq!(
+            out.outbound_event_reads,
+            vec![EventReadEntry {
+                outbound_index: 0,
+                reads
+            }]
+        );
+
+        // No real interval => no provider read, even when endpoint is present.
+        call.body = OfferNotice {
+            earned_from: 0,
+            earned_to: 0,
+            ..notice
+        }
+        .to_body();
+        let no_idle = testing::call::<Wallet>(&fresh(), call.clone());
+        assert_eq!(no_idle.status_code, 0);
+        assert_eq!(no_idle.outbound_intents.len(), 1);
+        assert_eq!(
+            no_idle.outbound_event_reads,
+            vec![EventReadEntry {
+                outbound_index: 0,
+                reads: vec![prepared_read(root)]
+            }]
+        );
+        // Unauthenticated Book-like source cannot introduce a provider read.
+        call.from = Caller::Internal(avm(Address::new([7; 32], book.account_id())));
+        let denied = testing::call::<Wallet>(&fresh(), call);
+        assert_eq!(denied.status_code, status::UNAUTHORIZED);
+        assert!(denied.outbound_intents.is_empty());
+        assert!(denied.outbound_event_reads.is_empty());
+    }
+}
+
+#[test]
+fn anchored_wallet_keeps_root_and_native_signer_slot_in_fresh_state() {
+    let initial = shared();
+    let configured = k1::shared_with_root(&initial.gosh, &initial.ids, &[0x73; 32]);
+    let (dest, id, output) = owner_init_for(&configured, false);
+    let raw = testing::state(&output);
+    assert_eq!(wallet(&raw).shared, configured);
+    assert_eq!(wallet(&raw).key, id);
+    assert_eq!(owner_key(&raw, tee_market_api::WALLET_KEY_OFFSET), None);
+    assert_eq!(
+        output.outbound_intents[0].destination,
+        avm(k1::boosts(&configured, &dest))
+    );
 }

@@ -32,7 +32,7 @@ fn provider_parser_and_mac_selection() {
     let plan = plan_network(&config, &interfaces()).unwrap();
     assert_eq!(plan.interface, "ens18");
     assert_eq!(plan.addresses.len(), 1);
-    assert_eq!(plan.addresses[0].address, ip("212.73.134.32"));
+    assert_eq!(plan.addresses[0].address, ip("8.8.8.8"));
     assert_eq!(plan.addresses[0].netmask, ip("255.255.255.255"));
     assert_eq!(
         plan.resolv_conf,
@@ -62,7 +62,7 @@ fn on_link_32_has_host_route_before_default() {
 
 #[test]
 fn provider_v1_raw_config_has_the_same_mac_selected_plan_as_v2() {
-    assert_eq!(PROVIDER_V1.len(), 311);
+    assert_eq!(PROVIDER_V1.len(), 305);
     let config = parse_network(PROVIDER_V1).unwrap();
     assert_eq!(config, parse_network(PROVIDER).unwrap());
     let plan = plan_network(&config, &interfaces()).unwrap();
@@ -78,9 +78,9 @@ fn v1_unquoted_values_and_address_prefix_with_or_without_netmask_work() {
     let expected = parse_network(PROVIDER_V1).unwrap();
     for input in [
         PROVIDER_V1.replace('\'', ""),
-        PROVIDER_V1.replace("'212.73.134.32'", "'212.73.134.32/32'"),
+        PROVIDER_V1.replace("'8.8.8.8'", "'8.8.8.8/32'"),
         PROVIDER_V1
-            .replace("'212.73.134.32'", "212.73.134.32/32")
+            .replace("'8.8.8.8'", "8.8.8.8/32")
             .replace("        netmask: '255.255.255.255'\n", ""),
     ] {
         assert_eq!(parse_network(&input).unwrap(), expected, "input: {input}");
@@ -93,7 +93,7 @@ fn v1_24_netmask_and_missing_nameserver_entry_work() {
         .split("    - type: nameserver")
         .next()
         .unwrap()
-        .replace("212.73.134.32", "192.0.2.10")
+        .replace("8.8.8.8", "192.0.2.10")
         .replace("255.255.255.255", "255.255.255.0")
         .replace("172.16.0.1", "192.0.2.1");
     let plan = plan_network(&parse_network(&input).unwrap(), &interfaces()).unwrap();
@@ -184,10 +184,10 @@ fn v1_malformed_selected_network_fields_are_rejected() {
         PROVIDER_V1.replace("config:", "config: wrong-kind\nignored:"),
         PROVIDER_V1.replace("type: physical", "type: unsupported"),
         PROVIDER_V1.replace("type: static", "type: dhcp"),
-        PROVIDER_V1.replace("212.73.134.32", "not-an-ip"),
-        PROVIDER_V1.replace("212.73.134.32", "212.73.134.32/33"),
-        PROVIDER_V1.replace("212.73.134.32", "212.73.134.32/no-prefix"),
-        PROVIDER_V1.replace("212.73.134.32", "212.73.134.32/24"),
+        PROVIDER_V1.replace("8.8.8.8", "not-an-ip"),
+        PROVIDER_V1.replace("8.8.8.8", "8.8.8.8/33"),
+        PROVIDER_V1.replace("8.8.8.8", "8.8.8.8/no-prefix"),
+        PROVIDER_V1.replace("8.8.8.8", "8.8.8.8/24"),
         PROVIDER_V1.replace("255.255.255.255", "255.0.255.0"),
         PROVIDER_V1.replace("255.255.255.255", "255.255.255.256"),
         PROVIDER_V1.replace("172.16.0.1", "not-a-gateway"),
@@ -249,7 +249,7 @@ fn no_match_or_ambiguous_fallback_is_rejected() {
 fn malformed_unsupported_or_oversized_network_data_is_rejected() {
     for input in [
         PROVIDER.replace("/32", "/33"),
-        PROVIDER.replace("212.73.134.32/32", "not-an-ip/32"),
+        PROVIDER.replace("8.8.8.8/32", "not-an-ip/32"),
         PROVIDER.replace("9.9.9.9", "9.9.9.9;bad"),
         PROVIDER.replace("version: 2", "version: 1"),
         PROVIDER.replace("on-link: true", "on-link: maybe"),
@@ -423,7 +423,7 @@ fn measured_tools_json_keeps_valid_unicode_and_ignored_extensions() {
 
 #[test]
 fn unquoted_address_hash_suffix_reaches_ipv4_validation() {
-    let input = PROVIDER_V1.replace("'212.73.134.32'", "212.73.134.32#x");
+    let input = PROVIDER_V1.replace("'8.8.8.8'", "8.8.8.8#x");
     assert_eq!(
         parse_network(&input).unwrap_err(),
         "expected an IPv4 address"
@@ -487,7 +487,7 @@ fn quoted_hash_scalars_preserve_their_bytes() {
             parse_network(&input).unwrap(),
             parse_network(PROVIDER_V1).unwrap()
         );
-        for address in ["212.73.134.32", "172.16.0.1"] {
+        for address in ["8.8.8.8", "172.16.0.1"] {
             let scalar = format!("{quote}{address}#fragment{quote}");
             assert_eq!(
                 flow(&scalar, 0).unwrap().scalar().unwrap(),
@@ -516,8 +516,24 @@ fn paired_quoted_keys_preserve_supported_block_and_flow_configuration() {
             );
         assert_eq!(parse_network(&block).unwrap(), expected);
         let flow = format!(
-            "version: 1\nconfig: [{{type: physical, {quote}mac_address{quote}: bc:24:11:c8:6f:1b, subnets: [{{type: static, {quote}address{quote}: 212.73.134.32/32, {quote}gateway{quote}: 172.16.0.1}}]}}, {{type: nameserver, {quote}address{quote}: [9.9.9.9, 208.67.222.222]}}]\n"
+            "version: 1\nconfig: [{{type: physical, {quote}mac_address{quote}: bc:24:11:c8:6f:1b, subnets: [{{type: static, {quote}address{quote}: 8.8.8.8/32, {quote}gateway{quote}: 172.16.0.1}}]}}, {{type: nameserver, {quote}address{quote}: [9.9.9.9, 208.67.222.222]}}]\n"
         );
         assert_eq!(parse_network(&flow).unwrap(), expected);
     }
+}
+
+#[test]
+fn network_config_accepts_many_lines_and_addresses() {
+    let addresses = (1..=9)
+        .map(|i| format!("10.0.0.{i}/24"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text = PROVIDER.replace("\"8.8.8.8/32\"", &addresses);
+    assert_eq!(parse_network(&text).unwrap().addresses.len(), 9);
+    let lines = "  - x\n".repeat(4097);
+    let text = format!("{PROVIDER}extra:\n{lines}");
+    assert_eq!(
+        parse_network(&text).unwrap(),
+        parse_network(PROVIDER).unwrap()
+    );
 }

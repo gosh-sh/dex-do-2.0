@@ -11,7 +11,7 @@ use axum::{
     Router,
 };
 use serde_json::{json, Value};
-use tee_buyer::sdk::{Answer, Client, Error, Stream};
+use tee_buyer::sdk::{Answer, Client, Error, Stream, UPDATE};
 
 /// A JSON answer. The SDK has tried the other sellers already, and a request without an answer can
 /// have run, so client libraries are told to send no request again by themselves.
@@ -24,17 +24,35 @@ pub fn reply(status: u16, body: &Value) -> Response {
     (status, headers, body.to_string()).into_response()
 }
 
+/// The status of a request that may have run. Not every client library reads `x-should-retry`: many
+/// repeat 408, 409, 429 and each 5xx by themselves, and the buyer would pay twice.
+const MAY_HAVE_RUN: u16 = 424;
+
+/// The status that an application gets for the seller's error `body`: its own only for a request that
+/// the seller refused, or whose end its certificate tells.
+fn known(status: u16, body: &Value) -> u16 {
+    let error = &body["error"];
+    let refused = status == 503 && matches!(error["code"].as_str(), Some("busy" | "not_ready"));
+    if !matches!(status, 408 | 500..) || refused || error["metadata"]["certificate"].is_object() {
+        return status;
+    }
+    MAY_HAVE_RUN
+}
+
 /// A call without an answer.
 pub fn no_answer(error: &Error, model: &str) -> (u16, String) {
     let message = match error {
+        Error::Outdated => UPDATE.into(),
         Error::NoOffer => return (404, format!("No seller offers the model '{model}'.")),
         Error::NoAnswer(None) => format!("No seller answered the request for '{model}'."),
         Error::NoAnswer(Some(_)) => {
-            format!("No seller answered the request for '{model}'. The request may have run.")
+            let message = "No seller answered the request for";
+            let message = format!("{message} '{model}'. The request may have run.");
+            return (MAY_HAVE_RUN, message);
         }
         Error::Transport => "The market could not be reached.".into(),
         Error::NoFunds { .. } => "The buyer wallet has insufficient funds.".into(),
-        Error::Failed => "The order could not be completed.".into(),
+        Error::Failed | Error::Refused(_) => "The order could not be completed.".into(),
         Error::Invalid => "The request is invalid.".into(),
         Error::UnknownSession => "The session is unknown.".into(),
         Error::Unavailable => "The selected offer is unavailable.".into(),
@@ -127,10 +145,13 @@ pub async fn call(
     let model = chat["model"].as_str().unwrap_or_default().to_owned();
     let called = client.call(chat, session).await;
     let (request, answer) = called.map_err(|error| no_answer(&error, &model))?;
-    match &answer {
-        Answer::Json(200, body) if !body["error"].is_null() => return Err((502, reason(body))),
-        _ => {}
-    }
+    let answer = match answer {
+        // Technical section 12.3: an error after the head of a 200 answer is the outcome 502, and it
+        // has no invoice (section 10.6, step 13).
+        Answer::Json(200, body) if !body["error"].is_null() => return Err((502, reason(&body))),
+        Answer::Json(status, body) => Answer::Json(known(status, &body), body),
+        stream => stream,
+    };
     // The short name of the deal, as the program tells it.
     let deal = request.stream[32..36].iter();
     let deal: String = deal.map(|byte| format!("{byte:02x}")).collect();
@@ -158,9 +179,7 @@ pub fn translated(stream: Stream, events: impl Events) -> Response {
                 // A chunk can end inside a line.
                 if let Some(end) = read[sent..].iter().rposition(|byte| *byte == b'\n') {
                     for chat in tee_buyer::events(&read[sent..sent + end]) {
-                        texts += chat["choices"][0]["delta"]["content"]
-                            .as_str()
-                            .unwrap_or_default();
+                        texts += &tee_buyer::text(&chat["choices"][0]["delta"]);
                     }
                     sent += end + 1;
                 }
@@ -200,7 +219,7 @@ async fn chat(State(client): State<Arc<Client>>, headers: HeaderMap, body: Bytes
     let model = body["model"].as_str().unwrap_or_default().to_owned();
     match client.call(body, session_id(&headers)).await {
         Ok((_, Answer::Stream(stream))) => event_stream(unchanged(stream)),
-        Ok((_, Answer::Json(status, body))) => reply(status, &body),
+        Ok((_, Answer::Json(status, body))) => reply(known(status, &body), &body),
         Err(reason) => {
             let (status, message) = no_answer(&reason, &model);
             error(status, message)
@@ -240,5 +259,41 @@ mod tests {
         let (status, message) = no_answer(&Error::NoAnswer(None), "sold-model");
         assert_eq!(status, 502);
         assert_eq!(message, "No seller answered the request for 'sold-model'.");
+    }
+
+    /// A client that knows only the status repeats 408, 409, 425, 429 and each 5xx by itself.
+    fn repeated(status: u16) -> bool {
+        matches!(status, 408 | 409 | 425 | 429 | 500..)
+    }
+
+    #[tokio::test]
+    async fn no_client_repeats_a_request_that_may_have_run() {
+        let request = tee_buyer::sdk::Request {
+            stream: [0; 64],
+            n: 1,
+        };
+        let (status, message) = no_answer(&Error::NoAnswer(Some(request)), "sold-model");
+        assert!(message.contains("may have run"));
+        assert!(!repeated(status), "{status}");
+        let response = error(status, message);
+        assert!(!repeated(response.status().as_u16()));
+        assert_eq!(response.headers()["x-should-retry"], "false");
+    }
+
+    #[test]
+    fn an_error_without_a_refusal_does_not_look_repeatable() {
+        let front = Value::Null;
+        let code = |code: &str| json!({"error": {"code": code, "message": ""}});
+        for status in [408, 500, 502, 503, 504] {
+            assert!(!repeated(known(status, &front)), "{status}");
+            assert!(!repeated(known(status, &code("internal"))), "{status}");
+        }
+        // These did not run, or their certificate says how they ended.
+        assert_eq!(known(503, &code("busy")), 503);
+        assert_eq!(known(503, &code("not_ready")), 503);
+        assert_eq!(known(429, &code("rate_limited")), 429);
+        let certified = json!({"error": {"metadata": {"certificate": {"code": 502}}}});
+        assert_eq!(known(502, &certified), 502);
+        assert_eq!(known(400, &front), 400);
     }
 }

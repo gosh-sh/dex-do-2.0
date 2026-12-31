@@ -30,5 +30,5 @@ SHA-256/SHA-512 values. Their REPORT_DATA domain remains
 
 The original genuine Turin v1 fixtures and their hash records are unchanged.
 A genuine v2 positive still requires a separately authorized hardware capture.
-Local synthetic success does not qualify a measured miner image, public ACME
-issuance, provider address assignment, TDX, SNP hardware or AVM runtime.
+Local synthetic success does not qualify a measured miner image, provider
+address assignment, TDX, SNP hardware or AVM runtime.

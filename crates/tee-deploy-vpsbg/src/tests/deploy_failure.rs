@@ -128,6 +128,17 @@ async fn an_order_names_the_ordered_machine_once_its_receipt_did() {
     let (failure, calls) = deploy_failing(json!({}), UKI, replies).await;
     assert_reported(&failure, DeployStep::Order, Some(SERVER_ID), None);
     assert_eq!(calls.len(), 3);
+    // T §22.6: the step lasts until the machine is provisioned "with SEV-SNP and an eligible public IP".
+    for provisioned in [
+        changed(public(111), "/state/amd_sev_level", json!(2)),
+        server(111),
+    ] {
+        let mut replies = order();
+        replies.push(Reply::json(provisioned));
+        let (failure, calls) = deploy_failing(json!({}), UKI, replies).await;
+        assert_reported(&failure, DeployStep::Order, Some(SERVER_ID), None);
+        assert_eq!(calls.len(), 3, "nothing is uploaded");
+    }
 }
 
 #[tokio::test]
@@ -194,6 +205,33 @@ async fn a_start_names_the_machine_and_the_uploaded_image() {
     .await;
     assert_reported(&failure, DeployStep::Start, Some(SERVER_ID), Some(IMAGE_ID));
     assert_eq!(calls.last().unwrap().1, "/v1/servers/123/measured-boot");
+    // T §22.6: the step lasts until the console reports the machine "unlocked, running and booted from
+    // that image".
+    for (waiting, looks) in [
+        (changed(public(456), "/locked", json!(true)), 2),
+        // Unlocked and off: the guest switched it off (T §22.7), the first look ends the attempt.
+        (changed(public(456), "/state/running", json!(false)), 1),
+        (public(111), 2),
+    ] {
+        let (failure, calls) = deploy_failing(
+            json!({"server_id":123}),
+            UKI,
+            vec![
+                Reply::json(public(111)),
+                Reply::json(public(111)),
+                Reply::json(json!({"id":123})),
+                Reply::json(public(111)),
+                upload(UKI.len()),
+                Reply::json(public(111)),
+                Reply::json(public(111)),
+                Reply::json(waiting),
+                Reply::status(404, json!({"error":"no such server"})),
+            ],
+        )
+        .await;
+        assert_reported(&failure, DeployStep::Start, Some(SERVER_ID), Some(IMAGE_ID));
+        assert_eq!(calls.len(), 7 + looks);
+    }
 }
 
 #[tokio::test]

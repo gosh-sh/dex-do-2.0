@@ -22,10 +22,22 @@ const INVALID_SIGNATURE: &[u8] = include_bytes!(
 );
 
 fn specimen() -> CollateralPreparationCall {
-    serde_json::from_str(include_str!(
+    let mut call: CollateralPreparationCall = serde_json::from_str(include_str!(
         "../../../tests/tee-verifier/fixtures/cache_preparation_call.json"
     ))
-    .unwrap()
+    .unwrap();
+    // Keep the genuine signed report intact. A current v2 manifest remains
+    // deliberately unbound to it, so these cache tests still exercise binding.
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../tests/tee-verifier/fixtures/synthetic-https-v2/manifest_v2_vectors.json"
+    ))
+    .unwrap();
+    call.submission.evidence.key_manifest = vectors["cases"][0]["manifest"]
+        .as_str()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    call
 }
 
 fn vectors() -> Value {

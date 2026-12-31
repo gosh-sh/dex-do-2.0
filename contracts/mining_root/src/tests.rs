@@ -6,6 +6,8 @@ use common::{
 };
 use tee_market_api::{Tap, CALLBACK_FEE};
 
+mod published;
+
 /// The selector of the former separate minter, whose late callbacks the root ignores.
 const MINTER_MINT: u64 = 0xc4db2a1a22cdefc6;
 
@@ -30,6 +32,14 @@ fn boosts(n: u16) -> Address {
     k1::boosts(&shared(), &w)
 }
 fn at(from: Address, method: u64, body: Vec<u8>, seq: u32, time: u32) -> Call {
+    let body = if method == method::ROOT_LEVEL_TRANSITION {
+        match LevelUpdate::from_body(&body) {
+            Ok(update) => EpochLevelUpdate(update).to_body(),
+            Err(_) => body,
+        }
+    } else {
+        body
+    };
     let mut c = Call::new(avm(me()), Caller::Internal(avm(from)), method, body, time);
     c.seq_no = seq;
     c.balance = vec![(2, 1_000_000)];
@@ -40,7 +50,7 @@ fn at(from: Address, method: u64, body: Vec<u8>, seq: u32, time: u32) -> Call {
 fn call(from: Address, method: u64, body: Vec<u8>, seq: u32) -> Call {
     at(from, method, body, seq, T0)
 }
-fn fresh() -> Vec<u8> {
+fn unconfigured() -> Vec<u8> {
     let init = k1::shared_init(&shared());
     let c = call(
         multisig(),
@@ -53,7 +63,7 @@ fn fresh() -> Vec<u8> {
         ),
         1,
     );
-    let mut s = st(&testing::state(&testing::init::<MiningRoot>(c)));
+    let mut s = legacy_initialized_state(&testing::state(&testing::init::<MiningRoot>(c)));
     s.votes.listed.push(crate::vote::Listed {
         endpoint: PROVIDER,
         admitted_epoch: 0,
@@ -67,14 +77,52 @@ fn fresh() -> Vec<u8> {
     }];
     s.to_bytes()
 }
+fn fresh() -> Vec<u8> {
+    ok(
+        &unconfigured(),
+        call(
+            multisig(),
+            method::ROOT_SET_PARAMS,
+            RewardConfig::genesis(T0).to_body(),
+            1,
+        ),
+    )
+    .0
+}
+// Historical tests explicitly construct the pre-provider form from the
+// empty real constructor state. Only the exact empty journal is removed;
+// fresh provider tests keep the authentic tagged state.
+pub(crate) fn legacy_initialized_state(raw: &[u8]) -> State {
+    #[cfg(feature = "provider-eligibility-prototype")]
+    {
+        assert_eq!(raw[0], ROLE_PROVIDER_SHADOW);
+        let footer = provider_journal::initial_footer();
+        assert!(raw.ends_with(&footer));
+        State::from_bytes(&raw[..raw.len() - footer.len()]).unwrap()
+    }
+    #[cfg(not(feature = "provider-eligibility-prototype"))]
+    State::from_bytes(raw).unwrap()
+}
+
 fn st(raw: &[u8]) -> State {
     State::from_bytes(raw).unwrap()
 }
 /// A reward claim runs through the SDK mint dispatch: the root mints exactly
 /// the NACKL it forwards. Other calls are ordinary messages.
+fn run_call(state: &[u8], call: Call) -> MessageOutput {
+    if call.method == method::ROOT_LEVEL_TRANSITION
+        && call.callback.is_none()
+        && matches!(call.from, Caller::Internal(_))
+    {
+        testing::call_with_callback_request::<MiningRoot>(state, call, 1)
+    } else {
+        testing::call::<MiningRoot>(state, call)
+    }
+}
+
 fn ok(s: &[u8], c: Call) -> (Vec<u8>, MessageOutput) {
     if c.method != method::ROOT_TAP_REWARD || c.callback.is_some() {
-        let o = testing::call::<MiningRoot>(s, c);
+        let o = run_call(s, c);
         return (testing::applied(s, &o), o);
     }
     let raw = testing::raw_input(s, &c);
@@ -100,7 +148,7 @@ fn ok(s: &[u8], c: Call) -> (Vec<u8>, MessageOutput) {
     (testing::applied(s, &o), o)
 }
 fn refused(s: &[u8], c: Call, status: u32) {
-    let o = testing::call::<MiningRoot>(s, c);
+    let o = run_call(s, c);
     assert_eq!(o.status_code, status, "{o:?}");
     assert!(
         o.state_update.is_none()
@@ -152,7 +200,12 @@ fn claim_by(provider: [u8; 32], n: u16, epoch: u64, portions: &[(u8, u128)]) -> 
     .to_body()
 }
 fn funded(mut c: Call) -> Call {
-    c.value = vec![(SHELL_CURRENCY_ID, REPLY_ROUTE)];
+    let reply = if c.method == method::ROOT_IDLE {
+        tee_market_api::ROOT_IDLE_REPLY_FUNDING
+    } else {
+        REPLY_ROUTE
+    };
+    c.value = vec![(SHELL_CURRENCY_ID, reply)];
     c
 }
 /// A minted reward as it leaves the root.
@@ -172,7 +225,7 @@ fn requested_nackl(o: &MessageOutput) -> u128 {
 }
 fn reward_of(m: &OutboundIntent) -> Reward {
     assert_eq!(m.method_id, method::BOOSTS_NACKL);
-    assert_eq!(m.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(m.fuel_fee_shells, tee_market_api::BOOSTS_NACKL_FUEL);
     Reward {
         to: addr(m.destination),
         amount: m
@@ -188,6 +241,16 @@ fn config(adj: u128) -> RewardConfig {
         reward_adjustment: adj,
         ..RewardConfig::genesis(T0)
     }
+}
+/// Fixture for a test whose members are already effective at its initial epoch.
+/// Real membership joins and cuts are exercised separately.
+fn effective_population(raw: &[u8], levels: &[(usize, i64)]) -> Vec<u8> {
+    let mut s = st(raw);
+    assert!(s.population.is_empty());
+    for &(level, count) in levels {
+        s.levels[level] = count;
+    }
+    s.to_bytes()
 }
 fn configured(adj: u128) -> Vec<u8> {
     ok(
@@ -212,8 +275,9 @@ fn deployment_and_governance_are_full_multisig_address_only() {
         &init,
     );
     testing::only_the_multisig_deploys::<MiningRoot>(avm(me()), &deploy);
-    let s = fresh();
-    assert_eq!(st(&s).reward, RewardConfig::genesis(T0));
+    let s = unconfigured();
+    assert!(!st(&s).reward_configured);
+    assert_eq!(st(&s).reward, RewardConfig::genesis(0));
     assert_eq!(st(&s).shared, shared());
     for from in [
         a(7),
@@ -231,6 +295,7 @@ fn deployment_and_governance_are_full_multisig_address_only() {
         &s,
         call(multisig(), method::ROOT_SET_PARAMS, config(5).to_body(), 1),
     );
+    assert!(st(&s).reward_configured);
     assert_eq!(st(&s).reward, config(5));
     assert_eq!(o.event_intents[0].event_name, event::ROOT_REWARD);
     // K1 line 14: the GOSH multisig deploys only in its own DApp; in another
@@ -279,14 +344,14 @@ fn an_external_deploy_is_an_unused_copy_and_a_publication_init_is_malformed() {
     };
     let init = k1::shared_init(&shared());
     let external = testing::state(&deploy(Caller::External([3; 32]), shared().gosh, &init));
-    let mut unlisted = st(&fresh());
+    let mut unlisted = st(&unconfigured());
     unlisted.votes.listed.clear();
     unlisted.votes.boosts_codes.clear();
-    assert_eq!(st(&external), unlisted);
-    assert_eq!(
-        external[0],
-        ROLE_CATALOG_MINING_ROOT | ROLE_VOTES | ROLE_ROOT_META
-    );
+    assert_eq!(legacy_initialized_state(&external), unlisted);
+    #[cfg(feature = "provider-eligibility-prototype")]
+    assert_eq!(external[0], ROLE_PROVIDER_SHADOW);
+    #[cfg(not(feature = "provider-eligibility-prototype"))]
+    assert_eq!(external[0], ROLE_CATALOG_MINING_ROOT | ROLE_VOTES);
     let longer = [init.as_slice(), &[0]].concat();
     for bad in [
         &[tee_market_api::ROLE_PUBLICATION][..],
@@ -302,7 +367,10 @@ fn an_external_deploy_is_an_unused_copy_and_a_publication_init_is_malformed() {
     // Owner `gosh`: another owner is another, unused root that knows no
     // canonical Boosts of the real `gosh`.
     let copy = testing::state(&deploy(Caller::Internal(avm(multisig())), [5; 32], &init));
-    assert_eq!(st(&copy).shared, k1::shared(&[5; 32], &shared().ids));
+    assert_eq!(
+        legacy_initialized_state(&copy).shared,
+        k1::shared(&[5; 32], &shared().ids)
+    );
     refused(
         &copy,
         call(
@@ -426,7 +494,7 @@ fn thousands_of_sellers_do_not_grow_or_brick_the_root() {
     // fixed200u64 coefficient snapshot; seller count adds no state.
     assert_eq!(
         s.len(),
-        size + 8 + 16 + 8 * MAMABOARD_LEVELS + 8 * MAMABOARD_VECTOR_SIZE
+        size + 8 + 16 + 8 * MAMABOARD_LEVELS + 8 * MAMABOARD_VECTOR_SIZE + 8 + 8 * MAMABOARD_LEVELS
     );
     let (s, o) = ok(
         &s,
@@ -518,6 +586,7 @@ fn k4_lock_code_is_multisig_only_idempotent_and_blocks_upgrade() {
     let repeated = lock(&locked, multisig());
     assert_eq!(repeated.status_code, 0);
     assert!(repeated.event_intents.is_empty());
+    assert_eq!(testing::applied(&locked, &repeated), locked);
     let mut upgrade = b"ACUG".to_vec();
     upgrade.extend([33; 32]);
     upgrade.extend([44; 32]);
@@ -664,7 +733,7 @@ fn the_tap_history_is_capped_with_full_before_any_change() {
         ),
     );
     let mut over = raw.clone();
-    over[1 + shared().to_bytes().len() + 1 + 52 + 8] = (MAX_TAP_EPOCHS + 1) as u8;
+    over[1 + 32 + k1::IDS_LEN + 1 + 52 + 8] = (MAX_TAP_EPOCHS + 1) as u8;
     assert!(State::from_bytes(&over).is_err());
 }
 
@@ -720,15 +789,7 @@ fn a_reward_request_for_a_missing_history_does_nothing() {
 #[test]
 fn a_held_history_mints_and_forwards_an_addressed_reward() {
     let s = configured(1_000);
-    let (s, _) = ok(
-        &s,
-        call(
-            boosts(1),
-            method::ROOT_LEVEL_TRANSITION,
-            level(1, true, 0, 0),
-            10,
-        ),
-    );
+    let s = effective_population(&s, &[(0, 1)]);
     let (s, _) = ok(
         &s,
         call(boosts(1), method::ROOT_GET_TAP, tap(1, 0, 0, 5), 10),
@@ -769,7 +830,7 @@ fn assert_forward_to(o: &MessageOutput, root: Address, boosts: Address, amount: 
     let forward = &o.outbound_intents[0];
     assert_eq!(forward.destination, avm(boosts));
     assert_eq!(forward.method_id, method::BOOSTS_NACKL);
-    assert_eq!(forward.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(forward.fuel_fee_shells, tee_market_api::BOOSTS_NACKL_FUEL);
     // Sent once, without a callback: a refusal is the Boosts owner's loss.
     assert!(o.callback_intents.is_empty());
     assert_eq!(
@@ -916,114 +977,44 @@ fn route_refusals_are_observable_without_servicing_the_legacy_queue() {
 }
 
 #[test]
-fn k4_upgrade_preserves_root_state_and_drops_the_old_queue_on_write() {
-    let mut old = st(&configured(1_000));
-    old.votes = Default::default();
-    old.shared.ids.packages.mamaboard_catalog = [0; 32];
-    let legacy_root = k1::mining_root(&old.shared);
-    let legacy_wallet = k1::wallet(&old.shared, &key(1));
-    let legacy_boosts = k1::boosts(&old.shared, &legacy_wallet);
-    old.levels[0] = 5;
-    old.epoch_start = REWARD_EPOCH_BLOCKS;
-    old.reward.reward_sum = 330_000;
-    old.reward.calc_reward_num = 1;
-    let mut taps = [0; MAMABOARD_LEVELS];
-    taps[0] = 5;
-    let mut b = [0; MAMABOARD_VECTOR_SIZE];
-    b.copy_from_slice(&coefficients(&old.levels));
-    old.taps.push(TapEpoch {
-        epoch: 0,
-        basic_reward: 330_000,
-        taps,
-        coefficients: b,
-    });
-
-    let mut prefix = vec![ROLE_MINING_ROOT];
-    assert_eq!(k1::shared_init(&old.shared).len(), k1::LEGACY_IDS_LEN);
-    old.shared.gosh.encode(&mut prefix);
-    prefix.extend_from_slice(&k1::shared_init(&old.shared));
-    old.code_locked.encode(&mut prefix);
-    old.reward.encode(&mut prefix);
-    old.epoch_start.encode(&mut prefix);
-    1u16.encode(&mut prefix);
-    old.taps[0].encode(&mut prefix);
-    for count in old.levels {
-        (count as u64).encode(&mut prefix);
-    }
-    Address([0x6d; 64]).encode(&mut prefix);
-
-    let mut body = b"ACUG".to_vec();
-    body.extend([33; 32]);
-    body.extend([44; 32]);
-    body.extend([0; 4]);
-    for (mode, count, phase) in [
-        (StateOutputMode::FullReplace, 0, None),
-        (StateOutputMode::FullReplace, 1, None),
-        (StateOutputMode::FullReplace, 1, Some(1)),
-        (StateOutputMode::DataPatchList, 500, Some(2)),
+fn old_root_roles_and_minter_tails_are_refused() {
+    let raw = configured(1_000);
+    for role in [
+        tee_market_api::ROLE_MINING_ROOT,
+        ROLE_CATALOG_MINING_ROOT,
+        ROLE_CATALOG_MINING_ROOT | ROLE_VOTES | 0x40,
     ] {
-        let mut legacy = prefix.clone();
-        if count > 0 {
-            append_legacy_queue(&mut legacy, count, phase);
+        let mut old = raw.clone();
+        old[0] = role;
+        #[cfg(feature = "provider-eligibility-prototype")]
+        if role == ROLE_PROVIDER_SHADOW {
+            // The borrowed internal tagged prefix is decodable, but it is
+            // not a valid account without a checked PJ02 pending footer.
+            refused(
+                &old,
+                call(boosts(1), method::ROOT_GET_TAP, tap(1, 0, 0, 1), 10),
+                status::MALFORMED,
+            );
+            continue;
         }
-        let mut upgrade = call(multisig(), method::CODE_UPGRADE, body.clone(), 2_001);
-        upgrade.mode = mode;
-        upgrade.to = avm(legacy_root);
-        let (raw, upgraded) = ok(&legacy, upgrade);
-        assert!(upgraded.code_upgrade_intent.is_some());
-        assert_eq!(raw, legacy);
-        assert_eq!(st(&raw), old);
-
-        let mut claim = funded(call(
-            legacy_boosts,
-            method::ROOT_TAP_REWARD,
-            {
-                // A Boosts built before the code was carried sends none.
-                let mut r = TapReward::from_body(&claim_by([0; 32], 1, 0, &[(0, 5)])).unwrap();
-                r.code = [0; 32];
-                r.to_body()
-            },
-            2_002,
-        ));
-        claim.mode = mode;
-        claim.to = avm(legacy_root);
-        let (raw, claimed) = ok(&raw, claim);
-        let amount = 330_000;
-        assert_forward_to(&claimed, legacy_root, legacy_boosts, amount);
-        assert_eq!(raw[0], ROLE_MINING_ROOT | ROLE_VOTES | ROLE_ROOT_META);
-        let gated = vote::Votes {
-            gated_from: Some(3_000),
-            ..vote::Votes::default()
-        };
-        // The former minter's tail is dropped on the write.
-        assert_eq!(
-            raw.len(),
-            prefix.len() - 64 + 32 + 4 + gated.to_bytes().len() + 140 + 20
+        assert!(State::from_bytes(&old).is_err());
+    }
+    for phase in [None, Some(1), Some(2)] {
+        let mut old = raw.clone();
+        old.extend([0x6d; 64]);
+        append_legacy_queue(&mut old, 1, phase);
+        assert!(State::from_bytes(&old).is_err());
+        refused(
+            &old,
+            call(boosts(1), method::ROOT_GET_TAP, tap(1, 0, 0, 1), 10),
+            status::MALFORMED,
         );
-        let mut expected = old.clone();
-        expected.reward.reward_sum += amount;
-        expected.total_locked += amount;
-        expected.votes = gated;
-        assert_eq!(st(&raw), expected);
     }
 }
 
 #[test]
 fn every_portion_is_floored_separately_and_shares_are_aggregated_per_level() {
-    let s = configured(1_000_000);
-    let mut s = s;
-    for (n, l) in [(1u16, 0u8), (2, 2), (3, 2), (4, 5)] {
-        s = ok(
-            &s,
-            call(
-                boosts(n),
-                method::ROOT_LEVEL_TRANSITION,
-                level(n, true, 0, l),
-                10,
-            ),
-        )
-        .0;
-    }
+    let mut s = effective_population(&configured(1_000_000), &[(0, 1), (2, 2), (5, 1)]);
     for (n, l, g) in [(1u16, 2u8, 1u128), (1, 2, 1), (2, 0, 1), (3, 5, 7)] {
         s = ok(
             &s,
@@ -1252,9 +1243,11 @@ fn an_adjustment_above_the_schedule_becomes_zero_and_the_call_proceeds() {
     }
     let mut r = config(900);
     r.reward_sum = u128::MAX;
-    assert!(ensure_balance(&mut r, T0 + 10));
+    let mut paused_cap = None;
+    assert!(ensure_balance(&mut r, &mut paused_cap, T0 + 10));
     assert_eq!(r.reward_adjustment, 0);
-    assert!(!ensure_balance(&mut r, T0 + 20));
+    assert_eq!(paused_cap, Some(900));
+    assert!(!ensure_balance(&mut r, &mut paused_cap, T0 + 20));
     // On the root: the tap that triggers the recalculation is accepted, and
     // its new epoch gets basicReward 0, so its request mints nothing.
     let mut cfg = config(900);
@@ -1302,19 +1295,288 @@ fn an_adjustment_above_the_schedule_becomes_zero_and_the_call_proceeds() {
 }
 
 #[test]
-fn all_events_are_sorted_and_bounded_and_patch_output_matches() {
-    let joined = |s: &[u8]| {
-        ok(
-            s,
-            call(
+fn reward_recovers_after_schedule_catches_up_without_repricing_frozen_epochs() {
+    // Start with a transferred adjustment whose minted sum leads the schedule
+    // at the next calculation, but not forever. The cap remains TVM's 900.
+    let mut cfg = config(900);
+    cfg.reward_period = 1_000;
+    cfg.min_reward_period = 10;
+    cfg.calc_reward_num = 1;
+    cfg.reward_sum = math::circulating(550) * 225 / 1000;
+    let (raw, _) = ok(
+        &fresh(),
+        call(multisig(), method::ROOT_SET_PARAMS, cfg.to_body(), 1),
+    );
+    let raw = effective_population(&raw, &[(9, 1)]);
+    let vectors = std::cell::RefCell::new(Vec::new());
+    let run = |raw: &[u8], c: Call| {
+        if std::env::var_os("TEE_REWARD_PAUSE_VECTORS").is_some() {
+            let input = testing::raw_input(raw, &c);
+            let (out, mints) = <MiningRoot as avm_contract_sdk::MintContract>::process_mint_message(
+                avm_contract_sdk::decode_message_input(&input).unwrap(),
+            );
+            let output = avm_contract_sdk::encode_mint_output(&out, &mints).unwrap();
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            vectors.borrow_mut().push(format!(
+                "{{\"name\":\"pause-{}-{}\",\"entrypoint\":\"process_message\",\"input\":\"{}\",\"output\":\"{}\",\"vm_status\":0,\"fuel_budget\":1031871955,\"output_cap\":1048576,\"direct\":true}}\n",
+                c.method, c.seq_no, hex(&input), hex(&output)
+            ));
+        }
+        ok(raw, c)
+    };
+    let take = |raw: &[u8], epoch, t| {
+        run(
+            raw,
+            at(
                 boosts(1),
-                method::ROOT_LEVEL_TRANSITION,
-                level(1, true, 0, 9),
-                10,
+                method::ROOT_GET_TAP,
+                tap(1, epoch, 9, 5),
+                epoch as u32 + 10,
+                T0 + t,
             ),
         )
-        .0
     };
+    let pay = |raw: &[u8], epoch, seq, t| {
+        run(
+            raw,
+            funded(at(
+                boosts(1),
+                method::ROOT_TAP_REWARD,
+                claim(1, epoch, &[(9, 5)]),
+                seq,
+                T0 + t,
+            )),
+        )
+    };
+    let (raw, _) = take(&raw, 1_000, 1);
+    let old = st(&raw).taps.last().unwrap().basic_reward;
+    assert_eq!(old, 900 * MINING_DUR_TAP);
+    let (raw, _) = take(&raw, 2_000, 11);
+    assert_eq!(st(&raw).reward.reward_adjustment, 0);
+    assert_eq!(st(&raw).paused_reward_cap, Some(900));
+    assert_eq!(st(&raw).taps.last().unwrap().basic_reward, 0);
+    // A previous positive epoch still pays; that mint cannot unpause a cut.
+    let (raw, o) = pay(&raw, 1_000, 2011, 21);
+    assert_eq!(requested_nackl(&o), old);
+    assert_eq!(st(&raw).reward.reward_last_time, T0 + 11);
+    // A second due recalculation is still above schedule.
+    let (raw, _) = take(&raw, 3_000, 22);
+    assert_eq!(st(&raw).reward.reward_adjustment, 0);
+    assert_eq!(st(&raw).paused_reward_cap, Some(900));
+    assert_eq!(st(&raw).taps.last().unwrap().basic_reward, 0);
+    // The schedule overtakes the sum; the next due calculation resumes, never
+    // increasing the pre-pause cap. Paused epochs stay frozen at zero.
+    let (raw, _) = take(&raw, 4_000, 1_000);
+    assert_eq!(st(&raw).reward.reward_adjustment, 900);
+    assert_eq!(st(&raw).paused_reward_cap, None);
+    assert_eq!(st(&raw).taps.last().unwrap().basic_reward, old);
+    let (raw, o) = pay(&raw, 2_000, 4011, 1_001);
+    assert_eq!(requested_nackl(&o), 0);
+    let (raw, o) = pay(&raw, 3_000, 4012, 1_002);
+    assert_eq!(requested_nackl(&o), 0);
+    let (raw, o) = pay(&raw, 4_000, 5001, 1_003);
+    assert_eq!(requested_nackl(&o), old);
+    assert_eq!(st(&raw).reward.reward_sum, cfg.reward_sum + 2 * old);
+    if let Some(path) = std::env::var_os("TEE_REWARD_PAUSE_VECTORS") {
+        std::fs::write(path, vectors.into_inner().concat()).unwrap();
+    }
+}
+
+#[test]
+fn pause_tail_is_strict_and_governance_zero_clears_it() {
+    let mut cfg = config(900);
+    cfg.reward_sum = math::circulating(550) * 225 / 1000;
+    cfg.reward_period = 1_000;
+    cfg.min_reward_period = 10;
+    cfg.calc_reward_num = 1;
+    let (raw, _) = ok(
+        &fresh(),
+        call(multisig(), method::ROOT_SET_PARAMS, cfg.to_body(), 1),
+    );
+    let raw = effective_population(&raw, &[(9, 1)]);
+    let c = at(
+        boosts(1),
+        method::ROOT_GET_TAP,
+        tap(1, 1000, 9, 5),
+        1010,
+        T0 + 11,
+    );
+    let (paused, out) = ok(&raw, c);
+    let state = st(&paused);
+    assert_eq!(state.paused_reward_cap, Some(900));
+    assert_eq!(&paused[paused.len() - 20..paused.len() - 16], b"RPSE");
+    assert_eq!(state.to_bytes(), paused);
+    let event = out
+        .event_intents
+        .iter()
+        .find(|e| e.event_name == event::ROOT_REWARD)
+        .unwrap();
+    assert_eq!(testing::field(event, "reward_adjustment"), Some(0));
+    for invalid in [
+        paused[..paused.len() - 1].to_vec(),
+        [paused.as_slice(), b"X"].concat(),
+        [paused.as_slice(), &paused[paused.len() - 20..]].concat(),
+        [&paused[..paused.len() - 16], &[0; 16]].concat(),
+    ] {
+        assert!(State::from_bytes(&invalid).is_err());
+    }
+    let mut invalid = state;
+    invalid.reward_configured = false;
+    assert!(State::from_bytes(&invalid.to_bytes()).is_err());
+    invalid.reward_configured = true;
+    invalid.reward.reward_adjustment = 1;
+    assert!(State::from_bytes(&invalid.to_bytes()).is_err());
+    // Explicit zero replaces the whole config, even if a temporary pause exists.
+    cfg.reward_adjustment = 0;
+    let (raw, _) = ok(
+        &paused,
+        at(
+            multisig(),
+            method::ROOT_SET_PARAMS,
+            cfg.to_body(),
+            1011,
+            T0 + 12,
+        ),
+    );
+    assert_eq!(st(&raw).paused_reward_cap, None);
+    let (raw, _) = ok(
+        &raw,
+        at(
+            boosts(1),
+            method::ROOT_GET_TAP,
+            tap(1, 2000, 9, 5),
+            2010,
+            T0 + 22,
+        ),
+    );
+    assert_eq!(st(&raw).paused_reward_cap, None);
+    let (raw, _) = ok(
+        &raw,
+        at(
+            boosts(1),
+            method::ROOT_GET_TAP,
+            tap(1, 3000, 9, 5),
+            3010,
+            T0 + 1_000,
+        ),
+    );
+    assert_eq!(st(&raw).reward.reward_adjustment, 0);
+    assert_eq!(st(&raw).paused_reward_cap, None);
+}
+
+#[test]
+fn a_rounded_zero_on_recovery_keeps_the_pause_cap_until_positive() {
+    // At t=1000 the due average is 499s. The schedule leads the minted sum
+    // by one base unit, so TVM integer division with cap=2 gives Some(0).
+    let mut cfg = config(2);
+    cfg.reward_period = 1_000;
+    cfg.min_reward_period = 10;
+    cfg.calc_reward_num = 1;
+    cfg.reward_sum = math::circulating(1_499) * 225 / 1000 - 1;
+    let (raw, _) = ok(
+        &fresh(),
+        call(multisig(), method::ROOT_SET_PARAMS, cfg.to_body(), 1),
+    );
+    let raw = effective_population(&raw, &[(9, 1)]);
+    let vectors = std::cell::RefCell::new(Vec::new());
+    let run = |raw: &[u8], c: Call| {
+        if std::env::var_os("TEE_REWARD_ROUNDED_ZERO_VECTORS").is_some() {
+            let input = testing::raw_input(raw, &c);
+            let (out, mints) = <MiningRoot as avm_contract_sdk::MintContract>::process_mint_message(
+                avm_contract_sdk::decode_message_input(&input).unwrap(),
+            );
+            let output = avm_contract_sdk::encode_mint_output(&out, &mints).unwrap();
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            vectors.borrow_mut().push(format!(
+                "{{\"name\":\"rounded-zero-{}-{}\",\"entrypoint\":\"process_message\",\"input\":\"{}\",\"output\":\"{}\",\"vm_status\":0,\"fuel_budget\":1031871955,\"output_cap\":1048576,\"direct\":true}}\n",
+                c.method, c.seq_no, hex(&input), hex(&output)
+            ));
+        }
+        ok(raw, c)
+    };
+    let take = |raw: &[u8], epoch, t| {
+        run(
+            raw,
+            at(
+                boosts(1),
+                method::ROOT_GET_TAP,
+                tap(1, epoch, 9, 5),
+                epoch as u32 + 10,
+                T0 + t,
+            ),
+        )
+    };
+    let (raw, _) = take(&raw, 1_000, 11);
+    assert_eq!(st(&raw).paused_reward_cap, Some(2));
+    let (raw, _) = take(&raw, 2_000, 22);
+    let previous = st(&raw);
+    assert_eq!(previous.paused_reward_cap, Some(2));
+    assert_eq!(math::adjustment(cfg.reward_sum, 499, 2, 1_000), Some(0));
+    let (raw, _) = take(&raw, 3_000, 1_000);
+    let rounded = st(&raw);
+    assert_eq!(rounded.reward.reward_period, 499);
+    assert_eq!(rounded.reward.reward_adjustment, 0);
+    assert_eq!(rounded.taps.last().unwrap().basic_reward, 0);
+    assert_eq!(rounded.paused_reward_cap, Some(2));
+    // An ordinary (not paused) recalculation remains exactly TVM's Some(0).
+    let mut ordinary = previous.reward;
+    ordinary.reward_adjustment = 2;
+    let mut no_pause = None;
+    assert!(ensure_balance(&mut ordinary, &mut no_pause, T0 + 1_000));
+    assert_eq!(ordinary.reward_adjustment, 0);
+    assert_eq!(no_pause, None);
+    let (raw, _) = take(&raw, 4_000, 2_000);
+    assert_eq!(st(&raw).reward.reward_adjustment, 2);
+    assert_eq!(st(&raw).paused_reward_cap, None);
+    // No retroactive issuance from the zero-valued epoch; the new one pays.
+    let (raw, out) = run(
+        &raw,
+        funded(at(
+            boosts(1),
+            method::ROOT_TAP_REWARD,
+            claim(1, 3_000, &[(9, 5)]),
+            4011,
+            T0 + 2_001,
+        )),
+    );
+    assert_eq!(requested_nackl(&out), 0);
+    let (_, out) = run(
+        &raw,
+        funded(at(
+            boosts(1),
+            method::ROOT_TAP_REWARD,
+            claim(1, 4_000, &[(9, 5)]),
+            5001,
+            T0 + 2_002,
+        )),
+    );
+    assert_eq!(requested_nackl(&out), 2 * MINING_DUR_TAP);
+    if let Some(path) = std::env::var_os("TEE_REWARD_ROUNDED_ZERO_VECTORS") {
+        std::fs::write(path, vectors.into_inner().concat()).unwrap();
+    }
+}
+
+#[test]
+fn real_zero_after_schedule_calculation_is_not_a_pause() {
+    let mut cfg = config(900);
+    cfg.reward_sum = math::circulating(2_000_000_001) * 225 / 1000;
+    let mut cap = None;
+    // At the terminal schedule, exact equality is Some(0), not underflow.
+    assert!(ensure_balance(&mut cfg, &mut cap, T0 + 2_000_000_001));
+    assert_eq!(cfg.reward_adjustment, 0);
+    assert_eq!(cap, None);
+    // If already paused, the retained cap never produces extra issuance when
+    // the terminal schedule cannot grow further.
+    let mut cap = Some(900);
+    cfg.min_reward_period = 1;
+    assert!(ensure_balance(&mut cfg, &mut cap, T0 + 2_000_000_003));
+    assert_eq!(cfg.reward_adjustment, 0);
+    assert_eq!(cap, Some(900));
+}
+
+#[test]
+fn all_events_are_sorted_and_bounded_and_patch_output_matches() {
+    let joined = |s: &[u8]| effective_population(s, &[(9, 1)]);
     let max_tap = tap(1, 0, 9, u64::MAX.into());
     let mut c = call(boosts(1), method::ROOT_GET_TAP, max_tap.clone(), 10);
     c.mode = StateOutputMode::DataPatchList;
@@ -1469,16 +1731,7 @@ fn a_basic_reward_overflow_refuses_the_tap_that_creates_the_record() {
 
 #[test]
 fn an_i128_overflow_refuses_the_whole_reward_request() {
-    let joined = ok(
-        &pinned(u128::from(u64::MAX) / MINING_DUR_TAP),
-        call(
-            boosts(1),
-            method::ROOT_LEVEL_TRANSITION,
-            level(1, true, 0, 0),
-            10,
-        ),
-    )
-    .0;
+    let joined = effective_population(&pinned(u128::from(u64::MAX) / MINING_DUR_TAP), &[(0, 1)]);
     let (s, _) = ok(
         &joined,
         call(
@@ -1648,47 +1901,25 @@ fn a_refused_reward_is_forfeited_and_nothing_is_owed() {
             assert!(o.event_intents.is_empty() && o.outbound_intents.is_empty());
         }
     }
-    // A tail of an earlier build (a former minter and its owed list) is
-    // dropped on the next write and nothing in it is paid.
+    // Old minter custody and owed queues are not state formats of this market.
     let mut old = raw.clone();
     old.extend([0; 64]);
     old.extend(0u16.to_le_bytes());
     old.extend(1u16.to_le_bytes());
     old.extend(boosts(1).0);
     old.extend(40u128.to_le_bytes());
-    assert_eq!(st(&old), st(&raw));
-    // Only the known shapes of such a tail decode.
-    for bad in [&[0u8][..], &[7, 7, 7]] {
-        let mut corrupt = old.clone();
-        corrupt.extend(bad);
-        assert!(State::from_bytes(&corrupt).is_err());
-    }
-    let (s, o) = ok(
+    assert!(State::from_bytes(&old).is_err());
+    refused(
         &old,
-        call(
-            boosts(1),
-            method::ROOT_LEVEL_TRANSITION,
-            level(1, true, 0, 0),
-            10,
-        ),
+        call(boosts(1), method::ROOT_GET_TAP, tap(1, 0, 0, 1), 10),
+        status::MALFORMED,
     );
-    assert!(o.outbound_intents.is_empty());
-    assert_eq!(s.len(), st(&s).to_bytes().len());
-    assert!(s.len() < old.len());
 }
 
 #[test]
 fn only_work_of_an_eligible_provider_is_tapped_and_paid() {
     let s = configured(1_000);
-    let (s, _) = ok(
-        &s,
-        call(
-            boosts(1),
-            method::ROOT_LEVEL_TRANSITION,
-            level(1, true, 0, 0),
-            10,
-        ),
-    );
+    let s = effective_population(&s, &[(0, 1)]);
     let stranger = [0x5e; 32];
     let foreign = TapInput {
         amount: 5,
@@ -1748,7 +1979,6 @@ fn only_work_of_an_eligible_provider_is_tapped_and_paid() {
     assert_eq!(reward_of(&o.outbound_intents[0]).amount, 330_000);
     // A root deployed with the vote exempts no work without a provider; the
     // upgrade test covers work held from before the gating.
-    assert_eq!(st(&s).votes.gated_from, Some(0));
     let (_, o) = ok(
         &s,
         funded(call(
@@ -1781,8 +2011,7 @@ fn only_work_of_an_eligible_provider_is_tapped_and_paid() {
         .any(|e| e.event_name == event::ROOT_INELIGIBLE));
 
     // Work without a provider from before the gating epoch still taps.
-    let mut upgraded = st(&s);
-    upgraded.votes.gated_from = Some(1_000);
+    let upgraded = st(&s);
     let upgraded = upgraded.to_bytes();
     let legacy = |epoch: u64| {
         TapInput {
@@ -1827,7 +2056,7 @@ fn idle_intervals_are_clipped_to_the_eligible_chain_time() {
     };
     let paid = |c: Call| {
         let mut c = c;
-        c.value = vec![(SHELL_CURRENCY_ID, REPLY_ROUTE)];
+        c.value = vec![(SHELL_CURRENCY_ID, tee_market_api::ROOT_IDLE_REPLY_FUNDING)];
         c
     };
     let credit = |o: &MessageOutput| {
@@ -1874,7 +2103,10 @@ fn idle_intervals_are_clipped_to_the_eligible_chain_time() {
         status::UNAUTHORIZED,
     );
     let mut short = call(boosts(1), method::ROOT_IDLE, idle(PROVIDER, 100, 200), 10);
-    short.value = vec![(SHELL_CURRENCY_ID, REPLY_ROUTE - 1)];
+    short.value = vec![(
+        SHELL_CURRENCY_ID,
+        tee_market_api::ROOT_IDLE_REPLY_FUNDING - 1,
+    )];
     refused(&s, short, status::NOT_COVERED);
     let (_, o) = ok(
         &s,
@@ -1925,9 +2157,17 @@ fn idle_intervals_are_clipped_to_the_eligible_chain_time() {
 
 #[test]
 fn a_canonical_book_paying_every_page_gets_the_whole_eligibility_list() {
-    let book = k1::book(&shared(), &[5; 32], 0);
+    let book = k1::book(
+        &shared(),
+        &tee_market_api::ModelName::new(b"model").unwrap(),
+        0,
+    );
     let body = tee_market_api::EligibilityList {
-        model_hash: [5; 32],
+        model_hash: [
+            147, 114, 196, 112, 238, 173, 213, 236, 217, 195, 199, 76, 43, 60, 182, 51, 248, 226,
+            242, 250, 215, 153, 37, 10, 15, 112, 214, 82, 182, 184, 37, 228,
+        ],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
         flags: 0,
     }
     .to_body();
@@ -1949,20 +2189,38 @@ fn a_canonical_book_paying_every_page_gets_the_whole_eligibility_list() {
     }
     let n = s.votes.listed.len() as u64;
     let s = s.to_bytes();
-    refused(&s, paid(book, 2 * REPLY_ROUTE - 1), status::NOT_COVERED);
     refused(
         &s,
-        paid(Address([0x44; 64]), 2 * REPLY_ROUTE),
+        paid(book, 2 * tee_market_api::BOOK_ELIGIBILITY_PAGE_FUNDING - 1),
+        status::NOT_COVERED,
+    );
+    refused(
+        &s,
+        paid(
+            Address([0x44; 64]),
+            2 * tee_market_api::BOOK_ELIGIBILITY_PAGE_FUNDING,
+        ),
         status::UNAUTHORIZED,
     );
-    let (_, o) = ok(&s, paid(book, 2 * REPLY_ROUTE));
+    let mut wrong = tee_market_api::EligibilityList::from_body(&body).unwrap();
+    wrong.model_name = tee_market_api::ModelName::new(b"other").unwrap();
+    let mut wrong_call = paid(book, 2 * tee_market_api::BOOK_ELIGIBILITY_PAGE_FUNDING);
+    wrong_call.body = wrong.to_body();
+    refused(&s, wrong_call, status::UNAUTHORIZED);
+    let (_, o) = ok(
+        &s,
+        paid(book, 2 * tee_market_api::BOOK_ELIGIBILITY_PAGE_FUNDING),
+    );
     let pages: Vec<_> = o
         .outbound_intents
         .iter()
         .map(|m| {
             assert_eq!(m.destination, avm(book));
             assert_eq!(m.method_id, method::BOOK_ELIGIBILITY_PAGE);
-            assert_eq!(m.fuel_fee_shells, MINING_FUEL);
+            assert_eq!(
+                m.fuel_fee_shells,
+                tee_market_api::BOOK_ELIGIBILITY_PAGE_FUEL
+            );
             assert!(m.extra.is_empty());
             tee_market_api::EligibilityPage::from_body(&m.body).unwrap()
         })
@@ -2000,15 +2258,7 @@ fn a_canonical_book_paying_every_page_gets_the_whole_eligibility_list() {
 #[test]
 fn only_work_of_an_accepted_boosts_code_is_tapped_paid_and_idle_credited() {
     let s = configured(1_000);
-    let (s, _) = ok(
-        &s,
-        call(
-            boosts(1),
-            method::ROOT_LEVEL_TRANSITION,
-            level(1, true, 0, 0),
-            10,
-        ),
-    );
+    let s = effective_population(&s, &[(0, 1)]);
     let other = [0x0c; 32];
     let tap_with = |code: [u8; 32]| {
         TapInput {
@@ -2238,7 +2488,7 @@ fn epoch_coefficients_are_mandatory_frozen_at_creation_and_encoded_once() {
     assert_eq!(epoch.coefficients.as_slice(), expected.as_slice());
     assert_eq!(
         state.len() - before.len(),
-        8 + 16 + 8 * MAMABOARD_LEVELS + 8 * MAMABOARD_VECTOR_SIZE
+        8 + 16 + 8 * MAMABOARD_LEVELS + 8 * MAMABOARD_VECTOR_SIZE + 8 + 8 * MAMABOARD_LEVELS
     );
     let encoded = epoch.to_bytes();
     assert_eq!(
@@ -2336,4 +2586,1044 @@ fn level_transitions_move_the_aggregate_by_their_imported_and_unlocked_deltas_in
         ),
         status::MALFORMED,
     );
+}
+
+#[test]
+fn zerostate_refuses_mining_until_tvm_parameters_are_installed() {
+    let state = unconfigured();
+    let before = st(&state);
+    assert!(!before.reward_configured);
+    assert_eq!(before.total_locked, 0);
+    assert!(before.taps.is_empty());
+    refused(
+        &state,
+        call(boosts(1), method::ROOT_GET_TAP, tap(1, 0, 0, 1), 1),
+        status::NOT_READY,
+    );
+    let claim = TapReward {
+        wallet_key: key(1),
+        epoch: 0,
+        portions: Vec::new(),
+        code: CODE,
+    };
+    let mint_call = call(boosts(1), method::ROOT_TAP_REWARD, claim.to_body(), 1);
+    let raw = testing::raw_input(&state, &mint_call);
+    let output = <MiningRoot as avm_contract_sdk::MintContract>::process_mint_message(
+        avm_contract_sdk::decode_message_input(&raw).unwrap(),
+    );
+    assert_eq!(output.0.status_code, status::NOT_READY);
+    assert!(output.1.is_empty());
+    assert!(output.0.state_update.is_none());
+    // Custody accounting and governance are usable while emission is disabled.
+    let (state, _) = ok(
+        &state,
+        call(
+            boosts(1),
+            method::ROOT_LEVEL_TRANSITION,
+            LevelUpdate {
+                wallet_key: key(1),
+                join: true,
+                old_level: 0,
+                new_level: 0,
+                imported: 12,
+                unlocked: 0,
+            }
+            .to_body(),
+            1,
+        ),
+    );
+    assert_eq!(st(&state).total_locked, 12);
+    assert!(!st(&state).reward_configured);
+    let params = RewardConfig::genesis(42);
+    let (configured, installed) = ok(
+        &state,
+        call(multisig(), method::ROOT_SET_PARAMS, params.to_body(), 1),
+    );
+    let ready = installed
+        .event_intents
+        .iter()
+        .find(|e| e.event_name == event::ROOT_REWARD_READY)
+        .unwrap();
+    assert_eq!(ready.kind, EventKind::Internal);
+    assert_eq!(ready.event_class, tee_market_api::ROOT_REWARD_READY_CLASS);
+    assert_eq!(ready.topics, vec![me().0.to_vec()]);
+    assert_eq!(testing::field(ready, "configured"), Some(1));
+    assert_eq!(
+        tee_market_api::ROOT_REWARD_READY_CLASS,
+        u64::from_le_bytes(
+            tee_market_api::blake3::hash(event::ROOT_REWARD_READY.as_bytes())[..8]
+                .try_into()
+                .unwrap()
+        )
+    );
+    assert!(st(&configured).reward_configured);
+    assert_eq!(st(&configured).reward, params);
+    assert_eq!(st(&configured).total_locked, 12);
+    assert_eq!(st(&configured).shared, before.shared);
+    // A configured zero adjustment is present, and must not be confused with absence.
+    let (_, output) = ok(
+        &configured,
+        call(boosts(1), method::ROOT_GET_TAP, tap(1, 0, 0, 1), 1),
+    );
+    assert_eq!(output.status_code, 0);
+}
+
+#[test]
+fn every_set_params_publishes_readiness_and_old_root_state_is_refused() {
+    let configured = configured(7);
+    let mut truncated = configured.clone();
+    let marker = truncated.windows(4).position(|w| w == b"RCFG").unwrap();
+    truncated.truncate(marker);
+    assert!(State::from_bytes(&truncated).is_err());
+    for initial in [unconfigured(), configured] {
+        let before = st(&initial);
+        let mut current = initial;
+        for adjustment in [11, 13] {
+            let params = config(adjustment);
+            let (next, output) = ok(
+                &current,
+                call(multisig(), method::ROOT_SET_PARAMS, params.to_body(), 1),
+            );
+            let events: Vec<_> = output
+                .event_intents
+                .iter()
+                .filter(|e| e.event_name == event::ROOT_REWARD_READY)
+                .collect();
+            assert_eq!(events.len(), 1);
+            let event = events[0];
+            assert_eq!(event.kind, EventKind::Internal);
+            assert_eq!(event.event_class, tee_market_api::ROOT_REWARD_READY_CLASS);
+            assert_eq!(event.topics, vec![me().0.to_vec()]);
+            assert_eq!(testing::field(event, "configured"), Some(1));
+            let after = st(&next);
+            assert!(after.reward_configured);
+            assert_eq!(after.reward, params);
+            assert_eq!(after.total_locked, before.total_locked);
+            assert_eq!(after.levels, before.levels);
+            assert_eq!(after.taps, before.taps);
+            current = next;
+        }
+    }
+}
+
+#[test]
+fn receive_callback_and_upgrade_witness_windows_without_rewriting_private_bytes() {
+    for mode in [StateOutputMode::FullReplace, StateOutputMode::DataPatchList] {
+        for removal in [false, true] {
+            for kind in 0..3 {
+                let mut before = st(&fresh());
+                // A stored epoch exercises the complete header/taps/coefficients
+                // width before the length-delimited vote section.
+                before.taps = vec![TapEpoch {
+                    epoch: 1000,
+                    basic_reward: 41,
+                    taps: [17; MAMABOARD_LEVELS],
+                    coefficients: [29; MAMABOARD_VECTOR_SIZE],
+                }];
+                before.votes.listed = vec![vote::Listed {
+                    endpoint: PROVIDER,
+                    admitted_epoch: if removal { 0 } else { 6000 },
+                    admitted_at: if removal { T0 - 100 } else { vote::PENDING },
+                    removed: removal.then_some((7000, T0)),
+                }];
+                let private_tail = b"future private state bytes, not a minter queue";
+                let mut raw = before.to_bytes();
+                raw.extend_from_slice(private_tail);
+                let mut c = match kind {
+                    0 => call(a(19), method::RECEIVE, common::abi_bytes(b"{}"), 6002),
+                    1 => reward_callback_call(a(19), MINTER_MINT, 0),
+                    _ => {
+                        let mut body = b"ACUG".to_vec();
+                        body.extend([33; 32]);
+                        body.extend([44; 32]);
+                        body.extend([0; 4]);
+                        call(multisig(), method::CODE_UPGRADE, body, 6002)
+                    }
+                };
+                c.mode = mode;
+                c.seq_no = 6002;
+                c.time = T0 + 70;
+                let output = testing::call::<MiningRoot>(&raw, c);
+                assert_eq!(output.status_code, 0, "{kind} {removal} {output:?}");
+                assert!(output.outbound_intents.is_empty() && output.callback_intents.is_empty());
+                assert_eq!(output.event_intents.len(), usize::from(kind == 2));
+                assert_eq!(output.code_upgrade_intent.is_some(), kind == 2);
+                let actual = testing::applied(&raw, &output);
+                let mut expected = before.clone();
+                expected.votes.witness(6002, T0 + 70);
+                let mut wanted = expected.to_bytes();
+                wanted.extend_from_slice(private_tail);
+                assert_eq!(actual, wanted, "{kind} {removal}");
+                assert!(matches!(
+                    (mode, output.state_update),
+                    (
+                        StateOutputMode::FullReplace,
+                        Some(StateUpdate::FullReplace(_))
+                    ) | (
+                        StateOutputMode::DataPatchList,
+                        Some(StateUpdate::DataPatchList(_))
+                    )
+                ));
+                // The normal idle path uses the earlier successful message's witness.
+                let idle = tee_market_api::Idle {
+                    wallet_key: key(1),
+                    endpoint: PROVIDER,
+                    earned_from: (T0 - 100).into(),
+                    earned_to: (T0 + 100).into(),
+                    code: CODE,
+                };
+                let mut req = call(
+                    boosts(1),
+                    method::ROOT_IDLE,
+                    idle.to_body(),
+                    if removal { 7500 } else { 6500 },
+                );
+                req.time = T0 + 100;
+                req.value = vec![(SHELL_CURRENCY_ID, tee_market_api::ROOT_IDLE_REPLY_FUNDING)];
+                let result = testing::call::<MiningRoot>(&expected.to_bytes(), req);
+                assert_eq!(result.status_code, 0, "{result:?}");
+                let credit =
+                    tee_market_api::IdleCredit::from_body(&result.outbound_intents[0].body)
+                        .unwrap();
+                assert_eq!(
+                    (credit.earned_from, credit.earned_to),
+                    if removal {
+                        ((T0 - 100).into(), (T0 + 70).into())
+                    } else {
+                        ((T0 + 70).into(), (T0 + 100).into())
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_receive_callback_and_upgrade_do_not_commit_window_witnesses() {
+    let mut state = st(&fresh());
+    state.votes.listed[0].admitted_epoch = 6000;
+    state.votes.listed[0].admitted_at = vote::PENDING;
+    let raw = state.to_bytes();
+    let mut bad_receive = call(
+        a(19),
+        method::RECEIVE,
+        common::abi_bytes(b"{\"extra\":1}"),
+        6002,
+    );
+    bad_receive.time = T0 + 70;
+    refused(&raw, bad_receive, status::MALFORMED);
+    let mut callback = reward_callback_call(a(19), MINTER_MINT, 0);
+    callback.from = Caller::External([19; 32]);
+    callback.seq_no = 6002;
+    callback.time = T0 + 70;
+    refused(&raw, callback, status::MALFORMED);
+    let mut body = b"ACUG".to_vec();
+    body.extend([33; 32]);
+    body.extend([44; 32]);
+    body.extend([0; 4]);
+    let mut upgrade = call(a(19), method::CODE_UPGRADE, body, 6002);
+    upgrade.time = T0 + 70;
+    refused(&raw, upgrade, status::UNAUTHORIZED);
+}
+
+#[test]
+fn empty_current_votes_witness_but_malformed_votes_preserve_upgrade_paths() {
+    for mode in [StateOutputMode::FullReplace, StateOutputMode::DataPatchList] {
+        let mut legacy = st(&fresh());
+        legacy.votes.boosts_codes.clear();
+        legacy.votes.listed[0].admitted_epoch = 6000;
+        legacy.votes.listed[0].admitted_at = vote::PENDING;
+        let raw = legacy.to_bytes();
+        let votes = legacy.votes.to_bytes();
+        let offsets: Vec<_> = raw
+            .windows(votes.len())
+            .enumerate()
+            .filter(|(_, window)| *window == votes.as_slice())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(offsets.len(), 1);
+        let mut malformed = raw.clone();
+        malformed[offsets[0]..offsets[0] + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        for kind in 0..3 {
+            let mut c = match kind {
+                0 => call(a(19), method::RECEIVE, common::abi_bytes(b"{}"), 6002),
+                1 => reward_callback_call(a(19), MINTER_MINT, 0),
+                _ => {
+                    let mut body = b"ACUG".to_vec();
+                    body.extend([33; 32]);
+                    body.extend([44; 32]);
+                    body.extend([0; 4]);
+                    call(multisig(), method::CODE_UPGRADE, body, 6002)
+                }
+            };
+            c.mode = mode;
+            c.seq_no = 6002;
+            c.time = T0 + 70;
+            let output = testing::call::<MiningRoot>(&raw, c.clone());
+            assert_eq!(output.status_code, 0, "{kind} {output:?}");
+            let after = st(&testing::applied(&raw, &output));
+            assert_eq!(after.votes.listed[0].admitted_at, T0 + 70);
+            assert!(after.votes.boosts_codes.is_empty());
+            assert_eq!(after.reward, legacy.reward);
+            assert_eq!(after.total_locked, legacy.total_locked);
+            let output = testing::call::<MiningRoot>(&malformed, c);
+            assert_eq!(output.status_code, 0, "{kind} {output:?}");
+            assert_eq!(testing::applied(&malformed, &output), malformed);
+            assert!(output.outbound_intents.is_empty() && output.callback_intents.is_empty());
+            assert_eq!(output.event_intents.len(), usize::from(kind == 2));
+            assert_eq!(output.code_upgrade_intent.is_some(), kind == 2);
+        }
+    }
+}
+
+mod external_events;
+mod paid_history;
+mod reward_bounds;
+
+#[test]
+fn receive_witnesses_small_and_large_window_sets_with_stored_epochs() {
+    for (windows, epochs) in [(1usize, 1usize), (1000, MAX_TAP_EPOCHS)] {
+        let mut before = st(&fresh());
+        before.epoch_start = 64_000;
+        before.taps = (0..epochs)
+            .map(|i| TapEpoch {
+                epoch: (i as u64) * REWARD_EPOCH_BLOCKS,
+                basic_reward: 41,
+                taps: [17; MAMABOARD_LEVELS],
+                coefficients: [29; MAMABOARD_VECTOR_SIZE],
+            })
+            .collect();
+        before.votes.listed = (0..windows)
+            .map(|i| {
+                let mut endpoint = [0x9d; 32];
+                endpoint[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                vote::Listed {
+                    endpoint,
+                    admitted_epoch: 64_000,
+                    admitted_at: vote::PENDING,
+                    removed: Some((65_000, T0)),
+                }
+            })
+            .collect();
+        let raw = before.to_bytes();
+        for mode in [StateOutputMode::FullReplace, StateOutputMode::DataPatchList] {
+            let mut c = call(a(19), method::RECEIVE, common::abi_bytes(b"{}"), 64_002);
+            c.mode = mode;
+            c.time = T0 + 70;
+            c.fuel = tee_market_api::MINING_FUEL;
+            let output = testing::call::<MiningRoot>(&raw, c.clone());
+            assert_eq!(output.status_code, 0, "{windows} {mode:?} {output:?}");
+            let mut expected = before.clone();
+            expected.votes.witness(64_002, T0 + 70);
+            assert_eq!(testing::applied(&raw, &output), expected.to_bytes());
+            assert!(
+                output.event_intents.is_empty()
+                    && output.outbound_intents.is_empty()
+                    && output.callback_intents.is_empty()
+            );
+            assert!(output.code_upgrade_intent.is_none());
+            assert!(matches!(
+                (mode, &output.state_update),
+                (
+                    StateOutputMode::FullReplace,
+                    Some(StateUpdate::FullReplace(_))
+                ) | (
+                    StateOutputMode::DataPatchList,
+                    Some(StateUpdate::DataPatchList(_))
+                )
+            ));
+            if let Some(dir) = std::env::var_os("TEEMINER_ROOT_RECEIVE_CAPTURES") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let name = format!(
+                    "receive-{windows}-windows-{epochs}-epochs-{}",
+                    if mode == StateOutputMode::FullReplace {
+                        "full"
+                    } else {
+                        "patch"
+                    }
+                );
+                std::fs::write(
+                    dir.join(format!("{name}.jsonl")),
+                    testing::vector::<MiningRoot>(&name, &raw, &c),
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join(format!("{name}.input.bin")),
+                    testing::raw_input(&raw, &c),
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join(format!("{name}.expected.bin")),
+                    avm_contract_sdk::encode_message_output(&output).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+    }
+}
+
+mod event_records;
+mod work_without_a_provider;
+
+#[test]
+fn population_cuts_include_no_work_boundaries_and_use_receiver_epoch_for_late_transitions() {
+    let raw = effective_population(&configured(1000), &[(0, 1), (89, 1)]);
+    // The first miner's tap freezes epoch zero before the other miner has tapped.
+    let (raw, _) = ok(
+        &raw,
+        call(boosts(1), method::ROOT_GET_TAP, tap(1, 0, 0, 100), 10),
+    );
+    let before = st(&raw).taps[0].clone();
+    assert!(before.coefficients[89] > 0);
+    assert_eq!(before.coefficients[90], 0);
+    // A cross-thread transition is processed at a later logical epoch; its
+    // activation must be the receiver's next epoch, not its origin's epoch.
+    let o = testing::call_with_callback_request::<MiningRoot>(
+        &raw,
+        call(
+            boosts(2),
+            method::ROOT_LEVEL_TRANSITION,
+            level(2, false, 89, 90),
+            3_120,
+        ),
+        method::ROOT_LEVEL_TRANSITION,
+    );
+    assert_eq!(o.status_code, 0);
+    assert_eq!(
+        <(u64, u8)>::from_body(&o.callback_result_body).unwrap(),
+        (4_000, 90)
+    );
+    let raw = testing::applied(&raw, &o);
+    let st1 = st(&raw);
+    assert_eq!(st1.levels[90], 1);
+    let cuts = &st1.population;
+    assert_eq!(
+        cuts.iter().map(|c| c.epoch).collect::<Vec<_>>(),
+        vec![0, 1000, 2000, 3000]
+    );
+    assert!(cuts.iter().all(|c| c.levels[89] == 1 && c.levels[90] == 0));
+    // Late work on previously untouched epoch 2000 must use its old count cut.
+    let (raw, _) = ok(
+        &raw,
+        call(
+            boosts(2),
+            method::ROOT_GET_TAP,
+            tap(2, 2000, 89, 100),
+            4_050,
+        ),
+    );
+    let after = st(&raw);
+    let late = after.taps.iter().find(|t| t.epoch == 2000).unwrap();
+    let next = after.taps.iter().find(|t| t.epoch == 4000).unwrap();
+    assert!(late.coefficients[89] > 0);
+    assert_eq!(late.coefficients[90], 0);
+    assert_eq!(next.coefficients[89], 0);
+    assert!(next.coefficients[90] > 0);
+    assert_eq!(after.taps[0], before);
+}
+
+#[test]
+fn epoch_level_wire_requires_current_version_and_native_result_route() {
+    let raw = configured(1000);
+    for imported in [0, 900] {
+        let update = LevelUpdate {
+            wallet_key: key(2),
+            join: true,
+            old_level: 0,
+            new_level: 1,
+            unlocked: 0,
+            imported,
+        };
+        let old = update.to_body();
+        let versioned = EpochLevelUpdate(update).to_body();
+        // This is the exact decoder used by the legacy Root before touching counts.
+        assert_eq!(args::<LevelUpdate>(&old).unwrap(), update);
+        assert_eq!(args::<LevelUpdate>(&versioned), Err(status::MALFORMED));
+        let c = call(
+            boosts(2),
+            method::ROOT_LEVEL_TRANSITION,
+            versioned.clone(),
+            10,
+        );
+        let refusal = testing::call::<MiningRoot>(&raw, c.clone());
+        assert_eq!(refusal.status_code, status::MALFORMED);
+        assert!(refusal.state_update.is_none() && refusal.event_intents.is_empty());
+        let accepted = testing::call_with_callback_request::<MiningRoot>(
+            &raw,
+            c,
+            method::ROOT_LEVEL_TRANSITION,
+        );
+        assert_eq!(accepted.status_code, 0);
+        assert_eq!(
+            <(u64, u8)>::from_body(&accepted.callback_result_body).unwrap(),
+            (1000, 1)
+        );
+        let after = st(&testing::applied(&raw, &accepted));
+        assert_eq!(after.levels[1], 1);
+        assert_eq!(after.total_locked, imported);
+        let mut legacy_call = Call::new(
+            avm(me()),
+            Caller::Internal(avm(boosts(2))),
+            method::ROOT_LEVEL_TRANSITION,
+            old,
+            T0,
+        );
+        legacy_call.value = vec![(SHELL_CURRENCY_ID, tee_market_api::ROOT_FEE)];
+        let legacy = testing::call_with_callback_request::<MiningRoot>(&raw, legacy_call, 1);
+        assert_eq!(legacy.status_code, status::MALFORMED);
+        assert!(legacy.state_update.is_none() && legacy.event_intents.is_empty());
+    }
+}
+
+#[cfg(feature = "provider-eligibility-prototype")]
+#[test]
+fn native_code_approval_ring_preserves_original_cutoffs_and_external_event() {
+    use avm_contract_sdk::{
+        decode_event_fields, EventField, EventKind, EventValue, StateOutputMode,
+    };
+    use tee_market_api::provider_code_approval::{Approval, Snapshot, EVENT_CLASS, EVENT_NAME};
+    let other = [0x31; 32];
+    let retained = Approval {
+        code: CODE,
+        from_epoch: 0,
+        from_time: 0,
+    };
+    let admitted = Approval {
+        code: other,
+        from_epoch: 2000,
+        from_time: T0 + 100,
+    };
+    let readmitted = Approval {
+        code: CODE,
+        from_epoch: 5000,
+        from_time: T0 + 400,
+    };
+    let mut raw = fresh();
+    let mut vectors = alloc::string::String::new();
+    for (name, seq, time, codes, expected) in [
+        (
+            "approval-append",
+            1500,
+            T0 + 100,
+            vec![CODE, other],
+            vec![retained, admitted],
+        ),
+        (
+            "approval-retain-reorder",
+            2500,
+            T0 + 200,
+            vec![other, CODE],
+            vec![admitted, retained],
+        ),
+        (
+            "approval-remove",
+            3500,
+            T0 + 300,
+            vec![other],
+            vec![admitted],
+        ),
+        (
+            "approval-readd",
+            4500,
+            T0 + 400,
+            vec![CODE, other],
+            vec![readmitted, admitted],
+        ),
+        (
+            "approval-repeat",
+            5500,
+            T0 + 500,
+            vec![CODE, other],
+            vec![readmitted, admitted],
+        ),
+    ] {
+        let mut c = at(
+            multisig(),
+            method::ROOT_SET_BOOSTS_CODES,
+            codes.to_body(),
+            seq,
+            time,
+        );
+        c.mode = StateOutputMode::DataPatchList;
+        // Actual native SDK ABI input and output, not a hand-built event.
+        let input = testing::raw_input(&raw, &c);
+        let out = MiningRoot::process_message(decode_message_input(&input).unwrap());
+        assert_eq!(out.status_code, 0, "{name}");
+        assert!(out.outbound_intents.is_empty() && out.callback_intents.is_empty());
+        assert_eq!(out.event_intents.len(), 2, "{name}");
+        let external = &out.event_intents[0];
+        assert_eq!(external.kind, EventKind::External);
+        assert_eq!(external.event_name, event::ROOT_BOOSTS_CODES);
+        assert_eq!(external.topics, vec![me().0.to_vec()]);
+        assert_eq!(
+            external.fields_binary,
+            common::event_fields(&[("codes", EventValue::Data(codes.concat()))])
+        );
+        let internal = &out.event_intents[1];
+        assert_eq!(internal.kind, EventKind::Internal);
+        assert_eq!(internal.event_class, EVENT_CLASS);
+        assert_eq!(internal.event_name, EVENT_NAME);
+        assert_eq!(internal.topics, vec![me().0.to_vec()]);
+        assert!(testing::event_size(internal) <= 500);
+        let fields = decode_event_fields(&internal.fields_binary).unwrap();
+        let [EventField {
+            name: field,
+            value: EventValue::Data(bytes),
+        }] = fields.as_slice()
+        else {
+            panic!("approval wire")
+        };
+        assert_eq!(field, "approvals");
+        assert_eq!(bytes.len(), 1 + 44 * expected.len());
+        let snapshot = Snapshot::from_bytes(bytes).unwrap();
+        assert_eq!(snapshot.approvals, expected, "{name}");
+        raw = testing::applied(&raw, &out);
+        let s = st(&raw);
+        assert_eq!(
+            s.votes
+                .boosts_codes
+                .iter()
+                .map(|e| Approval {
+                    code: e.code,
+                    from_epoch: e.from_epoch,
+                    from_time: e.from_time
+                })
+                .collect::<Vec<_>>(),
+            expected
+        );
+        if std::env::var_os("ROOT_CODE_APPROVAL_VECTORS").is_some() {
+            let hex = |b: &[u8]| {
+                b.iter()
+                    .map(|x| alloc::format!("{x:02x}"))
+                    .collect::<alloc::string::String>()
+            };
+            let encoded = encode_message_output(&out).unwrap();
+            vectors+=&alloc::format!("{{\"name\":\"{name}\",\"entrypoint\":\"process_message\",\"input\":\"{}\",\"output\":\"{}\",\"vm_status\":0,\"fuel_budget\":2000000,\"output_cap\":1048576,\"direct\":true}}\n",hex(&input),hex(&encoded));
+        }
+    }
+    // Invalid/unauthorized code changes must not publish the trusted ring.
+    refused(
+        &raw,
+        at(
+            a(42),
+            method::ROOT_SET_BOOSTS_CODES,
+            vec![CODE].to_body(),
+            6000,
+            T0 + 600,
+        ),
+        status::UNAUTHORIZED,
+    );
+    refused(
+        &raw,
+        at(
+            multisig(),
+            method::ROOT_SET_BOOSTS_CODES,
+            vec![CODE, CODE].to_body(),
+            6000,
+            T0 + 600,
+        ),
+        status::MALFORMED,
+    );
+    if let Some(path) = std::env::var_os("ROOT_CODE_APPROVAL_VECTORS") {
+        std::fs::write(path, vectors).unwrap();
+    }
+}
+
+#[cfg(feature = "provider-eligibility-prototype")]
+#[test]
+fn fresh_event_authority_counts_every_currently_approved_boosts_version() {
+    use tee_market_api::provider_code_approval::{Snapshot, EVENT_CLASS};
+    const NEXT_CODE: [u8; 32] = [9; 32];
+    let mut state = st(&configured(1_000));
+    state.shared.ids.packages.boosts = [0x93; 32];
+    state.votes.listed.clear();
+    state.votes.boosts_codes = vec![crate::vote::BoostsCode {
+        code: CODE,
+        from_epoch: 0,
+        from_time: 0,
+    }];
+    state.levels[0] = 2;
+    let shared = state.shared;
+    let root = k1::mining_root(&shared);
+    let provider = [0x4e; 32];
+    let mut raw = state.to_bytes();
+    raw[0] = ROLE_PROVIDER_SHADOW;
+    raw.extend(provider_journal::initial_footer());
+    let root_call = |n, method, body, seq, value| {
+        let sender = k1::boosts(&shared, &k1::wallet(&shared, &key(n)));
+        let mut c = Call::new(avm(root), Caller::Internal(avm(sender)), method, body, T0);
+        c.seq_no = seq;
+        c.balance = vec![(SHELL_CURRENCY_ID, 2000 * tee_market_api::FEE_UNIT)];
+        c.value = vec![(SHELL_CURRENCY_ID, value)];
+        c
+    };
+    let work = |n, code, epoch, seq| {
+        root_call(
+            n,
+            method::ROOT_GET_TAP,
+            TapInput {
+                amount: 5,
+                epoch,
+                level: 0,
+                wallet_key: key(n),
+                provider,
+                code,
+            }
+            .to_body(),
+            seq,
+            tee_market_api::ROOT_FEE,
+        )
+    };
+    let approve = |codes: Vec<[u8; 32]>, seq| {
+        let mut c = root_call(1, method::ROOT_SET_BOOSTS_CODES, codes.to_body(), seq, 0);
+        c.from = Caller::Internal(avm(k1::multisig(&shared)));
+        c
+    };
+    let vectors = std::cell::RefCell::new(alloc::string::String::new());
+    let record = |name: &str, state: &[u8], mut c: Call, reserve: u128| {
+        if std::env::var_os("ROOT_APPROVED_VERSIONS_VECTORS").is_none() {
+            return;
+        }
+        c.fuel = reserve * tee_market_api::FEE_UNIT;
+        let input = testing::raw_input(state, &c);
+        let (output, mints) = <MiningRoot as avm_contract_sdk::MintContract>::process_mint_message(
+            avm_contract_sdk::decode_message_input(&input).unwrap(),
+        );
+        assert_eq!(output.status_code, 0);
+        let raw = avm_contract_sdk::encode_mint_output(&output, &mints).unwrap();
+        let hex = |b: &[u8]| {
+            b.iter()
+                .map(|x| alloc::format!("{x:02x}"))
+                .collect::<alloc::string::String>()
+        };
+        let fuel_budget = reserve * 1_000_000;
+        vectors.borrow_mut().push_str(&alloc::format!(
+            "{{\"name\":\"{name}\",\"entrypoint\":\"process_message\",\"input\":\"{}\",\"output\":\"{}\",\"vm_status\":0,\"fuel_budget\":{fuel_budget},\"output_cap\":1048576,\"direct\":true,\"memory_payment\":{{\"reserve_shells\":\"{reserve}\",\"route\":\"paid\",\"remainder\":\"burn\"}}}}\n",
+            hex(&input),hex(&raw),
+        ));
+    };
+    let stored = |b: &[u8]| {
+        State::from_bytes(&b[..b.len() - provider_journal::initial_footer().len()]).unwrap()
+    };
+
+    // A later version of the same canonical package earns only after the
+    // existing multisig list approves that selected code and its epoch.
+    let (unchanged, rejected) = ok(&raw, work(2, NEXT_CODE, 0, 10));
+    assert!(rejected
+        .event_intents
+        .iter()
+        .any(|e| e.event_name == event::ROOT_OUTDATED));
+    assert!(stored(&unchanged).taps.is_empty());
+    let mut foreign_approval = approve(vec![CODE, NEXT_CODE], 11);
+    foreign_approval.from = Caller::Internal(avm(a(99)));
+    refused(&unchanged, foreign_approval, status::UNAUTHORIZED);
+
+    let governance = approve(vec![CODE, NEXT_CODE], 11);
+    record("approve-next-version", &unchanged, governance.clone(), 12);
+    let (approved, notice) = ok(&unchanged, governance);
+    let event = notice
+        .event_intents
+        .iter()
+        .find(|e| e.event_class == EVENT_CLASS)
+        .unwrap();
+    let fields = decode_event_fields(&event.fields_binary).unwrap();
+    let [EventField {
+        name: field,
+        value: EventValue::Data(bytes),
+    }] = fields.as_slice()
+    else {
+        panic!("one approval snapshot");
+    };
+    assert_eq!(field, "approvals");
+    let snapshot = Snapshot::from_bytes(bytes).unwrap();
+    assert!(snapshot.accepts_paid(&CODE, 0));
+    assert!(!snapshot.accepts_paid(&NEXT_CODE, 0));
+    assert!(snapshot.accepts_paid(&NEXT_CODE, 1000));
+    let (unchanged, rejected) = ok(&approved, work(2, NEXT_CODE, 0, 12));
+    assert!(rejected
+        .event_intents
+        .iter()
+        .any(|e| e.event_name == event::ROOT_OUTDATED));
+    assert!(stored(&unchanged).taps.is_empty());
+
+    // An approved code remains subject to the canonical full source and
+    // valid reward epoch, level and amount checks.
+    let mut foreign = work(2, NEXT_CODE, 1000, 1010);
+    foreign.from = Caller::Internal(avm(a(99)));
+    refused(&unchanged, foreign, status::UNAUTHORIZED);
+    refused(
+        &unchanged,
+        work(2, NEXT_CODE, 2000, 1010),
+        status::MALFORMED,
+    );
+    let first_tap = work(1, CODE, 1000, 1010);
+    let new_tap = work(2, NEXT_CODE, 1000, 1011);
+    let tap_reserve = tee_market_api::ROOT_GET_TAP_FUEL / tee_market_api::FEE_UNIT;
+    record(
+        "first-approved-tap",
+        &unchanged,
+        first_tap.clone(),
+        tap_reserve,
+    );
+    let (next, original) = ok(&unchanged, first_tap);
+    record("next-approved-tap", &next, new_tap.clone(), tap_reserve);
+    let (counted, later) = ok(&next, new_tap);
+    for out in [&original, &later] {
+        assert!(out
+            .event_intents
+            .iter()
+            .any(|e| e.event_name == event::ROOT_TAP));
+        assert!(!out.event_intents.iter().any(|e| matches!(
+            e.event_name.as_str(),
+            event::ROOT_INELIGIBLE | event::ROOT_OUTDATED
+        )));
+    }
+    let fresh = stored(&counted);
+    assert!(fresh.votes.listed.is_empty());
+    assert_eq!(
+        fresh.taps.iter().find(|e| e.epoch == 1000).unwrap().taps[0],
+        10
+    );
+    let claim = |n, code| {
+        root_call(
+            n,
+            method::ROOT_TAP_REWARD,
+            TapReward {
+                epoch: 1000,
+                wallet_key: key(n),
+                portions: vec![Tap {
+                    epoch: 1000,
+                    level: 0,
+                    amount: 5,
+                    provider,
+                }],
+                code,
+            }
+            .to_body(),
+            3001,
+            REPLY_ROUTE,
+        )
+    };
+    // Two originally approved versions use the identical denominator and
+    // the original per-portion reward formula in the same epoch.
+    for (name, n, code) in [
+        ("first-approved-claim", 1, CODE),
+        ("next-approved-claim", 2, NEXT_CODE),
+    ] {
+        let request = claim(n, code);
+        record(
+            name,
+            &counted,
+            request.clone(),
+            tee_market_api::ROOT_TAP_REWARD_FUEL / tee_market_api::FEE_UNIT,
+        );
+        let (_, reward) = ok(&counted, request);
+        assert_eq!(reward.outbound_intents.len(), 1);
+        assert_eq!(reward_of(&reward.outbound_intents[0]).amount, 165_000);
+    }
+    // Existing current-list policy: retirement prevents later claims using
+    // that old code, without affecting the other approved version.
+    let (retired, _) = ok(&counted, approve(vec![NEXT_CODE], 1012));
+    let (_, stale) = ok(&retired, claim(1, CODE));
+    assert!(stale
+        .event_intents
+        .iter()
+        .any(|e| e.event_name == event::ROOT_OUTDATED));
+    assert!(stale.outbound_intents.is_empty());
+    let (_, still_approved) = ok(&retired, claim(2, NEXT_CODE));
+    assert_eq!(
+        reward_of(&still_approved.outbound_intents[0]).amount,
+        165_000
+    );
+    if let Some(path) = std::env::var_os("ROOT_APPROVED_VERSIONS_VECTORS") {
+        std::fs::write(path, vectors.into_inner()).unwrap();
+    }
+}
+
+#[cfg(feature = "provider-eligibility-prototype")]
+fn assert_fresh_provider_init_events(out: &MessageOutput, root: Address) {
+    assert_eq!(out.event_intents.len(), 2);
+    assert_eq!(out.event_intents[0].event_name, event::ROOT_VOTE_FACTORY);
+    let locked = &out.event_intents[1];
+    assert_eq!(locked.event_name, event::ROOT_TOTAL_LOCKED);
+    assert_eq!(locked.kind, EventKind::Internal);
+    assert_eq!(locked.event_class, tee_market_api::ROOT_TOTAL_LOCKED_CLASS);
+    assert_eq!(locked.topics, vec![root.0.to_vec()]);
+    assert_eq!(
+        locked.fields_binary,
+        common::event_fields(&[("total_locked", EventValue::U128(0))])
+    );
+}
+
+#[cfg(feature = "provider-eligibility-prototype")]
+#[test]
+fn fresh_provider_init_publishes_zero_locked_baseline() {
+    let shared = shared();
+    let root = k1::mining_root(&shared);
+    for mode in [StateOutputMode::FullReplace, StateOutputMode::DataPatchList] {
+        let mut c = Call::new(
+            avm(root),
+            Caller::Internal(avm(k1::multisig(&shared))),
+            0,
+            testing::envelope(
+                shared.ids.packages.mining_root,
+                shared.gosh,
+                k1::MINING_ROOT_SALT,
+                &k1::root_init(&shared),
+            ),
+            T0,
+        );
+        c.mode = mode;
+        c.fuel = 12 * tee_market_api::FEE_UNIT;
+        c.balance = vec![(SHELL_CURRENCY_ID, 100 * tee_market_api::FEE_UNIT)];
+        let mut raw = testing::raw_input(&[], &c);
+        let msg = 260 + 2 + 20 * c.balance.len() + 4 + 4;
+        raw[msg + 1] |= 2;
+        let out = MiningRoot::init(decode_message_input(&raw).unwrap());
+        assert_eq!(out.status_code, 0);
+        assert_fresh_provider_init_events(&out, root);
+        assert!(out.outbound_intents.is_empty() && out.callback_intents.is_empty());
+        let state = legacy_initialized_state(&testing::applied(&[], &out));
+        assert_eq!(state.total_locked, 0);
+        assert!(!state.reward_configured);
+    }
+}
+
+#[cfg(feature = "provider-eligibility-prototype")]
+#[test]
+fn fresh_provider_init_preserves_every_configured_k1_and_canonical_sender() {
+    // All IDs synthetic except the two public historical/current package
+    // identities, used only to exercise the fixed-package and fresh forms.
+    let old = k1::hex32("4f78bf541aafd916a67bba7c261408fc4ce286d0fe66ce04c794d76627f99d31");
+    let new = k1::hex32("5ae9f6c56d1f3b30b39767f3702e15d944e663a879dc08fded6f92991b6f24c3");
+    let extra = [0x93; 32];
+    let mut vectors = alloc::string::String::new();
+    for boost_package in [old, new, extra] {
+        let mut shared = shared();
+        shared.ids.packages.boosts = boost_package;
+        let constructor = k1::root_init(&shared);
+        let root = k1::mining_root(&shared);
+        let owner = k1::multisig(&shared);
+        let mut init = Call::new(
+            avm(root),
+            Caller::Internal(avm(owner)),
+            0,
+            testing::envelope(
+                shared.ids.packages.mining_root,
+                shared.gosh,
+                k1::MINING_ROOT_SALT,
+                &constructor,
+            ),
+            T0,
+        );
+        init.fuel = 12 * tee_market_api::FEE_UNIT;
+        init.balance = vec![(SHELL_CURRENCY_ID, 100 * tee_market_api::FEE_UNIT)];
+        let mut raw_input = testing::raw_input(&[], &init);
+        let msg = 260 + 2 + 20 * init.balance.len() + 4 + 4;
+        raw_input[msg + 1] |= 2;
+        let input = avm_contract_sdk::decode_message_input(&raw_input).unwrap();
+        assert!(input.message.is_deploy());
+        let out = MiningRoot::init(input);
+        assert_eq!(out.status_code, 0);
+        assert_fresh_provider_init_events(&out, root);
+        assert!(out.outbound_intents.is_empty() && out.callback_intents.is_empty());
+        let raw = testing::state(&out);
+        assert_eq!(raw.len(), 1436);
+        assert_eq!(&raw[33..385], &constructor);
+        assert_eq!(&raw[1..33], &shared.gosh);
+        let state = legacy_initialized_state(&raw);
+        assert_eq!(state.shared, shared);
+        assert_eq!(state.reward, RewardConfig::genesis(0));
+        assert!(!state.reward_configured);
+        assert_eq!(state.total_locked, 0);
+        assert!(state.votes.listed.is_empty() && state.votes.boosts_codes.is_empty());
+        assert!(state.taps.is_empty() && state.population.is_empty());
+        assert!(state.levels.iter().all(|n| *n == 0));
+        let hex = |b: &[u8]| {
+            b.iter()
+                .map(|x| alloc::format!("{x:02x}"))
+                .collect::<alloc::string::String>()
+        };
+        let encoded = avm_contract_sdk::encode_message_output(&out).unwrap();
+        let name = alloc::format!("disabled-init-{}", hex(&boost_package[..4]));
+        vectors.push_str(&alloc::format!(
+            r#"{{"name":"{name}","entrypoint":"init","input":"{}","output":"{}","vm_status":0,"fuel_budget":12000000,"output_cap":1048576,"direct":true,"memory_payment":{{"reserve_shells":"12","route":"paid","remainder":"burn"}}}}"#,
+            hex(&raw_input), hex(&encoded)
+        ));
+        vectors.push('\n');
+        let child = k1::boosts(&shared, &k1::wallet(&shared, &key(1)));
+        let invoke = |id, from, body, seq| {
+            let mut c = Call::new(avm(root), Caller::Internal(avm(from)), id, body, T0);
+            c.seq_no = seq;
+            c.balance = vec![(SHELL_CURRENCY_ID, 2000 * tee_market_api::FEE_UNIT)];
+            c.value = vec![(SHELL_CURRENCY_ID, tee_market_api::ROOT_FEE)];
+            c
+        };
+        let (raw, _) = ok(
+            &raw,
+            invoke(
+                method::ROOT_SET_PARAMS,
+                owner,
+                RewardConfig::genesis(T0).to_body(),
+                1,
+            ),
+        );
+        let (raw, _) = ok(
+            &raw,
+            invoke(
+                method::ROOT_SET_BOOSTS_CODES,
+                owner,
+                vec![CODE].to_body(),
+                2,
+            ),
+        );
+        let tap = |code| {
+            TapInput {
+                amount: 5,
+                epoch: 1000,
+                level: 0,
+                wallet_key: key(1),
+                provider: PROVIDER,
+                code,
+            }
+            .to_body()
+        };
+        let mut foreign_tuple = shared;
+        foreign_tuple.ids.packages.boosts = if boost_package == old { new } else { old };
+        let foreign = k1::boosts(&foreign_tuple, &k1::wallet(&foreign_tuple, &key(1)));
+        refused(
+            &raw,
+            invoke(method::ROOT_GET_TAP, foreign, tap(CODE), 1010),
+            status::UNAUTHORIZED,
+        );
+        let (unchanged, rejected) = ok(
+            &raw,
+            invoke(method::ROOT_GET_TAP, child, tap([9; 32]), 1010),
+        );
+        assert!(rejected
+            .event_intents
+            .iter()
+            .any(|e| e.event_name == event::ROOT_OUTDATED));
+        let (counted, noticed) = ok(
+            &unchanged,
+            invoke(method::ROOT_GET_TAP, child, tap(CODE), 1010),
+        );
+        assert!(noticed
+            .event_intents
+            .iter()
+            .any(|e| e.event_name == event::ROOT_TAP));
+        assert!(!noticed
+            .event_intents
+            .iter()
+            .any(|e| e.event_name == event::ROOT_INELIGIBLE));
+        let footer = provider_journal::initial_footer();
+        assert!(counted.ends_with(&footer));
+        let s = State::from_bytes(&counted[..counted.len() - footer.len()]).unwrap();
+        assert_eq!(s.taps.iter().find(|t| t.epoch == 1000).unwrap().taps[0], 5);
+        assert!(s.votes.listed.is_empty());
+    }
+    if let Some(path) = std::env::var_os("ROOT_FIXED_K1_INIT_VECTORS") {
+        std::fs::write(path, vectors).unwrap();
+    }
 }

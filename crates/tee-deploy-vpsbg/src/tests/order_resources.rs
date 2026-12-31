@@ -73,6 +73,25 @@ async fn recorded_legacy_name_stays_exact_and_does_not_match_the_new_image_form(
     }
 }
 
+/// The order with the resource label `digest`, and the launch data of its machine.
+fn order(digest: &str) -> tee_miner_provider_api::OrderLabel<'_> {
+    tee_miner_provider_api::OrderLabel {
+        digest,
+        locator: [0x4d; 40],
+        port: 23456,
+    }
+}
+
+/// The console's record of `server` with the launch data `envelope`.
+fn with_launch_data(mut server: serde_json::Value, envelope: &str) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+    server["startup_script"] = json!({
+        "exists":true,"type":"cloud_init","bytes":envelope.len(),
+        "sha256":hex::encode(Sha256::digest(envelope.as_bytes())),
+    });
+    server
+}
+
 #[derive(Default)]
 struct CapturedProgress(Mutex<Vec<ProgressRecord>>);
 
@@ -97,7 +116,7 @@ async fn order_deployment_fails_closed_without_an_authoritative_label_protocol()
     for label in ["", "a", &"A".repeat(64)] {
         let progress = CapturedProgress::default();
         let failure = Vpsbg
-            .deploy(&net, &session, UKI, &plan(), label.into(), &progress)
+            .deploy(&net, &session, UKI, &plan(), order(label), &progress)
             .await
             .err()
             .expect("unsupported order labels must refuse deployment");
@@ -238,7 +257,7 @@ async fn recorded_truncation_semantics_preserve_the_new_name_for_the_original_or
 #[tokio::test]
 #[cfg(feature = "test-existing-machine")]
 async fn existing_server_default_plan_never_lists_plans_or_orders() {
-    let dummy = Dummy::start(vec![]).await;
+    let dummy = Dummy::start(vec![Reply::status(404, json!({}))]).await;
     let net = dummy.origins();
     let mut profile = profile();
     profile.params = json!({"plan":{"server_id":123}});
@@ -257,7 +276,7 @@ async fn existing_server_default_plan_never_lists_plans_or_orders() {
             &session,
             UKI,
             &json!({}),
-            "0".repeat(64).as_str().into(),
+            order(&"0".repeat(64)),
             &CapturedProgress::default(),
         )
         .await
@@ -276,33 +295,159 @@ fn production_default_plan_cannot_pin_a_machine_that_retry_must_replace() {
     assert!(Vpsbg.check_profile(&profile).is_err());
 }
 
+/// Even a cancellation raised at the POST boundary must preserve the order receipt.
+/// A disconnected POST and a receipt awaiting activation both lack a terminal inspection.
+#[tokio::test]
+async fn cancelled_create_distinguishes_a_missing_reply_from_a_processing_receipt() {
+    struct Cancel {
+        changing: std::sync::atomic::AtomicBool,
+        progress: CapturedProgress,
+    }
+    impl DeployProgress for Cancel {
+        fn changing(&self) {
+            self.changing
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn record(&self, step: DeployStep, machine: Option<&str>, image: Option<&str>) {
+            self.progress.record(step, machine, image);
+        }
+        fn finish_requested(&self) -> bool {
+            self.changing.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn finished(&self) {
+            panic!("a processing or lost reply cannot settle the create");
+        }
+    }
+    for receipt in [false, true] {
+        let reply = if receipt {
+            Reply::status(202, json!({"data":[{"id":123,"status":"processing"}]}))
+        } else {
+            Reply::Disconnect
+        };
+        let dummy = Dummy::start(vec![
+            Reply::json(json!({"data":[{"key":"vps-test","available":true}]})),
+            Reply::json(json!([])),
+            reply,
+        ])
+        .await;
+        let (net, session) = dummy.activate().await;
+        let trace = Cancel {
+            changing: false.into(),
+            progress: CapturedProgress::default(),
+        };
+        let label = "f".repeat(64);
+        let failure = Vpsbg
+            .deploy(&net, &session, UKI, &plan(), order(&label), &trace)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(failure.step, DeployStep::Order);
+        assert_eq!(failure.machine_id.as_deref(), receipt.then_some("123"));
+        assert_eq!(dummy.methods(), ["GET", "GET", "POST"]);
+        assert_eq!(dummy.requests()[2].target, "/v1/servers");
+        let mut expected = vec![
+            (DeployStep::Request, None, None),
+            (DeployStep::Order, None, None),
+        ];
+        if receipt {
+            expected.push((DeployStep::Order, Some(SERVER_ID.to_owned()), None));
+        }
+        assert!(trace.finish_requested());
+        assert_eq!(*trace.progress.0.lock().unwrap(), expected);
+    }
+}
+
+/// A purchased server must keep both IDs when R7 arrives at the selection receipt.
+#[tokio::test]
+async fn purchased_selection_cancellation_keeps_the_receipts_and_the_unfinished_change() {
+    // Create, upload, reinstall and measured boot each change something.
+    #[derive(Default)]
+    struct Selection {
+        progress: CapturedProgress,
+        pending: Mutex<bool>,
+        changes: Mutex<usize>,
+    }
+    impl DeployProgress for Selection {
+        fn record(&self, step: DeployStep, machine: Option<&str>, image: Option<&str>) {
+            self.progress.record(step, machine, image);
+        }
+        fn changing(&self) {
+            *self.pending.lock().unwrap() = true;
+            *self.changes.lock().unwrap() += 1;
+        }
+        fn finished(&self) {
+            *self.pending.lock().unwrap() = false;
+        }
+        fn finish_requested(&self) -> bool {
+            *self.pending.lock().unwrap() && *self.changes.lock().unwrap() == 4
+        }
+    }
+    let label = "f".repeat(64);
+    let mut machine = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    machine["hostname"] = json!(crate::order_hostname(&label).unwrap());
+    machine["server_image"] = json!({"id":122});
+    let launch = tee_miner_provider_api::daughter_locator::envelope(&[0x4d; 40], 123, 23456);
+    let seeded = with_launch_data(machine.clone(), &launch);
+    let dummy = Dummy::start(vec![
+        Reply::json(json!({"data":[{"key":"vps-test","available":true}]})),
+        Reply::json(json!([])),
+        Reply::status(202, json!({"data":[{"id":123,"status":"processing"}]})),
+        Reply::json(machine.clone()),
+        Reply::json(json!({"id":456,"size":UKI.len(),"in_use":false})),
+        Reply::json(machine),
+        Reply::json(json!({"id":123})),
+        Reply::json(seeded.clone()),
+        Reply::json(seeded),
+        Reply::json(json!({"id":123})),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let trace = Selection::default();
+    let failure = Vpsbg
+        .deploy_labeled(
+            &net,
+            &session,
+            UKI,
+            &plan(),
+            order(&label),
+            &trace,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(failure.step, DeployStep::Start);
+    assert_eq!(failure.machine_id.as_deref(), Some(SERVER_ID));
+    assert_eq!(failure.image_id.as_deref(), Some(IMAGE_ID));
+    assert!(trace.finish_requested());
+    assert_eq!(
+        dummy.methods(),
+        ["GET", "GET", "POST", "GET", "POST", "GET", "POST", "GET", "GET", "POST"]
+    );
+    assert_eq!(dummy.requests()[9].target, "/v1/servers/123/measured-boot");
+}
+
 #[tokio::test]
 async fn ordering_plan_persists_the_complete_label_in_create_name() {
     let label = "f".repeat(64);
     let dummy = Dummy::start(vec![
         Reply::json(json!({"data":[{"key":"vps-test","available":true}]})),
-        Reply::status(503, json!({"message":"not ordered"})),
+        Reply::json(json!([])),
+        Reply::status(422, json!({"message":"not ordered"})),
     ])
     .await;
     let (net, session) = dummy.activate().await;
     let progress = CapturedProgress::default();
     let failure = Vpsbg
-        .deploy(
-            &net,
-            &session,
-            UKI,
-            &plan(),
-            label.as_str().into(),
-            &progress,
-        )
+        .deploy(&net, &session, UKI, &plan(), order(&label), &progress)
         .await
         .err()
         .unwrap();
     assert_eq!(failure.step, DeployStep::Order);
     let requests = dummy.requests();
-    assert_eq!(dummy.methods(), ["GET", "POST"]);
-    assert_eq!(requests[1].target, "/v1/servers");
-    let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(dummy.methods(), ["GET", "GET", "POST"]);
+    assert_eq!(requests[2].target, "/v1/servers");
+    let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
     assert_eq!(body["name"], crate::order_hostname(&label).unwrap());
     assert_eq!(body["amd_sev_level"], 3);
 }
@@ -346,23 +491,28 @@ fn hostname_encodes_every_bit_of_zero_and_maximum_label() {
 }
 
 #[tokio::test]
-async fn release_deployment_preserves_existing_hostname_and_labels_image_and_reports_progress() {
+async fn a_labeled_order_reinstalls_before_upload_and_preserves_hostname_and_progress() {
     let label = "0".repeat(64);
-    let public = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    let mut public = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    public["hostname"] = json!(crate::order_hostname(&label).unwrap());
+    public["server_image"] = json!({"id":122});
+    let envelope = tee_miner_provider_api::daughter_locator::envelope(&[0x4d; 40], 123, 23456);
+    let seeded = with_launch_data(public.clone(), &envelope);
     let running = changed(
-        public.clone(),
+        seeded.clone(),
         "/state/measured_boot/kernel_image/id",
         json!(456),
     );
     let dummy = Dummy::start(vec![
         Reply::json(public.clone()),
-        Reply::json(public.clone()),
+        Reply::json(public),
         Reply::json(json!({"id":123})),
-        Reply::json(public.clone()),
+        Reply::json(seeded.clone()),
+        Reply::json(json!([])),
         Reply::json(
             json!({"id":456,"name":format!("o{}", &label[..19]),"size":UKI.len(),"in_use":false}),
         ),
-        Reply::json(public),
+        Reply::json(seeded),
         Reply::json(running.clone()),
         Reply::json(running),
     ])
@@ -375,9 +525,9 @@ async fn release_deployment_preserves_existing_hostname_and_labels_image_and_rep
             &session,
             UKI,
             &json!({"server_id":123}),
-            label.as_str().into(),
+            order(&label),
             &progress,
-            crate::Inspections::NOW,
+            crate::Inspections::ZERO,
         )
         .await
         .unwrap();
@@ -386,9 +536,13 @@ async fn release_deployment_preserves_existing_hostname_and_labels_image_and_rep
     let requests = dummy.requests();
     assert_eq!(
         dummy.methods(),
-        ["GET", "GET", "POST", "GET", "POST", "GET", "POST", "GET"]
+        ["GET", "GET", "POST", "GET", "GET", "POST", "GET", "POST", "GET"]
     );
-    assert_image_multipart(&requests[4], Some(&format!("o{}", &label[..19])));
+    assert_image_multipart(&requests[5], Some(&format!("o{}", &label[..19])));
+    assert_eq!(
+        super::create::create_metadata(&requests[2].body),
+        json!({"image_id":122,"user_data":envelope})
+    );
     assert!(progress.0.lock().unwrap().contains(&(
         DeployStep::Upload,
         Some(SERVER_ID.into()),
@@ -690,10 +844,12 @@ async fn find_keeps_unconfirmed_termination_due_for_cleanup() {
 
 #[tokio::test]
 async fn daughter_orders_attach_the_r2_locator_with_its_server_and_upload_the_same_image() {
-    use sha2::{Digest, Sha256};
+    // The console after the reinstall: locked, then off, then up while the bootstrap system
+    // still installs itself, which the UKI does not wait for.
     use tee_miner_provider_api::OrderLabel;
 
     let mut uploaded = Vec::new();
+    let mut passwords = std::collections::BTreeSet::new();
     for (order, server_id) in [(1u64, 123u64), (2, 124)] {
         let label = hex::encode([order as u8; 32]);
         let hostname = crate::order_hostname(&label).unwrap();
@@ -704,14 +860,13 @@ async fn daughter_orders_attach_the_r2_locator_with_its_server_and_upload_the_sa
         let mut locator = [0xa3; 40];
         locator[32..].copy_from_slice(&order.to_be_bytes());
         let envelope = format!(
-            "#cloud-config\n# gosh-sandbox-r2-locator-v2\n# {}{order:016x}{server_id:016x}\n{{}}",
+            "#cloud-config\n# gosh-sandbox-r2-locator-v3\n# {}{order:016x}{server_id:016x}5ba0\n{{}}",
             "a3".repeat(32),
         );
-        let mut seeded = allocated.clone();
-        seeded["startup_script"] = json!({
-            "exists":true,"type":"cloud_init","bytes":envelope.len(),
-            "sha256":hex::encode(Sha256::digest(envelope.as_bytes())),
-        });
+        let mut seeded = with_launch_data(allocated.clone(), &envelope);
+        seeded["state"]["cloud_init_installing"] = json!(true);
+        let locked = changed(seeded.clone(), "/locked", json!(true));
+        let off = changed(seeded.clone(), "/state/running", json!(false));
         let measured = changed(
             seeded.clone(),
             "/state/measured_boot/kernel_image/id",
@@ -719,10 +874,13 @@ async fn daughter_orders_attach_the_r2_locator_with_its_server_and_upload_the_sa
         );
         let dummy = Dummy::start(vec![
             Reply::json(allocated.clone()),
-            Reply::json(json!({"id":456,"size":UKI.len()})),
             Reply::json(allocated),
             Reply::json(json!({"id":server_id})),
+            Reply::json(locked),
+            Reply::json(off),
             Reply::json(seeded.clone()),
+            Reply::json(json!([])),
+            Reply::json(json!({"id":456,"size":UKI.len()})),
             Reply::json(seeded),
             Reply::json(measured.clone()),
             Reply::json(measured),
@@ -738,10 +896,11 @@ async fn daughter_orders_attach_the_r2_locator_with_its_server_and_upload_the_sa
                 &json!({"server_id":server_id}),
                 OrderLabel {
                     digest: &label,
-                    daughter_locator: Some(locator),
+                    locator,
+                    port: 23456,
                 },
                 &progress,
-                crate::Inspections::NOW,
+                crate::Inspections::ZERO,
             )
             .await
             .unwrap();
@@ -749,8 +908,8 @@ async fn daughter_orders_attach_the_r2_locator_with_its_server_and_upload_the_sa
         assert_eq!(machine.image_id.as_deref(), Some("456"));
 
         let requests = dummy.requests();
-        assert_eq!(requests[1].target, "/v1/measured-boot-images");
-        let body = &requests[1].body;
+        assert_eq!(requests[7].target, "/v1/measured-boot-images");
+        let body = &requests[7].body;
         let start = body
             .windows(4)
             .position(|bytes| bytes == b"\r\n\r\n")
@@ -759,24 +918,57 @@ async fn daughter_orders_attach_the_r2_locator_with_its_server_and_upload_the_sa
         uploaded.push(body[start..start + UKI.len()].to_vec());
 
         assert_eq!(
-            requests[3].target,
+            requests[2].target,
             format!("/v1/servers/{server_id}/reinstall")
         );
-        let seed: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
+        let seed: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
         assert_eq!(seed["image_id"], 122);
-        assert!(seed["password"].as_str().is_some_and(|p| p.len() == 32));
-        assert_eq!(seed["user_data"], envelope);
-        assert_eq!(seed.as_object().unwrap().len(), 3);
         assert_eq!(
-            requests[6].target,
+            super::create::create_metadata(&requests[2].body),
+            json!({"image_id":122,"user_data":envelope})
+        );
+        let password = seed["password"].as_str().unwrap().to_owned();
+        for (index, request) in requests.iter().enumerate() {
+            let body = String::from_utf8_lossy(&request.body);
+            let times = body.matches(&password).count() + request.target.matches(&password).count();
+            assert!(times == usize::from(index == 2), "request {index}");
+        }
+        // Provider catalog, X14 route: each reinstall has a fresh password; no assertion prints it.
+        assert!(
+            passwords.insert(password),
+            "bootstrap credential was reused"
+        );
+        assert_eq!(
+            requests[9].target,
             format!("/v1/servers/{server_id}/measured-boot")
         );
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[6].body).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&requests[9].body).unwrap(),
             json!({"kernel_image_id":456})
         );
     }
     assert_eq!(uploaded, [UKI.to_vec(), UKI.to_vec()]);
+}
+
+/// Providers, VPSBG: the recheck of a server reads the digest of its launch data from the
+/// console; a server without them has none, and a record without the digest is an error.
+#[tokio::test]
+async fn an_inspected_server_names_the_digest_of_its_launch_data() {
+    use sha2::{Digest, Sha256};
+    let public = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    let seeded = with_launch_data(public.clone(), "launch data");
+    let unread = changed(seeded.clone(), "/startup_script/sha256", json!("00"));
+    let digest: [u8; 32] = Sha256::digest("launch data").into();
+    for (record, expected) in [
+        (public, Some(None)),
+        (seeded, Some(Some(digest))),
+        (unread, None),
+    ] {
+        let dummy = Dummy::start(vec![Reply::json(record)]).await;
+        let (net, session) = dummy.activate().await;
+        let machine = Vpsbg.inspect(&net, &session, SERVER_ID).await;
+        assert_eq!(machine.ok().map(|machine| machine.launch_sha256), expected);
+    }
 }
 
 /// Test builds: a session whose default plan pins server 123.
@@ -793,13 +985,12 @@ async fn pinned(dummy: &Dummy) -> (tee_miner_provider_api::Origins, crate::Sessi
 #[tokio::test]
 #[cfg(feature = "test-existing-machine")]
 async fn another_provider_cannot_sweep_an_upload_before_attachment() {
-    use tee_miner_provider_api::OrderLabel;
-    let earlier = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    let envelope = tee_miner_provider_api::daughter_locator::envelope(&[0x4d; 40], 123, 23456);
+    let mut earlier = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    earlier["server_image"] = json!({"id":122});
     let image = "/state/measured_boot/kernel_image";
     let detached = changed(earlier.clone(), image, json!(null));
-    let mut clean = detached.clone();
-    clean["state"]["cloud_init_installing"] = json!(true);
-
+    let seeded = with_launch_data(detached.clone(), &envelope);
     let dummy = Dummy::start(vec![
         Reply::json(earlier.clone()),
         Reply::json(earlier.clone()),
@@ -807,9 +998,10 @@ async fn another_provider_cannot_sweep_an_upload_before_attachment() {
         Reply::json(json!({"id":123})),
         Reply::json(detached),
         Reply::json(json!({"id":123})),
-        Reply::json(clean.clone()),
+        Reply::json(seeded.clone()),
+        Reply::json(json!([])),
         Reply::json(json!({"id":456,"size":UKI.len()})),
-        Reply::json(clean),
+        Reply::json(seeded),
         Reply::json(json!([{"id":456,"name":"oeeeeeeeeeeeeeeeeeee","in_use":false}])),
         Reply::raw(204, b""),
         Reply::json(json!([])),
@@ -827,10 +1019,8 @@ async fn another_provider_cannot_sweep_an_upload_before_attachment() {
         )
         .await
         .unwrap();
-    let label = OrderLabel {
-        digest: &"e".repeat(64),
-        daughter_locator: None,
-    };
+    let digest = "e".repeat(64);
+    let label = order(&digest);
     let plan = json!({});
     let progress = CapturedProgress::default();
     let first = Vpsbg.deploy_labeled(
@@ -840,13 +1030,13 @@ async fn another_provider_cannot_sweep_an_upload_before_attachment() {
         &plan,
         label,
         &progress,
-        crate::Inspections::NOW,
+        crate::Inspections::ZERO,
     );
     tokio::pin!(first);
     // Pause on the inspection after the upload, before selection.
     tokio::select! {
         _ = &mut first => panic!("early deployment"),
-        () = dummy.wait_for_requests(9) => {}
+        () = dummy.wait_for_requests(10) => {}
     }
     assert!(dummy
         .requests()
@@ -854,7 +1044,10 @@ async fn another_provider_cannot_sweep_an_upload_before_attachment() {
         .any(|r| r.method == "POST" && r.target.ends_with("-images")));
     let mut other = crate::Console::new(&net, &second).unwrap();
     other.observer = Some(&progress);
-    other.reclaim_order_images().await.unwrap();
+    other
+        .delete_ended_images(crate::Inspections::ZERO)
+        .await
+        .unwrap();
     assert!(!dummy.requests().iter().any(|r| r.method == "DELETE"));
     assert_eq!(dummy.requests().last().unwrap().method, "GET");
 }
@@ -862,13 +1055,13 @@ async fn another_provider_cannot_sweep_an_upload_before_attachment() {
 #[tokio::test]
 #[cfg(feature = "test-existing-machine")]
 async fn a_full_account_reclaims_only_an_unused_closed_image() {
-    use tee_miner_provider_api::OrderLabel;
-    let earlier = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    let envelope = tee_miner_provider_api::daughter_locator::envelope(&[0x4d; 40], 123, 23456);
+    let mut earlier = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    earlier["server_image"] = json!({"id":122});
     let image = "/state/measured_boot/kernel_image";
     let detached = changed(earlier.clone(), image, json!(null));
-    let mut clean = detached.clone();
-    clean["state"]["cloud_init_installing"] = json!(true);
-    let measured = changed(clean.clone(), image, json!({"id":456}));
+    let seeded = with_launch_data(detached.clone(), &envelope);
+    let measured = changed(seeded.clone(), image, json!({"id":456}));
     let dummy = Dummy::start(vec![
         Reply::json(earlier.clone()),
         Reply::json(earlier.clone()),
@@ -876,7 +1069,8 @@ async fn a_full_account_reclaims_only_an_unused_closed_image() {
         Reply::json(json!({"id":123})),
         Reply::json(detached),
         Reply::json(json!({"id":123})),
-        Reply::json(clean.clone()),
+        Reply::json(seeded.clone()),
+        Reply::json(json!([])),
         Reply::status(422, json!({})),
         Reply::json(json!([
             {"id":11,"name":"o0123456789abcdef012","in_use":false},
@@ -886,18 +1080,15 @@ async fn a_full_account_reclaims_only_an_unused_closed_image() {
             {"id":15,"name":"o2123456789abcdef012","in_use":false}
         ])),
         Reply::raw(204, b""),
-        Reply::json(json!([])),
         Reply::json(json!({"id":456,"size":UKI.len()})),
-        Reply::json(clean),
+        Reply::json(seeded),
         Reply::json(json!({"id":123})),
         Reply::json(measured),
     ])
     .await;
     let (net, session) = pinned(&dummy).await;
-    let label = OrderLabel {
-        digest: &"e".repeat(64),
-        daughter_locator: None,
-    };
+    let digest = "9".repeat(64);
+    let label = order(&digest);
     let machine = Vpsbg
         .deploy_labeled(
             &net,
@@ -906,7 +1097,7 @@ async fn a_full_account_reclaims_only_an_unused_closed_image() {
             &json!({}),
             label,
             &CapturedProgress::default(),
-            crate::Inspections::NOW,
+            crate::Inspections::ZERO,
         )
         .await
         .unwrap();
@@ -935,7 +1126,7 @@ async fn a_full_account_reclaims_only_an_unused_closed_image() {
     );
     let body: serde_json::Value = serde_json::from_slice(&requests[5].body).unwrap();
     assert_eq!(body["image_id"], 122);
-    assert!(body.get("user_data").is_none());
+    assert_eq!(body["user_data"], envelope);
 }
 
 /// Test builds: a sandbox order on the pinned server, which has its own hostname and still runs
@@ -944,29 +1135,24 @@ async fn a_full_account_reclaims_only_an_unused_closed_image() {
 #[tokio::test]
 #[cfg(feature = "test-existing-machine")]
 async fn a_daughter_order_replaces_the_sandbox_of_the_pinned_server() {
-    use sha2::{Digest, Sha256};
-    use tee_miner_provider_api::OrderLabel;
     let label = "b".repeat(64);
-    let envelope = tee_miner_provider_api::daughter_locator::envelope(&[0x4d; 40], 123);
+    let envelope = tee_miner_provider_api::daughter_locator::envelope(&[0x4d; 40], 123, 23456);
     let mut earlier = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
     earlier["server_image"] = json!({"id":122});
     let image = "/state/measured_boot/kernel_image";
     let detached = changed(earlier.clone(), image, json!(null));
-    let mut seeded = detached.clone();
-    seeded["startup_script"] = json!({
-        "exists":true,"type":"cloud_init","bytes":envelope.len(),
-        "sha256":hex::encode(Sha256::digest(envelope.as_bytes())),
-    });
+    let seeded = with_launch_data(detached.clone(), &envelope);
     let measured = changed(seeded.clone(), image, json!({"id":456}));
     let dummy = Dummy::start(vec![
         Reply::json(earlier.clone()),
-        Reply::json(json!({"id":456,"size":UKI.len()})),
         Reply::json(earlier.clone()),
         Reply::json(earlier.clone()),
         Reply::json(json!({"id":123})),
         Reply::json(detached),
         Reply::json(json!({"id":123})),
         Reply::json(seeded.clone()),
+        Reply::json(json!([])),
+        Reply::json(json!({"id":456,"size":UKI.len()})),
         Reply::json(seeded),
         Reply::json(json!({"id":123})),
         Reply::json(measured),
@@ -976,14 +1162,10 @@ async fn a_daughter_order_replaces_the_sandbox_of_the_pinned_server() {
     let deploy = |plan| {
         let (net, session, label) = (&net, &session, &label);
         async move {
-            let label = OrderLabel {
-                digest: label,
-                daughter_locator: Some([0x4d; 40]),
-            };
             let progress = CapturedProgress::default();
-            let wait = crate::Inspections::NOW;
+            let wait = crate::Inspections::ZERO;
             Vpsbg
-                .deploy_labeled(net, session, UKI, &plan, label, &progress, wait)
+                .deploy_labeled(net, session, UKI, &plan, order(label), &progress, wait)
                 .await
         }
     };
@@ -1003,25 +1185,21 @@ async fn a_daughter_order_replaces_the_sandbox_of_the_pinned_server() {
     assert_eq!(
         targets,
         [
-            ("POST", "/v1/measured-boot-images"),
             ("POST", "/v1/servers/123/measured-boot"),
             ("POST", "/v1/servers/123/reinstall"),
+            ("POST", "/v1/measured-boot-images"),
             ("POST", "/v1/servers/123/measured-boot"),
         ]
     );
     let body =
         |index: usize| serde_json::from_slice::<serde_json::Value>(&mutations[index].2).unwrap();
-    assert_eq!(body(1), json!({"kernel_image_id":null}));
-    assert_eq!(body(2)["user_data"], envelope);
+    assert_eq!(body(0), json!({"kernel_image_id":null}));
+    assert_eq!(body(1)["user_data"], envelope);
     assert_eq!(body(3), json!({"kernel_image_id":456}));
 
     let other = changed(earlier, "/id", json!(124));
     let dummy = Dummy::start(vec![Reply::json(other)]).await;
     let (net, session) = pinned(&dummy).await;
-    let label = OrderLabel {
-        digest: &label,
-        daughter_locator: Some([0x4d; 40]),
-    };
     let progress = CapturedProgress::default();
     let failure = Vpsbg
         .deploy(
@@ -1029,7 +1207,7 @@ async fn a_daughter_order_replaces_the_sandbox_of_the_pinned_server() {
             &session,
             UKI,
             &json!({"server_id":124}),
-            label,
+            order(&label),
             &progress,
         )
         .await
@@ -1050,7 +1228,15 @@ async fn the_stop_of_the_pinned_server_detaches_its_boot_image() {
     let image = "/state/measured_boot/kernel_image";
     let detached = changed(stopped.clone(), image, json!(null));
     let acknowledged = json!({"id":123});
-    let after_stop = [&locked, &stopped, &acknowledged, &stopped, &detached];
+    // The accepted detachment shows its effect only at the third look.
+    let after_stop = [
+        &locked,
+        &stopped,
+        &acknowledged,
+        &stopped,
+        &stopped,
+        &detached,
+    ];
     for already_stopped in [false, true] {
         let mut replies = match already_stopped {
             false => vec![&running, &acknowledged, &stopped],
@@ -1060,9 +1246,11 @@ async fn the_stop_of_the_pinned_server_detaches_its_boot_image() {
         let replies = replies.into_iter().cloned().map(Reply::json).collect();
         let dummy = Dummy::start(replies).await;
         let (net, session) = pinned(&dummy).await;
-        let console = crate::Console::new(&net, &session).unwrap();
+        let mut console = crate::Console::new(&net, &session).unwrap();
+        let progress = CapturedProgress::default();
+        console.observer = Some(&progress);
         console
-            .stop(SERVER_ID, crate::Inspections::NOW)
+            .stop(SERVER_ID, crate::Inspections::ZERO)
             .await
             .unwrap();
         assert_eq!(dummy.remaining_count(), 0);
@@ -1083,26 +1271,67 @@ async fn the_stop_of_the_pinned_server_detaches_its_boot_image() {
     let dummy = Dummy::start(vec![Reply::json(other)]).await;
     let (net, session) = pinned(&dummy).await;
     let console = crate::Console::new(&net, &session).unwrap();
-    console.stop("124", crate::Inspections::NOW).await.unwrap();
+    console.stop("124", crate::Inspections::ZERO).await.unwrap();
     assert_eq!(dummy.methods(), ["GET"]);
 }
 
 #[tokio::test]
-async fn a_daughter_seed_with_a_different_stored_digest_never_selects_the_uki() {
-    use tee_miner_provider_api::OrderLabel;
+async fn an_accepted_change_that_leaves_nothing_to_see_fails_the_attempt() {
     let label = "b".repeat(64);
     let mut allocated = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
     allocated["hostname"] = json!(crate::order_hostname(&label).unwrap());
     allocated["server_image"] = json!({"id":122});
     let mut wrong_seed = allocated.clone();
     wrong_seed["startup_script"] = json!({
-        "exists":true,"type":"cloud_init","bytes":141,"sha256":"0".repeat(64),
+        "exists":true,"type":"cloud_init","bytes":145,"sha256":"0".repeat(64),
+    });
+    let mut replies = vec![
+        Reply::json(allocated.clone()),
+        Reply::json(allocated),
+        Reply::json(json!({"id":123})),
+    ];
+    replies.extend((0..300).map(|_| Reply::json(wrong_seed.clone())));
+    let dummy = Dummy::start(replies).await;
+    let (net, session) = dummy.activate().await;
+    let progress = CapturedProgress::default();
+    let plan = json!({"server_id":123});
+    let run = Vpsbg.deploy_labeled(
+        &net,
+        &session,
+        UKI,
+        &plan,
+        order(&label),
+        &progress,
+        crate::Inspections::ZERO,
+    );
+    let failure = tokio::time::timeout(std::time::Duration::from_secs(20), run)
+        .await
+        .expect("the change is waited for without end")
+        .err()
+        .unwrap();
+    assert!(failure.error.to_string().contains("without its effect"));
+    let sent = dummy.requests();
+    let reinstalled = sent.iter().filter(|r| r.target.ends_with("/reinstall"));
+    assert_eq!(reinstalled.count(), 1);
+}
+
+#[tokio::test]
+async fn a_daughter_seed_with_a_different_stored_digest_never_selects_the_uki() {
+    let label = "b".repeat(64);
+    let mut allocated = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    allocated["hostname"] = json!(crate::order_hostname(&label).unwrap());
+    allocated["server_image"] = json!({"id":122});
+    let mut wrong_seed = allocated.clone();
+    wrong_seed["startup_script"] = json!({
+        "exists":true,"type":"cloud_init","bytes":145,"sha256":"0".repeat(64),
     });
     let dummy = Dummy::start(vec![
         Reply::json(allocated.clone()),
-        Reply::json(json!({"id":456,"size":UKI.len()})),
         Reply::json(allocated),
         Reply::json(json!({"id":123})),
+        // The lock came and went, but the wrong seed stayed.
+        Reply::json(changed(wrong_seed.clone(), "/locked", json!(true))),
+        Reply::json(wrong_seed.clone()),
         Reply::json(wrong_seed),
     ])
     .await;
@@ -1113,22 +1342,317 @@ async fn a_daughter_seed_with_a_different_stored_digest_never_selects_the_uki() 
             &session,
             UKI,
             &json!({"server_id":123}),
-            OrderLabel {
-                digest: &label,
-                daughter_locator: Some([0x4d; 40]),
-            },
+            order(&label),
             &CapturedProgress::default(),
-            crate::Inspections::NOW,
+            crate::Inspections::ZERO,
         )
         .await
         .err()
         .unwrap();
-    assert_eq!(failure.step, DeployStep::Start);
+    assert_eq!(failure.step, DeployStep::Upload);
     assert_eq!(failure.machine_id.as_deref(), Some("123"));
-    assert_eq!(failure.image_id.as_deref(), Some("456"));
-    assert!(failure.error.to_string().contains("exact daughter R2 seed"));
-    assert!(!dummy
-        .requests()
-        .iter()
-        .any(|r| r.target.ends_with("/measured-boot")));
+    assert!(failure.image_id.is_none());
+    assert!(failure.error.to_string().contains("without its effect"));
+    let sent = dummy.requests();
+    let to = |end: &str| sent.iter().filter(|r| r.target.ends_with(end)).count();
+    assert_eq!(to("/reinstall"), 1);
+    assert_eq!(to("/measured-boot"), 0);
+}
+
+/// T §22.2: the UKI is selected only when the console reports the seed of this order's locator.
+#[tokio::test]
+async fn a_seed_of_another_locator_and_no_seed_never_select_the_uki() {
+    let label = "b".repeat(64);
+    let mut allocated = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    allocated["hostname"] = json!(crate::order_hostname(&label).unwrap());
+    allocated["server_image"] = json!({"id":122});
+    let mut locator = [0x4d; 40];
+    locator[39] ^= 1;
+    let other = tee_miner_provider_api::daughter_locator::envelope(&locator, 123, 23456);
+    for reported in [
+        with_launch_data(allocated.clone(), &other),
+        allocated.clone(),
+    ] {
+        let dummy = Dummy::start(vec![
+            Reply::json(allocated.clone()),
+            Reply::json(allocated.clone()),
+            Reply::json(json!({"id":123})),
+            Reply::json(reported.clone()),
+            Reply::json(reported),
+        ])
+        .await;
+        let (net, session) = dummy.activate().await;
+        let failure = Vpsbg
+            .deploy_labeled(
+                &net,
+                &session,
+                UKI,
+                &json!({"server_id":123}),
+                order(&label),
+                &CapturedProgress::default(),
+                std::time::Duration::ZERO,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(failure.step, DeployStep::Upload);
+        assert!(failure.error.to_string().contains("without its effect"));
+        assert_eq!(dummy.methods(), ["GET", "GET", "POST", "GET", "GET"]);
+    }
+}
+
+/// T §22.2: `find` reads every page of the machines and of the images.
+#[tokio::test]
+async fn find_collects_the_labelled_resources_of_every_page() {
+    let label = "0".repeat(64);
+    let hostname = format!("a{}", "0".repeat(49));
+    let filename = format!("o{}", &label[..19]);
+    let machine = |id: u64, name: &str| json!({"id":id,"hostname":name,"status":"active"});
+    let image = |id: u64, name: &str| json!({"id":id,"name":name,"size":31,"in_use":false});
+    let page = |collection: &str, records: serde_json::Value, last: bool| {
+        let next = (!last).then(|| format!("/v1/{collection}?per_page=50&page=2"));
+        Reply::json(json!({"data":records,"links":{"next":next}}))
+    };
+    let images = "measured-boot-images";
+    let dummy = Dummy::start(vec![
+        page(
+            "servers",
+            json!([machine(1, &hostname), machine(2, "other")]),
+            false,
+        ),
+        page("servers", json!([machine(3, &hostname)]), true),
+        page(
+            images,
+            json!([image(4, &filename), image(5, "other")]),
+            false,
+        ),
+        page(images, json!([image(6, &filename)]), true),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let found = Vpsbg.find(&net, &session, &label).await.unwrap();
+    assert_eq!(found.machine_ids, ["1", "3"]);
+    assert_eq!(found.image_ids, ["4", "6"]);
+    assert_eq!(dummy.methods(), ["GET"; 4]);
+}
+
+/// T §22.2: the first of the 50 characters is the quotient by 36^49, a letter from `a` to `g`.
+#[test]
+fn the_label_36_to_the_49_has_the_hostname_b_and_zeros() {
+    let mut digest = [0u8; 32];
+    digest[31] = 1;
+    for _ in 0..49 {
+        let mut carry = 0u16;
+        for byte in digest.iter_mut().rev() {
+            let next = u16::from(*byte) * 36 + carry;
+            *byte = next as u8;
+            carry = next >> 8;
+        }
+        assert_eq!(carry, 0);
+    }
+    assert_eq!(
+        crate::order_hostname(&hex::encode(digest)).unwrap(),
+        format!("b{}", "0".repeat(49))
+    );
+    assert!(crate::order_hostname(&"f".repeat(64))
+        .unwrap()
+        .starts_with('g'));
+    for label in ["0".repeat(64), hex::encode(digest), "f".repeat(64)] {
+        let name = crate::order_image_name(&label);
+        assert_eq!(name, format!("o{}", &label[..19]));
+        assert_eq!(name.len(), 20);
+    }
+}
+
+#[tokio::test]
+async fn reuse_requires_the_original_server_after_a_long_install() {
+    let mut machine = changed(server(111), "/ip_addresses/0/ip_address", json!("8.8.8.8"));
+    machine["state"]["cloud_init_installing"] = json!(true);
+    let mut transcript = vec![Reply::status(502, json!({}))];
+    // Two minutes at the five-second cadence, then two looks three hours apart.
+    transcript
+        .extend((0..24).map(|_| Reply::json(changed(machine.clone(), "/locked", json!(true)))));
+    transcript.push(Reply::json(changed(machine.clone(), "/id", json!(124))));
+    transcript.push(Reply::json(machine.clone()));
+    transcript.push(Reply::json(machine));
+    let dummy = Dummy::start(transcript).await;
+    let (net, session) = dummy.activate().await;
+    let mut admitted = Vec::new();
+    for second in (0..=130).step_by(5).chain([10930]) {
+        if Vpsbg.check_reuse(&net, &session, SERVER_ID).await.is_ok() {
+            admitted.push(second);
+        }
+    }
+    assert_eq!(
+        admitted,
+        [130, 10930],
+        "reuse only unlocked 123 despite the stale installation flag"
+    );
+    assert_eq!(dummy.methods(), vec!["GET"; 28]);
+}
+
+#[tokio::test]
+async fn a_full_account_never_sacrifices_an_attached_image() {
+    // Two idle images, then the three held by servers. The sixth upload is refused.
+    let inventory = json!([
+        {"id":451,"in_use":false}, {"id":452,"in_use":false},
+        {"id":453,"in_use":true}, {"id":454,"in_use":true}, {"id":456,"in_use":true}
+    ]);
+    let upload = |images: &serde_json::Value| {
+        if images.as_array().unwrap().len() >= 5 {
+            Reply::status(422, json!({"limit":5}))
+        } else {
+            Reply::status(201, json!({"id":457,"size":UKI.len()}))
+        }
+    };
+    let mut smaller = inventory.clone();
+    smaller.as_array_mut().unwrap().remove(0);
+    let dummy = Dummy::start(vec![
+        upload(&inventory),
+        Reply::json(inventory),
+        upload(&smaller),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let console = crate::Console::new(&net, &session).unwrap();
+    let refused = console
+        .upload_bytes(UKI, BASENAME, &digest())
+        .await
+        .is_err();
+    let protected = Vpsbg.delete_image(&net, &session, IMAGE_ID).await.is_err();
+    // The operator frees one unrelated idle slot before the next upload.
+    let next = console.upload_bytes(UKI, BASENAME, &digest()).await;
+    assert_eq!(
+        (refused, protected, dummy.methods()),
+        (
+            true,
+            true,
+            ["POST", "GET", "POST"].map(String::from).to_vec()
+        ),
+        "quota refusal and attachment authorize no deletion"
+    );
+    assert_eq!(next.unwrap()["id"], 457, "one freed slot admits one image");
+}
+
+#[tokio::test]
+#[cfg(feature = "test-existing-machine")]
+async fn lost_detach_reply_requires_fresh_evidence() {
+    let stopped = changed(server(456), "/state/running", json!(false));
+    let detached = changed(
+        stopped.clone(),
+        "/state/measured_boot/kernel_image",
+        json!(null),
+    );
+    let dummy = Dummy::start(vec![
+        Reply::json(stopped.clone()),
+        Reply::json(stopped),
+        Reply::Disconnect,
+        Reply::json(detached.clone()),
+        Reply::json(detached),
+    ])
+    .await;
+    let (net, session) = pinned(&dummy).await;
+    let console = crate::Console::new(&net, &session).unwrap();
+    let attempt = || console.stop(SERVER_ID, std::time::Duration::ZERO);
+    let uncertain = attempt().await.is_err();
+    let confirmed = attempt().await.is_ok();
+    assert_eq!(
+        (uncertain, confirmed, dummy.methods()),
+        (
+            true,
+            true,
+            ["GET", "GET", "POST", "GET", "GET"]
+                .map(String::from)
+                .to_vec()
+        ),
+        "only a fresh detached inspection can settle a lost mutation"
+    );
+}
+
+#[tokio::test]
+async fn an_accepted_delete_requires_a_complete_fresh_listing() {
+    let free = json!([{"id":456,"in_use":false}]);
+    let dummy = Dummy::start(vec![
+        Reply::json(free),
+        Reply::raw(204, b""),
+        Reply::status(502, json!({})),
+        Reply::json(json!([])),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let first = Vpsbg.delete_image(&net, &session, IMAGE_ID).await;
+    let second = Vpsbg.delete_image(&net, &session, IMAGE_ID).await;
+    assert_eq!(
+        (first.is_err(), second.is_ok(), dummy.methods()),
+        (true,true,["GET","DELETE","GET","GET"].map(String::from).to_vec()),
+        "a failed absence read gives no deletion proof and a later empty listing needs no second delete"
+    );
+}
+
+#[tokio::test]
+async fn an_attached_image_is_left_alone_until_a_fresh_detached_read() {
+    let dummy = Dummy::start(vec![
+        Reply::json(json!([{"id":456,"in_use":true}])),
+        Reply::json(json!([{"id":456,"in_use":false}])),
+        Reply::raw(204, b""),
+        Reply::json(json!([])),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let result = Vpsbg.delete_image(&net, &session, IMAGE_ID).await;
+    assert!(result.is_err());
+    assert_eq!(dummy.methods(), ["GET"]);
+    Vpsbg.delete_image(&net, &session, IMAGE_ID).await.unwrap();
+    assert_eq!(dummy.methods(), ["GET", "GET", "DELETE", "GET"]);
+}
+
+#[tokio::test]
+async fn the_same_console_session_handles_absence_and_a_lingering_delete() {
+    let dummy = Dummy::start(vec![
+        Reply::status(404, json!({"message":"Not Found"})),
+        Reply::json(server(111)),
+        Reply::raw(204, b""),
+        Reply::json(server(111)),
+        Reply::json(json!([])),
+        Reply::json(json!([{"id":456,"in_use":false}])),
+        Reply::raw(204, b""),
+        Reply::json(json!([{"id":456,"in_use":false}])),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    Vpsbg
+        .delete_machine(&net, &session, SERVER_ID)
+        .await
+        .unwrap();
+    let machine = Vpsbg.delete_machine(&net, &session, SERVER_ID).await;
+    assert!(machine.is_err());
+    Vpsbg.delete_image(&net, &session, IMAGE_ID).await.unwrap();
+    let image = Vpsbg.delete_image(&net, &session, IMAGE_ID).await;
+    assert!(image.is_err());
+    assert_eq!(
+        dummy.methods(),
+        ["GET", "GET", "DELETE", "GET", "GET", "GET", "DELETE", "GET"]
+    );
+    for request in &dummy.requests()[..4] {
+        assert_eq!(request.target.split('?').next(), Some("/v1/servers/123"));
+    }
+    assert_eq!(dummy.requests()[6].target, "/v1/measured-boot-images/456");
+}
+
+#[tokio::test]
+async fn repeated_image_id_needs_a_unique_fresh_listing_before_deletion() {
+    let image = json!({"id":456,"in_use":false});
+    let dummy = Dummy::start(vec![
+        Reply::json(json!([image.clone(), image.clone()])),
+        Reply::json(json!([image])),
+        Reply::raw(204, b""),
+        Reply::json(json!([])),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let uncertain = Vpsbg.delete_image(&net, &session, IMAGE_ID).await;
+    assert_eq!(dummy.methods(), ["GET"]);
+    assert!(uncertain.is_err());
+    Vpsbg.delete_image(&net, &session, IMAGE_ID).await.unwrap();
+    assert_eq!(dummy.methods(), ["GET", "GET", "DELETE", "GET"]);
 }

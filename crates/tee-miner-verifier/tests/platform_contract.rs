@@ -155,7 +155,7 @@ fn header(kind: &str, platform_data: Value) -> Vec<u8> {
 }
 
 #[test]
-fn enabled_platforms_keep_the_frozen_historical_binding_failure_and_cache_path() {
+fn enabled_platforms_refuse_frozen_v1_manifests_on_cold_and_cached_paths() {
     for specimen in specimens().iter().filter(|specimen| specimen.enabled) {
         let call = &specimen.call;
         let cold = verify_attestation(
@@ -164,7 +164,7 @@ fn enabled_platforms_keep_the_frozen_historical_binding_failure_and_cache_path()
             &call.policy,
             &context(specimen),
         );
-        assert_eq!(code(cold.clone()), 6, "{} cold", specimen.name);
+        assert_eq!(code(cold.clone()), 5, "{} cold", specimen.name);
         let prepared = prepare_collateral(
             &call.submission.evidence,
             &call.submission.collateral,
@@ -179,7 +179,7 @@ fn enabled_platforms_keep_the_frozen_historical_binding_failure_and_cache_path()
             &call.policy,
             &context(specimen),
         );
-        assert_eq!(code(cached.clone()), 6, "{} cached", specimen.name);
+        assert_eq!(code(cached.clone()), 5, "{} cached", specimen.name);
         assert_eq!(
             encode_result(cold),
             encode_result(cached),

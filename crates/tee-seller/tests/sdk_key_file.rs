@@ -36,13 +36,15 @@ const SEED_HEX: &str = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babb
 /// The stand-in for the AVM SDK; its last argument is the key file. `report <file>` writes its
 /// arguments and what it sees of the key file, `fail` exits with status 7, `echo` prints the key on
 /// stdout and stderr, and `block <ready> <hold> <marker>` writes its PID to the file `ready`, waits
-/// on the FIFO `hold` and then writes the file `marker`.
+/// on the FIFO `hold` and then writes the file `marker`. `watch <ready> <marker>` writes its PID to
+/// `ready` and, once the key file is gone, the file `marker`.
 const FAKE_SDK: &str = r#"for key; do :; done
 case $1 in
 report) { printf '%s\n' "$@"; stat -c '%a %u %F' "$key"; stat -f -c %T "$key"; cat "$key"; } >"$2" ;;
 fail) exit 7 ;;
 echo) cat "$key"; cat "$key" >&2 ;;
 block) echo $$ >"$2"; read -r line <"$3"; : >"$4" ;;
+watch) echo $$ >"$2"; while [ -e "$key" ]; do :; done; : >"$3" ;;
 esac
 "#;
 
@@ -416,4 +418,31 @@ async fn network_call_with_the_key_file() {
     assert!(output.status.success(), "{result}");
     assert_eq!(result["outcome"]["status"], "consumed");
     assert!(memory.entries().is_empty());
+}
+
+/// T §16, item 1: "If the program abandons a call while the SDK process still runs, it kills that
+/// process before it removes the file": an SDK process that watches its key file never lives to
+/// see it gone.
+#[tokio::test]
+async fn an_abandoned_sdk_process_is_dead_before_its_key_file_is_removed() {
+    for _ in 0..200 {
+        let (memory, disk) = (Dir::memory(), Dir::disk());
+        let (ready, marker) = (disk.0.join("ready"), disk.0.join("marker"));
+        let args = [OsStr::new("watch"), ready.as_os_str(), marker.as_os_str()];
+        let command = sdk(&disk, args);
+        let path = memory.0.clone();
+        let call =
+            tokio::spawn(async move { tee_seller::sdk_key_file::run(command, &SEED, &path).await });
+        let pid = started(&disk, &call).await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(memory.entries().is_empty());
+        // Until the process is a zombie or reaped it could still write its marker.
+        while fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z"))
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(!marker.exists(), "the SDK saw its key file removed");
+    }
 }

@@ -9,3 +9,6 @@ rust-version.workspace = true
 libc = "=0.2.191"
 serde_json.workspace = true
 tee-miner-provider-api = { path = "../tee-miner-provider-api" }
+
+[dev-dependencies]
+tempfile = "3"

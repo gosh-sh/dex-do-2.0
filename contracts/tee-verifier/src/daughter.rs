@@ -11,7 +11,8 @@ use crate::{
     Effects, BAD_ANSWER, MALFORMED,
 };
 use avm_contract_sdk::{
-    CallbackIntent, Caller, CanonicalMessage, EventValue, MessageInput, MessageOutput,
+    CallbackIntent, Caller, CanonicalMessage, CurrencyAmount, EventValue, MessageInput,
+    MessageOutput,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,19 +20,19 @@ use sha2::{Digest, Sha256};
 /// A TDA2 or TDD1 answer, fresh or relayed (`deploy_answer`, V12).
 pub fn answer(
     input: &MessageInput<'_>,
-    state: &State,
+    state: &mut State,
     registration: &Registration,
     call: &wire::DeploymentAnswer,
 ) -> Result<Effects, u32> {
-    let digest = Sha256::digest(&call.answer);
+    let digest: [u8; 32] = Sha256::digest(&call.answer).into();
     let order_contract = state.order(registration.operator).bytes();
     let mut effects = Effects::default();
     if call.answer.get(..4) == Some(b"TDA2") {
         let (t, d) = answer::decode_daughter(&call.answer).map_err(|_| MALFORMED)?;
         match call.relay {
             None => {
-                crate::authorize(input, state.wallet(t.module_pubkey))?;
-                effects = nitro::attempt(input, registration, call, &t, false)?;
+                nitro::fresh_authorize(input, state, registration, t.module_pubkey)?;
+                effects = nitro::attempt(input, state, registration, call, &t, false)?;
                 if d.order_contract != order_contract {
                     return Err(BAD_ANSWER);
                 }
@@ -42,12 +43,35 @@ pub fn answer(
                         vec![("answer_sha256", EventValue::Data(digest.to_vec()))],
                     )?];
                 } else if matches!(t.body, AnswerBody::Success { .. }) {
-                    let body = delivered(&t, &d, &digest, &registration.release_id, false)?;
-                    notify(&mut effects, state.code_store(), DELIVERED, &body)?;
+                    let mut body = delivered(&t, &d, &digest, &registration.release_id, false)?;
+                    if let Some(id) = crate::module_receipt::remember(
+                        state,
+                        registration,
+                        call,
+                        &digest,
+                        crate::module_receipt::Notification {
+                            signing_key: t.module_pubkey,
+                            order: t.order,
+                            module_generation: d.generation,
+                            kind: tee_market_api::module_identity::DELIVERY,
+                        },
+                    )? {
+                        body["receipt_id"] = hex::encode(id).into();
+                    }
+                    let to = state.code_store();
+                    notify(
+                        input,
+                        state,
+                        &mut effects,
+                        to,
+                        DELIVERED,
+                        &body,
+                        (&digest, t.order),
+                    )?;
                 }
             }
             Some((key, relay @ (Relay::Certify | Relay::Record))) => {
-                crate::authorize(input, state.wallet(key))?;
+                nitro::fresh_authorize(input, state, registration, key)?;
                 if d.mode != 0 || !matches!(t.body, AnswerBody::Success { .. }) {
                     return Err(MALFORMED);
                 }
@@ -56,8 +80,31 @@ pub fn answer(
                     return Err(BAD_ANSWER);
                 }
                 let record = relay == Relay::Record;
-                let body = delivered(&t, &d, &digest, &registration.release_id, record)?;
-                notify(&mut effects, state.code_store(), DELIVERED, &body)?;
+                let mut body = delivered(&t, &d, &digest, &registration.release_id, record)?;
+                if let Some(id) = crate::module_receipt::remember(
+                    state,
+                    registration,
+                    call,
+                    &digest,
+                    crate::module_receipt::Notification {
+                        signing_key: t.module_pubkey,
+                        order: t.order,
+                        module_generation: d.generation,
+                        kind: tee_market_api::module_identity::DELIVERY,
+                    },
+                )? {
+                    body["receipt_id"] = hex::encode(id).into();
+                }
+                let to = state.code_store();
+                notify(
+                    input,
+                    state,
+                    &mut effects,
+                    to,
+                    DELIVERED,
+                    &body,
+                    (&digest, t.order),
+                )?;
             }
             Some((_, Relay::Dispose)) => return Err(MALFORMED),
         }
@@ -66,7 +113,7 @@ pub fn answer(
     let t = answer::decode_disposal(&call.answer).map_err(|_| MALFORMED)?;
     match call.relay {
         None => {
-            crate::authorize(input, state.wallet(t.module_pubkey))?;
+            nitro::fresh_authorize(input, state, registration, t.module_pubkey)?;
             let current = policy::nitro_epoch(input.context.block_time.into())?;
             if registration.nitro_epoch != current.to_le_bytes()
                 || registration.release_id != t.module_release_id
@@ -75,8 +122,12 @@ pub fn answer(
             {
                 return Err(BAD_ANSWER);
             }
-            nitro::verify_signature(&t.module_pubkey, &digest, &call.signature)
-                .map_err(|_| BAD_ANSWER)?;
+            nitro::verify_signature(
+                &t.module_pubkey,
+                &nitro::answer_digest(state, registration, &digest)?,
+                &call.signature,
+            )
+            .map_err(|_| BAD_ANSWER)?;
             effects.events.push(crate::event(
                 input,
                 "deploy.delete.result",
@@ -87,7 +138,7 @@ pub fn answer(
             )?);
         }
         Some((key, Relay::Dispose)) => {
-            crate::authorize(input, state.wallet(key))?;
+            nitro::fresh_authorize(input, state, registration, key)?;
             if t.outcome == 1 {
                 return Err(MALFORMED);
             }
@@ -100,7 +151,7 @@ pub fn answer(
     }
     // Outcome 1 leaves cleanup outstanding and notifies nobody.
     if t.outcome != 1 {
-        let body = json!({
+        let mut body = json!({
             "order": t.order,
             "wallet": hex::encode(t.ordering_wallet),
             "provider": t.provider,
@@ -114,12 +165,29 @@ pub fn answer(
             "module_generation": t.module_generation,
             "submitting_release_id": hex::encode(registration.release_id),
         });
+        if let Some(id) = crate::module_receipt::remember(
+            state,
+            registration,
+            call,
+            &digest,
+            crate::module_receipt::Notification {
+                signing_key: t.module_pubkey,
+                order: t.order,
+                module_generation: t.module_generation,
+                kind: tee_market_api::module_identity::DISPOSAL,
+            },
+        )? {
+            body["receipt_id"] = hex::encode(id).into();
+        }
         let to = Address::from_bytes(t.order_contract);
         notify(
+            input,
+            state,
             &mut effects,
             to,
             "miner.order.confirm_daughter_deletion",
             &body,
+            (&digest, t.order),
         )?;
     }
     Ok(effects)
@@ -145,7 +213,25 @@ fn relayed(
     if registration.nitro_epoch != policy::nitro_epoch(now)?.to_le_bytes() || !admitted {
         return Err(BAD_ANSWER);
     }
-    nitro::verify_signature(original_key, digest, &call.signature).map_err(|_| BAD_ANSWER)
+    if let Some((id, _, _)) = call.v2_relay {
+        let receipt = state.module_receipts.get(&id)?.ok_or(BAD_ANSWER)?;
+        let digest: [u8; 32] = digest.try_into().map_err(|_| MALFORMED)?;
+        let signed = nitro::identity_digest(
+            state,
+            receipt.module_wallet,
+            tee_market_api::module_identity::ANSWER,
+            &digest,
+        )?;
+        if signed != id
+            || receipt.signing_key != *original_key
+            || receipt.operator != registration.operator
+        {
+            return Err(BAD_ANSWER);
+        }
+        nitro::verify_signature(original_key, &signed, &call.signature).map_err(|_| BAD_ANSWER)
+    } else {
+        nitro::verify_signature(original_key, digest, &call.signature).map_err(|_| BAD_ANSWER)
+    }
 }
 
 /// `miner.order.daughter_delivered` to the contract with the deployer and miner code
@@ -184,25 +270,82 @@ fn delivered(
     Ok(body)
 }
 
-/// An internal notification with a G11 callback whose handler is its method.
-fn notify(effects: &mut Effects, to: Address, name: &str, body: &Value) -> Result<(), u32> {
-    let message = crate::send(to, name, body, crate::NOTIFY_RESERVE)?;
+/// An exact notification ticket shared by its native callbacks and send event.
+fn notify(
+    input: &MessageInput<'_>,
+    state: &mut State,
+    effects: &mut Effects,
+    to: Address,
+    name: &str,
+    body: &Value,
+    identity: (&[u8], u64),
+) -> Result<(), u32> {
+    let (digest, order) = identity;
+    let mut message = crate::send(to, name, body, crate::NOTIFY_RESERVE)?;
+    let extra = if name == DELIVERED {
+        tee_market_api::CODE_STORE_DAUGHTER_FORWARD_FUNDING
+    } else {
+        0
+    } + if body.get("receipt_id").is_some() {
+        tee_market_api::MODULE_TERMINAL_ROUTE
+    } else {
+        0
+    };
+    if extra != 0 {
+        message.extra.push(CurrencyAmount {
+            currency_id: tee_market_api::SHELL_CURRENCY_ID,
+            amount: extra,
+        });
+    }
+    let method = message.method_id;
+    let ticket = state.next_notification(method)?;
     effects.callbacks.push(CallbackIntent {
         outbound_index: effects.outbound.len() as u32,
-        handler_method_id: crate::method_id(name),
+        handler_method_id: ticket,
     });
     effects.outbound.push(message);
+    effects.events.push(crate::event(
+        input,
+        "tee.call.sent",
+        vec![
+            ("answer_sha256", EventValue::Data(digest.to_vec())),
+            ("method", EventValue::U64(method)),
+            ("order", EventValue::U64(order)),
+            ("ticket", EventValue::U64(ticket)),
+            ("to", EventValue::Address(to.into())),
+        ],
+    )?);
     Ok(())
 }
 
-/// G11: a refused daughter notification emits `tee.call.failed{to,method,status,cause_msg_hash}`;
-/// status 0 emits nothing. The state is unchanged.
+/// The runtime authenticates the cause, caller and exact handler. Fixed legacy
+/// handlers remain valid, with ticket=0 (no recoverable event-only identity).
 pub fn callback(input: &MessageInput<'_>) -> Result<MessageOutput, u32> {
+    use common::daughter_ticket::{self, DELETED, DELIVERED};
     let (CanonicalMessage::Internal(m), Caller::Internal(from)) = (input.message, input.caller)
     else {
         return Err(MALFORMED);
     };
     let header = m.callback.ok_or(MALFORMED)?;
+    if header.cause_address != input.destination {
+        return Err(crate::UNAUTHORIZED);
+    }
+    let (store, last_sequence) = State::notification_context(input.state)?;
+    let (ticket, method) = match daughter_ticket::decode(m.method_id) {
+        Some((sequence, method)) if sequence <= last_sequence => (m.method_id, method),
+        Some(_) => return Err(crate::UNAUTHORIZED),
+        None if matches!(m.method_id, DELIVERED | DELETED) => (0, m.method_id),
+        None => return Err(MALFORMED),
+    };
+    // Deletion destinations are operator-specific but share the fixed GOSH
+    // DApp. The exact original destination is authenticated by AVM and the send
+    // event; delivery must come from the single CodeStore address.
+    let from_wire = Address::from(from);
+    if (method == DELIVERED && from_wire != store)
+        || (method == DELETED && (from_wire.dapp_id != store.dapp_id || from_wire == store))
+    {
+        return Err(crate::UNAUTHORIZED);
+    }
     let mut output = crate::unchanged(input);
     if header.status_code != 0 {
         output.event_intents.push(crate::event(
@@ -213,8 +356,9 @@ pub fn callback(input: &MessageInput<'_>) -> Result<MessageOutput, u32> {
                     "cause_msg_hash",
                     EventValue::Data(header.cause_msg_hash.to_vec()),
                 ),
-                ("method", EventValue::U64(m.method_id)),
+                ("method", EventValue::U64(method)),
                 ("status", EventValue::U64(header.status_code.into())),
+                ("ticket", EventValue::U64(ticket)),
                 ("to", EventValue::Address(from)),
             ],
         )?);

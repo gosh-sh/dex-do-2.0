@@ -223,7 +223,7 @@
   },
   "measured_uki_snp": {
     "path": "vpsbg-turin-2026-10-31/provenance.json",
-    "sha256": "a9997bb741ad1f08e4b81618ccc5fde09a585dded8292f0de057afb8aa15ea8c",
+    "sha256": "6104cf1c4d1596390c35db5d818654c6c3876b3706ca0630e44ce490de1a4046",
     "qualification": "Genuine miner-REPORT_DATA-bound test UKI positives (5a/5b); other three reports measurement-stage only; not production release/provider/runtime acceptance"
   }
 }

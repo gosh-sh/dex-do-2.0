@@ -81,6 +81,8 @@ pub(super) enum Fault {
     LowLaunchTcb,
     /// A report of version 2, which carries no CPUID.
     Version2,
+    /// Evidence of a TDX platform instead of an SNP one.
+    Tdx,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -255,6 +257,11 @@ impl Fixture {
         };
         let mut attestation = crate::tests::tls_fixture::messagepack(&json!({"version":1,
             "platform":{"kind":"sev-snp","data":{"report":report,"cert_chain":[],"mr_config":"{}"}},"stack":stack}));
+        if matches!(fault, Fault::Tdx) {
+            attestation = crate::tests::tls_fixture::messagepack(&json!({"version":1,
+                "platform":{"kind":"tdx","data":{"quote":vec![4; 632],"event_log":[]}},
+                "stack":{"kind":"dstack","data":{"report_data":data.to_vec(),"runtime_events":[],"config":"{}"}}}));
+        }
         if matches!(fault, Fault::Malformed) {
             attestation = vec![0xc0];
         }

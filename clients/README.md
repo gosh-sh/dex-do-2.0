@@ -10,11 +10,11 @@
 
 It only passes requests to the [buyer SDK](../crates/tee-buyer/README.md). The SDK chooses the seller, buys the deal, tops it up and moves to another seller.
 
-**The market itself takes only `POST /v1/chat/completions`.** The program translates the other two APIs to it and back; what has no translation is refused or left out, as told below.
+**The program passes on only chat.** It sends every request as `POST /v1/chat/completions` and translates the other two APIs to it and back; a model that is no chat is used with [`operation` of the SDK](../crates/tee-buyer/README.md#use-a-model-that-is-no-chat); what has no translation is refused or left out, as told below.
 
 ## Start
 
-`buyer.json` is the file of the [ready program](../crates/tee-buyer/README.md#the-ready-program): `network_dir`, `wallet_key`, `state` and `key_dir`. Like that program, `chat-api` runs the AVM SDK: set `AVM_SDK` in its terminal. The wallet must be deployed and hold SHELL. For the test network, [these commands](../shellnet/README.md#buy-inference) make the wallet and the file.
+`buyer.json` is the file of the [ready program](../crates/tee-buyer/README.md#the-ready-program): `network_dir`, `wallet_key` and `state`. The wallet must be deployed and hold SHELL. For the test network, [these commands](../shellnet/README.md#buy-inference) make the wallet and the file.
 
 ```sh
 cargo build --locked --release -p clients
@@ -33,13 +33,17 @@ Give a client its base URL from the table and the name of the model on the marke
 
 Chat Completions, Responses and Messages return HTTP 404 when no seller offers the requested model. The message names the model. The error code is `model_not_found` in the API's error object. Check the model name and the current offers before sending another request.
 
-If sellers offer the model but none answers, the program returns HTTP 502. A request already sent may have run. The server reports the outcome in words and keeps the retry instructions of each API.
+If sellers offer the model but none answers, the program returns HTTP 502 when no request went out. A request already sent may have run and may be paid: then the status is 424, because many clients repeat a 5xx by themselves. The same holds for a seller's error that does not tell how the request ended. Look at the deal before you send such a request again. The server reports the outcome in words and keeps the retry instructions of each API.
+
+HTTP 402 with the code `not_covered` means that the free money of the deal does not cover the request now. It did not run and costs nothing. Every running request holds the most that it can cost and its network fees, so the first money of a deal can be enough for only one request at a time. The SDK tops the deal up in the background; send the request again, or give calls that must run side by side sessions of their own.
+
+HTTP 503 with the code `not_ready` means that no seller took the request, for example because its machine restarts. It costs nothing; send it again.
 
 ## Deals and costs
 
 - One conversation is one deal. Its key is the header `x-session-id`, or the `session_id` of the body of an OpenAI API; also the header `session-id` for the Responses API and `x-claude-code-session-id` for the Messages API. Without one it is the first system message with the first other message. A client that changes neither stays in its deal, also after a restart with the same `state`.
 - One Claude Code session is one deal, with its title, its subagents and its compacted conversation, and so is one Codex CLI session. A new session opens another deal.
-- A deal stays open between requests, and the SDK tops it up from your wallet while the program runs. It closes by itself when it was unused for `stream_idle_s`, 60 minutes at the starting value, and its unspent money returns to the wallet.
+- A deal stays open between requests, and the SDK tops it up from your wallet while the program runs. It closes by itself when no answer runs and its seller sent it no message, such as a bill, for 20 minutes, and its unspent money returns to the wallet.
 - You pay the prices of the offer for the tokens of each answer, the market's commission and the network fees of each deal. **There is no limit on spending** other than the balance of the wallet: keep in it only what the program may spend.
 - The program tells on the standard error each payment from your wallet into a deal, what came back from an ended deal, and why the network takes no message, for example when the wallet holds less than an order takes.
 
@@ -47,6 +51,7 @@ If sellers offer the model but none answers, the program returns HTTP 502. A req
 
 - **Everything that the two lists below do not name is left out**, without an error.
 - Many models take only one system message, at the start. The system and developer messages at the start become one; a later one goes to the model at its place as a message of the user inside `<system-reminder>` tags.
+- The text of a refusal, which some providers send apart from the content, is the text of the answer.
 - A tool call that the token limit or the provider's filter cut is left out. The answer says so: `stop_reason` `max_tokens` or `refusal`, or `status` `incomplete`.
 - A tool call without arguments, for which some models write `null` or nothing, has the arguments `{}`.
 - A tool call whose arguments are no JSON object is not an error, because you have paid for the answer. The Responses API gives the text of the model. In the Messages API, where the input is an object, it is `{"INVALID_JSON": "..."}`: the coding tool refuses it, and the model sees that.

@@ -3,7 +3,7 @@
 
 use super::*;
 use sandbox_records::crypto::{sha256, verify_strict};
-use sandbox_records::{sbc3, DaughterOrder, Placement, Record, ServiceBinding};
+use sandbox_records::{sbc3, DaughterOrder, DaughterOrderV2, Placement, Record, ServiceBinding};
 use tee_market_api::{k1, platform};
 
 pub(crate) const NOT_READY: u32 = 1005;
@@ -32,72 +32,49 @@ impl DaughterRelease {
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Delivered {
-    answer: [u8; 32],
-    machine: [u8; 32],
-    image: [u8; 32],
+    pub(crate) answer: [u8; 32],
+    pub(crate) machine: [u8; 32],
+    pub(crate) image: [u8; 32],
 }
 
 /// One pending daughter order: its terms frozen at R2 and its disposition.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Daughter {
-    order: u64,
-    wallet: Address,
-    provider: u16,
-    name: String,
+    pub(crate) order: u64,
+    pub(crate) wallet: Address,
+    pub(crate) provider: u16,
+    pub(crate) name: String,
     /// X3: the hosting profile digest frozen from the R1 entry.
-    profile: [u8; 32],
-    tenant: [u8; 32],
-    release_id: [u8; 32],
-    service: Address,
-    seller_wallet: Address,
-    lease: Address,
-    binding: [u8; 32],
-    module_release_id: [u8; 32],
-    module_generation: u64,
-    price: u128,
+    pub(crate) profile: [u8; 32],
+    pub(crate) tenant: [u8; 32],
+    pub(crate) release_id: [u8; 32],
+    pub(crate) service: Address,
+    pub(crate) seller_wallet: Address,
+    pub(crate) lease: Address,
+    pub(crate) binding: [u8; 32],
+    pub(crate) module_release_id: [u8; 32],
+    pub(crate) module_generation: u64,
+    pub(crate) price: u128,
     /// The price is still held for its disposition.
-    held: bool,
-    delivery: Option<Delivered>,
-    released: bool,
+    pub(crate) held: bool,
+    pub(crate) delivery: Option<Delivered>,
+    pub(crate) released: bool,
     /// The delivery hash (zero if undelivered) frozen by `delete_machine`.
-    delete: Option<[u8; 32]>,
+    pub(crate) delete: Option<[u8; 32]>,
     /// The first accepted cleanup: answer digest and outcome.
-    cleanup: Option<([u8; 32], u8)>,
-    /// Read-only compatibility with the retired payout state. Never emitted.
-    #[serde(default, rename = "refund", skip_serializing)]
-    legacy_refund: u128,
-    #[serde(default, rename = "in_flight", skip_serializing)]
-    _legacy_sent: u128,
+    pub(crate) cleanup: Option<([u8; 32], u8)>,
 }
 
 impl Daughter {
-    fn done(&self) -> bool {
+    pub(crate) fn done(&self) -> bool {
         self.cleanup.is_some() && !self.held
-    }
-
-    /// Keep a legacy returned principal in its original held price, then drop
-    /// both retired wire fields. No outgoing-payment status survives this read.
-    fn read_legacy(&mut self) -> Result<(), u32> {
-        if self.legacy_refund != 0 {
-            if self.legacy_refund != self.price || self.held {
-                return Err(MALFORMED);
-            }
-            self.held = true;
-        }
-        self.legacy_refund = 0;
-        self._legacy_sent = 0;
-        Ok(())
     }
 }
 
-/// Drop retired serialization-only fields before any business decision.
-pub(crate) fn read_legacy(state: &mut State) -> Result<(), u32> {
-    for daughter in &mut state.daughters {
-        daughter.read_legacy()?;
-    }
+/// Remove completed orders after reading the current state.
+pub(crate) fn prune(state: &mut State) {
     state.daughters.retain(|daughter| !daughter.done());
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -105,12 +82,11 @@ pub(crate) fn read_legacy(state: &mut State) -> Result<(), u32> {
 struct BindingArgs {
     order_package: String,
     service_package: String,
-    sponsor: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct OrderArgs {
+pub(crate) struct OrderArgsV2 {
     provider: u16,
     provider_name: String,
     hosting_profile_sha256: String,
@@ -121,8 +97,10 @@ pub(crate) struct OrderArgs {
     lease_owner: String,
     lease_nonce: String,
     lease_init_hash: String,
-    seller_pubkey: String,
-    ordering_pubkey: String,
+    version: u64,
+    seller_wallet_id: String,
+    ordering_wallet_id: String,
+    seller_generation: u64,
     module_release_id: String,
     module_generation: u64,
     service_binding: JsonObject<BindingArgs>,
@@ -160,6 +138,10 @@ struct DeliveredArgs {
     module_release_id: String,
     module_generation: u64,
     submitting_release_id: String,
+    #[serde(default, deserialize_with = "receipt_marker")]
+    receipt_id: Option<String>,
+    #[serde(default, deserialize_with = "terminal_marker")]
+    terminal_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -190,6 +172,68 @@ struct DeletionArgs {
     module_release_id: String,
     module_generation: u64,
     submitting_release_id: String,
+    #[serde(default, deserialize_with = "receipt_marker")]
+    receipt_id: Option<String>,
+}
+
+/// A missing marker is V1. An explicit JSON null is not a V1 body.
+fn receipt_marker<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+fn terminal_marker<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
+/// The original V2 caller separately funds the terminal acknowledgement.
+/// Check before any held-price release, so new completion cannot consume
+/// the purchase price or another order's retained principal.
+fn terminal_receipt(
+    input: &MessageInput<'_>,
+    state: &State,
+    receipt: Option<&str>,
+    order: u64,
+    generation: u64,
+    kind: u8,
+) -> Result<Option<OutboundIntent>, u32> {
+    let Some(receipt) = receipt else {
+        return Ok(None);
+    };
+    let id: [u8; 32] = hex(receipt)?;
+    if input.message.extra().iter().any(|e| e.currency_id != SHELL) {
+        return Err(MALFORMED);
+    }
+    let attached = input
+        .message
+        .extra()
+        .iter()
+        .find(|e| e.currency_id == SHELL)
+        .map_or(0, |e| e.amount);
+    let route = tee_market_api::MODULE_TERMINAL_ROUTE;
+    if attached < route
+        || reserved(state)?
+            .checked_add(route)
+            .is_none_or(|required| required > balance(input))
+    {
+        return Err(NOT_COVERED);
+    }
+    let body =
+        tee_market_api::module_identity::terminal_body(&id, order, generation, kind).to_vec();
+    Ok(Some(OutboundIntent {
+        input_index: 0,
+        destination: nitro(state)?,
+        fuel_fee_shells: tee_market_api::MODULE_TERMINAL_FUEL,
+        extra: Vec::new(),
+        method_id: tee_market_api::method::MODULE_RECEIPT_TERMINAL,
+        body,
+    }))
+}
+fn terminal_output(mut output: MessageOutput, ack: Option<OutboundIntent>) -> MessageOutput {
+    if let Some(ack) = ack {
+        output.outbound_intents.push(ack);
+    }
+    output
 }
 
 pub(crate) fn hex<const N: usize>(value: &str) -> Result<[u8; N], u32> {
@@ -269,9 +313,12 @@ fn u64_digits(v: u64) -> Vec<u8> {
 
 /// The entry of a well-formed order number; `None` when it has no pending
 /// daughter record (a miner order or a settled daughter order).
-fn entry(state: &State, order: u64) -> Result<Option<usize>, u32> {
+fn entry(input: &MessageInput<'_>, state: &mut State, order: u64) -> Result<Option<usize>, u32> {
     if order == 0 || order > state.orders {
         return Err(MALFORMED);
+    }
+    if state.indexed.is_some() {
+        return indexed::select(input.state, state, order);
     }
     Ok(state.daughters.iter().position(|d| d.order == order))
 }
@@ -417,12 +464,17 @@ pub(crate) fn retire(input: &MessageInput<'_>, state: &mut State) -> Result<Mess
     Ok(output)
 }
 
-/// R2/R7: the daughter form of `miner.order.order`.
-pub(crate) fn order(
+/// R2/R7: only the strict V2 daughter form creates a new paid order.
+/// Historical stored orders remain readable and settle through existing R7.
+pub(crate) fn order_v2(
     input: &MessageInput<'_>,
     state: &mut State,
-    args: OrderArgs,
+    args: OrderArgsV2,
 ) -> Result<MessageOutput, u32> {
+    if args.version != 2 {
+        return Err(MALFORMED);
+    }
+    let generation = args.seller_generation;
     let CanonicalMessage::Internal(message) = input.message else {
         return Err(UNAUTHORIZED);
     };
@@ -437,19 +489,16 @@ pub(crate) fn order(
     let lease_owner = hex(&args.lease_owner)?;
     let lease_nonce = hex(&args.lease_nonce)?;
     let lease_init_hash = hex(&args.lease_init_hash)?;
-    let seller_pubkey = hex(&args.seller_pubkey)?;
-    let ordering_pubkey = hex(&args.ordering_pubkey)?;
+    let seller_wallet_id = hex(&args.seller_wallet_id)?;
+    let ordering_wallet_id = hex(&args.ordering_wallet_id)?;
     let module_release_id = hex(&args.module_release_id)?;
     let authorization = hex::<64>(&args.authorization)?;
     let b = &args.service_binding.0;
     let binding = ServiceBinding {
         service_package: hex(&b.service_package)?,
         order_package: hex(&b.order_package)?,
-        sponsor: hex(&b.sponsor)?,
     };
-    // GOSH Sandbox §4: the retained ServiceBinding sponsor is exactly 64 zero bytes.
-    if !args.provider_name.is_ascii() || args.provider_name.len() > 16 || binding.sponsor != [0; 64]
-    {
+    if !args.provider_name.is_ascii() || args.provider_name.len() > 16 {
         return Err(MALFORMED);
     }
     let shared = shared(state)?;
@@ -488,15 +537,15 @@ pub(crate) fn order(
     {
         return Err(UNAUTHORIZED);
     }
-    // GOSH Sandbox §4: the service from the reconstructed ServiceInit.
-    let seller_wallet = k1::wallet(&shared, &seller_pubkey);
-    let ordering_wallet = k1::wallet(&shared, &ordering_pubkey);
-    let service_address = sbc3::ServiceInit {
+    // New daughter orders use stable Wallet identity; old stored services
+    // retain their immutable original addresses for ordinary settlement.
+    let seller_wallet = k1::wallet(&shared, &seller_wallet_id);
+    let ordering_wallet = k1::wallet(&shared, &ordering_wallet_id);
+    let service_address = sbc3::StableServiceInit {
         network: gosh,
         vector: vector(state)?,
-        seller_key: seller_pubkey,
+        seller_wallet_id,
         order_package: binding.order_package,
-        sponsor: binding.sponsor,
     }
     .address(&binding.service_package)
     .map_err(|_| NOT_READY)?;
@@ -507,11 +556,7 @@ pub(crate) fn order(
         &lease_init_hash,
     );
     let sender = raw(message.source.into());
-    if sender != ordering_wallet.0
-        || ordering_wallet == seller_wallet
-        || service != service_address
-        || lease != derived_lease
-    {
+    if sender != ordering_wallet.0 || service != service_address || lease != derived_lease {
         return Err(UNAUTHORIZED);
     }
     let attached = message
@@ -520,6 +565,15 @@ pub(crate) fn order(
         .find(|entry| entry.currency_id == SHELL)
         .map_or(0, |entry| entry.amount);
     let change = attached.checked_sub(hosting.price).ok_or(UNDERPAID)?;
+    let refund = change_after_fee(change)?;
+    // Hold the entire new price as well as all previous prices; only the
+    // attached surplus may fund a change message and the receiver reserve.
+    if reserved(state)?
+        .checked_add(attached)
+        .is_none_or(|required| required > balance(input))
+    {
+        return Err(NOT_COVERED);
+    }
     let number = state.orders.checked_add(1).ok_or(MALFORMED)?;
     let me = raw(input.destination.into());
     let signed = DaughterOrder {
@@ -541,12 +595,24 @@ pub(crate) fn order(
         module_generation: args.module_generation,
         price: hosting.price,
     };
-    if !verify_strict(
-        &seller_pubkey,
-        &sha256(&signed.to_canonical()),
-        &authorization,
-    ) {
+    // The operation key is established by the authenticated native Wallet
+    // event for exactly the requested generation, never by the message body.
+    let proof = common::wallet_authority::current(input, &shared, &seller_wallet_id, generation)?;
+    let signed_v2 = DaughterOrderV2 {
+        order: signed,
+        ordering_wallet_id,
+        seller_generation: generation,
+        seller_wallet_id,
+    };
+    let signing_key = proof.operational_key;
+    let signing_sha256 = sha256(&signed_v2.to_canonical());
+    if !verify_strict(&signing_key, &signing_sha256, &authorization) {
         return Err(UNAUTHORIZED);
+    }
+    // Drain outstanding legacy obligations before opening any new daughter.
+    // Settlement routes remain available; the next drained purchase enters MO02.
+    if state.legacy_had_daughters {
+        return Err(NOT_READY);
     }
     state.orders = number;
     state.daughters.push(Daughter {
@@ -569,8 +635,6 @@ pub(crate) fn order(
         released: false,
         delete: None,
         cleanup: None,
-        legacy_refund: 0,
-        _legacy_sent: 0,
     });
     let mut output = commit(input, state)?;
     output.event_intents.push(order_event(
@@ -584,6 +648,10 @@ pub(crate) fn order(
         input.destination,
         "deploy.daughter.ordered",
         vec![
+            EventField {
+                name: "lease".into(),
+                value: EventValue::Address(avm(lease)),
+            },
             u64_field("module_generation", args.module_generation),
             data("module_release_id", &module_release_id),
             u64_field("order", number),
@@ -593,7 +661,33 @@ pub(crate) fn order(
             data("wallet", &sender),
         ],
     )?);
-    if let Some(change) = change_after_fee(change) {
+    // Split the versioned terms and authority to retain the native
+    // 500-byte event cap. Both events carry the same order number.
+    output.event_intents.push(event(
+        input.destination,
+        "deploy.daughter.terms_v2",
+        vec![
+            data("authorization", &authorization),
+            data("hosting_profile_sha256", &profile),
+            data("lease_init_hash", &lease_init_hash),
+            data("lease_nonce", &lease_nonce),
+            data("lease_owner", &lease_owner),
+            u64_field("order", number),
+            data("tenant_sha256", &tenant),
+        ],
+    )?);
+    output.event_intents.push(event(
+        input.destination,
+        "deploy.daughter.authority_v2",
+        vec![
+            u64_field("order", number),
+            data("ordering_wallet_id", &ordering_wallet_id),
+            u64_field("seller_generation", generation),
+            data("seller_operational_key", &signing_key),
+            data("seller_wallet_id", &seller_wallet_id),
+        ],
+    )?);
+    if let Some(change) = refund {
         output
             .outbound_intents
             .push(receive_intent(message.source, change)?);
@@ -603,15 +697,15 @@ pub(crate) fn order(
 
 /// The R7 recording receipt: `{order,module_generation,delivery_answer_sha256}`.
 fn receipt(order: u64, generation: u64, answer: &[u8; 32]) -> Vec<u8> {
-    let mut o = br#"{"order":"#.to_vec();
-    o.extend_from_slice(&u64_digits(order));
-    o.extend_from_slice(br#","module_generation":"#);
-    o.extend_from_slice(&u64_digits(generation));
-    o.extend_from_slice(br#","delivery_answer_sha256":""#);
+    let mut o = br#"{"delivery_answer_sha256":""#.to_vec();
     for b in answer {
         o.extend_from_slice(format!("{b:02x}").as_bytes());
     }
-    o.extend_from_slice(br#""}"#);
+    o.extend_from_slice(br#"","module_generation":"#);
+    o.extend_from_slice(&u64_digits(generation));
+    o.extend_from_slice(br#","order":"#);
+    o.extend_from_slice(&u64_digits(order));
+    o.push(b'}');
     o
 }
 
@@ -620,6 +714,9 @@ pub(crate) fn delivered(input: &MessageInput<'_>, state: &mut State) -> Result<M
     sender_is(input, state.code_store.into())?;
     vector(state)?;
     let a: DeliveredArgs = decode_json(input.message.body())?;
+    if a.terminal_only.is_some() && (a.terminal_only != Some(true) || a.receipt_id.is_none()) {
+        return Err(MALFORMED);
+    }
     let wallet = address(&a.wallet)?;
     let release_id = hex(&a.release_id)?;
     let module = hex(&a.module_release_id)?;
@@ -630,10 +727,18 @@ pub(crate) fn delivered(input: &MessageInput<'_>, state: &mut State) -> Result<M
         image: hex(&a.image_id_sha256)?,
     };
     let receipt = encode_bytes(&receipt(a.order, a.module_generation, &fact.answer))?;
-    let Some(i) = entry(state, a.order)? else {
+    let ack = terminal_receipt(
+        input,
+        state,
+        a.receipt_id.as_deref(),
+        a.order,
+        a.module_generation,
+        tee_market_api::module_identity::DELIVERY,
+    )?;
+    let Some(i) = entry(input, state, a.order)? else {
         let mut output = commit(input, state)?;
         output.callback_result_body = receipt;
-        return Ok(output);
+        return Ok(terminal_output(output, ack));
     };
     let d = &mut state.daughters[i];
     if d.wallet != wallet
@@ -650,6 +755,7 @@ pub(crate) fn delivered(input: &MessageInput<'_>, state: &mut State) -> Result<M
         Some(_) => {}
         // An accepted disposal request or a refund forecloses recording.
         None if d.delete.is_some() || !d.held => {}
+        None if a.terminal_only == Some(true) => return Err(NOT_READY),
         None => {
             d.delivery = Some(fact);
             d.held = false;
@@ -658,7 +764,15 @@ pub(crate) fn delivered(input: &MessageInput<'_>, state: &mut State) -> Result<M
                 "deploy.daughter.recorded",
                 vec![
                     data("delivery_answer_sha256", &fact.answer),
+                    data("image_id_sha256", &fact.image),
+                    data("machine_id_sha256", &fact.machine),
+                    u64_field("module_generation", a.module_generation),
+                    data("module_release_id", &module),
                     u64_field("order", a.order),
+                    data(
+                        "submitting_release_id",
+                        &hex::<32>(&a.submitting_release_id)?,
+                    ),
                 ],
             )?);
         }
@@ -666,7 +780,7 @@ pub(crate) fn delivered(input: &MessageInput<'_>, state: &mut State) -> Result<M
     let mut output = commit(input, state)?;
     output.event_intents = events;
     output.callback_result_body = receipt;
-    Ok(output)
+    Ok(terminal_output(output, ack))
 }
 
 /// `miner.order.release_daughter` from the exact lease frozen at R2 (R7).
@@ -679,7 +793,7 @@ pub(crate) fn release(input: &MessageInput<'_>, state: &mut State) -> Result<Mes
     }
     vector(state)?;
     let a: OrderOnly = decode_json(input.message.body())?;
-    let Some(i) = entry(state, a.order)? else {
+    let Some(i) = entry(input, state, a.order)? else {
         return commit(input, state);
     };
     let operator = state.owner.account_id;
@@ -716,7 +830,7 @@ pub(crate) fn delete(input: &MessageInput<'_>, state: &mut State) -> Result<Mess
     vector(state)?;
     let a: OrderOnly = decode_json(input.message.body())?;
     ordinary(input)?;
-    let Some(i) = entry(state, a.order)? else {
+    let Some(i) = entry(input, state, a.order)? else {
         return commit(input, state);
     };
     let d = &mut state.daughters[i];
@@ -757,8 +871,16 @@ pub(crate) fn confirm(input: &MessageInput<'_>, state: &mut State) -> Result<Mes
     if !matches!(a.outcome, 0 | 2) {
         return Err(MALFORMED);
     }
-    let Some(i) = entry(state, a.order)? else {
-        return commit(input, state);
+    let ack = terminal_receipt(
+        input,
+        state,
+        a.receipt_id.as_deref(),
+        a.order,
+        a.module_generation,
+        tee_market_api::module_identity::DISPOSAL,
+    )?;
+    let Some(i) = entry(input, state, a.order)? else {
+        return Ok(terminal_output(commit(input, state)?, ack));
     };
     let d = &mut state.daughters[i];
     let frozen = d.delete.ok_or(NOT_READY)?;
@@ -775,7 +897,7 @@ pub(crate) fn confirm(input: &MessageInput<'_>, state: &mut State) -> Result<Mes
     }
     if let Some(first) = d.cleanup {
         if first == (answer, a.outcome) {
-            return commit(input, state);
+            return Ok(terminal_output(commit(input, state)?, ack));
         }
         return Err(CLOSED);
     }
@@ -795,11 +917,13 @@ pub(crate) fn confirm(input: &MessageInput<'_>, state: &mut State) -> Result<Mes
         "deploy.delete.completed",
         vec![
             data("answer_sha256", &answer),
+            u64_field("module_generation", a.module_generation),
+            data("module_release_id", &module),
             u64_field("order", a.order),
             u64_field("outcome", u64::from(a.outcome)),
         ],
     )?);
-    Ok(output)
+    Ok(terminal_output(output, ack))
 }
 
 /// `miner.order.transfer{order,module_generation}`: the K3 turnover
@@ -811,7 +935,7 @@ fn turnover(
 ) -> Result<MessageOutput, u32> {
     sender_is(input, state.code_store.into())?;
     vector(state)?;
-    let Some(i) = entry(state, t.order)? else {
+    let Some(i) = entry(input, state, t.order)? else {
         return commit(input, state);
     };
     let d = &mut state.daughters[i];
@@ -839,7 +963,25 @@ fn send_refund(
         return commit(input, state);
     }
     let costs = RECEIVE_RESERVE + PAID_DELIVERY_FEE;
-    if reserved(state)?.saturating_add(costs) > balance(input) {
+    if input
+        .message
+        .extra()
+        .iter()
+        .any(|entry| entry.currency_id != SHELL)
+    {
+        return Err(MALFORMED);
+    }
+    let attached = input
+        .message
+        .extra()
+        .iter()
+        .find(|entry| entry.currency_id == SHELL)
+        .map_or(0, |entry| entry.amount);
+    if attached < costs
+        || reserved(state)?
+            .checked_add(costs)
+            .is_none_or(|required| required > balance(input))
+    {
         return Err(NOT_COVERED);
     }
     let d = &mut state.daughters[i];
@@ -862,7 +1004,7 @@ fn send_refund(
 fn collect(input: &MessageInput<'_>, state: &mut State, order: u64) -> Result<MessageOutput, u32> {
     vector(state)?;
     ordinary(input)?;
-    let i = entry(state, order)?.ok_or(CLOSED)?;
+    let i = entry(input, state, order)?.ok_or(CLOSED)?;
     let d = &state.daughters[i];
     sender_is(input, d.wallet.into())?;
     if d.held && d.cleanup.is_some_and(|(_, outcome)| outcome == 2) {
@@ -872,19 +1014,45 @@ fn collect(input: &MessageInput<'_>, state: &mut State, order: u64) -> Result<Me
     if !d.held || d.delivery.is_some() || !behind {
         return Err(if d.held { NOT_READY } else { CLOSED });
     }
-    // The wallet-funded zero-principal request for the K3 decision.
+    // The originating Wallet funds the whole paid chain; held prices do not.
+    let costs = tee_market_api::MINER_ORDER_COLLECT_FUNDING;
+    if input
+        .message
+        .extra()
+        .iter()
+        .any(|entry| entry.currency_id != SHELL)
+    {
+        return Err(MALFORMED);
+    }
+    let attached = input
+        .message
+        .extra()
+        .iter()
+        .find(|entry| entry.currency_id == SHELL)
+        .map_or(0, |entry| entry.amount);
+    if attached < costs
+        || reserved(state)?
+            .checked_add(costs)
+            .is_none_or(|required| required > balance(input))
+    {
+        return Err(NOT_COVERED);
+    }
+    // Native balance already includes the wallet's actual attachment.
     let generation = d.module_generation;
-    let mut body = br#"{"order":"#.to_vec();
-    body.extend_from_slice(&u64_digits(order));
-    body.extend_from_slice(br#","module_generation":"#);
+    let mut body = br#"{"module_generation":"#.to_vec();
     body.extend_from_slice(&u64_digits(generation));
+    body.extend_from_slice(br#","order":"#);
+    body.extend_from_slice(&u64_digits(order));
     body.push(b'}');
     let mut output = commit(input, state)?;
     output.outbound_intents.push(OutboundIntent {
         input_index: 0,
         destination: state.code_store.into(),
-        fuel_fee_shells: RECEIVE_RESERVE,
-        extra: Vec::new(),
+        fuel_fee_shells: tee_market_api::MINER_ORDER_TURNOVER_FUEL,
+        extra: vec![CurrencyAmount {
+            currency_id: SHELL,
+            amount: tee_market_api::MINER_ORDER_TURNOVER_REPLY_FUNDING,
+        }],
         method_id: TRANSFER,
         body: encode_bytes(&body)?,
     });
@@ -937,7 +1105,10 @@ pub(crate) fn transfer(input: &MessageInput<'_>, state: &mut State) -> Result<Me
 }
 
 /// Original held prices are not the operator's (R7).
-fn reserved(state: &State) -> Result<u128, u32> {
+pub(crate) fn reserved(state: &State) -> Result<u128, u32> {
+    if let Some(layout) = &state.indexed {
+        return Ok(layout.held);
+    }
     state
         .daughters
         .iter()
@@ -950,15 +1121,15 @@ fn reserved(state: &State) -> Result<u128, u32> {
 /// `miner.order.transfer`). A refusal emits
 /// `tee.call.failed{to,method,status,cause_msg_hash}`; status 0 emits
 /// nothing. The handler changes no state (C16.1, C16.2).
-pub(crate) fn turnover_refused(
-    input: &MessageInput<'_>,
-    state: &State,
-) -> Result<MessageOutput, u32> {
+pub(crate) fn turnover_refused(input: &MessageInput<'_>) -> Result<MessageOutput, u32> {
     let CanonicalMessage::Internal(message) = input.message else {
         return Err(UNAUTHORIZED);
     };
     let header = message.callback.ok_or(UNAUTHORIZED)?;
-    if message.source != AccountAddress::from(state.code_store) {
+    if input.caller != Caller::Internal(message.source)
+        || header.cause_address != input.destination
+        || header.cause_msg_hash == [0; 32]
+    {
         return Err(UNAUTHORIZED);
     }
     let update = match input.required_state_output_mode {

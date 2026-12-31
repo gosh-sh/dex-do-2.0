@@ -69,12 +69,20 @@ impl SyntheticSnp {
     }
 
     pub fn server_config(&self) -> rustls::ServerConfig {
+        self.server_config_for(Arc::new(rustls::server::NoClientAuth))
+    }
+
+    /// The same server for the clients that `clients` knows.
+    pub fn server_config_for(
+        &self,
+        clients: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    ) -> rustls::ServerConfig {
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
-        .with_no_client_auth()
+        .with_client_cert_verifier(clients)
         .with_single_cert(
             vec![self.leaf_der.clone().into()],
             PrivatePkcs8KeyDer::from(self.private_key_der.clone()).into(),
@@ -133,10 +141,10 @@ impl SyntheticSnp {
 }
 
 #[test]
-fn synthetic_hierarchy_authenticates_legacy_binding_without_claiming_hardware() {
+fn synthetic_hierarchy_authenticates_its_binding_without_claiming_hardware() {
     assert_eq!(MEASUREMENT, [0x42; 48]);
     let fixture = SyntheticSnp::new();
-    let evidence = fixture.evidence([0x5a; 32], ManifestVersion::V1, ReportCase::Good);
+    let evidence = fixture.evidence([0x5a; 32], ManifestVersion::V2, ReportCase::Good);
     let result = tee_miner_verifier::verify_attestation(
         &evidence,
         &fixture.collateral(),

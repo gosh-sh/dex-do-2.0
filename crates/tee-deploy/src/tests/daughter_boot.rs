@@ -26,7 +26,8 @@ fn boot() -> Boot {
             disk_mib: 4096,
         },
         tls_spki_sha256: [5; 32],
-        endpoint: Origin("203.0.113.9".parse().unwrap()),
+        endpoint: Origin("203.0.113.9".parse().unwrap(), 8700),
+        nonce: [0x3e; 32],
         key: BootKey::MachineIdSha256([6; 32]),
     }
 }
@@ -36,7 +37,7 @@ fn expected() -> Expected {
         network: [1; 32],
         placement: boot().placement,
         release_id: [4; 32],
-        ip: "203.0.113.9".parse().unwrap(),
+        address: "203.0.113.9:8700".parse().unwrap(),
         machine_id_sha256: [6; 32],
     }
 }
@@ -141,7 +142,7 @@ fn a_daughter_boot_binds_its_record_connection_allocation_release_and_ip() {
         &expected()
     )
     .is_err());
-    // A Boot of another allocation, release, IP or network, each attested correctly.
+    // A Boot of another allocation, release, IP, port or network, each attested correctly.
     let mut others = Vec::new();
     let mut other = boot();
     other.placement = Placement::Module {
@@ -156,7 +157,10 @@ fn a_daughter_boot_binds_its_record_connection_allocation_release_and_ip() {
     other.daughter_release = [7; 32];
     others.push(other);
     let mut other = boot();
-    other.endpoint = Origin("203.0.113.10".parse().unwrap());
+    other.endpoint = Origin("203.0.113.10".parse().unwrap(), 8700);
+    others.push(other);
+    let mut other = boot();
+    other.endpoint = Origin("203.0.113.9".parse().unwrap(), 8701);
     others.push(other);
     let mut other = boot();
     other.network = [0; 32];
@@ -164,6 +168,28 @@ fn a_daughter_boot_binds_its_record_connection_allocation_release_and_ip() {
     let mut other = boot();
     other.key = BootKey::MachineIdSha256([7; 32]);
     others.push(other);
+    // Every other member of the allocation, each half of the wallet's address on its own.
+    for member in 0..5 {
+        let mut other = boot();
+        let Placement::Module {
+            hosting_profile_sha256,
+            module_operator,
+            ordering_wallet,
+            provider,
+            ..
+        } = &mut other.placement
+        else {
+            unreachable!()
+        };
+        match member {
+            0 => hosting_profile_sha256[0] ^= 1,
+            1 => module_operator[0] ^= 1,
+            2 => ordering_wallet[0] ^= 1,
+            3 => ordering_wallet[32] ^= 1,
+            _ => *provider += 1,
+        }
+        others.push(other);
+    }
     for other in others {
         let release = other.daughter_release;
         assert!(check(
@@ -215,4 +241,93 @@ fn the_module_uses_the_one_exact_typed_collateral_in_the_challenged_boot_respons
         )
         .is_err());
     }
+}
+
+/// GOSH Sandbox Acceptance, placement: the Boot that served one order serves no other, neither with
+/// its own challenge nor with a new one.
+#[test]
+fn a_boot_that_served_one_order_is_refused_for_another() {
+    let served = boot();
+    let of = |challenge: [u8; 32], expected: &Expected| {
+        let mut body: serde_json::Value = serde_json::from_slice(&response(&served)).unwrap();
+        body["challenge"] = hex::encode(challenge).into();
+        check(
+            &serde_json::to_vec(&body).unwrap(),
+            &challenge,
+            &sbc3::report_data(sbc3::STAGE_BOOT, &challenge, &served.sha256()),
+            &[4; 32],
+            &[5; 32],
+            expected,
+        )
+    };
+    let mut next = expected();
+    let Placement::Module { order, .. } = &mut next.placement else {
+        panic!("a module placement")
+    };
+    *order += 1;
+    for challenge in [CHALLENGE, [8; 32]] {
+        assert!(of(challenge, &expected()).is_ok());
+        assert!(of(challenge, &next).is_err());
+    }
+}
+
+/// Security Protocol S7 "reject wrong/duplicate/extra fields": a genuine Intel collateral is
+/// read, and with one more member it is refused before the shared checks.
+#[test]
+fn a_boot_with_an_unknown_tdx_collateral_member_is_refused() {
+    let b = boot();
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/tee-verifier/fixtures/dcap07/tdx_quote_collateral.json"
+    ))
+    .unwrap();
+    let mut opening = serde_json::json!({"kind": "tdx", "data": data});
+    let check = |opening: &serde_json::Value| {
+        check_boot(
+            &response_with_collateral(&b, &[opening.to_string().as_bytes()]),
+            &CHALLENGE,
+            |_, collateral, _| match collateral {
+                Collateral::Tdx(_) => Ok([4; 32]),
+                _ => Err("rejected".to_owned()),
+            },
+            &[5; 32],
+            &expected(),
+        )
+    };
+    assert!(check(&opening).is_ok());
+    opening["data"]["unknown"] = 1.into();
+    assert_eq!(
+        check(&opening).unwrap_err(),
+        "invalid daughter Boot collateral"
+    );
+}
+
+/// Extensions X14, Security Protocol S7 "reject wrong/duplicate/extra fields": a genuine Intel
+/// collateral that names a member twice is refused before the shared checks, with the same value
+/// too.
+#[test]
+fn a_boot_with_a_repeated_tdx_collateral_member_is_refused() {
+    let b = boot();
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/tee-verifier/fixtures/dcap07/tdx_quote_collateral.json"
+    ))
+    .unwrap();
+    assert!(data.get("pck_certificate_chain").is_none());
+    let tcb_info = format!("\"tcb_info\":{}", data["tcb_info"]);
+    let opening = serde_json::json!({"kind": "tdx", "data": data}).to_string();
+    let twice = opening.replacen(&tcb_info, &format!("{tcb_info},{tcb_info}"), 1);
+    assert_eq!(twice.len(), opening.len() + tcb_info.len() + 1);
+    let check = |opening: &str| {
+        check_boot(
+            &response_with_collateral(&b, &[opening.as_bytes()]),
+            &CHALLENGE,
+            |_, _, _| Ok([4; 32]),
+            &[5; 32],
+            &expected(),
+        )
+    };
+    assert!(check(&opening).is_ok());
+    assert_eq!(
+        check(&twice).unwrap_err(),
+        "invalid daughter Boot collateral"
+    );
 }

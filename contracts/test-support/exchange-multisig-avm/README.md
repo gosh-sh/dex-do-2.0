@@ -4,14 +4,14 @@ Test support for the market stand: an m-of-n multisig of exchange wallets that
 plays the GOSH multisig. It is not a market contract of the canon and is not
 meant for deployment.
 
-This contract uses AVM SDK 0.7.2 from release
-`avm-dev-8fd9a745b2cd-sdk-5f7d218ca7d9` and depends on the guest crate at Git
+This contract is built with the SDK bundle pinned in
+[`../../avm-sdk.json`](../../avm-sdk.json) and depends on the guest crate at Git
 revision `5f7d218ca7d947fb60c00ca772c006674ea427f7`. The guest SDK retains its
 upstream MIT license. The contract has its own Cargo workspace.
 
 ## Build and exercise
 
-Install the pinned SDK using its [installation guide](https://github.com/gosh-sh/avm-sdk/blob/5f7d218ca7d947fb60c00ca772c006674ea427f7/docs/getting-started.md). Host commands require
+Install the pinned SDK using its [installation guide](https://github.com/gosh-sh/avm-sdk/blob/da280e8cb8c6ddebbba7b74f8bd3910403a9a6fc/docs/getting-started.md). Host commands require
 Linux x86-64-v3 and glibc >= 2.39. Contract compilation requires exact Rust/Cargo
 1.99.1, its `wasm32-unknown-unknown` target and rust-lld. Keep `Cargo.lock`.
 

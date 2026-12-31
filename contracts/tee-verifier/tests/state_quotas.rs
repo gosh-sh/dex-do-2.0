@@ -36,7 +36,7 @@ fn largest_admission(release: [u8; 32], indexed: bool) -> Vec<u8> {
             body["measurements"]["uki"] = json!(entries);
         }
         body["csp_ids"] = json!([""]);
-        let room = ADMIT_JSON_BYTES - serde_json::to_vec(&body).unwrap().len();
+        let room = ADMIT_JSON_BYTES - json_bytes(&body).unwrap().len();
         body["csp_ids"] = json!(["x".repeat(room)]);
     } else {
         let (name, entry) = if cfg!(feature = "tdx") {
@@ -49,13 +49,13 @@ fn largest_admission(release: [u8; 32], indexed: bool) -> Vec<u8> {
             ("pcr0", json!("55".repeat(48)))
         };
         body["measurements"][name] = json!([entry.clone()]);
-        let first = serde_json::to_vec(&body).unwrap().len();
+        let first = json_bytes(&body).unwrap().len();
         body["measurements"][name] = json!([entry.clone(), entry.clone()]);
-        let step = serde_json::to_vec(&body).unwrap().len() - first;
+        let step = json_bytes(&body).unwrap().len() - first;
         let count = 1 + (ADMIT_JSON_BYTES - first) / step;
         body["measurements"][name] = json!(vec![entry; count]);
     }
-    let mut bytes = serde_json::to_vec(&body).unwrap();
+    let mut bytes = json_bytes(&body).unwrap();
     assert!(bytes.len() <= ADMIT_JSON_BYTES);
     bytes.resize(ADMIT_JSON_BYTES, b' ');
     abi(&bytes)
@@ -510,13 +510,13 @@ mod near_full {
         let sample = json!({"admit":{"release_id":hex::encode(RELEASE),"measurements":snp_measurements(),
             "csp_ids":[],"module":false},"verify":snp_verify(nonce, synthetic::ReportCase::Good)});
         #[cfg(feature = "nitro")]
-        let sample = nitro_fixture(nonce, WALLET);
+        let sample = module_report(nonce);
         (sample["admit"].clone(), sample["verify"].clone())
     }
 
     /// `body` grown to the native-body-sized admission without changing its verifying measurement.
     fn maximal_admission(mut body: Value) -> Vec<u8> {
-        let size = |body: &Value| serde_json::to_vec(body).unwrap().len();
+        let size = |body: &Value| json_bytes(body).unwrap().len();
         if cfg!(feature = "snp") {
             body["csp_ids"] = json!([""]);
             let room = ADMIT_JSON_BYTES - size(&body);
@@ -535,7 +535,7 @@ mod near_full {
                 .unwrap()
                 .extend(vec![filler; extra]);
         }
-        let mut bytes = serde_json::to_vec(&body).unwrap();
+        let mut bytes = json_bytes(&body).unwrap();
         assert!(bytes.len() <= ADMIT_JSON_BYTES);
         bytes.resize(ADMIT_JSON_BYTES, b' ');
         abi(&bytes)
@@ -608,12 +608,7 @@ mod near_full {
         let output = f.call(caller, "tee.verify", &verify);
         measure("verify", &output, f.state.len());
         result(&output, caller, 0);
-        let wallet = if admit["module"] == json!(true) {
-            let key = verify["binding"]["miner_pubkey"].as_str().unwrap();
-            wallet_address(&hex::decode(key).unwrap().try_into().unwrap())
-        } else {
-            WALLET
-        };
+        let wallet = report_sender();
         let sent = routed(&output, "tee.verified", wallet);
         assert_eq!(sent["submitter"], address(caller));
         assert_eq!(f.state.len(), before.len());
@@ -659,4 +654,64 @@ mod near_full {
         assert_eq!(admitted_ids(&f), ids);
         assert!(f.state.len() <= STATE_BYTES);
     }
+}
+
+#[test]
+fn the_thirty_third_admission_and_an_open_report_survive_full_public_partitions() {
+    let mut f = Fixture::patched();
+    let (release, _) = sample([0; 32]);
+    for index in 1..32u8 {
+        let mut id = [0x0c; 32];
+        id[0] = index;
+        assert_eq!(
+            f.raw(store(), "tee.admit", &largest_admission(id, true))
+                .status_code,
+            0
+        );
+    }
+    assert_eq!(f.call(store(), "tee.admit", &release).status_code, 0);
+    assert_eq!(admitted_ids(&f).len(), 32);
+    fill_observed_cache(&mut f);
+    let capacity = fill_observed_challenges(&mut f);
+    let before = f.state.clone();
+    #[cfg(any(feature = "snp", feature = "tdx"))]
+    refused(
+        &f.call(OTHER, "tee.prepare_collateral", &different_preparation()),
+        1004,
+    );
+    refused(
+        &f.call(
+            challenge_caller(capacity as u64),
+            "tee.challenge",
+            &json!({}),
+        ),
+        1004,
+    );
+    assert_eq!(before, f.state);
+    let at = ADMISSION_COUNT_OFFSET - 8;
+    let counter = u64::from_le_bytes(f.state[at..at + 8].try_into().unwrap());
+    let sender = challenge_caller(0);
+    let nonce = f.challenge(sender, counter);
+    let (_, verify) = sample(nonce);
+    let out = f.call(sender, "tee.verify", &verify);
+    result(&out, sender, 0);
+    let body = largest_admission([0x33; 32], true);
+    assert_eq!(f.raw(store(), "tee.admit", &body).status_code, 0);
+    let ids = admitted_ids(&f);
+    assert_eq!(ids.len(), 33);
+    assert!(ids.contains(&[0x33; 32]));
+}
+
+fn sample(nonce: [u8; 32]) -> (Value, Value) {
+    #[cfg(feature = "snp")]
+    return (
+        json!({"release_id":hex::encode(RELEASE),"measurements":snp_measurements(),"csp_ids":[],"module":false}),
+        snp_verify(nonce, synthetic::ReportCase::Good),
+    );
+    #[cfg(feature = "tdx")]
+    let sample = tdx_fixture(nonce);
+    #[cfg(feature = "nitro")]
+    let sample = module_report(nonce);
+    #[cfg(any(feature = "tdx", feature = "nitro"))]
+    (sample["admit"].clone(), sample["verify"].clone())
 }

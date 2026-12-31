@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{fs, path::PathBuf};
 use support::stand::{record, Config};
 
-// SDK 0.7.2 / runtime 8fd9a745: avm-config defaults and executor admission. The
+// The pinned SDK's runtime: avm-config defaults and executor admission. The
 // account data of a ProcessMessage frame does not count against max_input_bytes,
 // so the frame may add max_account_data_bytes.
 const MAX_INPUT_BYTES: usize = 1_048_576;

@@ -1,6 +1,6 @@
 [descriptor]
 execution_mode = "message_isolated"
-state_schema_id = "a3d0a18a69628742f499e7df452cb74f38939626ec22f92f1a1cfce597cb0f56"
+state_schema_id = "b758529ed38f125b9476b5194a4c91c2418b73ddd75d43e8c329ae57da5d5634"
 owner_key_offset = 417
 
 [abi]
@@ -9,7 +9,7 @@ state_root_type_id = 1
 [[abi.types]]
 id = 1
 kind = "bytes"
-name = "wallet_state_v3"
+name = "wallet_state_v5"
 
 [[abi.types]]
 id = 2
@@ -36,7 +36,14 @@ name = "wallet.send"
 input_type_id = 5
 
 [[abi.methods]]
-name = "wallet.init_with_migration"
+name = "wallet.receive"
+
+[[abi.methods]]
+name = "wallet.init_multisig"
+input_type_id = 5
+
+[[abi.methods]]
+name = "wallet.set_operational_key"
 input_type_id = 5
 
 [[abi.methods]]
@@ -72,28 +79,76 @@ name = "wallet.paid"
 input_type_id = 5
 
 [[abi.events]]
-name = "tee.wallet.created"
+name = "tee.wallet.created_v2"
 
 [[abi.events.fields]]
 id = 1
 type_id = 5
-name = "pubkey"
+name = "wallet_id"
+
+[[abi.events]]
+name = "tee.wallet.operational_key"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "deployment_nonce"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "generation"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "migrate_boosts"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "operational_key"
+
+[[abi.events.fields]]
+id = 5
+type_id = 4
+name = "owner"
+
+[[abi.events.fields]]
+id = 6
+type_id = 2
+name = "version"
+
+[[abi.events.fields]]
+id = 7
+type_id = 5
+name = "wallet_id"
 
 [[abi.events]]
 name = "tee.wallet.sent"
 
 [[abi.events.fields]]
 id = 1
+type_id = 5
+name = "body_sha256"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "method"
+
+[[abi.events.fields]]
+id = 3
 type_id = 2
 name = "nonce"
 
 [[abi.events.fields]]
-id = 2
+id = 4
 type_id = 4
 name = "to"
 
 [[abi.events.fields]]
-id = 3
+id = 5
 type_id = 3
 name = "value"
 
@@ -193,6 +248,44 @@ type_id = 5
 name = "wallet_pubkey"
 
 [[abi.events]]
+name = "tee.registration_v2"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "expires_at"
+
+[[abi.events.fields]]
+id = 2
+type_id = 2
+name = "issued_at"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "miner_pubkey"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "platform"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "tls_spki_sha256"
+
+[[abi.events.fields]]
+id = 7
+type_id = 5
+name = "wallet_id"
+
+[[abi.events]]
 name = "tee.machine"
 
 [[abi.events.fields]]
@@ -227,6 +320,39 @@ name = "operator"
 id = 4
 type_id = 5
 name = "release_id"
+
+[[abi.events]]
+name = "tee.module.active_v2"
+
+[[abi.events.fields]]
+id = 1
+type_id = 2
+name = "generation"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "module_pubkey"
+
+[[abi.events.fields]]
+id = 3
+type_id = 2
+name = "nitro_epoch"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "operator"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "release_id"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "wallet_id"
 
 [[abi.errors]]
 status_code = 1001

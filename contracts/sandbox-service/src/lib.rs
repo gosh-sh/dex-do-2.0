@@ -8,7 +8,11 @@ extern crate alloc;
 use alloc::vec::Vec;
 use avm_contract_sdk::*;
 use common::{addr, respond, Out, Result};
-use sandbox_records::sbc3::{ServiceInit, SERVICE_INIT_LEN as INIT_LEN, SERVICE_SALT as SALT};
+#[cfg(test)]
+use sandbox_records::sbc3::SERVICE_SALT as SALT;
+use sandbox_records::sbc3::{
+    ServiceIdentityInit, SERVICE_INIT_LEN as INIT_LEN, STABLE_SERVICE_SALT,
+};
 use sandbox_records::{Profile, Record, SandboxConfigure};
 use tee_market_api::{method, status, Address};
 
@@ -25,11 +29,12 @@ pub fn id(name: &str) -> u64 {
 /// is disabled with no configured profile; a publication keeps one zero byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
-    pub init: ServiceInit,
+    pub init: ServiceIdentityInit,
     pub config: Option<SandboxConfigure>,
 }
 
 pub const STATE_LEN: usize = INIT_LEN + 1 + 1 + 24 + 16 + 8;
+pub const CONFIGURED_STATE_LEN: usize = STATE_LEN + 36;
 const PUBLICATION: [u8; 1] = [0];
 
 impl State {
@@ -43,7 +48,7 @@ impl State {
                 ram_mib: 0,
                 disk_mib: 0,
             },
-            min_price_per_minute: 0,
+            min_price_per_second: 0,
             slots: 0,
         });
         o.push(u8::from(self.config.is_some()));
@@ -51,17 +56,15 @@ impl State {
         for v in [c.profile.vcpu, c.profile.ram_mib, c.profile.disk_mib] {
             o.extend_from_slice(&v.to_le_bytes());
         }
-        o.extend_from_slice(&c.min_price_per_minute.to_le_bytes());
+        o.extend_from_slice(&c.min_price_per_second.to_le_bytes());
         o.extend_from_slice(&c.slots.to_le_bytes());
         o
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        if b.len() != STATE_LEN {
-            return None;
-        }
-        let init = ServiceInit::parse(&b[..INIT_LEN]).ok()?;
-        let r = &b[INIT_LEN..];
+        let init_len = b.len().checked_sub(STATE_LEN - INIT_LEN)?;
+        let init = ServiceIdentityInit::parse(&b[..init_len]).ok()?;
+        let r = &b[init_len..];
         let u64_at = |i: usize| Some(u64::from_le_bytes(r[i..i + 8].try_into().ok()?));
         let u128_at = |i: usize| Some(u128::from_le_bytes(r[i..i + 16].try_into().ok()?));
         let config = match r[0] {
@@ -73,7 +76,7 @@ impl State {
                     ram_mib: u64_at(10)?,
                     disk_mib: u64_at(18)?,
                 },
-                min_price_per_minute: u128_at(26)?,
+                min_price_per_second: u128_at(26)?,
                 slots: u64_at(42)?,
             }),
         };
@@ -93,12 +96,15 @@ impl Contract for SandboxService {
     }
 }
 
-/// Init (GOSH Sandbox §4, X2 "Seller Service address"): the external committed-code
-/// originator deploy signed by the seller key, with owner_id the seller key and salt
-/// `tee.sandbox`, so the address fixes the code, the owner and the ServiceInit; no
-/// cross-DApp internal deploy by the seller wallet. Empty init data is the inert K2
-/// publication.
+/// Init (GOSH Sandbox §4, X2): the stable seller Wallet deploys its own
+/// SVC2 service in its DApp, with the fixed owner_id and canonical init.
+/// Empty init data is the inert K2 publication.
 fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
+    initialize_mode(input, false)
+}
+
+// Old-state fixture construction is available only in the native unit suite.
+fn initialize_mode(input: &MessageInput<'_>, _historical_fixture: bool) -> Result<MessageOutput> {
     common::shell_only(input.message.extra())?;
     if !input.state.is_empty() {
         return Err(status::MALFORMED);
@@ -107,23 +113,50 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
     if deploy.init_data().is_empty() {
         return Ok(Out::new().finish_raw(PUBLICATION.to_vec()));
     }
-    let init = ServiceInit::parse(deploy.init_data()).map_err(|_| status::MALFORMED)?;
+    let init = ServiceIdentityInit::parse(deploy.init_data()).map_err(|_| status::MALFORMED)?;
     // The derived seller wallet configures the service (X2): the vector must derive it.
     init.seller_wallet().map_err(|_| status::MALFORMED)?;
     let me = init
         .address(&deploy.package_id())
         .map_err(|_| status::MALFORMED)?;
-    if deploy.salt() != SALT || !deploy.ui_name().is_empty() {
+    if !deploy.ui_name().is_empty() {
         return Err(status::MALFORMED);
     }
-    let Caller::External(signer) = input.caller else {
-        return Err(status::UNAUTHORIZED);
-    };
-    if signer != init.seller_key
-        || deploy.owner_id() != init.seller_key
-        || addr(input.destination).0 != me
-    {
-        return Err(status::UNAUTHORIZED);
+    match init {
+        ServiceIdentityInit::Legacy(v) => {
+            #[cfg(not(test))]
+            {
+                let _ = v;
+                return Err(status::MALFORMED);
+            }
+            #[cfg(test)]
+            if !_historical_fixture {
+                return Err(status::MALFORMED);
+            }
+            #[cfg(test)]
+            if deploy.salt() != SALT {
+                return Err(status::MALFORMED);
+            }
+            #[cfg(test)]
+            if input.caller != Caller::External(v.seller_key)
+                || deploy.owner_id() != v.seller_key
+                || addr(input.destination).0 != me
+            {
+                return Err(status::UNAUTHORIZED);
+            }
+        }
+        ServiceIdentityInit::Stable(v) => {
+            if deploy.salt() != STABLE_SERVICE_SALT {
+                return Err(status::MALFORMED);
+            }
+            let seller = Address(v.seller_wallet().map_err(|_| status::MALFORMED)?);
+            if input.caller != Caller::Internal(common::avm(seller))
+                || deploy.owner_id() != seller.account_id()
+                || addr(input.destination).0 != me
+            {
+                return Err(status::UNAUTHORIZED);
+            }
+        }
     }
     let s = State { init, config: None };
     Ok(Out::new().finish_raw(s.to_bytes()))
@@ -177,8 +210,8 @@ fn configure(
         &[
             ("enabled", EventValue::U64(c.enabled.into())),
             (
-                "min_price_per_minute",
-                EventValue::U128(c.min_price_per_minute),
+                "min_price_per_second",
+                EventValue::U128(c.min_price_per_second),
             ),
             ("profile", EventValue::Data(c.profile.to_canonical())),
             ("slots", EventValue::U64(c.slots)),

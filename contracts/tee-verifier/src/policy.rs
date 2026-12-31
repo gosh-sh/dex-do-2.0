@@ -37,22 +37,12 @@ pub fn in_force(now: u64) -> Result<&'static [u8], u32> {
     Ok(rule.get().as_bytes())
 }
 
-const HISTORICAL_CHANGES: &[(&str, u64, bool)] = if cfg!(feature = "test-policy") {
-    &[
-        ("nitro:*:*", 1_860_000_000, true),
-        ("nitro:*:vpsbg", 1_870_000_000, false),
-    ]
-} else {
-    &[]
-};
-
 pub fn changes() -> Result<impl Iterator<Item = (&'static str, u64, bool)>, u32> {
     let opening = opening()?;
     let effective_at = opening.effective_at.parse().map_err(|_| crate::MALFORMED)?;
     Ok((effective_at != 0)
         .then_some((opening.scope, effective_at, opening.critical))
-        .into_iter()
-        .chain(HISTORICAL_CHANGES.iter().copied()))
+        .into_iter())
 }
 
 pub fn nitro_epoch(now: u64) -> Result<u64, u32> {

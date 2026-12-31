@@ -237,7 +237,7 @@ fn smallest_admit(release: [u8; 32]) -> Vec<u8> {
     if cfg!(feature = "nitro") {
         admit["measurements"]["pcr0"] = json!([]);
     }
-    abi(&serde_json::to_vec(&admit).unwrap())
+    abi(&json_bytes(&admit).unwrap())
 }
 
 /// The largest `admit` bodies of `cap` bytes of JSON for `release` (65,532 is the largest body that the
@@ -282,7 +282,7 @@ fn largest_admits(release: [u8; 32], cap: usize) -> Vec<Vec<u8>> {
                 } else {
                     admit["measurements"][list] = entries;
                 }
-                let json = serde_json::to_string(&admit).unwrap();
+                let json = json_string(&admit).unwrap();
                 if escaped {
                     json.replace("55", "\\u0035\\u0035").into_bytes()
                 } else {
@@ -390,7 +390,7 @@ fn g6_v7_admit_at_the_largest_state_and_body() {
 fn g6_v2_retire_at_the_largest_state_and_body() {
     let id = [0xfe; 32];
     let retire = json!({"release_id":hex::encode(id),"retire_at":u64::MAX - 1});
-    let smallest = serde_json::to_vec(&retire).unwrap();
+    let smallest = json_bytes(&retire).unwrap();
     let mut largest = smallest.clone();
     largest.resize(65_532, b' ');
     let mut cases = vec![(false, smallest_admit(id)), (true, smallest_admit(id))];
@@ -429,7 +429,7 @@ fn g6_v12_deploy_answer_at_the_largest_state_and_body() {
     use sha2::{Digest, Sha256};
     let key = SigningKey::from_bytes(&[0x11; 32]);
     let pubkey = key.verifying_key().to_bytes();
-    let wallet = wallet_address(&pubkey);
+    let wallet = module_address();
     let sign = |bytes: &[u8]| key.sign(&Sha256::digest(bytes)).to_bytes();
     let id = |byte: u8| [[255; 1].as_slice(), &[byte; 255]].concat();
     let mut head = b"TDA1".to_vec();
@@ -473,8 +473,8 @@ fn g6_v12_deploy_answer_at_the_largest_state_and_body() {
     for (answer, events) in [(&success, 2), (&failure, 1)] {
         for (patch, escaped) in [(false, false), (false, true), (true, false), (true, true)] {
             let text = hex::encode(answer);
-            let call = json!({"answer":text,"answer_sig":hex::encode(sign(answer))});
-            let mut call = serde_json::to_string(&call).unwrap();
+            let call = json!({"answer":text,"answer_sig":hex::encode(key.sign(&owner::digest(answer)).to_bytes())});
+            let mut call = json_string(&call).unwrap();
             if escaped {
                 let escapes: String = text
                     .chars()
@@ -483,22 +483,39 @@ fn g6_v12_deploy_answer_at_the_largest_state_and_body() {
                 call = call.replace(&text, &escapes);
             }
             let mut call = call.into_bytes();
-            assert!(call.len() <= 65_536 - 72 - 4);
-            call.resize(65_536 - 72 - 4, b' ');
-            let body = [OPERATOR.as_slice(), &RELEASE, &[0; 8], &abi(&call)].concat();
+            assert!(call.len() <= 65_536 - 112 - 4);
+            call.resize(65_536 - 112 - 4, b' ');
+            let body = [owner::stamp(OPERATOR, RELEASE, 0), abi(&call)].concat();
             assert_eq!(body.len(), 65_536);
             let mut f = Fixture::new();
             f.patch = patch;
             let first = smallest_admit(RELEASE);
             assert_eq!(f.raw(store(), "tee.admit", &first).status_code, 0);
-            let input = |f: &Fixture| {
-                frame(&f.state, wallet, "tee.deploy_answer", &body, f.now, false).len()
-            };
+            let input =
+                |f: &Fixture| owner::answer_frame(&f.state, wallet, &body, f.now, PAID).len();
             fill_releases(&mut f, 0, &input);
             let before = f.state.clone();
-            let output = f.raw(wallet, "tee.deploy_answer", &body);
+            let output = f.raw(wallet, "tee.deploy_answer_v2", &body);
+            if patch && escaped {
+                if let Ok(path) = std::env::var("MARKET_EVENT337_NITRO_VECTORS") {
+                    use std::io::Write;
+                    let mut raw = owner::answer_frame(&before, wallet, &body, f.now, PAID);
+                    raw[252] = 1;
+                    let row = serde_json::json!({"name":format!("337-nitro-max-{}", events), "entrypoint":"process_message", "input":hex::encode(raw), "output":hex::encode(avm_contract_sdk::encode_message_output(&output).unwrap()), "vm_status":0, "fuel_budget":1_000_000_000u64, "output_cap":1_048_576, "direct":true, "memory_payment":{"reserve_shells":"1000", "route":"paid", "remainder":"burn"}});
+                    writeln!(
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                            .unwrap(),
+                        "{row}"
+                    )
+                    .unwrap();
+                }
+            }
             assert_eq!(output.status_code, 0);
-            assert_eq!(output.event_intents.len(), events);
+            let json: serde_json::Value = serde_json::from_slice(&body[116..]).unwrap();
+            signed_answer_parts(&output, &json, events);
             assert_eq!(output.outbound_intents.len(), 1);
             assert_eq!(f.state, before);
         }

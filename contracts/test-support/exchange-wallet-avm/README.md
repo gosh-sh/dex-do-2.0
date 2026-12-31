@@ -2,7 +2,7 @@
 
 A plain wallet controlled by one Ed25519 key. It has no market logic, so it can
 serve as a custodian of `../exchange-multisig-avm` or hold funds on its own.
-Build and test it like the multisig with AVM SDK 0.7.2 and Rust 1.99.1.
+Build and test it like the multisig with the pinned AVM SDK and Rust 1.99.1.
 
 ## Deploy
 

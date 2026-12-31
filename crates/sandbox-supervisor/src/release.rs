@@ -1,7 +1,7 @@
 //! The measured loader's release checks (GOSH Sandbox Interfaces §3).
 //!
 //! The daughter manifest must open the pinned NetworkRelease and match its
-//! service/order/sponsor binding; the selected ProfileEntry is the one of the launched
+//! service/order binding; the selected ProfileEntry is the one of the launched
 //! profile, and the actual rootfs, runsc and enforcement bytes must hash to its
 //! Artifacts ("measured loader verifies actual rootfs, runsc and enforcement bytes ...
 //! not merely their reported digests"). Session.artifacts is the result. The
@@ -29,15 +29,9 @@ pub fn select(
         return Err("the manifest opens another network release");
     }
     let binding = &manifest.service_binding;
-    if (
-        binding.service_package,
-        binding.order_package,
-        binding.sponsor,
-    ) != (
-        release.service_package,
-        release.order_package,
-        release.sponsor,
-    ) {
+    if (binding.service_package, binding.order_package)
+        != (release.service_package, release.order_package)
+    {
         return Err("the manifest binds another service");
     }
     let entry = manifest

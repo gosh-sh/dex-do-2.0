@@ -219,6 +219,7 @@ async fn chutes_qualification_retains_private_state_on_the_invocation_socket() {
             },
             body.clone(),
             false,
+            0,
             operation.clone(),
         )
         .await
@@ -255,6 +256,7 @@ async fn chutes_qualification_retains_private_state_on_the_invocation_socket() {
             },
             body,
             false,
+            0,
             operation,
         )
         .await

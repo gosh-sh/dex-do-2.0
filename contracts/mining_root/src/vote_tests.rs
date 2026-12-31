@@ -1,4 +1,4 @@
-use super::vote::{supply_at, BoostsCode, Votes};
+use super::vote::{supply_at, BoostsCode};
 use super::*;
 use common::{
     avm,
@@ -7,15 +7,23 @@ use common::{
 use mining_vote::MiningVote;
 use tee_market_api::{
     proposal_acceptance as accepted, Idle, IdleCredit, MiningVoteDecision, MiningVoteInit, Propose,
-    Reclaim, Vote, ACTION_ADMIT, ACTION_REMOVE, CHOICE_YES, PROPOSAL_CREATION_FEE,
-    VOTE_FINALIZE_FUNDING, VOTE_PERIOD_S,
+    Reclaim, Vote, ACTION_ADMIT, ACTION_REMOVE, CHOICE_YES, VOTE_PERIOD_S,
 };
+
+mod decision_application;
 
 std::thread_local! {
     static CREATIONS: std::cell::RefCell<std::collections::BTreeMap<u64,(Address,MiningVoteInit)>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 fn dispatch(raw: &[u8], c: Call) -> MessageOutput {
-    testing::call::<MiningRoot>(raw, c)
+    if c.method == method::ROOT_LEVEL_TRANSITION
+        && c.callback.is_none()
+        && matches!(c.from, Caller::Internal(_))
+    {
+        testing::call_with_callback_request::<MiningRoot>(raw, c, 1)
+    } else {
+        testing::call::<MiningRoot>(raw, c)
+    }
 }
 const T0: u32 = 1_000_000;
 
@@ -23,6 +31,14 @@ fn me() -> Address {
     k1::mining_root(&shared())
 }
 fn at(from: Address, method: u64, body: Vec<u8>, seq: u32, time: u32) -> Call {
+    let body = if method == method::ROOT_LEVEL_TRANSITION {
+        match LevelUpdate::from_body(&body) {
+            Ok(update) => EpochLevelUpdate(update).to_body(),
+            Err(_) => body,
+        }
+    } else {
+        body
+    };
     let mut c = Call::new(avm(me()), Caller::Internal(avm(from)), method, body, time);
     c.seq_no = seq;
     c.balance = vec![
@@ -48,7 +64,8 @@ fn fresh() -> Vec<u8> {
         T0,
     );
     // Governance fixtures represent an existing population with recognized locks.
-    let mut state = State::from_bytes(&testing::state(&testing::init::<MiningRoot>(c))).unwrap();
+    let mut state =
+        crate::tests::legacy_initialized_state(&testing::state(&testing::init::<MiningRoot>(c)));
     assert_eq!(state.total_locked, 0);
     state.total_locked = 1_000_000_000_000_000;
     state.to_bytes()
@@ -98,7 +115,10 @@ fn propose(n: u8, action: u8, time: u32) -> Call {
     let mut c = at(boosts(1), method::ROOT_PROPOSE, body, 10, time);
     c.value = vec![
         (NACKL_CURRENCY_ID, 1),
-        (SHELL_CURRENCY_ID, PROPOSAL_CREATION_FEE),
+        (
+            SHELL_CURRENCY_ID,
+            tee_market_api::PROPOSAL_CREATION_ATTACHMENT,
+        ),
     ];
     c
 }
@@ -157,7 +177,18 @@ fn idle_call(seq: u32, time: u32, from: u32, to: u32, code: [u8; 32], shell: u12
 }
 
 fn touch(raw: &[u8], seq: u32, time: u32) -> Vec<u8> {
-    ok(raw, idle_call(seq, time, 0, 0, [0; 32], REPLY_ROUTE)).0
+    ok(
+        raw,
+        idle_call(
+            seq,
+            time,
+            0,
+            0,
+            [0; 32],
+            tee_market_api::ROOT_IDLE_REPLY_FUNDING,
+        ),
+    )
+    .0
 }
 
 const CLOSE: u32 = T0 + VOTE_PERIOD_S;
@@ -292,7 +323,7 @@ fn the_initiator_funds_deploy_casts_the_first_vote_and_gets_only_shell_surplus_b
     refused(&fresh(), foreign, status::MALFORMED);
 
     let mut poor = propose(1, ACTION_ADMIT, T0);
-    poor.value[1].1 = PROPOSAL_CREATION_FEE - 1;
+    poor.value[1].1 = tee_market_api::PROPOSAL_CREATION_ATTACHMENT - 1;
     refused(&fresh(), poor, status::NOT_COVERED);
 
     let mut wrong_choice = propose(1, ACTION_ADMIT, T0);
@@ -316,7 +347,7 @@ fn the_initiator_funds_deploy_casts_the_first_vote_and_gets_only_shell_surplus_b
     let mut args = Propose::from_body(&call.body).unwrap();
     args.amount = 5;
     call.body = args.to_body();
-    call.value[1].1 += 9;
+    call.value[1].1 += tee_market_api::WALLET_SIMPLE_RECEIVE_ROUTE + 9;
     let (state, output) = ok(&fresh(), call);
     let [deploy, returned] = &output.outbound_intents[..] else {
         panic!("deploy and proof return")
@@ -359,13 +390,17 @@ fn the_initiator_funds_deploy_casts_the_first_vote_and_gets_only_shell_surplus_b
             },
             CurrencyAmount {
                 currency_id: SHELL_CURRENCY_ID,
-                amount: 500_000_000_000
+                amount: 500_000_000_000 + tee_market_api::INIT_FEE + tee_market_api::MINING_ROUTE
             }
         ]
     );
     assert_eq!(
         (returned.destination, returned.method_id),
         (avm(k1::wallet(&shared(), &[1; 32])), method::RECEIVE)
+    );
+    assert_eq!(
+        returned.fuel_fee_shells,
+        tee_market_api::WALLET_SIMPLE_RECEIVE_FUEL
     );
     assert_eq!(
         returned.extra,
@@ -382,7 +417,12 @@ fn the_initiator_funds_deploy_casts_the_first_vote_and_gets_only_shell_surplus_b
         .map(|currency| currency.amount)
         .sum::<u128>();
     assert_eq!(
-        PROPOSAL_CREATION_FEE + 9 - transferred_shell,
+        tee_market_api::PROPOSAL_CREATION_ATTACHMENT
+            + tee_market_api::WALLET_SIMPLE_RECEIVE_ROUTE
+            + 9
+            - transferred_shell
+            - tee_market_api::MINING_ROUTE
+            - tee_market_api::WALLET_SIMPLE_RECEIVE_ROUTE,
         500_000_000_000
     );
     assert!(output.callback_intents.is_empty());
@@ -629,7 +669,7 @@ fn assert_idle_clips(out: &MessageOutput, expected: &[(u32, u32)]) {
         .map(|reply| {
             assert_eq!(reply.destination, avm(boosts(7)));
             assert_eq!(reply.method_id, method::BOOSTS_IDLE_CREDIT);
-            assert_eq!(reply.fuel_fee_shells, MINING_FUEL);
+            assert_eq!(reply.fuel_fee_shells, tee_market_api::BOOSTS_CREDIT_FUEL);
             assert!(reply.extra.is_empty());
             let clip = IdleCredit::from_body(&reply.body).unwrap();
             (clip.earned_from, clip.earned_to)
@@ -647,18 +687,25 @@ fn assert_idle_clips(out: &MessageOutput, expected: &[(u32, u32)]) {
 #[test]
 fn idle_replies_clip_each_overlapping_witnessed_window_oldest_first() {
     let s = closely_spaced_windows();
-    let (_, out) = ok(&s, overlapping_idle(4 * REPLY_ROUTE));
+    let (_, out) = ok(
+        &s,
+        overlapping_idle(4 * tee_market_api::ROOT_IDLE_REPLY_FUNDING),
+    );
     assert_idle_clips(&out, &EXPECTED_CLIPS);
 }
 
 #[test]
 fn idle_replies_stop_after_the_funded_clips() {
     let s = closely_spaced_windows();
-    refused(&s, overlapping_idle(REPLY_ROUTE - 1), status::NOT_COVERED);
+    refused(
+        &s,
+        overlapping_idle(tee_market_api::ROOT_IDLE_REPLY_FUNDING - 1),
+        status::NOT_COVERED,
+    );
     for (shell, count) in [
-        (REPLY_ROUTE, 1),
-        (3 * REPLY_ROUTE - 1, 2),
-        (3 * REPLY_ROUTE, 3),
+        (tee_market_api::ROOT_IDLE_REPLY_FUNDING, 1),
+        (3 * tee_market_api::ROOT_IDLE_REPLY_FUNDING - 1, 2),
+        (3 * tee_market_api::ROOT_IDLE_REPLY_FUNDING, 3),
     ] {
         let (_, out) = ok(&s, overlapping_idle(shell));
         assert_idle_clips(&out, &EXPECTED_CLIPS[..count]);
@@ -742,12 +789,9 @@ fn the_proposal_counters_and_eligibility_state_round_trip() {
     assert_eq!(decoded.votes.listed.len(), 1);
     assert_eq!(decoded.votes.proposals().unwrap().open, 1);
 
-    let mut old = s;
+    let mut old = s.clone();
     old[0] &= !ROLE_VOTES;
-    let start = old.len()
-        - (decoded.votes.to_bytes().len() + 4 + 4 + decoded.vote_code.to_bytes().len() + 20);
-    old.truncate(start);
-    assert_eq!(st(&old).votes, Votes::default());
+    assert!(State::from_bytes(&old).is_err());
 }
 
 #[test]
@@ -785,7 +829,10 @@ fn the_child_reports_its_original_supply_and_releases_custody_after_the_result()
         .to_body(),
         CLOSE - 1,
     );
-    cast.value = vec![(NACKL_CURRENCY_ID, yes), (SHELL_CURRENCY_ID, REPLY_ROUTE)];
+    cast.value = vec![
+        (NACKL_CURRENCY_ID, yes),
+        (SHELL_CURRENCY_ID, tee_market_api::ROOT_REPLY_FUNDING),
+    ];
     let child = testing::state(&testing::call::<MiningVote>(&child, cast));
     let mut reclaim = Call::new(
         deploy.destination,
@@ -801,13 +848,16 @@ fn the_child_reports_its_original_supply_and_releases_custody_after_the_result()
         .to_body(),
         CLOSE,
     );
-    reclaim.value = vec![(SHELL_CURRENCY_ID, REPLY_ROUTE)];
+    reclaim.value = vec![(SHELL_CURRENCY_ID, tee_market_api::ROOT_REPLY_FUNDING)];
     reclaim.balance = vec![
         (NACKL_CURRENCY_ID, yes + 1),
-        (SHELL_CURRENCY_ID, REPLY_ROUTE),
+        (SHELL_CURRENCY_ID, tee_market_api::ROOT_REPLY_FUNDING),
     ];
     let early = testing::call::<MiningVote>(&child, reclaim.clone());
-    assert!(early.outbound_intents[0].extra.is_empty());
+    assert_eq!(
+        early.outbound_intents[0].extra,
+        common::shell(tee_market_api::ROOT_REPLY)
+    );
     assert_eq!(testing::state(&early), child);
 
     let mut moved = st(&root_state);
@@ -820,11 +870,17 @@ fn the_child_reports_its_original_supply_and_releases_custody_after_the_result()
         CLOSE,
     );
     finalize.seq_no = 5_999;
-    finalize.value = vec![(SHELL_CURRENCY_ID, VOTE_FINALIZE_FUNDING)];
+    // This fixture runs the ordinary MiningVote dependency (fresh default).
+    // Only its native route reservation differs from the legacy fixture.
+    use tee_market_api::provider_funding;
+    finalize.value = vec![(SHELL_CURRENCY_ID, provider_funding::FINALIZE_FUNDING)];
     let request = testing::call::<MiningVote>(&child, finalize);
     let query = &request.outbound_intents[0];
-    assert_eq!(deploy.fuel_fee_shells, MINING_FUEL);
-    assert_eq!(query.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(deploy.fuel_fee_shells, tee_market_api::MINING_FUEL);
+    assert_eq!(
+        query.fuel_fee_shells,
+        provider_funding::POPULATION_RECEIVER_FUEL
+    );
     let mut query_call = at(
         addr(deploy.destination),
         query.method_id,
@@ -854,12 +910,15 @@ fn the_child_reports_its_original_supply_and_releases_custody_after_the_result()
         cause_address: deploy.destination,
         status_code: 0,
     });
-    response_call.balance = vec![(SHELL_CURRENCY_ID, 100 * REPLY_ROUTE)];
+    response_call.balance = vec![(SHELL_CURRENCY_ID, 100 * tee_market_api::ROOT_REPLY_FUNDING)];
     let outcome = testing::call::<MiningVote>(&testing::state(&request), response_call);
     assert_eq!(outcome.status_code, 0, "{outcome:?}");
     let result = &outcome.outbound_intents[0];
     assert_eq!(result.destination, avm(me()));
-    assert_eq!(result.fuel_fee_shells, MINING_FUEL);
+    assert_eq!(
+        result.fuel_fee_shells,
+        provider_funding::DECISION_RECEIVER_FUEL
+    );
     let (state, output) = ok(
         &moved.to_bytes(),
         at(
@@ -892,7 +951,7 @@ fn the_child_reports_its_original_supply_and_releases_custody_after_the_result()
     });
     ack.balance = vec![
         (NACKL_CURRENCY_ID, yes + 1),
-        (SHELL_CURRENCY_ID, 100 * REPLY_ROUTE),
+        (SHELL_CURRENCY_ID, 100 * tee_market_api::ROOT_REPLY_FUNDING),
     ];
     let acknowledged = testing::call::<MiningVote>(&testing::state(&outcome), ack);
     assert_eq!(acknowledged.status_code, 0);
@@ -917,8 +976,11 @@ fn the_child_reports_its_original_supply_and_releases_custody_after_the_result()
         .to_body(),
         CLOSE,
     );
-    creator.value = vec![(SHELL_CURRENCY_ID, REPLY_ROUTE)];
-    creator.balance = vec![(NACKL_CURRENCY_ID, 1), (SHELL_CURRENCY_ID, REPLY_ROUTE)];
+    creator.value = vec![(SHELL_CURRENCY_ID, tee_market_api::ROOT_REPLY_FUNDING)];
+    creator.balance = vec![
+        (NACKL_CURRENCY_ID, 1),
+        (SHELL_CURRENCY_ID, 2 * tee_market_api::ROOT_REPLY_FUNDING),
+    ];
     let returned = testing::call::<MiningVote>(&testing::state(&returned), creator);
     assert_eq!(returned.status_code, 0);
     assert_eq!(returned.outbound_intents[0].extra[0].amount, 1);
@@ -984,7 +1046,7 @@ fn only_the_current_root_population_after_closure_is_returned_to_the_exact_child
 
     let mut wrong_terms = query.clone();
     let mut request = MiningVoteDecision::from_body(&query.body).unwrap();
-    request.terms.root_account[0] ^= 1;
+    request.terms.ids.packages.mining_root[0] ^= 1;
     wrong_terms.body = request.to_body();
     refused(&changed.to_bytes(), wrong_terms, status::UNAUTHORIZED);
     let mut wrong_id = query.clone();
@@ -1001,10 +1063,9 @@ fn only_the_current_root_population_after_closure_is_returned_to_the_exact_child
     assert!(output.outbound_intents.is_empty());
 }
 
-fn configured_root(config: &tee_market_api::RootStart) -> (tee_market_api::Shared, MessageOutput) {
-    let shared = k1::root_shared(&shared().gosh, &shared().ids, Some(config));
-    let init = k1::root_init(&shared, Some(config));
-    let mut call = Call::new(
+fn unconfigured_root() -> (tee_market_api::Shared, MessageOutput) {
+    let shared = shared();
+    let call = Call::new(
         avm(k1::mining_root(&shared)),
         Caller::Internal(avm(k1::multisig(&shared))),
         0,
@@ -1012,52 +1073,46 @@ fn configured_root(config: &tee_market_api::RootStart) -> (tee_market_api::Share
             shared.ids.packages.mining_root,
             shared.gosh,
             k1::MINING_ROOT_SALT,
-            &init,
+            &k1::root_init(&shared),
         ),
         T0,
     );
-    call.balance = vec![(SHELL_CURRENCY_ID, PROPOSAL_CREATION_FEE)];
     let out = testing::init::<MiningRoot>(call);
     assert_eq!(out.status_code, 0, "{out:?}");
     (shared, out)
 }
 
 #[test]
-fn root_constructor_preserves_explicit_reward_and_locked_parameters_and_derived_identity() {
-    let mut reward = RewardConfig::genesis(42);
-    reward.reward_sum = 123456789;
-    reward.reward_adjustment = 987;
-    let config = tee_market_api::RootStart {
-        reward,
-        locked_nackl: 12345,
-    };
-    let (shared, out) = configured_root(&config);
-    let init = k1::root_init(&shared, Some(&config));
-    assert_eq!(&init[..k1::IDS_LEN], k1::ids_bytes(&shared.ids));
-    assert_eq!(&init[k1::IDS_LEN..k1::IDS_LEN + 4], b"REWD");
-    assert_eq!(&init[k1::IDS_LEN + 4..], config.to_bytes());
-    let shared_init = k1::shared_init(&shared);
-    assert_eq!(&shared_init[k1::IDS_LEN..k1::IDS_LEN + 4], b"ROOT");
-    assert_eq!(&shared_init[k1::IDS_LEN + 4..], &shared.root_account);
-    // The configuration records a counter. Init allocates no NACKL to Boosts.
-    assert!(out.outbound_intents.is_empty() && out.callback_intents.is_empty());
-    let state = st(&testing::state(&out));
-    assert_eq!(state.reward, config.reward);
-    assert_eq!(state.total_locked, config.locked_nackl);
+fn root_constructor_has_no_emission_or_opening_custody_parameters() {
+    let (shared, out) = unconfigured_root();
+    let state = crate::tests::legacy_initialized_state(&testing::state(&out));
+    assert!(!state.reward_configured);
+    assert_eq!(state.total_locked, 0);
+    assert_eq!(k1::root_init(&shared), k1::ids_bytes(&shared.ids));
     assert_eq!(state.shared, shared);
-    assert_eq!(
-        shared.root_account,
-        k1::account_id(
-            &shared.ids.packages.mining_root,
-            &shared.gosh,
+    assert!(out.outbound_intents.is_empty() && out.callback_intents.is_empty());
+    assert!(!out
+        .event_intents
+        .iter()
+        .any(|e| e.event_name == event::ROOT_REWARD));
+    let mut legacy = k1::root_init(&shared);
+    legacy.extend_from_slice(b"REWD");
+    RewardConfig::genesis(42).encode(&mut legacy);
+    12345u128.encode(&mut legacy);
+    let output = testing::init::<MiningRoot>(Call::new(
+        avm(k1::mining_root(&shared)),
+        Caller::Internal(avm(k1::multisig(&shared))),
+        0,
+        testing::envelope(
+            shared.ids.packages.mining_root,
+            shared.gosh,
             k1::MINING_ROOT_SALT,
-            &init,
-        )
-    );
-    assert_ne!(
-        k1::wallet(&shared, &[1; 32]),
-        k1::wallet(&common::testing::shared(), &[1; 32])
-    );
+            &legacy,
+        ),
+        T0,
+    ));
+    assert_eq!(output.status_code, status::MALFORMED);
+    assert!(output.state_update.is_none());
 }
 
 #[test]
@@ -1097,26 +1152,20 @@ fn proposal_opening_accepts_the_last_close_time_id_and_locked_amount() {
     refused(&state.to_bytes(), call, status::UNAUTHORIZED);
 }
 
+mod deployed_children;
+mod eligibility_windows;
+mod published_events;
+mod whole_addresses;
+
 #[test]
 fn population_uses_the_ordered_root_prefix_of_imports_and_recognized_withdrawals() {
     let (opening, first_import, last_import) = (70, 19, 53);
     let (first_unlock, last_unlock) = (5, 11);
-    let start = tee_market_api::RootStart {
-        reward: RewardConfig::genesis(T0),
-        locked_nackl: opening,
-    };
-    let (shared, initialized) = configured_root(&start);
+    let (shared, initialized) = unconfigured_root();
     let root = k1::mining_root(&shared);
     let custodian = |wallet_key| k1::boosts(&shared, &k1::wallet(&shared, &[wallet_key; 32]));
 
-    // Opening custody and both later imports are supplied by distinct fixtures.
-    let mut proposal = propose(1, ACTION_ADMIT, T0);
-    proposal.to = avm(root);
-    proposal.from = Caller::Internal(avm(custodian(1)));
-    let (opened, deployed) = ok(&testing::state(&initialized), proposal);
-    assert_eq!(st(&opened).total_locked, opening);
-    let child = &deployed.outbound_intents[0];
-    let terms = MiningVoteInit::from_bytes(&child.body[296..]).unwrap();
+    // Every recognized unit enters through an authenticated Boosts transition.
     let transition = |wallet_key, imported, unlocked| {
         let mut call = at(
             custodian(wallet_key),
@@ -1136,6 +1185,15 @@ fn population_uses_the_ordered_root_prefix_of_imports_and_recognized_withdrawals
         call.to = avm(root);
         call
     };
+    let legacy = crate::tests::legacy_initialized_state(&testing::state(&initialized)).to_bytes();
+    let (opening_state, _) = ok(&legacy, transition(1, opening, 0));
+    let mut proposal = propose(1, ACTION_ADMIT, T0);
+    proposal.to = avm(root);
+    proposal.from = Caller::Internal(avm(custodian(1)));
+    let (opened, deployed) = ok(&opening_state, proposal);
+    assert_eq!(st(&opened).total_locked, opening);
+    let child = &deployed.outbound_intents[0];
+    let terms = MiningVoteInit::from_bytes(&child.body[296..]).unwrap();
     let mut invalid = transition(2, first_import, 0);
     invalid.from = Caller::Internal(avm(custodian(9)));
     refused(&opened, invalid, status::UNAUTHORIZED);
@@ -1180,4 +1238,74 @@ fn population_uses_the_ordered_root_prefix_of_imports_and_recognized_withdrawals
         opening + first_import + last_import - first_unlock - last_unlock
     );
     assert_eq!(response.locked, opening + first_import - first_unlock);
+}
+
+mod proposal_records;
+
+/// V §2: an unknown action or choice, and a proposal of an account that is no canonical Boosts.
+#[test]
+fn a_proposal_of_an_unknown_form_or_a_foreign_account_is_refused() {
+    let s = fresh();
+    for action in [0, 3] {
+        refused(&s, propose(1, action, T0), status::MALFORMED);
+    }
+    for choice in [0, 3] {
+        let mut c = propose(1, ACTION_ADMIT, T0);
+        let mut body = Propose::from_body(&c.body).unwrap();
+        body.choice = choice;
+        c.body = body.to_body();
+        refused(&s, c, status::MALFORMED);
+    }
+    let mut foreign = propose(1, ACTION_ADMIT, T0);
+    foreign.from = Caller::Internal(common::avm(k1::wallet(&shared(), &[1; 32])));
+    refused(&s, foreign, status::UNAUTHORIZED);
+    let mut other_amount = propose(1, ACTION_ADMIT, T0);
+    other_amount.value[0].1 = 2;
+    refused(&s, other_amount, status::UNAUTHORIZED);
+    ok(&s, propose(1, ACTION_ADMIT, T0));
+}
+
+#[test]
+fn only_proposal_surplus_returns_to_the_canonical_wallet() {
+    for surplus in [1, 97, 1_000_000_000_000] {
+        let mut call = propose(1, ACTION_ADMIT, T0);
+        call.value[1].1 = tee_market_api::PROPOSAL_CREATION_ATTACHMENT
+            + tee_market_api::WALLET_SIMPLE_RECEIVE_ROUTE
+            + surplus;
+        let (state, output) = ok(&fresh(), call);
+        assert_eq!(
+            avm(proposal(&state, 1)),
+            output.outbound_intents[0].destination
+        );
+        let [deploy, refund] = &output.outbound_intents[..] else {
+            panic!("one deployment and one return")
+        };
+        assert_eq!(refund.destination, avm(k1::wallet(&shared(), &[1; 32])));
+        assert_eq!(refund.method_id, method::RECEIVE);
+        assert_eq!(
+            refund.fuel_fee_shells,
+            tee_market_api::WALLET_SIMPLE_RECEIVE_FUEL
+        );
+        assert_eq!(
+            refund.extra,
+            [CurrencyAmount {
+                currency_id: SHELL_CURRENCY_ID,
+                amount: surplus
+            }]
+        );
+        assert_eq!(
+            deploy.extra[0],
+            CurrencyAmount {
+                currency_id: NACKL_CURRENCY_ID,
+                amount: 1
+            }
+        );
+        assert_eq!(
+            deploy.extra[1],
+            CurrencyAmount {
+                currency_id: SHELL_CURRENCY_ID,
+                amount: 500_000_000_000 + tee_market_api::INIT_FEE + tee_market_api::MINING_ROUTE
+            }
+        );
+    }
 }

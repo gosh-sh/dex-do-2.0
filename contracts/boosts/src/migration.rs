@@ -137,6 +137,8 @@ pub(super) fn apply(
     out: &mut Out,
     s: &mut BoostsState,
     sender: Address,
+    body: &[u8],
+    nonce: Option<u64>,
 ) -> Result<()> {
     let migration = s
         .migration
@@ -144,7 +146,6 @@ pub(super) fn apply(
         .filter(|m| m.pending())
         .ok_or(status::NOT_READY)?;
     let extra = input.message.extra();
-    let body = input.message.body();
     let held = amount_of(input.extra, NACKL_CURRENCY_ID);
     let me = addr(input.destination);
     match input.message.method_id() {
@@ -176,6 +177,7 @@ pub(super) fn apply(
                 &signed.wallet_init_hash,
             );
             if Address::new(account, account) != s.wallet
+                || s.wallet_key.is_some_and(|known| known != signed.wallet_key)
                 || !verify_strict(
                     key,
                     &signed.signing_bytes(s.mining_root, s.wallet, me),
@@ -207,12 +209,14 @@ pub(super) fn apply(
             common::shell_only(extra)?;
             empty_body(body)?;
             migration.phase = Phase::Cancelled;
-            s.wallet_key = None;
+            // The constructor key and level-zero membership survive cancel.
             s.credited_through = now(input);
-            out.event(
+            owner_result(
+                out,
                 event::BOOSTS_MIGRATION_CANCELLED,
-                &[me],
-                &[("held", EventValue::U128(held))],
+                me,
+                vec![("held", EventValue::U128(held))],
+                nonce,
             );
             return Ok(());
         }
@@ -225,10 +229,11 @@ pub(super) fn apply(
     let Some(data) = data.filter(|data| held >= data.required_nackl) else {
         // Native balance includes this operation's deposit when present.
         // Only a valid record supplies the activation threshold.
-        out.event(
+        owner_result(
+            out,
             event::BOOSTS_MIGRATION_PENDING,
-            &[me],
-            &[
+            me,
+            vec![
                 ("has_record", EventValue::U64(u64::from(data.is_some()))),
                 ("held", EventValue::U128(held)),
                 (
@@ -236,29 +241,33 @@ pub(super) fn apply(
                     EventValue::U128(data.map_or(0, |d| d.required_nackl)),
                 ),
             ],
+            nonce,
         );
         return Ok(());
     };
     let data = data.clone();
-    let imported = data.required_nackl;
+    // The signed amount is an activation threshold, not a cap on custody.
+    let imported = held;
     migration.phase = Phase::Active(data.clone());
-    if available(input, s) < keep(s) + BOOSTS_ROUTE + ROOT_FEE {
+    if available(input, s) < keep(s) + MEMBERSHIP_ROUTE {
         return Err(status::NOT_COVERED);
     }
     s.locked = imported;
     s.balance = data.boost_count;
     s.level = data.level;
     s.credited_through = now(input);
-    sync_level(input, out, s, true, 0, imported);
-    out.event(
+    sync_level(input, out, s, true, 0, imported)?;
+    owner_result(
+        out,
         event::BOOSTS_MIGRATION_ACTIVATED,
-        &[me],
-        &[
+        me,
+        vec![
             ("boost_count", EventValue::U128(data.boost_count)),
             ("held", EventValue::U128(held)),
             ("level", EventValue::U64(data.level.into())),
-            ("required", EventValue::U128(imported)),
+            ("required", EventValue::U128(data.required_nackl)),
         ],
+        nonce,
     );
     Ok(())
 }

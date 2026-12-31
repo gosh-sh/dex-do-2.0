@@ -65,7 +65,7 @@ pub async fn export(
     user: Option<&str>,
     path: &str,
     key: Option<&[u8; 32]>,
-    http: &reqwest::Client,
+    http: reqwest::ClientBuilder,
     storage: &Storage,
     object: &str,
     upload: Upload,
@@ -81,12 +81,17 @@ pub async fn export(
 /// Uploads `body` as `object`. `Ok` only on HTTP 200 of PutObject, or on a complete
 /// `CompleteMultipartUploadResult` of CompleteMultipartUpload naming this object.
 pub async fn put(
-    http: &reqwest::Client,
+    http: reqwest::ClientBuilder,
     storage: &Storage,
     object: &str,
     body: Vec<u8>,
     upload: Upload,
 ) -> Result<()> {
+    // Another storage than the customer's gets nothing and confirms nothing.
+    let http = &http
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| Error::Invalid)?;
     match upload {
         Upload::Single => {
             send(http, storage, "PUT", object, "", body).await?;
@@ -533,6 +538,14 @@ mod tests {
         /// CompleteMultipartUpload answers HTTP 200 with this body.
         CompleteAnswers(&'static str),
         DropComplete,
+        /// Every answer is a 307 to the same object of this storage.
+        Redirects(&'static str),
+        /// The answer to PutObject is dropped after its body was read.
+        DropPut,
+        /// Part 2 of a multipart upload answers 500, answers without an ETag, or is dropped.
+        PartFails,
+        PartWithoutEtag,
+        DropPart,
     }
 
     /// A complete CompleteMultipartUploadResult of the S3 API for bucket `b`, key `o`.
@@ -547,6 +560,8 @@ mod tests {
         objects: BTreeMap<String, Vec<u8>>,
         parts: BTreeMap<u32, Vec<u8>>,
         unsigned: usize,
+        /// The CompleteMultipartUpload requests.
+        completes: usize,
     }
 
     async fn double(mode: Mode) -> (String, Arc<Mutex<Store>>) {
@@ -584,7 +599,17 @@ mod tests {
                                         .unwrap(),
                                 )
                             };
+                            if let Mode::Redirects(other) = mode {
+                                let mut answer = reply(307, String::new())?;
+                                let to = format!("{other}{path}?{query}").parse().unwrap();
+                                answer.headers_mut().insert("location", to);
+                                return Ok(answer);
+                            }
                             if method == hyper::Method::PUT && query.is_empty() {
+                                if mode == Mode::DropPut {
+                                    drop(s);
+                                    panic!("connection dropped")
+                                }
                                 if mode == Mode::PutFails {
                                     return reply(500, "<Error/>".into());
                                 }
@@ -597,10 +622,24 @@ mod tests {
                             if method == hyper::Method::PUT && query.starts_with("partNumber=") {
                                 let n: u32 = query[11..query.find('&').unwrap()].parse().unwrap();
                                 assert!(query.ends_with("uploadId=u%201"));
+                                match mode {
+                                    Mode::PartFails if n == 2 => {
+                                        return reply(500, "<Error/>".into())
+                                    }
+                                    Mode::PartWithoutEtag if n == 2 => {
+                                        return Ok(hyper::Response::new(Full::default()))
+                                    }
+                                    Mode::DropPart if n == 2 => {
+                                        drop(s);
+                                        panic!("connection dropped")
+                                    }
+                                    _ => {}
+                                }
                                 s.parts.insert(n, body.to_vec());
                                 return reply(200, String::new());
                             }
                             if method == hyper::Method::POST && query == "uploadId=u%201" {
+                                s.completes += 1;
                                 match mode {
                                     Mode::CompleteAnswersError => {
                                         return reply(
@@ -631,6 +670,10 @@ mod tests {
         (endpoint, store)
     }
 
+    fn http() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+    }
+
     fn storage(endpoint: String) -> Storage {
         Storage {
             endpoint,
@@ -645,9 +688,8 @@ mod tests {
     #[tokio::test]
     async fn put_object_is_confirmed() {
         let (endpoint, store) = double(Mode::Honest).await;
-        let http = reqwest::Client::new();
         put(
-            &http,
+            http(),
             &storage(endpoint),
             "out/a b.txt",
             b"hello".to_vec(),
@@ -665,16 +707,16 @@ mod tests {
     #[tokio::test]
     async fn an_object_name_with_a_dot_segment_is_refused_before_the_request() {
         let (endpoint, store) = double(Mode::Honest).await;
-        let (http, storage) = (reqwest::Client::new(), storage(endpoint));
+        let storage = storage(endpoint);
         for object in ["a/../b", "a/./b", "../other/b", "..", "a/."] {
             for upload in [Upload::Single, Upload::Multipart { part_size: 1 }] {
-                let r = put(&http, &storage, object, b"x".to_vec(), upload).await;
+                let r = put(http(), &storage, object, b"x".to_vec(), upload).await;
                 assert_eq!(r, Err(Error::Invalid), "{object}");
             }
         }
         assert!(store.lock().unwrap().objects.is_empty());
         for object in ["a//b", ".a/b..", "..."] {
-            put(&http, &storage, object, b"x".to_vec(), Upload::Single)
+            put(http(), &storage, object, b"x".to_vec(), Upload::Single)
                 .await
                 .unwrap();
             let path = format!("/b/{object}");
@@ -682,14 +724,27 @@ mod tests {
         }
     }
 
+    /// X8, SEC-20 "alternate unauthorized storage": the storage that a redirect names gets none of
+    /// the content, and its answer confirms nothing.
+    #[tokio::test]
+    async fn a_redirect_to_another_storage_is_not_followed() {
+        for upload in [Upload::Single, Upload::Multipart { part_size: 1 }] {
+            let (other, store) = double(Mode::Honest).await;
+            let (endpoint, _) = double(Mode::Redirects(other.leak())).await;
+            let r = put(http(), &storage(endpoint), "o", b"x".to_vec(), upload).await;
+            assert_eq!(r, Err(Error::Status(307)));
+            let s = store.lock().unwrap();
+            assert!(s.objects.is_empty() && s.parts.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn multipart_counts_only_after_complete() {
         let (endpoint, store) = double(Mode::Honest).await;
-        let http = reqwest::Client::new();
         let key = [3u8; 32];
         let body = encrypt(&key, &[9u8; 25]);
         put(
-            &http,
+            http(),
             &storage(endpoint),
             "o",
             body,
@@ -704,11 +759,9 @@ mod tests {
 
     #[tokio::test]
     async fn failed_or_unconfirmed_upload_is_not_success() {
-        let http = reqwest::Client::new();
-
         let (endpoint, store) = double(Mode::PutFails).await;
         let r = put(
-            &http,
+            http(),
             &storage(endpoint),
             "o",
             b"x".to_vec(),
@@ -720,7 +773,7 @@ mod tests {
 
         let (endpoint, store) = double(Mode::CompleteAnswersError).await;
         let r = put(
-            &http,
+            http(),
             &storage(endpoint),
             "o",
             b"xyz".to_vec(),
@@ -755,7 +808,7 @@ mod tests {
         ] {
             let (endpoint, _) = double(Mode::CompleteAnswers(answer)).await;
             let r = put(
-                &http,
+                http(),
                 &storage(endpoint),
                 "o",
                 b"xyz".to_vec(),
@@ -767,7 +820,7 @@ mod tests {
 
         let (endpoint, store) = double(Mode::DropComplete).await;
         let r = put(
-            &http,
+            http(),
             &storage(endpoint),
             "o",
             b"xyz".to_vec(),
@@ -776,5 +829,32 @@ mod tests {
         .await;
         assert_eq!(r, Err(Error::Unresolved));
         assert!(store.lock().unwrap().objects.is_empty());
+    }
+
+    /// Test canon SEC-20, LP-05 "partial/unknown upload": a part that fails, is not confirmed by
+    /// its ETag or is lost ends the upload without a completion and without an object; a lost
+    /// answer to PutObject is no success either.
+    #[tokio::test]
+    async fn a_partial_or_unanswered_upload_is_never_completed() {
+        for (mode, parts, expected) in [
+            (Mode::PartFails, 1, Err(Error::Status(500))),
+            (Mode::PartWithoutEtag, 1, Err(Error::Unresolved)),
+            (Mode::DropPart, 1, Err(Error::Unresolved)),
+            (Mode::Honest, 3, Ok(())),
+        ] {
+            let (endpoint, store) = double(mode).await;
+            let storage = storage(endpoint);
+            let three = Upload::Multipart { part_size: 2 };
+            let sent = put(http(), &storage, "o", b"vwxyz".to_vec(), three).await;
+            assert_eq!(sent, expected);
+            let s = store.lock().unwrap();
+            assert_eq!(s.parts.len(), parts);
+            assert_eq!(s.completes, usize::from(expected.is_ok()));
+            assert_eq!(s.objects.len(), usize::from(expected.is_ok()));
+        }
+        let (endpoint, _) = double(Mode::DropPut).await;
+        let storage = storage(endpoint);
+        let sent = put(http(), &storage, "o", b"x".to_vec(), Upload::Single).await;
+        assert_eq!(sent, Err(Error::Unresolved));
     }
 }

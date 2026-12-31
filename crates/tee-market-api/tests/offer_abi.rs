@@ -3,10 +3,8 @@ use tee_market_api::{k1, Address, Decode, Encode, OrderArgs, ReclaimArgs, Withdr
 
 #[test]
 fn approved_provider_offer_abi_vectors() {
-    let vectors: Value = serde_json::from_str(include_str!(
-        "../../../tests/e2e/market-offer-abi-vectors.json"
-    ))
-    .unwrap();
+    let vectors: Value =
+        serde_json::from_str(include_str!("fixtures/market-offer-v5.json")).unwrap();
     let context = &vectors["common_inputs"];
     let book = Address(
         hex::decode(context["book_address_hex"].as_str().unwrap())
@@ -14,7 +12,7 @@ fn approved_provider_offer_abi_vectors() {
             .try_into()
             .unwrap(),
     );
-    let package = hex::decode(context["stream_package_id_hex"].as_str().unwrap())
+    let package: [u8; 32] = hex::decode(context["stream_package_id_hex"].as_str().unwrap())
         .unwrap()
         .try_into()
         .unwrap();
@@ -54,22 +52,41 @@ fn approved_provider_offer_abi_vectors() {
                         hex::encode(&init),
                         vector["s1_init_data_hex"].as_str().unwrap()
                     );
+                    // Independent reference: official blake3 crate and K1's specified account preimage.
+                    let init_hash = blake3::hash(&init);
+                    assert_eq!(tee_market_api::blake3::hash(&init), *init_hash.as_bytes());
+                    let mut reference = b"AVM_ACCOUNT_ID".to_vec();
+                    reference.extend([0, 0]);
+                    reference.extend(package);
+                    reference.extend(book.account_id());
+                    reference.extend(8u16.to_le_bytes());
+                    reference.extend(args.counter.to_le_bytes());
+                    reference.extend(init_hash.as_bytes());
                     assert_eq!(
-                        hex::encode(tee_market_api::blake3::hash(&init)),
-                        vector["s1_init_data_blake3_hex"].as_str().unwrap()
-                    );
-                    let address = k1::stream(&book, &package, args.counter, &args.terms);
-                    assert_eq!(
-                        hex::encode(address.account_id()),
-                        vector["expected_stream_account_id_hex"].as_str().unwrap()
-                    );
-                    assert_eq!(
-                        hex::encode(address.0),
-                        vector["expected_stream_address_hex"].as_str().unwrap()
+                        k1::stream(&book, &package, args.counter, &args.terms),
+                        Address::new(book.dapp_id(), *blake3::hash(&reference).as_bytes())
                     );
                 }
             }
             _ => panic!("unhandled method {method}"),
+        }
+    }
+}
+
+#[test]
+fn old_offer_rates_are_not_a_fresh_order_or_reclaim() {
+    let vectors: Value =
+        serde_json::from_str(include_str!("fixtures/market-offer-old-rates.json")).unwrap();
+    for vector in vectors["vectors"].as_array().unwrap() {
+        let raw = hex::decode(vector["body_hex"].as_str().unwrap()).unwrap();
+        match vector["method"].as_str().unwrap() {
+            "market.order" => assert!(OrderArgs::from_body(&raw).is_err()),
+            "market.reclaim" => assert!(ReclaimArgs::from_body(&raw).is_err()),
+            "market.withdraw" => assert_eq!(
+                WithdrawArgs::from_body(&raw).is_ok(),
+                vector["expected_abi_result"] == "valid"
+            ),
+            _ => panic!("unknown method"),
         }
     }
 }

@@ -76,9 +76,9 @@ struct ModelDeal {
 
 fn offer(prices: Prices, ctx: u32) -> Offer {
     Offer {
-        prices,
+        rates: crate::tests::single_rates(prices, ctx),
         provider: crate::tests::ENDPOINT.to_vec(),
-        context_length: ctx,
+        text: Vec::new(),
     }
 }
 
@@ -109,14 +109,14 @@ proptest! {
             let pick = |i: usize| if deals.is_empty() { None } else { Some(i % deals.len()) };
             let (c, expect): (_, Option<u32>) = match &o {
                 Op::Sell { seller, prices: (x, y, z), ctx, registration_left, signed_delta, bad_sig, forged } => {
-                    let prices = Prices { input: *x, cached: *y, output: *z };
+                    let prices = Prices { input: *x, cached: *y, write_short: *x, write_long: *x, output: *z };
                     let signed_at = (now as i64 + signed_delta).max(0) as u64;
                     let reg = (now as i64 + registration_left).max(0) as u64;
                     let signer = if *bad_sig { miner(99) } else { miner(*seller) };
                     let body = sell_body(*seller, &signer, offer(prices, *ctx), signed_at, reg);
                     let from = if *forged { wallet(seller + 1) } else { wallet(*seller) };
-                    let expect = if *forged { Some(1001) } else if reg <= now { Some(1003) }
-                        else if prices.cached > prices.input { Some(1002) }
+                    let expect = if *forged { Some(1001) } else if prices.cached > prices.input { Some(1002) }
+                        else if reg <= now { Some(1003) }
                     else if *bad_sig || signed_at + 300 > reg
                         || signed_at + u64::from(v.offer_lifetime_s) <= now
                             || offers.get(seller).is_some_and(|m| m.signed_at >= signed_at)
@@ -127,15 +127,17 @@ proptest! {
                 Op::Withdraw { seller } => (to(wallet(*seller), method::MARKET_WITHDRAW, Vec::new(), 0, t), None),
                 Op::Order { buyer, seller, changed, money_delta } => {
                     let m = offers.get(seller).filter(|m| m.expires_at > now).cloned();
-                    let (prices, ctx) = m.as_ref().map_or((Prices { input: 1, cached: 1, output: 1 }, CTX), |m| (m.prices, m.ctx));
+                    let (prices, ctx) = m.as_ref().map_or((Prices { input: 1, cached: 1, write_short: 1, write_long: 1, output: 1 }, CTX), |m| (m.prices, m.ctx));
                     let mut asked = prices;
                     if *changed { asked.output = asked.output.wrapping_add(1); }
-                    let min = economics::min_order_money(economics::worst_reserve(&prices, ctx).unwrap());
+                    let rates = crate::tests::single_rates(prices, ctx);
+                    let worst = rates.reserve(None).unwrap();
+                    let min = economics::checked_min_manual_order_money_for_rates(&rates, worst, v.commission_bp, 0).unwrap();
                     let money = (min as i128 + money_delta).max(0) as u128;
                     let body = OrderArgs { seller_wallet: wallet(*seller), provider: sha256(crate::tests::ENDPOINT).to_vec(), buyer_pubkey: [*buyer; 32],
-                        buyer_box_pubkey: [0xbc; 32], prices: asked, context_length: ctx, covered: None, protected: None, }.to_body();
+                        buyer_box_pubkey: [0xbc; 32], rates: crate::tests::single_rates(asked, ctx), covered: None, protected: None, }.to_body();
                     let expect = if m.is_none() { Some(1301) } else if *changed { Some(1302) }
-                        else if !economics::order_covered(money, economics::worst_reserve(&prices, ctx).unwrap()) { Some(1007) }
+                        else if money < min { Some(1007) }
                         else { None };
                     (to(wallet(*buyer), method::MARKET_ORDER, body, money, t), expect)
                 }
@@ -146,11 +148,9 @@ proptest! {
                         // (24.11): a stream's report is proven by the sender's DApp.
                         let d = &deals[i];
                         let entry = tee_market_api::ClosedEntry { status: 4, code: 429, input: 0, cached: 0, output: 0,
-                            first_token_ms: 0, generation_ms: 0, amount: 0 };
-                        let body = ClosedArgs { n: 1, entry, seller_wallet: d.terms.seller.wallet,
-                            prices: d.terms.seller.prices,
-                            provider_id: common::crypto::sha256(&d.terms.seller.provider) }.to_body();
-                        (to(d.stream, method::MARKET_CLOSED, body, *value, t), None)
+                            write_short: 0, write_long: 0, first_token_ms: 0, generation_ms: 0, amount: 0 };
+                        let body = crate::tests::closed_report(1, entry, d.terms.seller.wallet, d.terms.seller.rates.clone(), common::crypto::sha256(&d.terms.seller.provider)).to_body();
+                        (to(d.stream, method::MARKET_CLOSED, body, 0, t), None)
                     } else {
                         // A callback other than a failed stream deploy's changes nothing (24.11).
                         let mut c = to(deals[i].stream, method::MARKET_FUNDED, Vec::new(), *value, t);
@@ -165,10 +165,10 @@ proptest! {
                 Op::Wait(w) => { now += u64::from(*w); continue; }
                 Op::Garbage { method, from, body } => (to(a(*from), *method, body.clone(), 0, t), Some(u32::MAX)),
             };
-            // The Book keeps its fee; the model follows the value it carries.
+            // Native reserves and the tariff are separate from the carried principal.
             let value = c.value.first().map_or(0, |v| v.1);
             let value = if crate::charged(c.method) {
-                value.saturating_sub(tee_market_api::BOOK_FEE)
+                value.saturating_sub(tee_market_api::book_call_funding(c.method))
             } else {
                 value
             };
@@ -182,8 +182,8 @@ proptest! {
                 Op::Sell { seller, .. } => offers.get(seller).filter(|m| m.expires_at <= now),
                 _ => None,
             };
-            expected_out += removed.map_or(0, |m| m.funds.saturating_sub(return_cost));
-            if let Op::Order { .. } = &o { expected_out += value - CALLBACK_FEE + OFFER_DEAL_FEE; }
+            expected_out += removed.map_or(0, |m| if matches!(o, Op::Withdraw{..}) {m.funds} else {m.funds.saturating_sub(return_cost)});
+            if let Op::Order { .. } = &o { expected_out += value - CALLBACK_FEE - tee_market_api::STREAM_DEPLOY_ROUTE + OFFER_DEAL_FEE; }
             let out = super::tests::call(&s, c);
             match expect {
                 Some(u32::MAX) => {
@@ -197,6 +197,10 @@ proptest! {
                 continue;
             }
             prop_assert_eq!(outgoing(&out), expected_out, "{:?}", o);
+            // B5: the Book deploys nothing but the Stream of an order; `dealt` below opens its code.
+            let deploys = out.outbound_intents.iter()
+                .filter(|o| [0, tee_market_api::method::INIT_WITH_MIGRATION].contains(&o.method_id)).count();
+            prop_assert_eq!(deploys, usize::from(matches!(o, Op::Order { .. })), "{:?}", o);
             s = common::testing::state(&out);
             let b = book(&s);
             if let Some(expired) = expired { offers.remove(&expired); }
@@ -209,7 +213,7 @@ proptest! {
                         );
                     replay.remove(seller);
                     offers.insert(*seller, ModelOffer { signed_at, expires_at: signed_at + u64::from(v.offer_lifetime_s),
-                        prices: Prices { input: *x, cached: *y, output: *z }, ctx: *ctx, funds });
+                        prices: Prices { input: *x, cached: *y, write_short: *x, write_long: *x, output: *z }, ctx: *ctx, funds });
                 }
                 Op::Withdraw { seller } => {
                     if let Some(old) = offers.remove(seller) {

@@ -1,6 +1,6 @@
 [descriptor]
 execution_mode = "message_isolated"
-state_schema_id = "d1cd2dacf79c0f144f71e3983cb3da68b04032f8a545a2f5bde3fe34dc16ded0"
+state_schema_id = "e2ec29a99eb37176c3b19f2b76e25572c23c9f19016bfd35b0d57faaa2345c84"
 
 [abi]
 state_root_type_id = 1
@@ -8,7 +8,7 @@ state_root_type_id = 1
 [[abi.types]]
 id = 1
 kind = "bytes"
-name = "stream_state_v9"
+name = "stream_state_v6_fixed_rent"
 
 [[abi.types]]
 id = 2
@@ -82,12 +82,15 @@ name = "tee.stream.closing"
 [[abi.events.fields]]
 id = 1
 type_id = 2
-name = "ends_at"
+name = "requested_at"
+
+[[abi.events]]
+name = "tee.stream.empty_invoice"
 
 [[abi.events.fields]]
-id = 2
+id = 1
 type_id = 2
-name = "reason"
+name = "last_activity"
 
 [[abi.events]]
 name = "tee.stream.refunded"

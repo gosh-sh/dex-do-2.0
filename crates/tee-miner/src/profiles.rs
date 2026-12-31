@@ -1,13 +1,16 @@
+use crate::inference::Observed;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc, RwLock, Weak,
     },
 };
-use tee_miner_provider_api::{ModelEntry, Origins, Profile, ProviderPlugin, Session};
+use tee_miner_provider_api::{
+    seller_config::SaleBlock, ModelEntry, Origins, Profile, ProviderPlugin, Session,
+};
 use tokio::sync::{watch, Mutex, Semaphore};
 use zeroize::Zeroizing;
 
@@ -60,14 +63,18 @@ pub(crate) struct RuntimeProfile {
     pub probe_lock: Arc<Mutex<()>>,
     /// The ordinary concurrency of the provider pool (technical sections 4
     /// and 10.9), the size of `slots`; a passed probe group raises it.
-    pub limit: AtomicUsize,
+    pub limit: Arc<AtomicUsize>,
     /// Ordinary requests ever admitted under `slots`, so a probe group
     /// counts only the ordinary work that overlapped it (section 10.9).
-    pub admitted: AtomicU64,
+    pub admitted: Arc<AtomicU64>,
     /// The running probe group's window: ordinary requests admitted before
     /// its claim (`admitted` below the first value), recording the actual
     /// upstream interval of each successful ordinary member (section 10.9).
-    pub alongside: std::sync::Mutex<Option<(u64, Vec<Interval>)>>,
+    pub alongside: Arc<std::sync::Mutex<Option<ProbeWindow>>>,
+    /// What the probes learned of each model (technical section 10.9).
+    pub learned: std::sync::Mutex<BTreeMap<String, Learned>>,
+    /// What the core sees of the running seller requests (section 10.6, step 8).
+    pub running: Arc<std::sync::Mutex<Vec<Weak<Observed>>>>,
     /// The channel probes of the profile (technical section 10.9).
     pub probe: Arc<std::sync::Mutex<Probes>>,
     /// A granted endpoint that a later grant replaced or revoked: it takes
@@ -88,9 +95,32 @@ pub(crate) struct RuntimeProfile {
     pub granted: bool,
 }
 
+/// What its probes learned of a model (section 10.9).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Learned {
+    /// The output limit of its probes, when a task's own limit is too short.
+    pub limit: u32,
+    /// The largest output limit that the provider accepted.
+    pub accepted: u32,
+    /// The smallest one that it refused.
+    pub refused: Option<u32>,
+    /// The context length that a finished search gave; it counts only while
+    /// neither the provider nor the operator names one.
+    pub length: Option<u32>,
+    /// Nothing gives a context length yet: the next group goes on searching.
+    pub open: bool,
+    /// The provider accepts every limit, so none of them is its maximum.
+    pub unlimited: bool,
+}
+
 /// The channel probes of a profile (technical section 10.9).
 #[derive(Default)]
 pub(crate) struct Probes {
+    pub operation: BTreeMap<String, String>,
+    pub gone: BTreeSet<String>,
+    pub alone: BTreeMap<String, Alone>,
+    pub passed: BTreeSet<String>,
+    pub step: usize,
     /// The latest probe of each model (technical section 9.1); `null` before any.
     pub latest: Value,
     /// The models whose probe has started and not ended.
@@ -104,12 +134,20 @@ pub(crate) struct Probes {
     /// Section 10.9: the measured seller's live P8 claim of each model's
     /// probe group, by its identifier, and the group's outcome once it ended.
     pub claims: Claims,
+    /// Section 10.9: the member requests of each model's running group.
+    pub members: BTreeMap<String, Vec<String>>,
     /// Section 10.9: the models whose last ordinary probe or promoted group
     /// passed; a pending or failed higher trial keeps this prior
     /// qualification, a failed ordinary probe or a removal ends it.
     pub qualified: BTreeSet<String>,
     /// Market P2: refuse inference until a fresh credential or successful recovery.
     pub credential_refused: bool,
+    /// The last reading of the provider's metadata after a group; the next
+    /// group ends one that got no answer.
+    pub rereading: Option<tokio::task::AbortHandle>,
+    /// Section 11.3: the account question of each model's last refused probe;
+    /// the next refusal ends one that got no answer and asks itself.
+    pub asking: BTreeMap<String, tokio::task::AbortHandle>,
 }
 
 impl Probes {
@@ -128,12 +166,14 @@ impl Probes {
     /// its kept receipts, and a running probe releases its own at its end.
     pub fn remove(&mut self, model: &str) -> Vec<String> {
         self.qualified.remove(model);
+        self.alone.remove(model);
         if self.running.contains(model) {
             self.invalidated.insert(model.to_owned());
         } else {
             if let Some(latest) = self.latest.as_object_mut() {
                 latest.remove(model);
             }
+            self.null_if_empty();
         }
         self.kept.remove(model).unwrap_or_default()
     }
@@ -144,6 +184,7 @@ impl Probes {
             .running
             .iter()
             .chain(self.kept.keys())
+            .chain(self.alone.keys())
             .filter(|model| retired(model))
             .cloned()
             .collect();
@@ -152,11 +193,55 @@ impl Probes {
 }
 
 /// An actual upstream interval of one request (section 10.9).
+pub(crate) type Alone = (crate::probe_tasks::Task, (u64, u64));
+pub(crate) type ProbeWindow = (u64, Vec<Interval>);
 pub(crate) type Interval = (tokio::time::Instant, tokio::time::Instant);
 /// The live claim of each model: its ID and, once ended, its outcome.
 pub(crate) type Claims = BTreeMap<String, (u64, Option<bool>)>;
 
 impl RuntimeProfile {
+    /// Section 11.3: asks for the account state; used up, it is the reason of
+    /// the refused probes of this credential.
+    pub async fn name_account(&self, session: &Arc<Session>) {
+        let mut ended = self.ended.subscribe();
+        if !self.current() {
+            return;
+        }
+        let empty = tokio::select! {
+            empty = self.plugin.account_empty(&self.net, &self.profile, session) => empty,
+            _ = ended.changed() => false,
+        };
+        let current = self.session.read().unwrap_or_else(|e| e.into_inner());
+        let current = current.as_ref();
+        if !empty || !current.is_some_and(|current| Arc::ptr_eq(current, session)) {
+            return;
+        }
+        let mut probes = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, latest) in probes.latest.as_object_mut().into_iter().flatten() {
+            let class = SaleBlock::deserialize(&latest["failure"]);
+            if class.is_ok_and(crate::inference::may_be_the_account) {
+                latest["failure"] = serde_json::json!(SaleBlock::Account);
+            }
+        }
+    }
+
+    /// The running seller requests of the provider.
+    pub fn observed(&self) -> Vec<Arc<Observed>> {
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        running.retain(|request| request.strong_count() > 0);
+        running.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Section 9.1: the number of the running requests by model and state.
+    pub fn requests(&self) -> BTreeMap<String, BTreeMap<&'static str, usize>> {
+        let mut requests: BTreeMap<String, BTreeMap<_, _>> = BTreeMap::new();
+        for request in self.observed() {
+            let states = requests.entry(request.model.clone()).or_default();
+            *states.entry(request.state()).or_insert(0) += 1;
+        }
+        requests
+    }
+
     /// Whether the profile may take new work: no later grant replaced or
     /// revoked it.
     pub fn current(&self) -> bool {
@@ -200,6 +285,12 @@ impl RuntimeProfile {
             self.terminated.store(true, Ordering::SeqCst);
         }
         self.ended.send_replace(());
+    }
+
+    /// What the probes of `canonical` learned (section 10.9).
+    pub fn learned(&self, canonical: &str) -> Learned {
+        let learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+        learned.get(canonical).copied().unwrap_or_default()
     }
 
     /// The canonical names of the profile's models.

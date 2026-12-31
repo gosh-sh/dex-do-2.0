@@ -13,15 +13,9 @@ fn key() -> SigningKey {
 fn pubkey() -> [u8; 32] {
     key().verifying_key().to_bytes()
 }
-fn ready(owner: avm_contract_sdk::AccountAddress) -> (Fixture, Value) {
+fn ready() -> (Fixture, Value) {
     let mut f = Fixture::new();
-    let nonce = f.challenge(owner, 0);
-    let sample = nitro_fixture(nonce, owner);
-    assert_eq!(
-        f.call(store(), "tee.admit", &sample["admit"]).status_code,
-        0
-    );
-    result(&f.call(owner, "tee.verify", &sample["verify"]), owner, 0);
+    let (sample, _) = verified_module(&mut f, 0, true);
     (f, sample)
 }
 /// The `hw_identity` of the success answers' DeployCert.
@@ -62,13 +56,18 @@ fn text(a: &mut Vec<u8>, s: &str) {
     a.extend_from_slice(s.as_bytes());
 }
 fn success(sample: &Value, endpoint: &str, deletions: usize, id_len: usize) -> Vec<u8> {
+    success_bytes(sample, endpoint.as_bytes(), deletions, id_len)
+}
+fn success_bytes(sample: &Value, endpoint: &[u8], deletions: usize, id_len: usize) -> Vec<u8> {
     let mut a = prefix(sample, 7, 1, deletions);
     a.push(0);
     let (p, s) = cert(sample["admit"]["release_id"].as_str().unwrap(), HARDWARE);
     a.extend_from_slice(&p);
     a.extend_from_slice(&s);
     text(&mut a, &"m".repeat(id_len));
-    text(&mut a, endpoint);
+    assert!(endpoint.len() <= 255);
+    a.push(endpoint.len() as u8);
+    a.extend_from_slice(endpoint);
     text(&mut a, &"i".repeat(id_len));
     a
 }
@@ -85,7 +84,7 @@ fn failure(sample: &Value, step: u8, machine: &str, image: &str, deletions: usiz
 }
 fn call(answer: &[u8]) -> Value {
     json!({"answer":hex::encode(answer),
-    "answer_sig":hex::encode(key().sign(&Sha256::digest(answer)).to_bytes())})
+    "answer_sig":hex::encode(key().sign(&owner::digest(answer)).to_bytes())})
 }
 fn summary(
     output: &avm_contract_sdk::MessageOutput,
@@ -156,21 +155,20 @@ fn failed_ids(deletions: usize) -> Vec<u8> {
 }
 
 #[test]
-fn v12_success_forwards_exact_answer_and_emits_bounded_checked_endpoint_and_certificate() {
-    let (mut f, sample) = ready(OWNER);
+fn v12_success_forwards_exact_answer_and_emits_only_the_opaque_endpoint() {
+    let (mut f, sample) = ready();
     for endpoint in ["8.8.8.8", "2606:4700:4700::1111"] {
         let answer = success(&sample, endpoint, 16, 255);
         let body = call(&answer);
         let before = f.state.clone();
-        let output = f.deploy_answer(wallet_address(&pubkey()), &registration(&sample, 0), &body);
+        let output = f.deploy_answer(module_address(), &registration(&sample, 0), &body);
         summary(&output, &answer, 0, 4, &vec![b'm'; 255], &vec![b'i'; 255]);
         let forwarded = routed(&output, "deploy.order.success", WALLET);
         assert_eq!(
             forwarded,
-            json!({"order":7,"operator":hex::encode(OPERATOR),"module_pubkey":hex::encode(pubkey()),"answer":body["answer"],"answer_sig":body["answer_sig"],
+            json!({"module_wallet":owner::identity(),"order":7,"operator":hex::encode(OPERATOR),"module_pubkey":hex::encode(pubkey()),"answer":body["answer"],"answer_sig":body["answer_sig"],
                 "hw_identity":hex::encode(HARDWARE),"nitro_epoch":0})
         );
-        let (p, s) = cert(sample["admit"]["release_id"].as_str().unwrap(), HARDWARE);
         event(
             &output,
             "deploy.success",
@@ -178,20 +176,19 @@ fn v12_success_forwards_exact_answer_and_emits_bounded_checked_endpoint_and_cert
                 ("order", EventValue::U64(7)),
                 ("wallet", EventValue::Data(address_bytes(WALLET))),
                 ("operator", EventValue::Data(OPERATOR.to_vec())),
-                ("deploy_cert", EventValue::Data([p, s].concat())),
                 ("address", EventValue::Data(endpoint.as_bytes().to_vec())),
             ],
         );
-        assert!(64 + 14 + 37 + 8 + 64 + 32 + 220 + endpoint.len() <= 484);
+        assert!(64 + 14 + 26 + 8 + 64 + 32 + endpoint.len() <= 463);
         assert_eq!(f.state, before, "V12 keeps no answer state");
-        let replay = f.deploy_answer(wallet_address(&pubkey()), &registration(&sample, 0), &body);
+        let replay = f.deploy_answer(module_address(), &registration(&sample, 0), &body);
         summary(&replay, &answer, 0, 4, &vec![b'm'; 255], &vec![b'i'; 255]);
     }
 }
 
 #[test]
 fn v12_failure_steps_empty_id_hashes_long_ids_and_deletion_bound() {
-    let (mut f, sample) = ready(OWNER);
+    let (mut f, sample) = ready();
     for step in 0..=5 {
         let (machine, image) = if step == 0 {
             (String::new(), String::new())
@@ -200,7 +197,7 @@ fn v12_failure_steps_empty_id_hashes_long_ids_and_deletion_bound() {
         };
         let answer = failure(&sample, step, &machine, &image, 16);
         let body = call(&answer);
-        let output = f.deploy_answer(wallet_address(&pubkey()), &registration(&sample, 0), &body);
+        let output = f.deploy_answer(module_address(), &registration(&sample, 0), &body);
         summary(
             &output,
             &answer,
@@ -209,25 +206,25 @@ fn v12_failure_steps_empty_id_hashes_long_ids_and_deletion_bound() {
             machine.as_bytes(),
             image.as_bytes(),
         );
-        assert_eq!(output.event_intents.len(), 1);
+        signed_answer_parts(&output, &body, 1);
         let sent = routed(&output, "deploy.order.failure", WALLET);
         assert_eq!(
             sent,
-            json!({"order":7,"operator":hex::encode(OPERATOR),"module_pubkey":hex::encode(pubkey()),"answer":body["answer"],"answer_sig":body["answer_sig"]})
+            json!({"module_wallet":owner::identity(),"order":7,"operator":hex::encode(OPERATOR),"module_pubkey":hex::encode(pubkey()),"answer":body["answer"],"answer_sig":body["answer_sig"]})
         );
     }
 }
 
 #[test]
 fn v12_another_sender_than_the_wallet_of_the_module_key_is_unauthorized() {
-    let (mut f, sample) = ready(OWNER);
+    let (mut f, sample) = ready();
     let body = call(&failure(&sample, 0, "", "", 0));
     refused(
         &f.deploy_answer(WALLET, &registration(&sample, 0), &body),
         1001,
     );
     // K1: the wallet lives in its own DApp; the same account id in the GOSH DApp is another sender.
-    let own = wallet_address(&pubkey());
+    let own = module_address();
     assert_eq!(own.dapp_id, own.account_id);
     let gosh_dapp = avm_contract_sdk::AccountAddress {
         dapp_id: DAPP,
@@ -237,6 +234,12 @@ fn v12_another_sender_than_the_wallet_of_the_module_key_is_unauthorized() {
         &f.deploy_answer(gosh_dapp, &registration(&sample, 0), &body),
         1001,
     );
+    let stamp = registration(&sample, 0);
+    for stranger in lookalikes(own) {
+        refused(&f.deploy_answer(stranger, &stamp, &body), 1001);
+    }
+    refuses_external_answer(&f, own, &stamp, &body);
+    assert_eq!(f.deploy_answer(own, &stamp, &body).status_code, 0);
 }
 
 fn recheck(answer: &mut [u8]) -> Value {
@@ -246,19 +249,19 @@ fn recheck(answer: &mut [u8]) -> Value {
 
 #[test]
 fn v12_recheck_answer_with_order_zero_is_checked_and_sent_like_any_success_answer() {
-    let (mut f, sample) = ready(OWNER);
-    let own = wallet_address(&pubkey());
-    let mut answer = success(&sample, "8.8.8.8", 0, 8);
+    let (mut f, sample) = ready();
+    let own = module_address();
+    let mut answer = success_bytes(&sample, &[0xff; 66], 0, 8);
     let body = recheck(&mut answer);
     let before = f.state.clone();
     let output = f.deploy_answer(own, &registration(&sample, 0), &body);
     assert_eq!(output.status_code, 0);
     assert_eq!(
         routed(&output, "deploy.order.success", WALLET),
-        json!({"order":0,"operator":hex::encode(OPERATOR),"module_pubkey":hex::encode(pubkey()),"answer":body["answer"],"answer_sig":body["answer_sig"],
+        json!({"module_wallet":owner::identity(),"order":0,"operator":hex::encode(OPERATOR),"module_pubkey":hex::encode(pubkey()),"answer":body["answer"],"answer_sig":body["answer_sig"],
             "hw_identity":hex::encode(HARDWARE),"nitro_epoch":0})
     );
-    assert_eq!(output.event_intents.len(), 2);
+    signed_answer_parts(&output, &body, 2);
     event(
         &output,
         "deploy.result",
@@ -285,7 +288,6 @@ fn v12_recheck_answer_with_order_zero_is_checked_and_sent_like_any_success_answe
             ("failed_ids", EventValue::Data(Vec::new())),
         ],
     );
-    let (p, s) = cert(sample["admit"]["release_id"].as_str().unwrap(), HARDWARE);
     event(
         &output,
         "deploy.success",
@@ -293,8 +295,7 @@ fn v12_recheck_answer_with_order_zero_is_checked_and_sent_like_any_success_answe
             ("order", EventValue::U64(0)),
             ("wallet", EventValue::Data(address_bytes(WALLET))),
             ("operator", EventValue::Data(OPERATOR.to_vec())),
-            ("deploy_cert", EventValue::Data([p, s].concat())),
-            ("address", EventValue::Data(b"8.8.8.8".to_vec())),
+            ("address", EventValue::Data(vec![0xff; 66])),
         ],
     );
     assert_eq!(f.state, before);
@@ -308,11 +309,11 @@ fn v12_recheck_answer_with_order_zero_is_checked_and_sent_like_any_success_answe
 
 #[test]
 fn v12_rejects_tampered_signed_fields_and_requires_the_registered_release() {
-    let (mut f, sample) = ready(OWNER);
+    let (mut f, sample) = ready();
     let answer = failure(&sample, 0, "", "", 0);
     let mut unsigned = call(&answer);
     unsigned["answer_sig"] = json!("00".repeat(64));
-    let sender = wallet_address(&pubkey());
+    let sender = module_address();
     let stamp = registration(&sample, 0);
     refused(&f.deploy_answer(sender, &stamp, &unsigned), 1103);
 
@@ -321,8 +322,7 @@ fn v12_rejects_tampered_signed_fields_and_requires_the_registered_release() {
         changed[at] ^= 1;
         let mut body = call(&answer);
         body["answer"] = json!(hex::encode(&changed));
-        let code = if at == 4 { 1001 } else { 1103 };
-        refused(&f.deploy_answer(sender, &stamp, &body), code);
+        refused(&f.deploy_answer(sender, &stamp, &body), 1103);
     }
 
     let mut changed = answer.clone();
@@ -339,14 +339,24 @@ fn v12_rejects_tampered_signed_fields_and_requires_the_registered_release() {
 
 #[test]
 fn v12_the_registration_names_the_operator_the_release_and_the_current_epoch() {
-    let (mut f, sample) = ready(OWNER);
-    let own = wallet_address(&pubkey());
+    let (mut f, sample) = ready();
+    let own = module_address();
     let body = call(&success(&sample, "8.8.8.8", 0, 8));
     // Two module operators may use one order number; the registration tells them apart.
     for operator in [[0x77; 32], [0x78; 32]] {
+        let module = owner::for_operator(operator);
         let mut record = registration(&sample, 0);
         record[..32].copy_from_slice(&operator);
-        let output = f.deploy_answer(own, &record, &body);
+        record[72..104].copy_from_slice(&module.id);
+        let answer = hex::decode(body["answer"].as_str().unwrap()).unwrap();
+        let signed = module.signed_digest(
+            tee_market_api::module_identity::ANSWER,
+            1,
+            Sha256::digest(&answer).into(),
+        );
+        let mut signed_call = body.clone();
+        signed_call["answer_sig"] = json!(hex::encode(key().sign(&signed).to_bytes()));
+        let output = f.deploy_answer(common::avm(module.address), &record, &signed_call);
         assert_eq!(output.status_code, 0);
         for emitted in &output.event_intents {
             let fields = &emitted.fields_binary;
@@ -363,10 +373,18 @@ fn v12_the_registration_names_the_operator_the_release_and_the_current_epoch() {
         record[at] ^= 1;
         refused(&f.deploy_answer(own, &record, &body), 1103);
     }
+    // A changed stable ID cannot select another authority for the same sender.
+    let mut foreign = good.clone();
+    foreign[72] ^= 1;
+    refused(&f.deploy_answer(own, &foreign, &body), 1001);
+    // The operational generation in the registration must match the event.
+    let mut stale = good.clone();
+    stale[104..].copy_from_slice(&2u64.to_le_bytes());
+    refused(&f.deploy_answer(own, &stale, &body), 1103);
     // The call alone, or a shorter registration, is not a `deploy_answer`.
-    refused(&f.call(own, "tee.deploy_answer", &body), 1002);
-    refused(&f.deploy_answer(own, &good[..71], &body), 1002);
-    refused(&f.raw(own, "tee.deploy_answer", &good[..71]), 1002);
+    refused(&f.call(own, "tee.deploy_answer_v2", &body), 1002);
+    refused(&f.deploy_answer(own, &good[..111], &body), 1002);
+    refused(&f.raw(own, "tee.deploy_answer_v2", &good[..111]), 1002);
     // K4: a critical `nitro` change leaves the registrations of an older epoch without effect.
     f.now = (NITRO_CRITICAL_AT - 1) as u32;
     assert_eq!(f.deploy_answer(own, &good, &body).status_code, 0);
@@ -379,15 +397,15 @@ fn v12_the_registration_names_the_operator_the_release_and_the_current_epoch() {
         assert_eq!(
             routed(&output, "deploy.order.success", WALLET)["nitro_epoch"],
             NITRO_CRITICAL_AT,
-            "no lifetime: a later time and a noncritical change keep the registration"
+            "no lifetime: a later time keeps the registration"
         );
     }
 }
 
 #[test]
 fn v12_a_success_names_hardware_that_is_not_the_hash_of_an_all_zero_chip_id() {
-    let (mut f, sample) = ready(OWNER);
-    let own = wallet_address(&pubkey());
+    let (mut f, sample) = ready();
+    let own = module_address();
     for (hardware, accepted) in [
         (Sha256::digest([0; 64]).into(), false),
         (Sha256::digest([0x63; 64]).into(), true),
@@ -410,7 +428,7 @@ fn v12_a_success_names_hardware_that_is_not_the_hash_of_an_all_zero_chip_id() {
 
 #[test]
 fn v10_v12_malformed_answer_bytes_hex_widths_numbers_and_unknown_fields() {
-    let (mut f, sample) = ready(OWNER);
+    let (mut f, sample) = ready();
     let answer = failure(&sample, 0, "", "", 0);
     let good = call(&answer);
     let mut malformed = Vec::new();
@@ -432,23 +450,28 @@ fn v10_v12_malformed_answer_bytes_hex_widths_numbers_and_unknown_fields() {
     malformed.push(bad_step);
     for bytes in malformed {
         refused(
-            &f.deploy_answer(
-                wallet_address(&pubkey()),
-                &registration(&sample, 0),
-                &call(&bytes),
-            ),
+            &f.deploy_answer(module_address(), &registration(&sample, 0), &call(&bytes)),
             1002,
         );
     }
+    // V10: the greatest attempt is accepted and published whole.
+    let mut last_attempt = answer.clone();
+    last_attempt[140..144].fill(0xff);
+    let output = f.deploy_answer(
+        module_address(),
+        &registration(&sample, 0),
+        &call(&last_attempt),
+    );
+    assert_eq!(output.status_code, 0);
+    assert_eq!(
+        common::testing::field(&output.event_intents[0], "attempt"),
+        Some(4_294_967_295)
+    );
     for field in ["answer", "answer_sig"] {
         let mut missing = good.clone();
         missing.as_object_mut().unwrap().remove(field);
         refused(
-            &f.deploy_answer(
-                wallet_address(&pubkey()),
-                &registration(&sample, 0),
-                &missing,
-            ),
+            &f.deploy_answer(module_address(), &registration(&sample, 0), &missing),
             1002,
         );
     }
@@ -463,11 +486,11 @@ fn v10_v12_malformed_answer_bytes_hex_widths_numbers_and_unknown_fields() {
         let mut bad = good.clone();
         bad[field] = value;
         refused(
-            &f.deploy_answer(wallet_address(&pubkey()), &registration(&sample, 0), &bad),
+            &f.deploy_answer(module_address(), &registration(&sample, 0), &bad),
             1002,
         );
     }
-    let raw = serde_json::to_string(&good).unwrap();
+    let raw = json_string(&good).unwrap();
     let duplicate = format!(
         r#"{{"answer":"{}",{}"#,
         good["answer"].as_str().unwrap(),
@@ -475,8 +498,8 @@ fn v10_v12_malformed_answer_bytes_hex_widths_numbers_and_unknown_fields() {
     );
     refused(
         &f.raw(
-            wallet_address(&pubkey()),
-            "tee.deploy_answer",
+            module_address(),
+            "tee.deploy_answer_v2",
             &[registration(&sample, 0), abi(duplicate.as_bytes())].concat(),
         ),
         1002,
@@ -484,65 +507,48 @@ fn v10_v12_malformed_answer_bytes_hex_widths_numbers_and_unknown_fields() {
 }
 
 #[test]
-fn v12_success_refuses_nonpublic_noncanonical_malformed_and_overlong_endpoint() {
-    let (mut f, sample) = ready(OWNER);
-    for endpoint in [
-        "",
-        "localhost",
-        "https://8.8.8.8",
-        "8.8.8.8:8701",
-        "[2606:4700:4700::1111]",
-        "127.0.0.1",
-        "10.0.0.1",
-        "169.254.1.1",
-        "100.64.0.1",
-        "192.0.2.1",
-        "224.0.0.1",
-        "255.255.255.255",
-        "::1",
-        "fc00::1",
-        "2001:db8::1",
-        "2001::1",
-        "2002::1",
-        "64:ff9b::808:808",
-        "2606:4700:4700:0:0:0:0:1111",
-        "2606:4700:4700::ABCD",
-        "192.0.0.9",
-        "192.0.0.10",
-        "192.31.196.1",
-        "192.52.193.1",
-        "192.88.99.2",
-        "192.175.48.1",
-        "2001:1::1",
-        "2001:1::2",
-        "2001:3::1",
-        "2001:4:112::1",
-        "2620:4f:8000::1",
-        "3fff::1",
-        "0.0.0.0",
-        "198.18.0.1",
-        "198.51.100.1",
-        "203.0.113.1",
-        "240.0.0.1",
-        "8.008.8.8",
-        "::ffff:8.8.8.8",
-        "4000::1",
-    ] {
-        refused(
-            &f.deploy_answer(
-                wallet_address(&pubkey()),
-                &registration(&sample, 0),
-                &call(&success(&sample, endpoint, 0, 1)),
-            ),
-            1002,
+fn v12_success_accepts_opaque_address_bytes_and_enforces_only_the_codec_bound() {
+    let (mut f, sample) = ready();
+    let opaque = vec![0xff; 66];
+    for endpoint in [Vec::new(), opaque.clone(), vec![0x80; 255]] {
+        let answer = success_bytes(&sample, &endpoint, 0, 1);
+        let body = call(&answer);
+        let output = f.deploy_answer(module_address(), &registration(&sample, 0), &body);
+        assert_eq!(output.status_code, 0);
+        let forwarded = routed(&output, "deploy.order.success", WALLET);
+        assert_eq!(forwarded["answer"], body["answer"]);
+        assert_eq!(forwarded["answer_sig"], body["answer_sig"]);
+        event(
+            &output,
+            "deploy.success",
+            vec![
+                ("order", EventValue::U64(7)),
+                ("wallet", EventValue::Data(address_bytes(WALLET))),
+                ("operator", EventValue::Data(OPERATOR.to_vec())),
+                ("address", EventValue::Data(endpoint.clone())),
+            ],
         );
+        let emitted = output
+            .event_intents
+            .iter()
+            .find(|e| e.event_name == "deploy.success")
+            .unwrap();
+        let bytes = aggregate_bytes(emitted);
+        assert!(bytes <= 463);
+        if endpoint.len() == 66 {
+            assert_eq!(bytes, 274);
+        }
     }
-    let overlong = "1".repeat(46);
+    // A one-byte length cannot encode 256 bytes. Appending a byte past the
+    // declared 255-byte address corrupts the following image ID framing.
+    let mut too_long = success_bytes(&sample, &vec![0x80; 255], 0, 1);
+    let image = too_long.len() - 2;
+    too_long.insert(image, 0x80);
     refused(
         &f.deploy_answer(
-            wallet_address(&pubkey()),
+            module_address(),
             &registration(&sample, 0),
-            &call(&success(&sample, &overlong, 0, 1)),
+            &call(&too_long),
         ),
         1002,
     );
@@ -550,7 +556,7 @@ fn v12_success_refuses_nonpublic_noncanonical_malformed_and_overlong_endpoint() 
 
 #[test]
 fn v12_answer_encoding_refuses_duplicate_empty_resource_bad_tags_utf8_and_code_padding() {
-    let (mut f, sample) = ready(OWNER);
+    let (mut f, sample) = ready();
     let plain = failure(&sample, 0, "", "", 0);
     let mut variants = Vec::new();
     let mut kind = plain.clone();
@@ -590,13 +596,18 @@ fn v12_answer_encoding_refuses_duplicate_empty_resource_bad_tags_utf8_and_code_p
     cert_magic[146] ^= 1;
     variants.push(cert_magic);
     variants.push(success(&sample, "8.8.8.8", 0, 0));
+    // T section 22.6: a success names the machine and the image, each on its own.
+    let both = success(&sample, "8.8.8.8", 0, 1);
+    let whole = f.deploy_answer(module_address(), &registration(&sample, 0), &call(&both));
+    routed(&whole, "deploy.order.success", WALLET);
+    for at in [146 + 220, both.len() - 2] {
+        let mut one = both.clone();
+        one.splice(at..at + 2, [0]);
+        variants.push(one);
+    }
     for answer in variants {
         refused(
-            &f.deploy_answer(
-                wallet_address(&pubkey()),
-                &registration(&sample, 0),
-                &call(&answer),
-            ),
+            &f.deploy_answer(module_address(), &registration(&sample, 0), &call(&answer)),
             1002,
         );
     }
@@ -604,13 +615,13 @@ fn v12_answer_encoding_refuses_duplicate_empty_resource_bad_tags_utf8_and_code_p
 
 #[test]
 fn v12_outer_object_is_strict_and_signed_u64_order_is_exact() {
-    let (mut f, sample) = ready(OWNER);
+    let (mut f, sample) = ready();
     let good = call(&failure(&sample, 0, "", "", 0));
     for raw in malformed_objects(&good) {
         refused(
             &f.raw(
-                wallet_address(&pubkey()),
-                "tee.deploy_answer",
+                module_address(),
+                "tee.deploy_answer_v2",
                 &[registration(&sample, 0), abi(&raw)].concat(),
             ),
             1002,
@@ -625,8 +636,8 @@ fn v12_outer_object_is_strict_and_signed_u64_order_is_exact() {
     ] {
         refused(
             &f.raw(
-                wallet_address(&pubkey()),
-                "tee.deploy_answer",
+                module_address(),
+                "tee.deploy_answer_v2",
                 &[
                     registration(&sample, 0),
                     abi(&replace_nested(&good, &["answer"], raw)),
@@ -640,7 +651,7 @@ fn v12_outer_object_is_strict_and_signed_u64_order_is_exact() {
     answer[132..140].copy_from_slice(&u64::MAX.to_be_bytes());
     answer[140..144].copy_from_slice(&u32::MAX.to_be_bytes());
     let body = call(&answer);
-    let out = f.deploy_answer(wallet_address(&pubkey()), &registration(&sample, 0), &body);
+    let out = f.deploy_answer(module_address(), &registration(&sample, 0), &body);
     assert_eq!(out.status_code, 0);
     assert_eq!(
         routed(&out, "deploy.order.failure", WALLET)["order"],
@@ -649,13 +660,18 @@ fn v12_outer_object_is_strict_and_signed_u64_order_is_exact() {
 }
 
 #[test]
-fn v12_signature_is_over_sha256_of_exact_tda1_without_an_extra_prefix() {
-    let (mut f, sample) = ready(OWNER);
+fn v12_signature_binds_the_v2_domain_and_sha256_of_exact_tda1() {
+    let (mut f, sample) = ready();
     let answer = failure(&sample, 0, "", "", 0);
     let mut body = call(&answer);
     body["answer_sig"] = json!(hex::encode(key().sign(&answer).to_bytes()));
     refused(
-        &f.deploy_answer(wallet_address(&pubkey()), &registration(&sample, 0), &body),
+        &f.deploy_answer(module_address(), &registration(&sample, 0), &body),
+        1103,
+    );
+    body["answer_sig"] = json!(hex::encode(key().sign(&Sha256::digest(&answer)).to_bytes()));
+    refused(
+        &f.deploy_answer(module_address(), &registration(&sample, 0), &body),
         1103,
     );
     let mut prefixed = b"tee-deploy/v1/answer\0".to_vec();
@@ -664,31 +680,53 @@ fn v12_signature_is_over_sha256_of_exact_tda1_without_an_extra_prefix() {
         key().sign(&Sha256::digest(prefixed)).to_bytes()
     ));
     refused(
-        &f.deploy_answer(wallet_address(&pubkey()), &registration(&sample, 0), &body),
+        &f.deploy_answer(module_address(), &registration(&sample, 0), &body),
         1103,
     );
     // V12: "`answer_sig` passes Ed25519 `verify_strict` under `module_pubkey`": the S + L form of
     // the module's signature, and a signature of the module's key whose R is the identity point,
     // which plain verification accepts, are bad answers.
-    let digest = Sha256::digest(&answer);
+    let digest = owner::digest(&answer);
     for signature in [
         non_canonical(key().sign(&digest).to_bytes()),
         identity_r(&key(), &digest),
     ] {
         body["answer_sig"] = json!(hex::encode(signature));
         refused(
-            &f.deploy_answer(wallet_address(&pubkey()), &registration(&sample, 0), &body),
+            &f.deploy_answer(module_address(), &registration(&sample, 0), &body),
             1103,
         );
     }
 }
 
-/// V12: during a compatible transition the exact historical five-field TDA1 input
-/// `{order, wallet, module_pubkey, answer, answer_sig}` is accepted only when the repeated
-/// fields equal the signed answer, and then has the effect of the fresh input.
+/// V8: call #6 is retired. A whole `tee.check_deploy_cert` with a valid certificate of a registered
+/// module, from the SNP or TDX verifier contract, is no method of this contract.
 #[test]
-fn v12_the_historical_five_field_input_must_repeat_the_signed_answer() {
-    let (mut f, sample) = ready(OWNER);
+fn v8_the_retired_certificate_call_is_malformed() {
+    let (mut f, sample) = ready();
+    let release = &sample["admit"]["release_id"];
+    let (preimage, sig) = cert(release.as_str().unwrap(), Sha256::digest([0x63; 64]).into());
+    let body = json!({
+        "tee": {"v": 1, "platform": "snp", "release_id": hex::encode(RELEASE),
+            "hw_identity": {"kind": "snp", "chip_id": "63".repeat(64), "key_type": "vcek"},
+            "miner_pubkey": hex::encode(pubkey()), "key_manifest_hash": "66".repeat(32),
+            "tool_keys": {}, "tcb_status": "UpToDate", "collateral_expires_at": 1_893_456_000,
+            "attestation_hash": "77".repeat(32)},
+        "submitter": address(OTHER),
+        "binding": binding(WALLET),
+        "deploy_cert": {"preimage": hex::encode(preimage), "sig": hex::encode(sig)},
+        "expires_at": NOW + 100,
+    });
+    for sender in [shared("snp"), shared("tdx")] {
+        refused(&f.call(sender, "tee.check_deploy_cert", &body), 1002);
+    }
+}
+
+/// V12: a fresh answer has exactly `answer` and `answer_sig`. Extra copies of
+/// signed fields from the former five-field form are refused, even if they agree.
+#[test]
+fn v12_fresh_answers_refuse_the_old_five_field_form() {
+    let (mut f, sample) = ready();
     let answer = success(&sample, "8.8.8.8", 0, 1);
     let fresh = call(&answer);
     let historical = |order: u64, wallet: avm_contract_sdk::AccountAddress, key: [u8; 32]| {
@@ -698,22 +736,21 @@ fn v12_the_historical_five_field_input_must_repeat_the_signed_answer() {
         b["module_pubkey"] = hex::encode(key).into();
         b
     };
-    let own = wallet_address(&pubkey());
+    let own = module_address();
     let stamp = registration(&sample, 0);
     let expected = f.deploy_answer(own, &stamp, &fresh);
     assert_eq!(expected.status_code, 0);
     let out = f.deploy_answer(own, &stamp, &historical(7, WALLET, pubkey()));
-    assert_eq!(out.status_code, 0, "{out:?}");
-    assert_eq!(out.event_intents, expected.event_intents);
-    assert_eq!(out.outbound_intents, expected.outbound_intents);
+    refused(&out, 1002);
     for wrong in [
         historical(8, WALLET, pubkey()),
         historical(7, OWNER, pubkey()),
+        historical(7, lookalikes(WALLET)[0], pubkey()),
         historical(7, WALLET, [0x33; 32]),
     ] {
-        refused(&f.deploy_answer(own, &stamp, &wrong), 1103);
+        refused(&f.deploy_answer(own, &stamp, &wrong), 1002);
     }
-    // Only the complete five fields, and never together with a relay.
+    // Partial old forms and mixing the old form with a relay are refused too.
     let mut partial = historical(7, WALLET, pubkey());
     partial.as_object_mut().unwrap().remove("wallet");
     refused(&f.deploy_answer(own, &stamp, &partial), 1002);
@@ -723,4 +760,221 @@ fn v12_the_historical_five_field_input_must_repeat_the_signed_answer() {
     let mut relayed = historical(7, WALLET, pubkey());
     relayed["relay"] = "certify".into();
     refused(&f.deploy_answer(own, &stamp, &relayed), 1002);
+}
+
+/// V4, M G6: an answer that attaches one unit less than `CALL_FEE` is refused whole.
+#[test]
+fn v4_an_answer_below_the_call_fee_is_neither_published_nor_forwarded() {
+    let (mut f, sample) = ready();
+    let answer = call(&success(&sample, "8.8.8.8", 0, 1));
+    let answer = abi(&json_bytes(&answer).unwrap());
+    let body = [registration(&sample, 0), answer].concat();
+    let own = module_address();
+    let before = f.state.clone();
+    let required = tee_market_api::CALL_FEE + tee_market_api::VERIFIER_DEPLOY_RESULT_ROUTE;
+    for value in [
+        0,
+        tee_market_api::CALL_FEE - 1,
+        tee_market_api::CALL_FEE,
+        required - 1,
+    ] {
+        refused(
+            &f.raw_paying(own, "tee.deploy_answer_v2", &body, value),
+            1007,
+        );
+    }
+    assert_eq!(f.state, before);
+    let output = f.raw_paying(own, "tee.deploy_answer_v2", &body, required);
+    assert_eq!(
+        routed(&output, "deploy.order.success", WALLET)["order"],
+        json!(7)
+    );
+}
+
+#[test]
+fn v10_an_order_as_a_string_and_a_signature_of_another_length_are_malformed() {
+    let (mut f, sample) = ready();
+    let own = module_address();
+    let stamp = registration(&sample, 0);
+    let good = call(&failure(&sample, 0, "", "", 0));
+    assert_eq!(f.deploy_answer(own, &stamp, &good).status_code, 0);
+    let signature = good["answer_sig"].as_str().unwrap().to_owned();
+    for (field, value) in [
+        ("order", json!("7")),
+        ("answer_sig", json!(signature[..126])),
+        ("answer_sig", json!(format!("{signature}00"))),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        let output = f.deploy_answer(own, &stamp, &bad);
+        assert_eq!(output.status_code, 1002, "{field}");
+        refused(&output, 1002);
+    }
+}
+
+#[test]
+fn v10_the_result_of_the_last_attempt_has_the_eleven_fields_in_their_width() {
+    let (mut f, sample) = ready();
+    let mut answer = failure(&sample, 3, "m", "i", 3);
+    answer[140..144].fill(0xff);
+    let output = f.deploy_answer(module_address(), &registration(&sample, 0), &call(&answer));
+    let result = &output.event_intents[0];
+    assert_eq!(result.event_name, "deploy.result");
+    let mut widths: Vec<_> = common::testing::fields(result)
+        .into_iter()
+        .map(|(name, bytes)| (name, bytes.len()))
+        .collect();
+    let mut expected = [
+        ("order", 8),
+        ("wallet", 64),
+        ("operator", 32),
+        ("attempt", 8),
+        ("kind", 8),
+        ("step", 8),
+        ("code", 32),
+        ("machine_id_sha256", 32),
+        ("image_id_sha256", 32),
+        ("answer_sha256", 32),
+        ("failed_ids", 12),
+    ]
+    .map(|(name, width)| (name.to_owned(), width));
+    widths.sort();
+    expected.sort();
+    assert_eq!(widths, expected);
+    let mut code = [0; 32];
+    code[..9].copy_from_slice(b"restarted");
+    let fields: std::collections::BTreeMap<_, _> =
+        common::testing::fields(result).into_iter().collect();
+    assert_eq!(fields["attempt"], u64::from(u32::MAX).to_le_bytes());
+    assert_eq!(fields["step"], 3u64.to_le_bytes());
+    assert_eq!(fields["code"], code);
+}
+
+#[test]
+fn the_deployment_result_cost_depends_only_on_the_failure_count() {
+    let (mut f, sample) = ready();
+    let stamp = registration(&sample, 0);
+    let own = module_address();
+    let before = f.state.clone();
+    for (count, size) in [(0, 426), (1, 430), (16, 490)] {
+        for len in [1, 255] {
+            let machine = "m".repeat(len);
+            let image = "i".repeat(len);
+            for (method, answer, fields) in [
+                (
+                    "deploy.order.success",
+                    success(&sample, "8.8.8.8", count, len),
+                    7,
+                ),
+                (
+                    "deploy.order.failure",
+                    failure(&sample, 1, &machine, &image, count),
+                    5,
+                ),
+            ] {
+                let body = call(&answer);
+                let out = f.deploy_answer(own, &stamp, &body);
+                let sent = routed(&out, method, WALLET);
+                assert_eq!(sent.as_object().unwrap().len(), fields + 1);
+                assert_eq!(sent["module_wallet"], owner::identity());
+                assert_eq!(sent["order"], 7);
+                assert_eq!(sent["operator"], hex::encode(OPERATOR));
+                assert_eq!(sent["module_pubkey"], hex::encode(pubkey()));
+                assert_eq!(sent["answer"], hex::encode(&answer));
+                assert_eq!(sent["answer_sig"], body["answer_sig"]);
+                if fields == 7 {
+                    assert_eq!(sent["hw_identity"], hex::encode(HARDWARE));
+                    assert_eq!(sent["nitro_epoch"], 0);
+                }
+                let e = out
+                    .event_intents
+                    .iter()
+                    .find(|e| e.event_name == "deploy.result")
+                    .unwrap();
+                assert_eq!(aggregate_bytes(e), size);
+                assert_eq!(f.state, before);
+            }
+        }
+    }
+}
+
+#[test]
+fn replacing_a_stale_stamp_requires_the_freshly_registered_module_key() {
+    let (mut f, sample) = ready();
+    f.now = NITRO_CRITICAL_AT as u32;
+    let old = call(&success(&sample, "8.8.8.8", 0, 1));
+    refused(
+        &f.deploy_answer(module_address(), &registration(&sample, 0), &old),
+        1103,
+    );
+    let (next, output) = verified_module(&mut f, 1, false);
+    let sent = routed(&output, "tee.verified", module_address());
+    assert_eq!(sent["nitro_epoch"], NITRO_CRITICAL_AT);
+    let stamp = registration(&next, sent["nitro_epoch"].as_u64().unwrap());
+    let body = call(&success(&next, "8.8.8.8", 0, 1));
+    let out = f.deploy_answer(module_address(), &stamp, &body);
+    assert_eq!(
+        routed(&out, "deploy.order.success", WALLET)["nitro_epoch"],
+        NITRO_CRITICAL_AT
+    );
+}
+
+#[test]
+fn the_framed_answer_is_exact_even_after_a_valid_signature() {
+    let (mut f, sample) = ready();
+    let sender = module_address();
+    let stamp = registration(&sample, 0);
+    let body = call(&success(&sample, "8.8.8.8", 0, 1));
+    let wire = [stamp.clone(), abi(&json_bytes(&body).unwrap())].concat();
+    let before = f.state.clone();
+    let mut extra = wire.clone();
+    extra.push(0);
+    for wrong in [&wire[..wire.len() - 1], &extra, &wire[stamp.len()..]] {
+        refused(&f.raw(sender, "tee.deploy_answer_v2", wrong), 1002);
+        assert_eq!(before, f.state);
+    }
+    for (field, val) in [
+        (
+            "answer",
+            json!(body["answer"].as_str().unwrap().to_uppercase()),
+        ),
+        ("answer_sig", json!("ab".repeat(63))),
+        ("answer_sig", json!("ab".repeat(65))),
+        ("order", json!("7")),
+        ("extra", json!(true)),
+    ] {
+        let mut bad = body.clone();
+        bad[field] = val;
+        refused(&f.deploy_answer(sender, &stamp, &bad), 1002);
+        assert_eq!(before, f.state);
+    }
+    let out = f.raw(sender, "tee.deploy_answer_v2", &wire);
+    assert_eq!(out.status_code, 0);
+    assert_eq!(f.state, before);
+}
+
+#[test]
+fn old_selector_is_closed_before_fee_or_decode() {
+    let (mut f, sample) = ready();
+    let before = f.state.clone();
+    let answer = failure(&sample, 0, "", "", 0);
+    let mut body = call(&answer);
+    body["answer_sig"] = json!(hex::encode(key().sign(&Sha256::digest(&answer)).to_bytes()));
+    let legacy = [
+        &registration(&sample, 0)[..72],
+        &abi(&json_bytes(&body).unwrap()),
+    ]
+    .concat();
+    for value in [0, PAID] {
+        refused(
+            &f.raw_paying(
+                wallet_address(&pubkey()),
+                "tee.deploy_answer",
+                &legacy,
+                value,
+            ),
+            1002,
+        );
+        assert_eq!(before, f.state);
+    }
 }

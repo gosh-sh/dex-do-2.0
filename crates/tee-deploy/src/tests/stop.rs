@@ -107,8 +107,8 @@ impl ConsolePlugin for StopPlugin {
     ) -> Result<Machine, PluginError> {
         tee_deploy_vpsbg::Vpsbg.inspect(net, session, id).await
     }
-    async fn check_reuse(&self, _: &Origins, _: &Session, _: &str) -> Result<(), PluginError> {
-        Err(PluginError::Provider(501))
+    async fn check_reuse(&self, n: &Origins, s: &Session, id: &str) -> Result<(), PluginError> {
+        tee_deploy_vpsbg::Vpsbg.check_reuse(n, s, id).await
     }
     async fn find(
         &self,
@@ -162,7 +162,11 @@ struct StopTransport {
 
 #[async_trait]
 impl MinerTransport for StopTransport {
-    async fn attest(&self, address: &str, nonce: [u8; 32]) -> Result<MinerAttestation, String> {
+    async fn attest(
+        &self,
+        address: SocketAddr,
+        nonce: [u8; 32],
+    ) -> Result<MinerAttestation, String> {
         self.attempts.lock().unwrap().push(nonce);
         self.called.store(true, Ordering::SeqCst);
         self.entered.notify_one();
@@ -174,7 +178,12 @@ impl MinerTransport for StopTransport {
         }
         self.inner.attest(address, nonce).await
     }
-    async fn daughter_boot(&self, _: &str, _: [u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    async fn daughter_boot(
+        &self,
+        _: SocketAddr,
+        _: [u8; 32],
+        _: &SigningKey,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
         unreachable!("the module called a daughter")
     }
 }
@@ -309,7 +318,7 @@ impl StopHarness {
                     if stop_requested.load(Ordering::SeqCst) {
                         match behavior {
                             StopBehavior::PollFailure => {
-                                return Reply::json(503, json!({"error":TOKEN}))
+                                return Reply::json(403, json!({"error":TOKEN}))
                             }
                             StopBehavior::WrongPollIdentity => {
                                 let mut value = server(456, false, false, "active");
@@ -670,10 +679,7 @@ async fn stop_uses_a_separate_wait_budget_from_miner_readiness() {
             false,
         )
         .await;
-        assert_eq!(
-            harness.deployment.poll_interval(),
-            Duration::from_millis(60)
-        );
+        assert_eq!(harness.deployment.pause(), Duration::from_millis(60));
         harness.activate().await;
         let started = tokio::time::Instant::now();
         let deployment = harness.deployment.clone();
@@ -685,7 +691,7 @@ async fn stop_uses_a_separate_wait_budget_from_miner_readiness() {
         }
         order_failure(finish(&mut deployed).await, "measurement_mismatch");
         assert!(started.elapsed() >= Duration::from_millis(80));
-        assert!(started.elapsed() > harness.deployment.poll_interval());
+        assert!(started.elapsed() > harness.deployment.pause());
         assert!(started.elapsed() < Duration::from_secs(180));
         assert!(harness.confirmed.load(Ordering::SeqCst));
         assert_eq!(*harness.stop_calls.lock().unwrap(), [MACHINE_ID.to_owned()]);
@@ -819,91 +825,55 @@ async fn stop_retains_the_deployment_session_when_credentials_are_replaced() {
     harness.assert_console_scope();
 }
 
-/// `options` with the production first try and five-minute readiness round.
-fn five_minute_options(client: reqwest::Client) -> TestOptions {
-    TestOptions {
-        first_try: Duration::from_secs(90),
-        poll_interval: Duration::from_secs(300),
-        ..options(client)
-    }
-}
-
-async fn wait_for_console_requests(harness: &StopHarness, count: usize) {
-    while harness.console.count() < count {
-        tokio::task::yield_now().await;
-    }
-}
-
-/// Technical section 22: the readiness wait has no deadline. It first tries the
-/// miner 90 s after the start, then every five minutes, each time with a fresh
-/// challenge and an inspection of the machine, so a miner that answers after
-/// the earlier ten-minute deadline is certified.
+/// Technical section 22: the readiness wait has no deadline. The miner is tried at once and again
+/// after each pause, each time with a fresh challenge, so one that answers after more than the
+/// earlier ten minutes is certified.
 #[tokio::test(start_paused = true)]
-async fn readiness_has_no_deadline_and_retries_every_five_minutes_until_the_miner_answers() {
+async fn readiness_has_no_deadline_and_the_miner_is_tried_until_it_answers() {
+    const STEP: Duration = Duration::from_secs(1);
     with_unconfirmed_stop_clock(async {
         let harness = StopHarness::start_with(
-            five_minute_options,
+            |client| TestOptions {
+                poll_interval: STEP,
+                ..options(client)
+            },
             Trigger::Match,
             StopBehavior::Confirmed,
             false,
         )
         .await;
         harness.activate().await;
-        harness
-            .transport
-            .issuance_pending
-            .store(true, Ordering::SeqCst);
+        let pending = &harness.transport.issuance_pending;
+        pending.store(true, Ordering::SeqCst);
         let deployment = harness.deployment.clone();
-        let before = harness.console.count();
-        let started = tokio::time::Instant::now();
         let deployed = tokio::spawn(async move { deploy_order(deployment, "vpsbg").await });
-        // The console plugin's inspection of the started machine.
-        wait_for_console_requests(&harness, before + 1).await;
-        settle_unconfirmed_https_io().await;
-        tokio::time::advance(Duration::from_millis(89_999)).await;
-        settle_unconfirmed_https_io().await;
-        assert!(
-            harness.transport.attempts.lock().unwrap().is_empty(),
-            "the miner was tried before 90 s"
-        );
-        tokio::time::advance(Duration::from_millis(1)).await;
         harness.transport.wait_for_attempts(1).await;
-        let inspections = harness.console.count();
-        for round in 1..=3 {
-            // Each unanswered try is followed by one inspection of the machine.
-            wait_for_console_requests(&harness, inspections + round).await;
-            tokio::time::advance(Duration::from_millis(299_999)).await;
-            assert_eq!(
-                harness.transport.attempts.lock().unwrap().len(),
-                round,
-                "the miner was tried again before five minutes"
-            );
+        let started = tokio::time::Instant::now();
+        for round in 2..=130 {
+            settle_unconfirmed_https_io().await;
             assert!(!deployed.is_finished());
+            let wait = STEP * (round as u32 - 1);
+            tokio::time::advance(wait - Duration::from_millis(1)).await;
+            assert_eq!(harness.transport.attempts.lock().unwrap().len(), round - 1);
             tokio::time::advance(Duration::from_millis(1)).await;
-            harness.transport.wait_for_attempts(round + 1).await;
+            harness.transport.wait_for_attempts(round).await;
         }
-        assert_eq!(started.elapsed(), Duration::from_secs(990));
-        harness
-            .transport
-            .issuance_pending
-            .store(false, Ordering::SeqCst);
-        wait_for_console_requests(&harness, inspections + 4).await;
-        tokio::time::advance(Duration::from_secs(300)).await;
+        assert!(started.elapsed() > Duration::from_secs(600));
+        pending.store(false, Ordering::SeqCst);
+        while !deployed.is_finished() {
+            tokio::time::advance(STEP * 130).await;
+            settle_unconfirmed_https_io().await;
+        }
         let body = order_success(deployed.await.unwrap());
-        assert_eq!(started.elapsed(), Duration::from_secs(1290));
         assert!(body["deploy_cert"].is_object());
         assert_eq!(body["machine_id"], MACHINE_ID);
         let attempts = harness.transport.attempts.lock().unwrap().clone();
-        assert_eq!(attempts.len(), 5);
+        let fresh: std::collections::BTreeSet<_> = attempts.iter().collect();
         assert_eq!(
-            attempts
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
+            fresh.len(),
             attempts.len(),
             "every try has a fresh challenge"
         );
-        assert_eq!(harness._miner.count(), 1);
         assert!(harness.stop_requests().is_empty());
     })
     .await;

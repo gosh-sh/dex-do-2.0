@@ -16,7 +16,7 @@ import sys
 
 import cases
 
-SDK_REVISION = "5f7d218ca7d947fb60c00ca772c006674ea427f7"
+SDK_REVISION = cases.SDK["sdk_commit"]
 
 
 def module(name, filename):
@@ -85,7 +85,7 @@ def main():
     # These existing helpers enforce their scratch boundary from the environment.
     os.environ["TEE_VERIFIER_SCRATCH"] = str(scratch)
     records, modules = [], {}
-    for platform in ("snp", "tdx"):
+    for platform in ("snp", "tdx", "nitro"):
         snapshot = snapshotter.prepare(cases.ROOT, scratch, platform)
         projected = projector.project(snapshot, scratch, platform)
         member = f"tests/tee-verifier/runtime/bounds-guest-{platform}"
@@ -123,6 +123,8 @@ def main():
             "verify-cached/collateral": "no raw collateral or CRL list input; authenticated cache measured instead",
             "tdx/MAX_CRLS": "two fixed CRL fields, no variable CRL list",
             "verify,prepare-collateral/MAX_CACHE_BYTES": "no cache input; prepared output size is recorded",
+            "nitro/prepare-collateral,verify-cached": "no collateral and no cache; the document carries its whole chain",
+            "nitro/MAX_ATTESTATION_BYTES": "the smaller MAX_NITRO_DOCUMENT_BYTES bounds the same field",
         },
         "calls": [row for r in records for row in r["calls"]],
     }

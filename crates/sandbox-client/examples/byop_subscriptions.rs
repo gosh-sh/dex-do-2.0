@@ -8,7 +8,7 @@ use sandbox_client::{
     sandbox::{Client, Network, Sandbox},
     subscription::{Auth, Provider},
 };
-use sandbox_records::{NetworkRelease, OrderInit, Record};
+use sandbox_records::{NetworkRelease, OrderInitV2, Record};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -46,7 +46,6 @@ struct Config {
     test_lease_access_key: PathBuf,
     daughter_policy_critical_at: u64,
     daughter_manifests: Vec<PathBuf>,
-    daughter_tls_roots: Vec<PathBuf>,
     codex: Package,
     claude: Package,
 }
@@ -55,19 +54,24 @@ async fn connect(config: &Config) -> Result<Sandbox, &'static str> {
     let release = NetworkRelease::from_canonical(&read(&config.network_release)?)
         .map_err(|_| "invalid network release")?;
     let init_bytes = read(&config.order_init)?;
-    let init = OrderInit::from_canonical(&init_bytes).map_err(|_| "invalid order opening")?;
-    let terms = init.terms;
+    let init = OrderInitV2::from_canonical(&init_bytes).map_err(|_| "invalid order opening")?;
+    let payer = init
+        .funding_wallet
+        .address(&init.order)
+        .map_err(|_| "invalid payer")?;
+    let terms = init.order.terms;
     if !terms.byop || terms.inference.is_some() {
         return Err("a committed BYOP-only test order is required");
     }
     let order = order::prepare(
         &release,
         &Request {
+            funding_wallet: init.funding_wallet,
             customer_pubkey: terms.customer_pubkey,
             access_key: terms.access_key,
             profile: terms.profile,
-            minutes: terms.minutes,
-            price_per_minute: terms.price_per_minute,
+            seconds: terms.seconds,
+            price_per_second: terms.price_per_second,
             seller_wallet: terms.seller_wallet,
             inference: None,
             native_fees: 0,
@@ -107,20 +111,17 @@ async fn connect(config: &Config) -> Result<Sandbox, &'static str> {
     )]);
     let client = Client {
         nitro_verifier_wasms: start.nitro_verifier_wasms,
-        chain: Network {
-            chain: Arc::new(
-                NetworkChain::new(start.settings, &[], &[], start.proof)
-                    .map_err(|_| "cannot initialize the authenticated network reader")?,
-            ),
+        chain: Network::new(
+            NetworkChain::new(start.settings, &[], &[])
+                .map_err(|_| "cannot initialize the authenticated network reader")?,
             // Connecting to an existing order needs no customer wallet or contract writes.
-            wallet_key: Zeroizing::new(Vec::new()),
+            Default::default(),
+            payer,
+            Zeroizing::new(Vec::new()),
             artifacts,
-        },
-        release,
-        connector: Arc::new(
-            Tls::new(&read_all(&config.daughter_tls_roots)?)
-                .map_err(|_| "invalid daughter TLS roots")?,
         ),
+        release,
+        connector: Arc::new(Tls::new().map_err(|_| "cannot configure daughter TLS")?),
         trust,
         manifests: read_all(&config.daughter_manifests)?,
         proved: Default::default(),

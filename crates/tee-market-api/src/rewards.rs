@@ -12,8 +12,8 @@ pub const NACKL_CURRENCY_ID: u32 = 1;
 /// TVM `_min_reward_period` and `_reward_period` initial values.
 pub const MIN_REWARD_PERIOD: u32 = 520_000;
 /// At most this many portions of one epoch: a Boosts records no more per
-/// epoch, and one `tap_reward` carries them all (57 bytes each, well below
-/// the 65,536-byte body limit).
+/// epoch, and one `tap_reward` carries them all (49 compact or 57 legacy
+/// bytes each, well below the 65,536-byte body limit).
 pub const MAX_CLAIM_PORTIONS: usize = 1_024;
 
 /// One paid portion `(epoch, level, g)`.
@@ -25,7 +25,7 @@ pub struct Tap {
     pub epoch: u64,
     pub level: u8,
     pub amount: u128,
-    /// G10 provider id of the work; zero only for work held before the vote.
+    /// G10 provider id of the work.
     pub provider: [u8; 32],
 }
 impl Encode for Tap {
@@ -38,21 +38,19 @@ impl Encode for Tap {
 }
 impl Decode for Tap {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Tap::read(r, true)
+        Tap::read(r)
     }
 }
 impl Tap {
-    /// Serialized bytes of a portion without and with its provider id.
-    pub const LEGACY_LEN: usize = 8 + 1 + 16;
-    pub const LEN: usize = Self::LEGACY_LEN + 32;
+    /// Serialized bytes of a portion with its provider id.
+    pub const LEN: usize = 8 + 1 + 16 + 32;
 
-    /// A Boosts built before B §5 sends portions without a provider id.
-    fn read(r: &mut Reader<'_>, provider: bool) -> Result<Self, DecodeError> {
+    fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let x = Self {
             epoch: r.get()?,
             level: r.get()?,
             amount: r.get()?,
-            provider: if provider { r.get()? } else { [0; 32] },
+            provider: r.get()?,
         };
         if x.level as usize >= MAMABOARD_LEVELS
             || x.amount == 0
@@ -74,6 +72,28 @@ pub struct TapReward {
     /// when unknown or mixed (B §5).
     pub code: [u8; 32],
 }
+impl TapReward {
+    /// A legacy count is at most 1024. Its high bit marks compact v1, which
+    /// inherits the same epoch for every original ordered portion.
+    pub const COMPACT_V1: u16 = 0x8000;
+    pub const COMPACT_ROW_LEN: usize = 1 + 16 + 32;
+
+    /// Start the one ABI bytes value. Callers append exactly `count` canonical
+    /// compact rows, then the recording code. Intended for checked persisted
+    /// work; the receiver independently validates every field and exact length.
+    pub fn compact_body_header(epoch: u64, wallet_key: Hash, count: usize) -> Option<Vec<u8>> {
+        if count == 0 || count > MAX_CLAIM_PORTIONS {
+            return None;
+        }
+        let payload_len = 8 + 32 + 2 + count * Self::COMPACT_ROW_LEN + 32;
+        let mut body = Vec::with_capacity(4 + payload_len);
+        (payload_len as u32).encode(&mut body);
+        epoch.encode(&mut body);
+        wallet_key.encode(&mut body);
+        ((count as u16) | Self::COMPACT_V1).encode(&mut body);
+        Some(body)
+    }
+}
 impl Encode for TapReward {
     fn encode(&self, o: &mut Vec<u8>) {
         self.epoch.encode(o);
@@ -87,28 +107,49 @@ impl Encode for TapReward {
 }
 impl Decode for TapReward {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let epoch = r.get()?;
+        let epoch: u64 = r.get()?;
         let wallet_key = r.get()?;
-        let n: u16 = r.get()?;
+        let wire_count: u16 = r.get()?;
+        let compact = wire_count & Self::COMPACT_V1 != 0;
+        let n = wire_count & !Self::COMPACT_V1;
         if n == 0 || usize::from(n) > MAX_CLAIM_PORTIONS {
             return Err(DecodeError::Invalid);
         }
-        // Older Boosts send no code, and the oldest no provider ids.
-        let (provider, code) = match r.remaining() {
-            x if x == usize::from(n) * Tap::LEN + 32 => (true, true),
-            x if x == usize::from(n) * Tap::LEN => (true, false),
-            x if x == usize::from(n) * Tap::LEGACY_LEN => (false, false),
-            _ => return Err(DecodeError::Invalid),
+        let row_len = if compact {
+            Self::COMPACT_ROW_LEN
+        } else {
+            Tap::LEN
         };
-        let mut portions = Vec::new();
-        for _ in 0..n {
-            portions.push(Tap::read(r, provider)?)
+        if r.remaining() != usize::from(n) * row_len + 32 {
+            return Err(DecodeError::Invalid);
+        }
+        let mut portions = Vec::with_capacity(usize::from(n));
+        if compact {
+            if !epoch.is_multiple_of(REWARD_EPOCH_BLOCKS) {
+                return Err(DecodeError::Invalid);
+            }
+            for _ in 0..n {
+                let p = Tap {
+                    epoch,
+                    level: r.get()?,
+                    amount: r.get()?,
+                    provider: r.get()?,
+                };
+                if usize::from(p.level) >= MAMABOARD_LEVELS || p.amount == 0 {
+                    return Err(DecodeError::Invalid);
+                }
+                portions.push(p);
+            }
+        } else {
+            for _ in 0..n {
+                portions.push(Tap::read(r)?);
+            }
         }
         Ok(Self {
             epoch,
             wallet_key,
             portions,
-            code: if code { r.get()? } else { [0; 32] },
+            code: r.get()?,
         })
     }
 }
@@ -191,30 +232,6 @@ impl Decode for RewardConfig {
     }
 }
 
-/// Optional deployment values; zero locked defaults to an empty fresh network.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RootStart {
-    pub reward: RewardConfig,
-    pub locked_nackl: u128,
-}
-impl RootStart {
-    pub const BYTES: usize = RewardConfig::BYTES + 16;
-}
-impl Encode for RootStart {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.reward.encode(out);
-        self.locked_nackl.encode(out);
-    }
-}
-impl Decode for RootStart {
-    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            reward: r.get()?,
-            locked_nackl: r.get()?,
-        })
-    }
-}
-
 /// `mining_root.get_tap` from a canonical Boosts.
 ///
 /// TVM `getTap` takes a `uint64` tap and adds it to a `uint64` level total;
@@ -228,7 +245,7 @@ pub struct TapInput {
     pub wallet_key: [u8; 32],
     /// G10 provider id of the work (B §5 mining eligibility).
     pub provider: [u8; 32],
-    /// The sending Boosts' `selected_code_id` (B §5); zero from older Boosts.
+    /// The sending Boosts' `selected_code_id` (B §5).
     pub code: [u8; 32],
 }
 impl Encode for TapInput {
@@ -247,20 +264,13 @@ impl Decode for TapInput {
         let epoch = r.get()?;
         let level = r.get()?;
         let wallet_key = r.get()?;
-        let optional = |r: &mut Reader<'_>| -> Result<[u8; 32], DecodeError> {
-            if r.remaining() == 0 {
-                Ok([0; 32])
-            } else {
-                r.get()
-            }
-        };
         Ok(Self {
             amount,
             epoch,
             level,
             wallet_key,
-            provider: optional(r)?,
-            code: optional(r)?,
+            provider: r.get()?,
+            code: r.get()?,
         })
     }
 }
@@ -290,8 +300,8 @@ impl Encode for LevelUpdate {
         }
     }
 }
-impl Decode for LevelUpdate {
-    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+impl LevelUpdate {
+    fn decode_wire(r: &mut Reader<'_>, versioned: bool) -> Result<Self, DecodeError> {
         let x = Self {
             wallet_key: r.get()?,
             join: r.get()?,
@@ -303,10 +313,18 @@ impl Decode for LevelUpdate {
         if x.old_level as usize >= MAMABOARD_LEVELS || x.new_level as usize >= MAMABOARD_LEVELS {
             return Err(DecodeError::Invalid);
         }
-        if x.imported != 0 && (!x.join || x.old_level != 0 || x.unlocked != 0) {
+        // Historic imports joined during activation. A versioned update may
+        // import after its separate constructor join, still only from level
+        // zero and never in the same delta as a withdrawal.
+        if x.imported != 0 && ((!x.join && !versioned) || x.old_level != 0 || x.unlocked != 0) {
             return Err(DecodeError::Invalid);
         }
         Ok(x)
+    }
+}
+impl Decode for LevelUpdate {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Self::decode_wire(r, false)
     }
 }
 
@@ -353,6 +371,12 @@ pub const VOTE_PERIOD_S: u32 = 604_800;
 pub const MIN_BALLOT: u128 = 1_000_000_000;
 /// Nonrefundable creation fee of 1000 SHELL for one proposal contract.
 pub const PROPOSAL_CREATION_FEE: u128 = 1_000_000_000_000;
+/// Native creation and both ordinary Root→child / child→Boosts startup routes.
+pub const PROPOSAL_CREATION_ATTACHMENT: u128 =
+    PROPOSAL_CREATION_FEE + crate::INIT_FEE + 2 * crate::MINING_ROUTE;
+/// Boosts→Root proposal request and callback, outside the commercial creation fee.
+pub const BOOSTS_PROPOSE_ATTACHMENT: u128 =
+    PROPOSAL_CREATION_ATTACHMENT + crate::MINING_ROUTE + crate::CALLBACK_FEE;
 pub const ACTION_ADMIT: u8 = 1;
 pub const ACTION_REMOVE: u8 = 2;
 pub const CHOICE_YES: u8 = 1;
@@ -360,7 +384,7 @@ pub const CHOICE_NO: u8 = 2;
 /// A finalization pays for delivery of the decision on either native route
 /// and for the mining root's execution and storage.
 pub const VOTE_FINALIZE_FUNDING: u128 =
-    2 * crate::ROOT_FEE + crate::ROOT_REPLY + 2 * crate::MINING_ROUTE;
+    2 * crate::ROOT_FEE + crate::ROOT_REPLY + 2 * crate::MINING_ROUTE + 2 * crate::CALLBACK_FEE;
 pub const ROOT_ACTIVE_PROPOSALS_EVENT_CLASS: u64 = 0x4207_ef60_8708_f1ea;
 pub const MINING_VOTE_OPENED_EVENT_CLASS: u64 = 0xff23_bbc6_82d2_3958;
 
@@ -370,6 +394,14 @@ pub fn proposal_acceptance(supply: u128, yes: u128, no: u128) -> Option<(bool, u
     let lhs = yes.checked_mul(10)?;
     let rhs = total.checked_add(no.checked_mul(8)?)?;
     Some((total > 0 && yes > no && lhs >= rhs, total))
+}
+
+/// Early approval only: an absolute YES majority of current recognized
+/// custody, with the same effective-population floor as the deadline rule.
+/// The half comparison avoids multiplying a u128; zero custody never closes.
+pub fn proposal_early_acceptance(supply: u128, yes: u128, no: u128) -> Option<bool> {
+    let total = supply.max(yes.checked_add(no)?);
+    Some(supply != 0 && yes > total / 2)
 }
 
 /// One immutable factory publication for all numbered child contracts.
@@ -744,8 +776,7 @@ impl Decode for Idle {
             endpoint: r.get()?,
             earned_from: r.get()?,
             earned_to: r.get()?,
-            // A Boosts built before B §5 code gating sends no code.
-            code: if r.is_empty() { [0; 32] } else { r.get()? },
+            code: r.get()?,
         })
     }
 }
@@ -786,17 +817,19 @@ pub const ELIGIBILITY_EVENT_CLASS: u64 = 0x817e_f8b7_0a62_ef84;
 /// The most eligibility windows one `book.eligibility_page` carries.
 pub const ELIGIBILITY_PAGE: u32 = 64;
 
-/// `mining_root.eligibility_list{model_hash, flags}`: the canonical Book of
-/// `model_hash`/`flags` forwards a `book.eligibility_sync` payment for the
+/// `mining_root.eligibility_list{model_hash, model_name, flags}`: the canonical Book of
+/// hash-bound `model_name`/`flags` forwards a `book.eligibility_sync` payment for the
 /// root's whole eligibility list (B §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EligibilityList {
     pub model_hash: [u8; 32],
+    pub model_name: crate::ModelName,
     pub flags: u64,
 }
 impl Encode for EligibilityList {
     fn encode(&self, o: &mut Vec<u8>) {
         self.model_hash.encode(o);
+        self.model_name.encode(o);
         self.flags.encode(o)
     }
 }
@@ -804,6 +837,7 @@ impl Decode for EligibilityList {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
             model_hash: r.get()?,
+            model_name: r.get()?,
             flags: r.get()?,
         })
     }
@@ -886,5 +920,35 @@ impl Decode for VotePopulation {
             id: r.get()?,
             locked: r.get()?,
         })
+    }
+}
+
+/// Epoch-aware level update on the existing opaque-bytes method. Its trailing
+/// marker makes the two canonical payload widths disjoint from the legacy
+/// 51/67-byte LevelUpdate decoder; an old Root refuses before changing counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpochLevelUpdate(pub LevelUpdate);
+impl Encode for EpochLevelUpdate {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+        1u8.encode(out);
+    }
+}
+impl Decode for EpochLevelUpdate {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let raw = r.bytes(r.remaining())?;
+        let (version, payload) = raw.split_last().ok_or(DecodeError::Invalid)?;
+        if *version != 1 || !matches!(payload.len(), 51 | 67) {
+            return Err(DecodeError::Invalid);
+        }
+        let mut reader = Reader::new(payload);
+        let update = LevelUpdate::decode_wire(&mut reader, true)?;
+        if !reader.is_empty() {
+            return Err(DecodeError::Trailing);
+        }
+        if (payload.len() == 67) != (update.imported != 0) {
+            return Err(DecodeError::Invalid);
+        }
+        Ok(Self(update))
     }
 }

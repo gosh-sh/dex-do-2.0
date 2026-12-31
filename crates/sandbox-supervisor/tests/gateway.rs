@@ -22,6 +22,11 @@ use std::{
 use tokio::{net::UnixListener, sync::Notify, time::Instant};
 use tower::ServiceExt;
 
+#[path = "gateway/admission.rs"]
+mod admission;
+#[path = "gateway/files.rs"]
+mod files;
+
 const TOKEN: [u8; 32] = [7; 32];
 
 #[derive(Clone, Debug)]
@@ -839,6 +844,59 @@ async fn rpc_bodies_carry_no_evidence_bound() {
     assert_eq!(s.envd.seen.lock().unwrap().len(), 1);
 }
 
+/// GOSH Sandbox §1 "check current authority before ... actual private I/O": envd is untrusted and
+/// may answer an upload that it has not read yet. The rest of the upload reaches it only under the
+/// current authority.
+#[tokio::test]
+async fn the_rest_of_an_upload_that_envd_answered_needs_the_authority() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for ended in [false, true] {
+        let s = setup().await;
+        let socket = s.envd.socket.with_extension("early");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let envd = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap().0;
+            let mut seen = Vec::new();
+            while !seen.ends_with(b"before") {
+                assert_ne!(stream.read_buf(&mut seen).await.unwrap(), 0);
+            }
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            let _ = stream.read_to_end(&mut seen).await;
+            seen
+        });
+        let access = TestAccess::default();
+        let tokens = [((1, TOKEN), s.authority.clone())];
+        access.tokens.lock().unwrap().extend(tokens);
+        let files = std::array::from_fn(|_| socket.clone());
+        let router = Gateway::new(socket, files, Arc::new(access)).router();
+        let (parts, sent) = tokio::sync::mpsc::channel(1);
+        let sent = futures_util::stream::unfold(sent, |mut sent| async {
+            let part: Bytes = sent.recv().await?;
+            Some((Ok::<_, std::io::Error>(part), sent))
+        });
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/files?path=a")
+            .header("x-access-token", hex(&TOKEN))
+            .header("content-type", "application/octet-stream")
+            .header("content-length", "11")
+            .body(Body::from_stream(sent))
+            .unwrap();
+        request.extensions_mut().insert(ConnectionId(1));
+        parts.send("before".into()).await.unwrap();
+        let answered = router.oneshot(request).await.unwrap();
+        assert_eq!(answered.status(), StatusCode::OK);
+        if ended {
+            s.authority.revoke();
+        }
+        let _ = parts.send("after".into()).await;
+        drop(parts);
+        let seen = envd.await.unwrap();
+        assert_eq!(seen.ends_with(b"beforeafter"), !ended, "{ended}");
+    }
+}
+
 #[tokio::test]
 async fn envd_unavailable_is_reported_without_retry() {
     let s = setup().await;
@@ -883,3 +941,8 @@ async fn rpc_with_a_query_or_another_envelope_is_refused() {
     }
     assert!(s.envd.seen.lock().unwrap().is_empty());
 }
+
+#[path = "gateway/rpc_body.rs"]
+mod rpc_body;
+#[path = "gateway/transitions.rs"]
+mod transitions;

@@ -2,7 +2,7 @@
   "v": 1,
   "fixed_now_seconds": 1793463366,
   "source_head": "898daf1f530c38c2b3d6568f0fa6cc666fc79ee2",
-  "origin": "Owner-retained VPSBG CVM 212.73.134.32 captures, 2026-10-31; KVM/Proxmox; AMD EPYC Turin 26/2/1; 1 vCPU; Ubuntu 24.04; kernel 6.8.0-147-generic; SNP_GET_REPORT via /dev/sev-guest, sev 8.0.0 Firmware::get_ext_report, VMPL 0; no hypervisor certificates",
+  "origin": "Owner-retained VPSBG CVM captures, 2026-10-31; KVM/Proxmox; AMD EPYC Turin 26/2/1; 1 vCPU; Ubuntu 24.04; kernel 6.8.0-147-generic; SNP_GET_REPORT via /dev/sev-guest, sev 8.0.0 Firmware::get_ext_report, VMPL 0; no hypervisor certificates",
   "source_directory": "<scratch>/tee-verifier/hardware/2026-10-31-vpsbg-snp",
   "qualification": "5a/5b are genuine signed miner-REPORT_DATA-bound verification vectors, not evidence of a production miner UKI, provider ownership proof, reproducible release, or SDK/runtime qualification. Other three reports are measurement-stage fixtures with unrelated placeholder manifests, never full positives.",
   "full_binding_reports": [
@@ -63,7 +63,7 @@
   },
   "generator": {
     "path": "../uki_vectors.py",
-    "sha256": "d03faa6063ea27e13f7aa5b04d7d89c624726fc1d09abb4ac22ac0c01373c2e5"
+    "sha256": "80081844c638006cd9c9a81ef5101db326d0b3ce7ad628201ccbeb954dc6ac6b"
   },
   "files": [
     {

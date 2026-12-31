@@ -64,6 +64,7 @@ async fn prepare(
             },
             body,
             stream,
+            0,
             operation,
         )
         .await
@@ -165,7 +166,11 @@ fn a_granted_endpoint_gives_one_public_origin_and_refuses_every_other_form() {
     let mut p = profile(BASE_URL).unwrap();
     p.data_policy = Some("retains".into());
     assert!(OpenAiCompatible.check_profile(&p).is_err());
-    assert_eq!(OpenAiCompatible.probe_body()["max_tokens"], 64);
+    let messages = json!([{"role":"user","content":"Explain the tides."}]);
+    assert_eq!(
+        OpenAiCompatible.probe_body(messages.clone(), 173),
+        json!({"messages":messages,"max_tokens":173})
+    );
 }
 
 /// Technical sections 9.4 and 11.6: only `{"base_url":...,"api_key":...}` with
@@ -218,6 +223,7 @@ async fn discovery_keeps_exact_model_ids_and_their_reported_context_length() {
         {"id":"with space"},
         {"id":""},
         {"id":"x".repeat(129)},
+        {"id":format!(" {}", "x".repeat(129))},
         {"id":7},
     ]});
     let (net, p, _) = serve(vec![answer(
@@ -239,6 +245,7 @@ async fn discovery_keeps_exact_model_ids_and_their_reported_context_length() {
         .unwrap();
     let models = tee_miner_provider_openai::discovered(&session).unwrap();
     let expected: std::collections::BTreeMap<String, Option<u32>> = [
+        ("x".repeat(129).as_str(), None),
         ("a", Some(8192)),
         ("b", None),
         ("c", None),
@@ -610,8 +617,8 @@ async fn malformed_tools_and_invalid_bytes_do_not_panic_or_certify_oversized_jso
 
 /// Technical section 11.2, rule 10, and section 11.3: streamed function calls are assembled
 /// by their call index across chunks; arguments that together form a JSON object are sound,
-/// while unparsable arguments or a call without its index make the outcome malformed, never an
-/// error. Events ended by CRLF are read as those ended by LF, at every fragment size.
+/// while unparsable arguments make the outcome malformed, never an error. Of calls without an
+/// index each one with a name is another call. Events ended by CRLF are read as those ended by LF, at every fragment size.
 #[tokio::test]
 async fn streamed_tool_calls_are_assembled_by_index_and_crlf_ends_events() {
     let chunk = |call: Value| {
@@ -623,10 +630,16 @@ async fn streamed_tool_calls_are_assembled_by_index_and_crlf_ends_events() {
     let opened = json!({"index": 0, "function": {"name": "f", "arguments": "{\"a\":"}});
     let closed = json!({"index": 0, "function": {"arguments": "1}"}});
     let unindexed = json!({"function": {"name": "f", "arguments": "{}"}});
+    let broken = json!({"function": {"name": "f", "arguments": "{"}});
     let cases = [
         (chunk(opened.clone()) + &chunk(closed) + done, false, 2),
         (chunk(opened) + done, true, 1),
-        (chunk(unindexed) + done, true, 1),
+        (
+            chunk(unindexed.clone()) + &chunk(unindexed.clone()) + done,
+            false,
+            2,
+        ),
+        (chunk(broken) + &chunk(unindexed) + done, true, 2),
     ];
     for (wire, malformed, chunks) in cases {
         for size in 1..=wire.len() {
@@ -827,16 +840,18 @@ async fn metadata_over_the_receipt_bound_is_left_out_and_unqualified() {
     assert_eq!(o.usage.unwrap().get(), usage);
 }
 
-/// The number of allocations of exactly `WATCHED` bytes.
-static WATCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static WATCHED_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// A size, and the number of allocations of exactly that size on this test's thread.
+    static WATCHED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
 
 struct Watching;
 
 unsafe impl std::alloc::GlobalAlloc for Watching {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        if layout.size() == WATCHED.load(std::sync::atomic::Ordering::Relaxed) {
-            WATCHED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (size, hits) = WATCHED.get();
+        if layout.size() == size {
+            WATCHED.set((size, hits + 1));
         }
         std::alloc::System.alloc(layout)
     }
@@ -859,15 +874,10 @@ async fn oversized_metadata_is_not_materialized() {
         "data: {{\"model\":\"{large}\",\"choices\":[{{\"delta\":{{\"content\":\"x\"}}}}]}}\n\ndata: [DONE]\n\n"
     );
     for (body, stream) in [(json.as_str(), false), (sse.as_str(), true)] {
-        WATCHED.store(large.len(), std::sync::atomic::Ordering::SeqCst);
-        WATCHED_HITS.store(0, std::sync::atomic::Ordering::SeqCst);
+        WATCHED.set((large.len(), 0));
         let (o, _) = parse(body.as_bytes(), stream, body.len()).await;
-        WATCHED.store(0, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(
-            WATCHED_HITS.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "{stream}"
-        );
+        let (_, hits) = WATCHED.replace((0, 0));
+        assert_eq!(hits, 0, "{stream}");
         assert!(o.oversized && o.terminated && !o.error, "{stream}");
         assert!(o.upstream_id.is_none() && o.model_reported.is_none());
     }
@@ -906,4 +916,89 @@ async fn the_standard_adapter_has_no_header_override_field() {
             .await,
         Err(PluginError::BadCredential(_))
     ));
+}
+
+/// Technical section 11.2: text, reasoning under each name that providers give it and a part of a
+/// function call are content; a chunk with only a role or with empty fields is not.
+#[tokio::test]
+async fn every_name_of_the_content_is_progress_and_a_role_is_not() {
+    let counted = async |delta: &Value| {
+        let wire = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"index":0,"delta":delta}]})
+        );
+        let (outcome, events) = parse(wire.as_bytes(), true, 7).await;
+        assert!(!outcome.error && events.errors.is_empty(), "{delta}");
+        events.content == 1
+    };
+    for delta in [
+        json!({"content":"a"}),
+        json!({"content":[{"type":"thinking","thinking":[{"type":"text","text":"a"}]}]}),
+        json!({"refusal":"a"}),
+        json!({"reasoning":"a"}),
+        json!({"content":null,"reasoning_content":"a"}),
+        json!({"reasoning_details":[{"type":"reasoning.text","text":"a"}]}),
+        json!({"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}}]}),
+        json!({"function_call":{"name":"f","arguments":""}}),
+    ] {
+        assert!(counted(&delta).await, "{delta}");
+    }
+    for delta in [
+        json!({}),
+        json!({"role":"assistant","name":"m"}),
+        json!({"role":"assistant","content":"","refusal":null,"reasoning":"","reasoning_content":null,
+            "reasoning_details":[],"tool_calls":[],"function_call":{"name":"","arguments":""}}),
+        json!({"content":[]}),
+    ] {
+        assert!(!counted(&delta).await, "{delta}");
+    }
+}
+
+/// Technical section 11.2: text, reasoning under each name that providers give it and a part of a
+/// function call are content; a chunk with only a role or with empty fields is not.
+#[tokio::test]
+async fn every_name_of_the_content_is_progress_and_a_role_is_not_including_thinking() {
+    let counted = async |delta: &Value| {
+        let wire = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"index":0,"delta":delta}]})
+        );
+        let (outcome, events) = parse(wire.as_bytes(), true, 7).await;
+        assert!(!outcome.error && events.errors.is_empty(), "{delta}");
+        events.content == 1
+    };
+    for delta in [
+        json!({"content":"a"}),
+        json!({"content":[{"type":"thinking","thinking":[{"type":"text","text":"a"}]}]}),
+        json!({"refusal":"a"}),
+        json!({"reasoning":"a"}),
+        json!({"content":null,"reasoning_content":"a"}),
+        json!({"reasoning_details":[{"type":"reasoning.text","text":"a"}]}),
+        json!({"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}}]}),
+        json!({"function_call":{"name":"f","arguments":""}}),
+    ] {
+        assert!(counted(&delta).await, "{delta}");
+    }
+    for delta in [
+        json!({}),
+        json!({"role":"assistant","name":"m"}),
+        json!({"role":"assistant","content":"","refusal":null,"reasoning":"","reasoning_content":null,
+            "reasoning_details":[],"tool_calls":[],"function_call":{"name":"","arguments":""}}),
+        json!({"content":[]}),
+    ] {
+        assert!(!counted(&delta).await, "{delta}");
+    }
+}
+
+/// A member over the receipt bound hides neither an error nor a malformed call.
+#[tokio::test]
+async fn a_large_member_hides_no_error_and_no_malformed_call() {
+    let pad = "y".repeat(RECEIPT_ENVELOPE_BYTES + 7);
+    let call = format!(
+        r#"{{"x_groq":{{"pad":"{pad}"}},"usage":{{"prompt_tokens":1,"completion_tokens":1}},"choices":[{{"message":{{"tool_calls":[{{"function":{{"name":"f","arguments":"broken"}}}}]}}}}]}}"#
+    );
+    let (o, _) = parse(call.as_bytes(), false, call.len()).await;
+    let error = format!(r#"{{"x_groq":{{"pad":"{pad}"}},"error":{{"message":"no","code":500}}}}"#);
+    let (e, _) = parse(error.as_bytes(), false, error.len()).await;
+    assert!(o.malformed && e.error);
 }

@@ -1,15 +1,17 @@
 # Core-bound runtime measurements
 
 `run.py` measures T §20.4 for SNP and TDX, separately for `verify`,
-`prepare-collateral` and `verify-cached`. The retained result is
+`prepare-collateral` and `verify-cached`, and for Nitro, which has only
+`verify`. The retained result is
 [`bench/verifier/bounds-measurement.json`](../../../../bench/verifier/bounds-measurement.json).
 `test_bounds_measurement.py` checks coverage, exact boundary sizes, refusals,
-positive baselines and the source/bounds/profile fingerprints. It runs in the
-existing offline runtime test step. Changing a bound without replacing the
-measurement fails that test.
+positive baselines and the source/bounds/profile fingerprints, and compares the
+SDK, Wasmtime and engine options of the measurement with those of the contracts
+and of the network's node. It runs in the existing offline runtime test step.
+Changing a bound without replacing the measurement fails that test.
 
-The two test-only callers are built by AVM SDK 0.7.2 (`5f7d218c`) with Rust
-1.99.1 and wide arithmetic. The host uses Wasmtime 48.0.8 and the SDK release
+The three test-only callers are built by the AVM SDK pinned in `contracts/avm-sdk.json` with Rust
+1.99.1 and wide arithmetic. The host uses Wasmtime 48.0.12 and the SDK release
 engine configuration, shared with the existing crypto microbenchmark. It
 rejects a different profile hash. Compilation and instantiation are outside
 the per-call fuel interval. Call fuel includes guest input allocation, the
@@ -24,7 +26,7 @@ The host calls the SDK's `process_message` export with an unwrapped ACMI
 fixture. The SDK decodes the frame, and the adapter invokes the core's JSON
 decoder and selected entry point. This is necessary to exercise `MAX_WIRE_BYTES`
 and the larger individual fields: the SDK 0.6.8 local stand's 65,536-byte
-`max_body_size` (network value TBD; `specs/TEE_Market.md:1882-1883` and the SDK
+`max_body_size` (network value TBD; `specs/TEE_Market.md:1887-1888` and the SDK
 `docs/runtime-limits.md`) would reject them before reaching the core. These results do not qualify network
 admission, signed ingress, caller authority or challenge consumption. The
 adapter is only a runtime test fixture and must never be deployed.
@@ -33,23 +35,28 @@ Scope: the callers are the test-only adapter `guest.rs`, built with the SDK's
 `--for-testing` memory, and the host is the custom Wasmtime host `host.rs`, not
 the AVM runtime. T §20.4 (T:1420-1423) requires the measurement with the native
 caller builds in the runtime harness of `tests/tee-verifier/runtime`, each
-backend in its own contract type, and Nitro's `verify` measured in the same way.
-Neither the contract-type measurement nor Nitro is covered here.
+backend in its own contract type. That measurement is not covered here.
 
-Of the 101 at-limit carriers, 65 are refused after the size guard
-(`invalid_context`, `invalid_manifest`, `invalid_tdx_evidence`,
+Of the 101 at-limit carriers of SNP and TDX, 65 are refused after the size guard
+(`invalid_context`, `invalid_binding`, `invalid_tdx_evidence`,
 `invalid_snp_evidence` or `measurement_rejected`): their certificate, CRL,
 signature, quote and root carriers are zero bytes, their TDX collateral strings
 are spaces, and their manifest, configuration and event-log carriers no longer
-match the signed evidence or its measurements. Their recorded fuel is that of
+match the signed evidence or its measurements. The manifest at its limit is the
+canonical one with the most tools, whose number only its bytes bound (T §10.5):
+the core reads it completely. The recorded fuel of these calls is that of
 the refusal. The cost of an accepted largest chain, CRL and event log is not
-measured.
+measured. Of the six at-limit carriers of Nitro two are refused: the padded
+document (`malformed_input`) and the manifest (`invalid_binding`). Its longest
+chain and its largest certificate are accepted.
 
 The ordinary baselines are valid synthetic attestations, with the existing
 synthetic SNP and TDX signing hierarchies. The fixture generator verifies the
 cold and cached results agree and obtains each cache from successful
-preparation. The guest embeds no roots; the test harness supplies the test
-policy. No production library feature or release trust root changes.
+preparation. The Nitro baseline is a genuine production document, and that and
+the documents at and over the Nitro bounds are frozen vectors of the core's
+tests. The guest embeds no roots; the test harness supplies the test policy.
+No production library feature or release trust root changes.
 
 Each field is varied independently. At-limit carriers pass the target size
 guard; modifying signed bytes, a manifest or the event log may still cause a
@@ -60,14 +67,17 @@ boundary carriers use trailing JSON whitespace to preserve their contents.
 
 Coverage includes:
 
-- All three entries: wire, attestation, manifest, quote/report, stack config,
-  runtime event count, event name/payload and policy root certificate bytes.
+- SNP and TDX, all three entries: wire, attestation, manifest, quote/report,
+  stack config, runtime event count, event name/payload and policy root
+  certificate bytes.
 - SNP, all entries: `mr_config` and bundled certificate bytes. Cold verification
   and preparation also measure all three collateral certificates, CRL bytes
   and CRL count.
 - TDX, all entries: TDX event-log count and event name/payload. Cold verification
   and preparation also measure all six collateral strings, both CRLs and both
   signature byte fields.
+- Nitro, `verify`: wire, manifest and policy root certificate bytes, the bytes
+  of the document, the number of its certificates and the bytes of one of them.
 - Cached verification: the prepared-cache byte bound. It has no raw collateral
   or CRL-list parameter. TDX has two fixed CRL fields, so `MAX_CRLS` does not
   apply to its collateral schema.

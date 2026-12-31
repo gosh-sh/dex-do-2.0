@@ -2,7 +2,7 @@ use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    net::{Ipv4Addr, TcpListener},
+    net::Ipv4Addr,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -15,14 +15,16 @@ use std::{
 };
 use tee_miner_init::{
     configure_child, keep_capabilities, miner_arguments, parse_network, parse_tools, plan_network,
-    public_tls_ip, tool_capabilities, Interface, NetworkPlan, ToolRecord, MAX_NETWORK_BYTES,
-    MINER_GID, MINER_UID,
+    public_ip, tool_capabilities, Interface, NetworkPlan, ToolRecord, MAX_NETWORK_BYTES, MINER_GID,
+    MINER_UID,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[cfg(test)]
 mod daughter_launch_tests;
+#[cfg(test)]
+mod supervise_tests;
 
 /// GOSH Sandbox §5 "Customer BYOP": the kernel modules of the supervisor's egress ruleset
 /// (`sandbox_supervisor::launcher::egress_ruleset`: nf_tables, conntrack for `ct state`, the
@@ -375,7 +377,6 @@ fn spawn_child(
     capabilities: u64,
     cwd: &str,
     signals: libc::sigset_t,
-    http01: Option<&TcpListener>,
 ) -> Result<libc::pid_t> {
     let mut command = Command::new(program);
     command
@@ -407,7 +408,7 @@ fn spawn_child(
             ))
         });
     }
-    configure_child(&mut command, http01)?;
+    configure_child(&mut command);
     Ok(at(&format!("exec {program}"), command.spawn())?.id() as libc::pid_t)
 }
 
@@ -448,8 +449,8 @@ fn tool_launch_trace(tool: &ToolRecord, argv: &[String], index: usize) -> Result
     ))
 }
 
-fn supervise(tools: &[ToolRecord], tls_ip: Ipv4Addr, dry: bool) -> Result<()> {
-    let miner_args = miner_arguments(tools, tls_ip);
+fn supervise(tools: &[ToolRecord], port: Option<u16>, dry: bool) -> Result<()> {
+    let miner_args = miner_arguments(tools, port);
     let launches: Vec<_> = tools
         .iter()
         .enumerate()
@@ -471,10 +472,6 @@ fn supervise(tools: &[ToolRecord], tls_ip: Ipv4Addr, dry: bool) -> Result<()> {
         trace("reap children; forward SIGTERM; power-off on miner exit")?;
         return Ok(());
     }
-    let http01 = at(
-        "bind HTTP-01 listener",
-        TcpListener::bind((Ipv4Addr::UNSPECIFIED, 80)),
-    )?;
     let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
         libc::sigemptyset(&mut signals);
@@ -500,9 +497,7 @@ fn supervise(tools: &[ToolRecord], tls_ip: Ipv4Addr, dry: bool) -> Result<()> {
         0,
         "/",
         signals,
-        Some(&http01),
     )?;
-    drop(http01);
     trace(&format!("tee-miner-init: miner started pid={miner}"))?;
     let mut children = vec![(miner, None)];
     let (mut stopping, mut next_tool) = (false, 0);
@@ -566,7 +561,6 @@ fn supervise(tools: &[ToolRecord], tls_ip: Ipv4Addr, dry: bool) -> Result<()> {
                     tool_capabilities(&tool.id),
                     &format!("/run/miner/{}", tool.id),
                     signals,
-                    None,
                 )?;
                 children.push((pid, Some(tool.id.as_str())));
                 trace(&format!(
@@ -603,10 +597,11 @@ fn supervise(tools: &[ToolRecord], tls_ip: Ipv4Addr, dry: bool) -> Result<()> {
     }
 }
 
-/// Read only the exact locator frame from the provider's NoCloud seed. The
-/// provider can put the submitted data in vendor-data and its own cloud-config
-/// in user-data. Neither file is executed by the measured init.
-fn read_daughter_locator(cidata: &Path) -> Result<Option<([u8; 40], u64)>> {
+/// Read only the exact locator frame from the provider's NoCloud seed: the R2
+/// locator, the server number and the port. The provider can put the submitted
+/// data in vendor-data and its own cloud-config in user-data. Neither file is
+/// executed by the measured init.
+fn read_launch_data(cidata: &Path) -> Result<Option<([u8; 40], u64, u16)>> {
     use tee_miner_provider_api::daughter_locator::{self, FRAME_BYTES, HEADER_BYTES, MARKER};
 
     let mut locator = None;
@@ -662,13 +657,14 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Module startup stages only discovery bytes and native provider observations.
 /// The direct VLEK and stand paths keep their existing opening files.
-fn daughter_inputs(cidata: &Path, runtime: &Path, etc: &Path, tls_ip: Ipv4Addr) -> Result<()> {
-    let locator = read_daughter_locator(cidata)?;
+fn daughter_inputs(cidata: &Path, runtime: &Path, etc: &Path, ip: Ipv4Addr) -> Result<()> {
+    let launch = read_launch_data(cidata)?;
     private_directory(runtime)?;
-    if let Some((locator, machine)) = locator {
+    if let Some((locator, machine, port)) = launch {
         private_file(&runtime.join("r2-locator"), &locator)?;
-        private_file(&runtime.join("public-ip"), tls_ip.to_string().as_bytes())?;
+        private_file(&runtime.join("public-ip"), ip.to_string().as_bytes())?;
         private_file(&runtime.join("machine-id"), machine.to_string().as_bytes())?;
+        private_file(&runtime.join("port"), port.to_string().as_bytes())?;
         return Ok(());
     }
 
@@ -967,15 +963,17 @@ fn boot(dry: Option<(&str, Vec<Interface>, Option<&str>)>) -> Result<()> {
     let config = parse_network(&text).map_err(|error| format!("parse {path}: {error}"))?;
     let plan =
         plan_network(&config, &interfaces).map_err(|error| format!("plan {path}: {error}"))?;
-    let tls_ip = public_tls_ip(&plan).map_err(|error| format!("plan {path}: {error}"))?;
     configure_network(&plan, planning)?;
+    let mut port = None;
     if daughter {
         daughter_inputs(
             Path::new("/run/cidata"),
             Path::new("/run/gosh-sandbox"),
             Path::new("/etc/gosh-sandbox"),
-            tls_ip,
+            public_ip(&plan).map_err(|error| format!("plan {path}: {error}"))?,
         )?;
+    } else if !planning {
+        port = read_launch_data(Path::new("/run/cidata"))?.map(|(_, _, port)| port);
     }
     trace("unmount /run/cidata")?;
     if !planning {
@@ -1075,7 +1073,7 @@ fn boot(dry: Option<(&str, Vec<Interface>, Option<&str>)>) -> Result<()> {
         }
     }
     owner("/dev/sev-guest", false, planning)?;
-    supervise(&tools, tls_ip, planning)
+    supervise(&tools, port, planning)
 }
 
 fn dry_run(args: &[String]) -> Result<()> {

@@ -10,8 +10,11 @@ fn main() {
         }
         return;
     }
+    // T §8.1, "Test builds": the image builders refuse a release binary that contains this text.
+    #[cfg(feature = "test-certificates")]
+    println!("tee-miner: TEST BUILD - NOT A RELEASE");
     let result = runtime::arguments(std::env::args().skip(1))
-        .and_then(|(tools, tls_ip)| runtime::start(runtime::run(tools, tls_ip)));
+        .and_then(|(tools, port)| runtime::start(runtime::run(tools, port)));
     if let Err(message) = result {
         println!("tee-miner: {message}");
         std::process::exit(1);

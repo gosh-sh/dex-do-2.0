@@ -74,6 +74,40 @@ pub struct Verification {
     pub cache_key: Option<[u8; 32]>,
     pub binding: Value,
     pub owner: Address,
+    #[cfg(feature = "nitro")]
+    pub module_wallet: Option<ModuleWalletRequest>,
+}
+
+/// Explicit owner-mode module identity, never inferred from its signing key.
+#[cfg(feature = "nitro")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleWallet {
+    pub wallet_id: [u8; 32],
+    pub generation: u64,
+}
+
+#[cfg(feature = "nitro")]
+pub struct ModuleWalletRequest {
+    pub identity: ModuleWallet,
+    pub signature: [u8; 64],
+}
+
+#[cfg(feature = "nitro")]
+impl ModuleWallet {
+    pub fn from_value(value: &Value) -> Result<ModuleWalletRequest, u32> {
+        let fields = object(value, &["wallet_id", "generation", "signature"], &[])?;
+        Ok(ModuleWalletRequest {
+            identity: Self {
+                wallet_id: fixed(&fields["wallet_id"])?,
+                generation: uint(&fields["generation"], u64::MAX)?,
+            },
+            signature: fixed(&fields["signature"])?,
+        })
+    }
+
+    pub fn value(self) -> Value {
+        serde_json::json!({"wallet_id":hex::encode(self.wallet_id),"generation":self.generation})
+    }
 }
 
 /// V10, W4: the registration that a deployment module's wallet writes into the first bytes of `deploy_answer`:
@@ -87,9 +121,7 @@ pub struct DeploymentAnswer {
     /// V12: the historical relay of a refused daughter notification, with the current
     /// module key; absent for a fresh answer.
     pub relay: Option<([u8; 32], Relay)>,
-    /// V12: the repeated `order`, `wallet` and `module_pubkey` of the exact historical
-    /// five-field input; absent for the fresh input.
-    pub historical: Option<(u64, Address, [u8; 32])>,
+    pub v2_relay: Option<([u8; 32], Relay, [u8; 64])>,
 }
 
 /// V12: the relay modes of a refused daughter notification.
@@ -126,7 +158,7 @@ pub fn decode(encoded: &[u8]) -> Result<Value, u32> {
     if encoded.len() > 1_048_576 {
         return Err(MALFORMED);
     }
-    let value = json::parse(bytes(encoded)?).map_err(|_| MALFORMED)?;
+    let value = json::parse_ordered(bytes(encoded)?).map_err(|_| MALFORMED)?;
     value.as_object().ok_or(MALFORMED)?;
     Ok(value)
 }
@@ -418,11 +450,11 @@ fn binding(value: &Value) -> Result<Address, u32> {
 }
 
 pub fn verification(value: &Value) -> Result<Verification, u32> {
-    let fields = object(
-        value,
-        &["evidence", "binding"],
-        &["collateral", "cache_key"],
-    )?;
+    #[cfg(feature = "nitro")]
+    let optional = &["collateral", "cache_key", "module_wallet"][..];
+    #[cfg(not(feature = "nitro"))]
+    let optional = &["collateral", "cache_key"][..];
+    let fields = object(value, &["evidence", "binding"], optional)?;
     if fields.contains_key("collateral") == fields.contains_key("cache_key") {
         return Err(MALFORMED);
     }
@@ -434,6 +466,11 @@ pub fn verification(value: &Value) -> Result<Verification, u32> {
         cache_key,
         owner: binding(&fields["binding"])?,
         binding: fields["binding"].clone(),
+        #[cfg(feature = "nitro")]
+        module_wallet: fields
+            .get("module_wallet")
+            .map(ModuleWallet::from_value)
+            .transpose()?,
     })
 }
 
@@ -442,39 +479,57 @@ pub fn deployment_answer(value: &Value) -> Result<DeploymentAnswer, u32> {
     let fields = object(
         value,
         &["answer", "answer_sig"],
-        &["module_pubkey", "relay", "order", "wallet"],
+        &["module_pubkey", "relay", "receipt_id", "relay_sig"],
     )?;
-    let historical = match (fields.get("order"), fields.get("wallet")) {
-        (None, None) => None,
-        (Some(order), Some(wallet)) if !fields.contains_key("relay") => Some((
-            uint(order, u64::MAX)?,
-            address(wallet)?,
-            fixed(fields.get("module_pubkey").ok_or(MALFORMED)?)?,
-        )),
-        _ => return Err(MALFORMED),
-    };
-    let relay = match (fields.get("module_pubkey"), fields.get("relay").map(text)) {
-        (None, None) => None,
-        (Some(_), None) if historical.is_some() => None,
-        (Some(key), Some(relay)) => Some((
-            fixed(key)?,
-            match relay? {
-                "certify" => Relay::Certify,
-                "record" => Relay::Record,
-                "dispose" => Relay::Dispose,
-                _ => return Err(MALFORMED),
-            },
-        )),
+    let mode = fields
+        .get("relay")
+        .map(|v| match text(v)? {
+            "certify" => Ok(Relay::Certify),
+            "record" => Ok(Relay::Record),
+            "dispose" => Ok(Relay::Dispose),
+            _ => Err(MALFORMED),
+        })
+        .transpose()?;
+    let (relay, v2_relay) = match (
+        fields.get("module_pubkey"),
+        mode,
+        fields.get("receipt_id"),
+        fields.get("relay_sig"),
+    ) {
+        (None, None, None, None) => (None, None),
+        (Some(key), Some(relay), None, None) => (Some((fixed(key)?, relay)), None),
+        (None, Some(relay), Some(id), Some(sig)) => (None, Some((fixed(id)?, relay, fixed(sig)?))),
         _ => return Err(MALFORMED),
     };
     Ok(DeploymentAnswer {
         answer: hex_bytes(&fields["answer"])?,
         signature: fixed(&fields["answer_sig"])?,
         relay,
-        historical,
+        v2_relay,
     })
 }
 
 pub fn typed<T: DeserializeOwned>(value: &Value) -> Result<T, u32> {
     serde_json::from_value(value.clone()).map_err(|_| MALFORMED)
+}
+
+#[cfg(test)]
+mod ordered_message_tests {
+    use super::*;
+
+    #[test]
+    fn decode_checks_original_order_at_every_object_level() {
+        for raw in [
+            &br#"{"b":1,"a":2}"#[..],
+            &br#"{"a":{"b":1,"a":2}}"#[..],
+            &br#"{"a":[{"b":1,"a":2}]}"#[..],
+            &br#"{"a":1,"a":2}"#[..],
+        ] {
+            assert_eq!(decode(&abi(raw).unwrap()), Err(MALFORMED));
+        }
+        let raw = br#"{"a":{"a":1,"b":2},"b":3}"#;
+        assert!(decode(&abi(raw).unwrap()).is_ok());
+        // Policy artifacts use the independent duplicate-aware reader.
+        assert!(json::parse(br#"{"b":1,"a":2}"#).is_ok());
+    }
 }

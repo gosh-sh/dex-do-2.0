@@ -3,7 +3,6 @@
 use super::*;
 use common::testing::{self as t, Call};
 use ed25519_dalek::{Signer, SigningKey};
-use sandbox_records::canon::Origin;
 use sandbox_records::sbc3::{Preimage, Registration};
 use sandbox_records::{
     Artifacts, CoveredOrder, InferencePolicy, Profile, ReferralPolicy, Rekey, Session,
@@ -11,12 +10,16 @@ use sandbox_records::{
 };
 use tee_market_api::k1;
 
+mod custody;
+mod seller_side;
+mod table_cases;
 const PACKAGE: [u8; 32] = [0x44; 32];
 const NETWORK: [u8; 32] = [0x11; 32];
 const NONCE: [u8; 32] = [0x55; 32];
 const T0: u32 = 1_000_000;
-const R: u128 = 60 * 5;
-const FEES: u128 = 100_000;
+const R: u128 = 3_600 * 5;
+// Native test operating balance; the tiny lease principal remains unchanged.
+const FEES: u128 = 10 * tee_market_api::FEE_UNIT;
 /// The wallet key of the one seller the order's Terms select.
 const SELLER: u8 = 40;
 
@@ -44,8 +47,8 @@ fn terms() -> Terms {
     Terms {
         customer_pubkey: pk(1),
         profile: profile(),
-        minutes: 60,
-        price_per_minute: 5,
+        seconds: 3_600,
+        price_per_second: 5,
         access_key: pk(2),
         byop: false,
         seller_wallet: wallet(SELLER),
@@ -90,13 +93,25 @@ fn order_of(init: &[u8]) -> AccountAddress {
     avm(Address(a))
 }
 
-fn deploy(
+// Historical, already-funded state fixtures only. Production V2 Init below
+// deliberately exercises the real contract (including the fresh gate).
+struct HistoricalOrderFixture;
+impl Contract for HistoricalOrderFixture {
+    fn init(input: MessageInput<'_>) -> MessageOutput {
+        respond(&input, initialize_mode(&input, true))
+    }
+    fn process_message(input: MessageInput<'_>) -> MessageOutput {
+        SandboxOrder::process_message(input)
+    }
+}
+
+fn deployment_call(
     init: &[u8],
     signer: [u8; 32],
     owner: [u8; 32],
     salt: &[u8],
     balance: u128,
-) -> MessageOutput {
+) -> Call {
     let mut c = Call::new(
         order_of(init),
         Caller::External(signer),
@@ -105,7 +120,22 @@ fn deploy(
         T0,
     );
     c.balance = vec![(SHELL_CURRENCY_ID, balance)];
-    t::init::<SandboxOrder>(c)
+    c
+}
+
+fn deploy(
+    init: &[u8],
+    signer: [u8; 32],
+    owner: [u8; 32],
+    salt: &[u8],
+    balance: u128,
+) -> MessageOutput {
+    let c = deployment_call(init, signer, owner, salt, balance);
+    if init.starts_with(b"{\"domain\":") || init.is_empty() {
+        t::init::<SandboxOrder>(c)
+    } else {
+        t::init::<HistoricalOrderFixture>(c)
+    }
 }
 
 fn created() -> (AccountAddress, Vec<u8>) {
@@ -169,7 +199,7 @@ impl Seller {
             },
             accounting_pubkey: pk(30),
             tls_spki_sha256: [10; 32],
-            endpoint: Origin::parse("https://203.0.113.7:8700").unwrap(),
+            endpoint: [0xa7; 66],
             inference: None,
         }
     }
@@ -261,9 +291,11 @@ fn funded_operational_init_emits_created_once() {
     assert_eq!(s.customer_wallet, wallet(1));
     assert_eq!(s.init_time, u64::from(T0));
     assert!(out.outbound_intents.is_empty());
-    let [e] = &out.event_intents[..] else {
-        panic!()
-    };
+    let e = &out.event_intents[0];
+    assert_eq!(
+        t::joined_numbered(&out.event_intents, "tee.sandbox.terms", "data"),
+        terms().to_canonical()
+    );
     // Security Protocol S7: the one Sandbox event whose class is the BLAKE3 id of its name.
     assert_eq!(e.event_name, "tee.sandbox.order_created");
     assert_eq!(e.event_class, id("tee.sandbox.order_created"));
@@ -322,7 +354,7 @@ fn inference_terms_bind_the_delivered_policy() {
         deliver_as(&c, order, &s, c.body(order, &o))
     };
     let inference = |p: [u8; 32]| SessionInference {
-        buyer_wallet_pubkey: pk(60),
+        buyer_wallet: sandbox_records::BuyerWalletIdentity::LegacyPublicKey(pk(60)),
         recovery_capsule_sha256: [1; 32],
         inference_policy_sha256: p,
     };
@@ -384,8 +416,8 @@ fn init_refusals() {
         status::MALFORMED
     );
     let mut long = terms();
-    long.minutes = u64::MAX / 60 + 1;
-    long.price_per_minute = 1;
+    long.seconds = u64::MAX - u64::from(T0) + 1;
+    long.price_per_second = 1;
     assert_eq!(
         deploy(&init_bytes(&long), pk(1), pk(1), &salt, u128::MAX).status_code,
         status::MALFORMED
@@ -457,23 +489,31 @@ fn the_selected_sellers_delivery_fixes_time_and_rent() {
     assert_eq!(st.delivery_sha256, sha256(&opening));
     assert_eq!(st.starts_at, u64::from(T0) + 10);
     assert_eq!(st.ends_at, u64::from(T0) + 10 + 3_600);
-    let [pay] = &out.outbound_intents[..] else {
-        panic!()
-    };
-    assert_eq!(addr(pay.destination).0, wallet(40));
-    assert_eq!(pay.method_id, method::RECEIVE);
-    assert_eq!(pay.extra[0].amount, R);
+    assert!(
+        out.outbound_intents.is_empty(),
+        "delivery keeps the rent in escrow"
+    );
     assert!(out.callback_intents.is_empty());
-    let [e] = &out.event_intents[..] else {
-        panic!()
-    };
+    let e = &out.event_intents[0];
+    assert_eq!(
+        t::joined_numbered(&out.event_intents, "tee.sandbox.delivery", "data"),
+        opening
+    );
+    let delivery_carrier = &out.event_intents[1];
+    assert_eq!(delivery_carrier.event_name, "tee.sandbox.delivery_carrier");
+    assert_eq!(
+        t::fields(delivery_carrier)[0].1,
+        Carrier::parse(&c.body(order, &opening)[4..])
+            .unwrap()
+            .stamped()
+    );
     assert_eq!(e.event_name, DELIVERED);
     assert_eq!(t::field(e, "rent"), Some(R));
     assert!(t::fields(e).contains(&("data_sha256".into(), sha256(&opening).to_vec())));
     assert!(t::event_size(e) <= 500);
-    // IPv6 origin in the opening.
+    // Even an all-zero address box is opaque to the Order; only the buyer decrypts it.
     let mut v6 = c.session(order);
-    v6.endpoint = Origin::parse("https://[2001:db8::7]:8700").unwrap();
+    v6.endpoint = [0; 66];
     let o6 = Delivery {
         manifest: v6,
         attestation_challenge: [1; 32],
@@ -525,7 +565,7 @@ fn delivery_refusals() {
             T0 + 10,
             R + FEES,
         );
-        assert!(out.status_code != 0 || out.outbound_intents.len() == 1);
+        assert!(out.outbound_intents.is_empty());
         if out.status_code != 0 {
             assert!(out.outbound_intents.is_empty() && out.event_intents.is_empty());
         }
@@ -624,14 +664,22 @@ fn delivery_refusals() {
         code(wallet(40), common::abi_bytes(&swapped.encode())),
         status::BAD_CERT
     );
-    // Invalid origin inside an otherwise signed opening.
-    let text = String::from_utf8(opening.clone())
-        .unwrap()
-        .replace("203.0.113.7:8700", "203.0.113.7:8701");
-    assert_eq!(
-        code(wallet(40), c.body(order, text.as_bytes())),
-        status::MALFORMED
-    );
+    // The Order checks the canonical address-box encoding, never its contents.
+    let endpoint = format!("\"endpoint\":\"{}\"", hex(&[0xa7; 66]));
+    for invalid in [
+        hex(&[0xa7; 65]),
+        hex(&[0xa7; 67]),
+        hex(&[0xa7; 66]).to_uppercase(),
+    ] {
+        let text = String::from_utf8(opening.clone())
+            .unwrap()
+            .replace(&endpoint, &format!("\"endpoint\":\"{invalid}\""));
+        assert_ne!(text.as_bytes(), opening.as_slice());
+        assert_eq!(
+            code(wallet(40), c.body(order, text.as_bytes())),
+            status::MALFORMED
+        );
+    }
     // Session facts that do not match the order.
     let mut cases: Vec<(Session, u32)> = Vec::new();
     let base = c.session(order);
@@ -658,7 +706,7 @@ fn delivery_refusals() {
     cases.push((x, status::TERMS_CHANGED));
     let mut x = base.clone();
     x.inference = Some(sandbox_records::SessionInference {
-        buyer_wallet_pubkey: pk(60),
+        buyer_wallet: sandbox_records::BuyerWalletIdentity::LegacyPublicKey(pk(60)),
         recovery_capsule_sha256: [1; 32],
         inference_policy_sha256: [2; 32],
     });
@@ -792,20 +840,22 @@ fn close_rules() {
     );
     let out = close(order, &s, wallet(9), end);
     assert_eq!(out.status_code, 0);
+    assert_eq!(addr(out.outbound_intents[0].destination).0, wallet(SELLER));
+    assert_eq!(out.outbound_intents[0].extra[0].amount, R);
+    assert_eq!(addr(out.outbound_intents[1].destination).0, wallet(1));
     assert_eq!(
-        out.outbound_intents[0].extra[0].amount,
-        R + FEES - SWEEP_COST
+        out.outbound_intents[1].extra[0].amount,
+        FEES - 2 * SWEEP_COST
     );
     assert_eq!(t::field(&out.event_intents[0], "delivered"), Some(1));
-    assert_eq!(
-        t::field(&out.event_intents[0], "refund"),
-        Some(R + FEES - SWEEP_COST)
-    );
+    assert_eq!(t::field(&out.event_intents[0], "paid"), Some(R));
+    assert_eq!(t::field(&out.event_intents[0], "rent_refund"), Some(0));
     let out = close(order, &s, wallet(1), T0 + 11);
     assert_eq!(out.status_code, 0);
+    assert_eq!(out.outbound_intents[0].extra[0].amount, 5);
     assert_eq!(
-        out.outbound_intents[0].extra[0].amount,
-        R + FEES - SWEEP_COST
+        out.outbound_intents[1].extra[0].amount,
+        R + FEES - 5 - 2 * SWEEP_COST
     );
 }
 
@@ -829,7 +879,7 @@ fn release_daughter_follows_the_phase() {
         order: 7,
     }
     .to_canonical();
-    let cost = FUEL + common::DELIVERY_FEE + tee_market_api::CALLBACK_FEE;
+    let cost = SANDBOX_RELEASE_DAUGHTER_FUNDING;
     let (order, s) = created();
     assert_eq!(
         release(order, &s, &req, cost).status_code,
@@ -842,7 +892,22 @@ fn release_daughter_follows_the_phase() {
         status::NOT_READY
     );
     let closed = t::applied(&s, &close(order, &s, wallet(1), T0 + 11));
-    let out = release(order, &closed, &req, cost);
+    let request = |funding| {
+        let mut c = Call::new(
+            order,
+            Caller::Internal(t::at(5)),
+            id(SANDBOX_RELEASE_DAUGHTER),
+            common::abi_bytes(&req),
+            T0 + 20,
+        );
+        c.value = vec![(SHELL_CURRENCY_ID, funding)];
+        c.balance = c.value.clone();
+        t::call::<SandboxOrder>(&closed, c)
+    };
+    let short = request(cost - 1);
+    assert_eq!(short.status_code, status::NOT_COVERED);
+    assert!(short.state_update.is_none() && short.outbound_intents.is_empty());
+    let out = request(cost);
     assert_eq!(out.status_code, 0, "{out:?}");
     let [m] = &out.outbound_intents[..] else {
         panic!()
@@ -850,6 +915,7 @@ fn release_daughter_follows_the_phase() {
     let operator_order = k1::order_of(&k1::shared(&NETWORK, &t::ids()), &[0x66; 32]);
     assert_eq!(addr(m.destination), operator_order);
     assert_eq!(m.method_id, id(ORDER_RELEASE_DAUGHTER));
+    assert_eq!(m.fuel_fee_shells, SANDBOX_RELEASE_DAUGHTER_FUEL);
     assert!(m.extra.is_empty());
     assert_eq!(
         tee_market_api::codec::body_bytes(&m.body).unwrap(),
@@ -883,7 +949,7 @@ fn refused_outbound_messages_emit_call_failed() {
         order: 7,
     }
     .to_canonical();
-    let cost = FUEL + common::DELIVERY_FEE + tee_market_api::CALLBACK_FEE;
+    let cost = SANDBOX_RELEASE_DAUGHTER_FUNDING;
     let sent = release(order, &s, &req, cost);
     assert_eq!(sent.status_code, 0);
     let notification = &sent.outbound_intents[0];
@@ -1033,6 +1099,14 @@ fn emitted_order_events_are_the_client_fixture() {
     let (order, s) = created();
     let c = Seller::new(40);
     let delivered_out = deliver_as(&c, order, &s, c.body(order, &c.opening(order)));
+    assert_eq!(
+        t::joined_numbered(&created_out.event_intents, "tee.sandbox.terms", "data"),
+        terms().to_canonical()
+    );
+    assert_eq!(
+        t::joined_numbered(&delivered_out.event_intents, "tee.sandbox.delivery", "data"),
+        c.opening(order)
+    );
     let active = t::applied(&s, &delivered_out);
     let cancelled = close(order, &s, wallet(1), T0 + 1);
     let ended = close(order, &active, wallet(1), T0 + 11);
@@ -1040,7 +1114,7 @@ fn emitted_order_events_are_the_client_fixture() {
         operator: [0x66; 32],
         order: 7,
     };
-    let cost = FUEL + common::DELIVERY_FEE + tee_market_api::CALLBACK_FEE;
+    let cost = SANDBOX_RELEASE_DAUGHTER_FUNDING;
     let released = release(
         order,
         &t::applied(&active, &ended),
@@ -1050,10 +1124,9 @@ fn emitted_order_events_are_the_client_fixture() {
     let rows: Vec<String> = [&created_out, &delivered_out, &cancelled, &ended, &released]
         .iter()
         .map(|out| {
-            let [e] = &out.event_intents[..] else {
-                panic!()
-            };
-            row(e, order)
+            // The original client fixture contains only the main lifecycle events.
+            // Companion openings are checked independently against the exact records below.
+            row(&out.event_intents[0], order)
         })
         .collect();
     let text = format!("[\n{}\n]\n", rows.join(",\n"));
@@ -1078,7 +1151,7 @@ fn successor(
     let mut session = delivery.manifest.clone();
     session.boot_sha256 = [spki; 32];
     session.tls_spki_sha256 = [spki; 32];
-    session.endpoint = Origin::parse("https://203.0.113.8:8700").unwrap();
+    session.endpoint = [spki; 66];
     let record = Rekey {
         network: NETWORK,
         lease: Address::new(order.dapp_id, order.account_id).0,
@@ -1131,6 +1204,9 @@ fn rekey_commits_the_next_binding_once() {
     assert_eq!(active.current_spki_sha256, [10; 32]);
     let seller = wallet(c.seller);
     let (record, session, body) = successor(&c, order, 1, sha256(&opening), 0x51);
+    assert_eq!(session.endpoint, [0x51; 66]);
+    assert_ne!(session.endpoint, original.manifest.endpoint);
+    assert_eq!(record.session_sha256, session.sha256());
     // Not from the customer, nor while PENDING, nor after the paid end.
     assert_eq!(
         rekey_call(order, &s, wallet(1), body.clone(), T0 + 20).status_code,
@@ -1196,16 +1272,24 @@ fn rekey_commits_the_next_binding_once() {
     let out = rekey_call(order, &s, seller, body.clone(), T0 + 20);
     assert_eq!(out.status_code, 0, "{out:?}");
     assert!(out.outbound_intents.is_empty());
-    let [e] = &out.event_intents[..] else {
-        panic!()
-    };
+    let e = &out.event_intents[0];
+    assert_eq!(
+        t::joined_numbered(&out.event_intents, "tee.sandbox.session", "data"),
+        session.to_canonical()
+    );
     assert_eq!(e.event_name, REKEY);
     assert_eq!(
         t::fields(e),
         vec![
             ("binding_sha256".into(), record.sha256().to_vec()),
+            ("boot_sha256".into(), record.boot_sha256.to_vec()),
+            ("evidence_sha256".into(), record.evidence_sha256.to_vec()),
             ("generation".into(), 1u64.to_le_bytes().to_vec()),
             ("session_sha256".into(), session.sha256().to_vec()),
+            (
+                "signature".into(),
+                sk(30).sign(&record.sha256()).to_bytes().to_vec()
+            ),
         ]
     );
     let s1 = t::applied(&s, &out);
@@ -1220,6 +1304,17 @@ fn rekey_commits_the_next_binding_once() {
     assert_eq!(again.status_code, 0);
     assert!(again.event_intents.is_empty());
     assert_eq!(t::applied(&s1, &again), s1);
+    // X12: the SPKI is new against the stored one, not only against that of the original Delivery.
+    let (kept, mut same_key, _) = successor(&c, order, 2, record.sha256(), 0x52);
+    same_key.tls_spki_sha256 = [0x51; 32];
+    let kept = Rekey {
+        session_sha256: same_key.sha256(),
+        ..kept
+    };
+    let body = rekey_body(&original, &kept, &same_key, &sk(30));
+    let out = rekey_call(order, &s1, seller, body, T0 + 22);
+    assert_eq!(out.status_code, status::MALFORMED);
+    assert!(out.state_update.is_none() && out.event_intents.is_empty());
     // The next generation follows the committed one.
     let (_, _, next) = successor(&c, order, 2, record.sha256(), 0x52);
     let out = rekey_call(order, &s1, seller, next, T0 + 22);
@@ -1290,6 +1385,13 @@ const BOOK: [u8; 64] = [0x5b; 64];
 
 /// A delivered covered inference order whose Session holds the inference wallet key `pk(BUYER)`.
 fn covered_delivery() -> (AccountAddress, Vec<u8>, Delivery) {
+    covered_delivery_for(sandbox_records::BuyerWalletIdentity::LegacyPublicKey(pk(
+        BUYER,
+    )))
+}
+fn covered_delivery_for(
+    buyer_wallet: sandbox_records::BuyerWalletIdentity,
+) -> (AccountAddress, Vec<u8>, Delivery) {
     let x = inference_terms();
     let init = init_bytes(&x);
     let s = t::state(&deploy(&init, pk(1), pk(1), &sbc3::order_salt(&NONCE), R));
@@ -1298,7 +1400,7 @@ fn covered_delivery() -> (AccountAddress, Vec<u8>, Delivery) {
     let mut m = c.session(order);
     m.terms_sha256 = x.sha256();
     m.inference = Some(SessionInference {
-        buyer_wallet_pubkey: pk(BUYER),
+        buyer_wallet,
         recovery_capsule_sha256: [1; 32],
         inference_policy_sha256: x.inference_policy_sha256().unwrap(),
     });
@@ -1351,7 +1453,7 @@ fn authorization(
         T0 + 20,
     );
     c.value = vec![(SHELL_CURRENCY_ID, value)];
-    c.balance = vec![(SHELL_CURRENCY_ID, value)];
+    c.balance = vec![(SHELL_CURRENCY_ID, R + 2 * PAYOUT_FEE + value)];
     c
 }
 
@@ -1365,6 +1467,355 @@ fn authorize_call(
     value: u128,
 ) -> MessageOutput {
     t::call::<SandboxOrder>(s, authorization(order, from, d, o, signer, value))
+}
+
+#[test]
+fn covered_delivery_v2_uses_the_stable_buyer_wallet_and_original_accounting_key() {
+    use tee_market_api::wallet_account::multisig_identity;
+    let owner = Address::new([0x82; 32], [0x82; 32]);
+    let wallet_id = multisig_identity(owner, &[0xA2; 32], false);
+    let identity = sandbox_records::BuyerWalletIdentity::Stable {
+        wallet_id,
+        operational_key: pk(BUYER),
+        generation: 1,
+    };
+    let (order, state, delivery) = covered_delivery_for(identity);
+    // The exact committed Delivery retains its initial finalized authority;
+    // it does not change when the canonical Wallet later rotates its key.
+    let canonical = delivery.to_canonical();
+    assert_eq!(Delivery::from_canonical(&canonical).unwrap(), delivery);
+    let buyer = sbc3::wallet(&NETWORK, &vector(), &wallet_id).unwrap();
+    assert_ne!(buyer, wallet(BUYER));
+    let mut purchase = covered_order(order, &delivery);
+    purchase.buyer_wallet = buyer;
+    let result = authorize_call(order, &state, buyer, &delivery, &purchase, &sk(30), FEES);
+    assert_eq!(result.status_code, 0);
+    let after = State::from_bytes(&t::applied(&state, &result)).unwrap();
+    assert_eq!(after.authorizations.len(), 1);
+    assert_eq!(after.authorizations[0].0, purchase.sha256());
+    assert_eq!(after.delivery_sha256, delivery.sha256());
+    assert_eq!(result.outbound_intents.len(), 1);
+    let body = tee_market_api::codec::body_bytes(&result.outbound_intents[0].body).unwrap();
+    let referral = SandboxReferral::from_canonical(body).unwrap();
+    assert_eq!(referral.buyer_wallet, buyer);
+    assert_eq!(referral.beneficiary, wallet(SELLER));
+}
+
+#[test]
+fn fresh_v2_customer_can_cancel_before_principal_is_funded() {
+    use sandbox_records::{LeaseFundingWallet, OrderInitV2};
+    use tee_market_api::wallet_account::multisig_identity;
+    let owner = Address::new([0x83; 32], [0x83; 32]);
+    let deployment_nonce = [0xA4; 32];
+    let v2 = OrderInitV2 {
+        funding_wallet: LeaseFundingWallet {
+            owner: owner.0,
+            deployment_nonce,
+            migrate_boosts: false,
+            wallet_id: multisig_identity(owner, &deployment_nonce, false),
+        },
+        order: OrderInit {
+            network: NETWORK,
+            market_package_vector: vector(),
+            terms: terms(),
+        },
+    };
+    let payer = v2.funding_wallet.address(&v2.order).unwrap();
+    let init = v2.to_canonical();
+    let order = order_of(&init);
+    // The deploy's actual usable native reserve is separate from the quote.
+    let reserve = PAYOUT_FEE + tee_market_api::FEE_UNIT;
+    let created = t::init::<SandboxOrder>(deployment_call(
+        &init,
+        pk(1),
+        pk(1),
+        &sbc3::order_salt(&NONCE),
+        reserve,
+    ));
+    assert_eq!(created.status_code, 0);
+    let awaiting = t::state(&created);
+    assert_eq!(
+        State::from_bytes(&awaiting).unwrap().phase,
+        AWAITING_FUNDING
+    );
+    let mut call = Call::new(
+        order,
+        Caller::Internal(avm(Address(payer))),
+        id(SANDBOX_CLOSE),
+        common::abi_bytes(b"{}"),
+        T0 + 1,
+    );
+    call.balance = vec![(SHELL_CURRENCY_ID, reserve)];
+    call.fuel = 2 * tee_market_api::FEE_UNIT;
+    let closed = t::call::<SandboxOrder>(&awaiting, call.clone());
+    assert_eq!(closed.status_code, 0);
+    let after = t::applied(&awaiting, &closed);
+    assert_eq!(State::from_bytes(&after).unwrap().phase, CLOSED_PHASE);
+    let [pay] = closed.outbound_intents.as_slice() else {
+        panic!("one native refund")
+    };
+    assert_eq!(pay.destination, avm(Address(payer)));
+    assert_eq!(pay.extra, shell(reserve - PAYOUT_FEE));
+    let [closed_event] = closed.event_intents.as_slice() else {
+        panic!("one close event")
+    };
+    assert_eq!(closed_event.event_name, CLOSED);
+    assert_eq!(t::field(closed_event, "paid"), Some(0));
+    assert_eq!(t::field(closed_event, "rent_refund"), Some(0));
+    assert_eq!(t::field(closed_event, "refund"), Some(reserve - PAYOUT_FEE));
+    // Native funds that remain or arrive after close still use ordinary sweep.
+    let extra = PAYOUT_FEE + R;
+    let swept = sweep_call(order, &after, payer, extra);
+    assert_eq!(swept.status_code, 0);
+    assert_eq!(swept.outbound_intents[0].destination, avm(Address(payer)));
+    assert_eq!(swept.outbound_intents[0].extra, shell(R));
+    assert_eq!(
+        State::from_bytes(&t::applied(&after, &swept))
+            .unwrap()
+            .phase,
+        CLOSED_PHASE
+    );
+    // A routine cancellation with no useful remainder is still terminal.
+    call.balance = vec![(SHELL_CURRENCY_ID, 1)];
+    let closed_empty = t::call::<SandboxOrder>(&awaiting, call);
+    assert_eq!(closed_empty.status_code, 0);
+    assert!(closed_empty.outbound_intents.is_empty());
+    assert_eq!(
+        State::from_bytes(&t::applied(&awaiting, &closed_empty))
+            .unwrap()
+            .phase,
+        CLOSED_PHASE
+    );
+}
+
+#[test]
+fn fresh_operational_init_requires_v2() {
+    // Policy regression: old bytes are valid historical records, not an Init
+    // selector for creating a new lease on the fresh market.
+    let legacy = init_bytes(&terms());
+    let denied = t::init::<SandboxOrder>(deployment_call(
+        &legacy,
+        pk(1),
+        pk(1),
+        &sbc3::order_salt(&NONCE),
+        R + FEES,
+    ));
+    assert_eq!(denied.status_code, status::MALFORMED);
+    assert!(denied.state_update.is_none());
+}
+
+#[test]
+fn v2_lease_refunds_the_actual_stable_principal_payer_and_preserves_original_price() {
+    use sandbox_records::{BuyerWalletIdentity, LeaseFundingWallet, OrderInitV2};
+    use tee_market_api::wallet_account::multisig_identity;
+    let seller_id = multisig_identity(Address::new([0x84; 32], [0x84; 32]), &[0xA5; 32], false);
+    let stable_seller = sbc3::wallet(&NETWORK, &vector(), &seller_id).unwrap();
+    let x = Terms {
+        seller_wallet: stable_seller,
+        ..inference_terms()
+    };
+    let owner = Address::new([0x82; 32], [0x82; 32]);
+    let deployment_nonce = [0xA2; 32];
+    let wallet_id = multisig_identity(owner, &deployment_nonce, false);
+    let v2 = OrderInitV2 {
+        funding_wallet: LeaseFundingWallet {
+            owner: owner.0,
+            deployment_nonce,
+            migrate_boosts: false,
+            wallet_id,
+        },
+        order: OrderInit {
+            network: NETWORK,
+            market_package_vector: vector(),
+            terms: x.clone(),
+        },
+    };
+    let payer = v2.funding_wallet.address(&v2.order).unwrap();
+    assert_ne!(payer, wallet(1));
+    let init = v2.to_canonical();
+    assert_eq!(OrderInitV2::from_canonical(&init).unwrap(), v2);
+    let order = order_of(&init);
+    // Native deployment reserve is not principal, even if larger than rent.
+    let out = deploy(&init, pk(1), pk(1), &sbc3::order_salt(&NONCE), FEES);
+    assert_eq!(out.status_code, 0);
+    let reconstructed = t::joined_numbered(&out.event_intents, "tee.sandbox.order_init", "data");
+    assert_eq!(reconstructed, init);
+    assert_eq!(OrderInitV2::from_canonical(&reconstructed).unwrap(), v2);
+    assert!(out.event_intents.len() <= 256);
+    assert!(out
+        .event_intents
+        .iter()
+        .all(|e| e.fields_binary.len() <= 500));
+    assert!(!out
+        .event_intents
+        .iter()
+        .any(|e| e.event_name == "tee.sandbox.terms"));
+    let awaiting = t::state(&out);
+    let s = State::from_bytes(&awaiting).unwrap();
+    assert_eq!(
+        (s.phase, s.rent, s.customer_wallet),
+        (AWAITING_FUNDING, R, payer)
+    );
+    let mut fund = Call::new(
+        order,
+        Caller::Internal(avm(Address(payer))),
+        id(SANDBOX_FUND),
+        common::abi_bytes(b"{}"),
+        T0 + 1,
+    );
+    fund.value = vec![(SHELL_CURRENCY_ID, R)];
+    fund.balance = vec![(SHELL_CURRENCY_ID, FEES + R)];
+    fund.fuel = tee_market_api::FEE_UNIT;
+    let funded_out = t::call::<SandboxOrder>(&awaiting, fund.clone());
+    assert_eq!(funded_out.status_code, 0);
+    assert!(funded_out.outbound_intents.is_empty());
+    let funded = t::state(&funded_out);
+    let s = State::from_bytes(&funded).unwrap();
+    assert_eq!((s.phase, s.rent, s.customer_wallet), (PENDING, R, payer));
+    let e = &funded_out.event_intents[0];
+    assert_eq!(e.event_name, FUNDED);
+    assert_eq!(t::field(e, "rent"), Some(R));
+    assert_eq!(t::fields(e)[0], ("payer".into(), payer.to_vec()));
+    // An ordinary network sponsor tops up the native budget, without becoming
+    // a principal payer or changing the immutable refund destination.
+    let top = tee_market_api::FEE_UNIT;
+    let mut network = Call::new(
+        order,
+        Caller::Internal(avm(Address(wallet(9)))),
+        method::RECEIVE,
+        tee_market_api::RECEIVE_BODY.to_vec(),
+        T0 + 2,
+    );
+    network.value = vec![(SHELL_CURRENCY_ID, top)];
+    network.balance = vec![(SHELL_CURRENCY_ID, FEES + R + top)];
+    network.fuel = 2 * tee_market_api::FEE_UNIT;
+    let topped_out = t::call::<SandboxOrder>(&funded, network.clone());
+    assert_eq!(topped_out.status_code, 0);
+    let topped = t::applied(&funded, &topped_out);
+    assert_eq!(State::from_bytes(&topped).unwrap(), s);
+    // The dedicated inference Wallet and its accepted Session accounting
+    // key are independent of the actual lease principal payer.
+    let inference_wallet_id = multisig_identity(owner, &[0xA3; 32], false);
+    let inference_buyer = sbc3::wallet(&NETWORK, &vector(), &inference_wallet_id).unwrap();
+    assert_ne!(inference_buyer, payer);
+    let seller = Seller::new(SELLER);
+    let mut manifest = seller.session(order);
+    manifest.terms_sha256 = x.sha256();
+    manifest.seller_wallet = stable_seller;
+    manifest.inference = Some(SessionInference {
+        buyer_wallet: BuyerWalletIdentity::Stable {
+            wallet_id: inference_wallet_id,
+            operational_key: pk(BUYER),
+            generation: 1,
+        },
+        recovery_capsule_sha256: [1; 32],
+        inference_policy_sha256: x.inference_policy_sha256().unwrap(),
+    });
+    let delivery = Delivery {
+        manifest,
+        attestation_challenge: [1; 32],
+        evidence_sha256: [2; 32],
+    };
+    let opening = delivery.to_canonical();
+    let pre = Preimage {
+        kind: sbc3::LEASE_DELIVERED,
+        scope: sbc3::scope(&NETWORK, &addr(order).0, &stable_seller),
+        issued_at: seller.issued_at,
+        digest: sha256(&opening),
+        aux: seller_id,
+    };
+    let cert = Certificate {
+        signature: sk(seller.parent).sign(&sha256(&pre.to_bytes())).to_bytes(),
+        preimage: pre,
+    }
+    .to_bytes();
+    let carrier = Carrier {
+        registration: seller.registration(),
+        certificate: cert,
+        delivery: Some(&opening),
+    };
+    let mut delivered_call = Call::new(
+        order,
+        Caller::Internal(avm(Address(stable_seller))),
+        method::STREAM_INVOICE,
+        common::abi_bytes(&carrier.encode()),
+        T0 + 10,
+    );
+    delivered_call.balance = vec![(SHELL_CURRENCY_ID, FEES + R + top)];
+    delivered_call.fuel = 12 * tee_market_api::FEE_UNIT;
+    let delivered_out = t::call::<SandboxOrder>(&topped, delivered_call.clone());
+    assert_eq!(delivered_out.status_code, 0);
+    let active = t::state(&delivered_out);
+    let s = State::from_bytes(&active).unwrap();
+    assert_eq!(
+        (s.phase, s.customer_wallet, s.delivery_sha256),
+        (ACTIVE, payer, delivery.sha256())
+    );
+    let mut purchase = covered_order(order, &delivery);
+    purchase.buyer_wallet = inference_buyer;
+    purchase.terms_sha256 = x.sha256();
+    let mut authorize = authorization(
+        order,
+        inference_buyer,
+        &delivery,
+        &purchase,
+        &sk(30),
+        SANDBOX_REFERRAL_FUNDING,
+    );
+    authorize.balance = vec![(SHELL_CURRENCY_ID, FEES + R + top + SANDBOX_REFERRAL_FUNDING)];
+    authorize.fuel = 12 * tee_market_api::FEE_UNIT;
+    let authorized_out = t::call::<SandboxOrder>(&active, authorize.clone());
+    assert_eq!(authorized_out.status_code, 0);
+    let authorized = t::state(&authorized_out);
+    let a = State::from_bytes(&authorized).unwrap();
+    assert_eq!(a.customer_wallet, payer);
+    assert_eq!(a.authorizations[0].0, purchase.sha256());
+    let body = tee_market_api::codec::body_bytes(&authorized_out.outbound_intents[0].body).unwrap();
+    assert_eq!(
+        SandboxReferral::from_canonical(body).unwrap().buyer_wallet,
+        inference_buyer
+    );
+    let mut close_call = Call::new(
+        order,
+        Caller::Internal(avm(Address(payer))),
+        id(SANDBOX_CLOSE),
+        common::abi_bytes(b"{}"),
+        T0 + 20,
+    );
+    close_call.balance = vec![(SHELL_CURRENCY_ID, FEES + R + top)];
+    close_call.fuel = 2 * tee_market_api::FEE_UNIT;
+    let closed = t::call::<SandboxOrder>(&authorized, close_call.clone());
+    assert_eq!(closed.status_code, 0);
+    assert_eq!(
+        State::from_bytes(&t::state(&closed)).unwrap().phase,
+        CLOSED_PHASE
+    );
+    let paid = 10 * 5;
+    let refund = FEES + R + top - paid - 2 * PAYOUT_FEE;
+    assert_eq!(closed.outbound_intents.len(), 2);
+    for (out, address, amount) in [
+        (&closed.outbound_intents[0], stable_seller, paid),
+        (&closed.outbound_intents[1], payer, refund),
+    ] {
+        assert_eq!(out.destination, avm(Address(address)));
+        assert_eq!(out.extra, shell(amount));
+    }
+    assert_eq!(
+        t::field(&closed.event_intents[0], "rent_refund"),
+        Some(R - paid)
+    );
+    if let Some(path) = std::env::var_os("SANDBOX_V2_LEASE_FUNDING_VECTORS") {
+        let vectors = t::vector::<SandboxOrder>("v2-initial-principal", &awaiting, &fund)
+            + &t::vector::<SandboxOrder>("v2-network-topup", &funded, &network)
+            + &t::vector::<SandboxOrder>("v2-delivery", &topped, &delivered_call)
+            + &t::vector::<SandboxOrder>(
+                "v2-independent-inference-authorization",
+                &active,
+                &authorize,
+            )
+            + &t::vector::<SandboxOrder>("v2-close-actual-payer", &authorized, &close_call);
+        std::fs::write(path, vectors).unwrap();
+    }
 }
 
 /// Opt-in SDK vectors of `tests/storage_footprint.py` on an order that already holds each given
@@ -1422,8 +1873,13 @@ fn storage_vectors() {
 #[test]
 fn covered_authorization_is_committed_once_and_notifies_the_book() {
     let (order, s, d) = covered_delivery();
+    assert_eq!(d.manifest.endpoint, [0xa7; 66]);
+    assert_eq!(
+        State::from_bytes(&s).unwrap().current_session_sha256,
+        d.manifest.sha256()
+    );
     let o = covered_order(order, &d);
-    let cost = FUEL + common::DELIVERY_FEE + tee_market_api::CALLBACK_FEE;
+    let cost = SANDBOX_REFERRAL_FUNDING;
     let buyer = wallet(BUYER);
     let signer = sk(30);
     // Another caller, another signer, a foreign field, a short reserve.
@@ -1458,6 +1914,11 @@ fn covered_authorization_is_committed_once_and_notifies_the_book() {
             status::MALFORMED
         );
     }
+    let mut short = authorization(order, buyer, &d, &o, &signer, cost);
+    short.balance = vec![(SHELL_CURRENCY_ID, R + 2 * PAYOUT_FEE + cost - 1)];
+    let rejected = t::call::<SandboxOrder>(&s, short);
+    assert_eq!(rejected.status_code, status::NOT_COVERED);
+    assert!(rejected.outbound_intents.is_empty());
     let out = authorize_call(order, &s, buyer, &d, &o, &signer, cost);
     assert_eq!(out.status_code, 0, "{out:?}");
     let [m] = &out.outbound_intents[..] else {
@@ -1465,6 +1926,7 @@ fn covered_authorization_is_committed_once_and_notifies_the_book() {
     };
     assert_eq!(addr(m.destination).0, BOOK);
     assert_eq!(m.method_id, id(MARKET_SANDBOX_REFERRAL));
+    assert_eq!(m.fuel_fee_shells, SANDBOX_REFERRAL_FUEL);
     assert!(m.extra.is_empty());
     let referral =
         SandboxReferral::from_canonical(tee_market_api::codec::body_bytes(&m.body).unwrap())
@@ -1575,7 +2037,7 @@ fn refused(
 fn a_proved_refused_referral_is_resent_by_the_identical_authorization() {
     let (order, s, d) = covered_delivery();
     let o = covered_order(order, &d);
-    let cost = FUEL + common::DELIVERY_FEE + tee_market_api::CALLBACK_FEE;
+    let cost = SANDBOX_REFERRAL_FUNDING;
     let buyer = wallet(BUYER);
     let signer = sk(30);
     let out = authorize_call(order, &s, buyer, &d, &o, &signer, cost);
@@ -1754,7 +2216,7 @@ fn a_refused_release_changes_nothing_and_may_be_sent_again() {
         order: 7,
     }
     .to_canonical();
-    let cost = FUEL + common::DELIVERY_FEE + tee_market_api::CALLBACK_FEE;
+    let cost = SANDBOX_RELEASE_DAUGHTER_FUNDING;
     assert_eq!(release(order, &after, &req, cost).status_code, 0);
 }
 
@@ -1852,60 +2314,562 @@ fn sweep_rules() {
     );
 }
 
-/// Close returns every remaining customer-owned SHELL after its actual outgoing debit;
-/// with nothing left, an ACTIVE close still commits CLOSED without a payment.
+/// Close settles the prepaid principal exactly, returns the full remaining
+/// customer-owned balance after actual outgoing funding, and does not close
+/// when the principal or its mandatory route funding is absent.
 #[test]
 fn close_returns_the_whole_customer_remainder() {
     let customer = wallet(1);
-    let balance = R + FEES;
     let (order, pending) = created();
     let (_, active, _) = delivered();
-    for s in [&pending, &active] {
-        let amount = balance - SWEEP_COST;
-        let out = close(order, s, customer, T0 + 11);
-        assert_eq!(out.status_code, 0, "{out:?}");
-        let [pay] = &out.outbound_intents[..] else {
-            panic!("{out:?}")
-        };
-        assert_eq!(addr(pay.destination).0, customer);
-        assert_eq!(pay.method_id, method::RECEIVE);
-        assert_eq!(pay.extra.len(), 1);
-        assert_eq!(pay.extra[0].amount, amount);
-        assert!(out.callback_intents.is_empty());
-        let [e] = &out.event_intents[..] else {
-            panic!()
-        };
-        assert_eq!(e.event_name, CLOSED);
-        assert_eq!(t::field(e, "refund"), Some(amount));
-        let after = State::from_bytes(&t::applied(s, &out)).unwrap();
-        assert_eq!(after.phase, CLOSED_PHASE);
-    }
-    // Nothing left after the native debit: an ACTIVE close still closes and sends nothing.
-    for b in [0, SWEEP_COST] {
-        let out = invoke(
+    let end = T0 + 10 + 3_600;
+    let submit = |state: &[u8], from, at, balance| {
+        invoke(
             order,
-            &active,
-            wallet(9),
+            state,
+            from,
             id(SANDBOX_CLOSE),
             common::abi_bytes(b"{}"),
-            T0 + 10 + 3_600,
-            b,
+            at,
+            balance,
+        )
+    };
+    for (state, from, at, earned, routes) in [
+        (&pending, customer, T0 + 1, 0, 1),
+        (&active, customer, T0 + 10, 0, 1),
+        (&active, customer, T0 + 11, 5, 2),
+        (&active, customer, T0 + 310, 1500, 2),
+        (&active, wallet(SELLER), end, R, 1),
+        (&active, wallet(9), end + 123, R, 1),
+    ] {
+        let need = R + routes * SWEEP_COST;
+        let short = submit(state, from, at, need - 1);
+        assert_eq!(short.status_code, status::NOT_COVERED);
+        assert!(
+            short.state_update.is_none()
+                && short.outbound_intents.is_empty()
+                && short.event_intents.is_empty()
         );
+        let out = submit(state, from, at, need);
         assert_eq!(out.status_code, 0, "{out:?}");
-        assert!(out.outbound_intents.is_empty() && out.callback_intents.is_empty());
-        assert_eq!(t::field(&out.event_intents[0], "refund"), Some(0));
+        let principal_refund = R - earned;
+        let payments: Vec<_> = out
+            .outbound_intents
+            .iter()
+            .map(|m| {
+                assert_eq!(m.method_id, method::RECEIVE);
+                assert_eq!(m.fuel_fee_shells, FUEL);
+                (addr(m.destination).0, m.extra[0].amount)
+            })
+            .collect();
+        let expected: Vec<_> = [(wallet(SELLER), earned), (customer, principal_refund)]
+            .into_iter()
+            .filter(|(_, a)| *a != 0)
+            .collect();
+        assert_eq!(payments, expected);
+        assert!(out.callback_intents.is_empty());
+        let [e] = &out.event_intents[..] else {
+            panic!("one closure")
+        };
+        assert_eq!(e.event_name, CLOSED);
+        assert_eq!(t::field(e, "paid"), Some(earned));
+        assert_eq!(t::field(e, "rent_refund"), Some(principal_refund));
+        assert_eq!(t::field(e, "refund"), Some(principal_refund));
+        assert!(t::event_size(e) <= 500);
+        let closed = t::applied(state, &out);
+        assert_eq!(State::from_bytes(&closed).unwrap().phase, CLOSED_PHASE);
+        assert_eq!(
+            submit(&closed, customer, at + 1, u128::MAX).status_code,
+            status::CLOSED
+        );
+    }
+    let balance = R + FEES;
+    let out = submit(&active, customer, T0 + 11, balance);
+    assert_eq!(
+        out.outbound_intents[1].extra[0].amount,
+        balance - 5 - 2 * SWEEP_COST
+    );
+    // At full expiry a surplus at or below its routing cost remains sweepable;
+    // principal is still paid in full and not reduced to fund another route.
+    let out = submit(&active, wallet(9), end, R + 2 * SWEEP_COST);
+    assert_eq!(out.outbound_intents.len(), 1);
+    assert_eq!(out.outbound_intents[0].extra[0].amount, R);
+    let out = submit(&active, wallet(9), end, R + 2 * SWEEP_COST + 1);
+    assert_eq!(out.outbound_intents[1].extra[0].amount, 1);
+}
+
+/// The retired receipt byte is not accepted by the current state layout.
+#[test]
+fn the_retired_payment_byte_is_refused() {
+    let (_, mut s) = created();
+    assert!(State::from_bytes(&s).is_some());
+    for value in [0, 1, 2] {
+        s.push(value);
+        assert!(State::from_bytes(&s).is_none());
+        s.pop();
     }
 }
 
-/// The retired receipt byte is read for state compatibility and is not retained.
+mod authority;
+mod foreign_records;
+mod literal_records;
+mod order_bounds;
+
+/// Export the existing SDK check-contract-tests format for the opaque-address
+/// lifecycle. No output is written unless the caller requests a capture path.
 #[test]
-fn the_retired_payment_byte_is_read_and_cleared() {
-    let (_, mut s) = created();
-    s[STATE_LEN - 1] = 1;
-    let state = State::from_bytes(&s).unwrap();
-    let mut expected = s.clone();
-    expected[STATE_LEN - 1] = 0;
-    assert_eq!(state.to_bytes(), expected);
-    s[STATE_LEN - 1] = 2;
-    assert!(State::from_bytes(&s).is_none());
+fn opaque_address_lifecycle_sdk_vectors() {
+    let Some(path) = std::env::var_os("SANDBOX_ORDER_OPAQUE_VECTORS") else {
+        return;
+    };
+    let init = init_bytes(&terms());
+    let order = order_of(&init);
+    let body = t::envelope(PACKAGE, pk(1), &sbc3::order_salt(&NONCE), &init);
+    // Use the canonical external frame layout already exercised by the
+    // verifier's SDK fixtures; Init is customer-signed, unlike the next steps.
+    let mut base = Call::new(order, Caller::Internal(order), 0, Vec::new(), T0);
+    base.balance = vec![(SHELL_CURRENCY_ID, R + FEES)];
+    let mut raw = t::raw_input(&[], &base);
+    let length_at = 260 + 2 + 20 * base.balance.len() + 4;
+    let mut wire = vec![0; 192];
+    wire[0] = 1; // external
+    wire[1] = 3; // signed external + deploy (both flags are mandatory here)
+    wire[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    wire[40..44].copy_from_slice(&T0.to_le_bytes());
+    wire[44..48].copy_from_slice(&(T0 + 100).to_le_bytes());
+    wire[48..80].copy_from_slice(&order.dapp_id);
+    wire[80..112].copy_from_slice(&order.account_id);
+    wire[112..144].copy_from_slice(&pk(1));
+    wire[144..146].copy_from_slice(&64u16.to_le_bytes());
+    wire.extend_from_slice(&body);
+    wire.extend_from_slice(&[0; 64]);
+    raw[52] = 1; // external caller
+    raw[60..124].fill(0);
+    raw[124..156].copy_from_slice(&pk(1));
+    raw.truncate(length_at);
+    raw.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&wire);
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    let out = SandboxOrder::init(decode_message_input(&raw).unwrap());
+    assert_eq!(out.status_code, 0, "{out:?}");
+    let mut vectors = format!(
+        "{{\"name\":\"opaque-order-init\",\"entrypoint\":\"init\",\"input\":\"{}\",\"output\":\"{}\",\"vm_status\":0,\"fuel_budget\":1031871955,\"output_cap\":1048576,\"direct\":true}}\n",
+        hex(&raw), hex(&encode_message_output(&out).unwrap()),
+    );
+    let state = t::state(&out);
+    let seller = Seller::new(SELLER);
+    let opening = seller.opening(order);
+    let mut call = Call::new(
+        order,
+        Caller::Internal(avm(Address(wallet(SELLER)))),
+        method::STREAM_INVOICE,
+        seller.body(order, &opening),
+        T0 + 10,
+    );
+    call.balance = vec![(SHELL_CURRENCY_ID, R + FEES)];
+    let delivered = t::call::<SandboxOrder>(&state, call.clone());
+    assert_eq!(delivered.status_code, 0, "{delivered:?}");
+    vectors.push_str(&t::vector::<SandboxOrder>(
+        "opaque-order-delivery",
+        &state,
+        &call,
+    ));
+    let state = t::applied(&state, &delivered);
+    let (_, _, rekey) = successor(&seller, order, 1, sha256(&opening), 0x51);
+    call.method = id(SANDBOX_REKEY);
+    call.body = rekey;
+    call.time = T0 + 20;
+    let rekeyed = t::call::<SandboxOrder>(&state, call.clone());
+    assert_eq!(rekeyed.status_code, 0, "{rekeyed:?}");
+    vectors.push_str(&t::vector::<SandboxOrder>(
+        "opaque-order-rekey",
+        &state,
+        &call,
+    ));
+    let (covered, state, delivery) = covered_delivery();
+    let authorization = covered_order(covered, &delivery);
+    let signature = sk(30).sign(&authorization.sha256()).to_bytes();
+    let body = AuthorizeOrder {
+        delivery,
+        order: authorization,
+        signature,
+    }
+    .to_canonical();
+    let cost = SANDBOX_REFERRAL_FUNDING;
+    let mut call = Call::new(
+        covered,
+        Caller::Internal(avm(Address(wallet(BUYER)))),
+        id(SANDBOX_AUTHORIZE_ORDER),
+        common::abi_bytes(&body),
+        T0 + 20,
+    );
+    call.value = vec![(SHELL_CURRENCY_ID, cost)];
+    call.balance = vec![(SHELL_CURRENCY_ID, R + 2 * PAYOUT_FEE + cost)];
+    let authorized = t::call::<SandboxOrder>(&state, call.clone());
+    assert_eq!(authorized.status_code, 0, "{authorized:?}");
+    vectors.push_str(&t::vector::<SandboxOrder>(
+        "opaque-order-authorize",
+        &state,
+        &call,
+    ));
+    std::fs::write(path, vectors).unwrap();
+}
+
+/// Opt-in SDK replay for per-second escrow funding and closure, using only synthetic fixtures.
+#[test]
+fn seconds_settlement_vectors() {
+    let Ok(path) = std::env::var("SANDBOX_SECONDS_VECTORS") else {
+        return;
+    };
+    let (order, pending) = created();
+    let (_, active, seller) = delivered();
+    let mut vectors = String::new();
+    let mut add = |name: &str, state: &[u8], from, at, method, body: Vec<u8>, balance| {
+        let mut c = Call::new(
+            order,
+            Caller::Internal(avm(Address(from))),
+            method,
+            body,
+            at,
+        );
+        c.balance = vec![(SHELL_CURRENCY_ID, balance)];
+        vectors += &t::vector::<SandboxOrder>(name, state, &c);
+    };
+    for (name, balance) in [
+        ("delivery-short", R + 2 * PAYOUT_FEE - 1),
+        ("delivery-funded", R + 2 * PAYOUT_FEE),
+    ] {
+        add(
+            name,
+            &pending,
+            wallet(SELLER),
+            T0 + 10,
+            method::STREAM_INVOICE,
+            seller.body(order, &seller.opening(order)),
+            balance,
+        );
+    }
+    let end = T0 + 10 + 3600;
+    for (name, state, from, time, amount) in [
+        ("pending", &pending, wallet(1), T0 + 1, R + PAYOUT_FEE),
+        ("same-second", &active, wallet(1), T0 + 10, R + PAYOUT_FEE),
+        (
+            "early-short",
+            &active,
+            wallet(1),
+            T0 + 11,
+            R + 2 * PAYOUT_FEE - 1,
+        ),
+        ("early", &active, wallet(1), T0 + 11, R + 2 * PAYOUT_FEE),
+        (
+            "early-300",
+            &active,
+            wallet(1),
+            T0 + 310,
+            R + 2 * PAYOUT_FEE,
+        ),
+        (
+            "outside-early",
+            &active,
+            wallet(9),
+            end - 1,
+            R + 2 * PAYOUT_FEE,
+        ),
+        ("end", &active, wallet(9), end, R + PAYOUT_FEE),
+        ("delayed", &active, wallet(9), end + 123, R + PAYOUT_FEE),
+    ] {
+        add(
+            name,
+            state,
+            from,
+            time,
+            id(SANDBOX_CLOSE),
+            common::abi_bytes(b"{}"),
+            amount,
+        );
+    }
+    let closed = t::applied(&active, &close(order, &active, wallet(1), T0 + 11));
+    add(
+        "repeated-close",
+        &closed,
+        wallet(1),
+        end,
+        id(SANDBOX_CLOSE),
+        common::abi_bytes(b"{}"),
+        R + 2 * PAYOUT_FEE,
+    );
+    let (order, s, d) = covered_delivery();
+    let o = covered_order(order, &d);
+    let cost = SANDBOX_REFERRAL_FUNDING;
+    let c = authorization(order, wallet(BUYER), &d, &o, &sk(30), cost);
+    let mut short = c.clone();
+    short.balance = vec![(SHELL_CURRENCY_ID, R + 2 * PAYOUT_FEE + cost - 1)];
+    vectors += &t::vector::<SandboxOrder>("authorization-short", &s, &short);
+    vectors += &t::vector::<SandboxOrder>("authorization-funded", &s, &c);
+    std::fs::write(path, vectors).unwrap();
+}
+
+#[test]
+fn measured_referral_retry_and_daughter_routes_preserve_the_other_lease_obligations() {
+    use tee_market_api::{CALLBACK_FEE, DELIVERY_FEE, FEE_UNIT};
+    let (order, active, delivery) = covered_delivery();
+    let a = covered_order(order, &delivery);
+    let b = CoveredOrder {
+        nonce: a.nonce + 1,
+        authorization_id: [0x91; 32],
+        ..a.clone()
+    };
+    let buyer = wallet(BUYER);
+    let signer = sk(30);
+    let referral = SANDBOX_REFERRAL_FUNDING;
+    let release = SANDBOX_RELEASE_DAUGHTER_FUNDING;
+    assert_eq!(
+        (SANDBOX_REFERRAL_FUEL, SANDBOX_RELEASE_DAUGHTER_FUEL),
+        (2_200_000_000, 3 * FEE_UNIT)
+    );
+    assert_eq!((referral, release), (4_200_000_000, 5 * FEE_UNIT));
+    assert_eq!(
+        referral,
+        SANDBOX_REFERRAL_FUEL + CALLBACK_FEE + DELIVERY_FEE
+    );
+    assert_eq!(
+        release,
+        SANDBOX_RELEASE_DAUGHTER_FUEL + CALLBACK_FEE + DELIVERY_FEE
+    );
+    let first = authorize_call(order, &active, buyer, &delivery, &a, &signer, referral);
+    let one = t::applied(&active, &first);
+    let second = authorize_call(order, &one, buyer, &delivery, &b, &signer, referral);
+    let two = t::applied(&one, &second);
+    let rejected = outcome(order, &two, BOOK, referral_handler(0), order, 1001);
+    let mut vectors = String::new();
+    let try_referral = |state: &[u8], balance: u128| {
+        let mut c = authorization(order, buyer, &delivery, &a, &signer, referral);
+        c.balance = if balance == 0 {
+            Vec::new()
+        } else {
+            vec![(SHELL_CURRENCY_ID, balance)]
+        };
+        c.value = if balance == 0 {
+            Vec::new()
+        } else {
+            vec![(SHELL_CURRENCY_ID, referral.min(balance))]
+        };
+        let o = t::call::<SandboxOrder>(state, c.clone());
+        (c, o)
+    };
+    let state = State::from_bytes(&rejected).unwrap();
+    assert_eq!(state.rent, R);
+    assert_eq!(
+        state.authorizations,
+        vec![(a.sha256(), true), (b.sha256(), false)]
+    );
+    let need = R + 2 * PAYOUT_FEE + referral;
+    let (c, o) = try_referral(&rejected, need - 1);
+    assert_eq!(o.status_code, status::NOT_COVERED);
+    assert!(
+        o.state_update.is_none()
+            && o.event_intents.is_empty()
+            && o.outbound_intents.is_empty()
+            && o.callback_intents.is_empty()
+    );
+    vectors += &t::vector::<SandboxOrder>("active-referral-retry-one-short", &rejected, &c);
+    let (c, o) = try_referral(&rejected, need);
+    assert_eq!(o.status_code, 0);
+    assert!(o.event_intents.is_empty());
+    assert_eq!(o.outbound_intents, first.outbound_intents);
+    assert_eq!(o.callback_intents, first.callback_intents);
+    let restored = t::applied(&rejected, &o);
+    assert_eq!(restored, two, "only the original failed bit changes");
+    vectors += &t::vector::<SandboxOrder>("active-referral-retry-exact", &rejected, &c);
+    // Identical committed authorization needs no second funds and emits no
+    // effects. Even a zero native balance must not consume rent or retry.
+    let (c, o) = try_referral(&restored, 0);
+    assert_eq!(t::applied(&restored, &o), restored);
+    assert!(
+        o.outbound_intents.is_empty()
+            && o.callback_intents.is_empty()
+            && o.event_intents.is_empty()
+    );
+    vectors += &t::vector::<SandboxOrder>("active-referral-replay-zero-balance", &restored, &c);
+    // Independent branch from the proved refusal: close pays exactly the
+    // same lease obligations irrespective of referral retry state.
+    let closing = close(order, &rejected, wallet(1), T0 + 20);
+    let same = close(order, &active, wallet(1), T0 + 20);
+    assert_eq!(closing.outbound_intents, same.outbound_intents);
+    let closed = t::applied(&rejected, &closing);
+    let (c, o) = try_referral(&closed, referral - 1);
+    assert_eq!(o.status_code, status::NOT_COVERED);
+    assert!(o.state_update.is_none() && o.outbound_intents.is_empty());
+    vectors += &t::vector::<SandboxOrder>("closed-referral-retry-one-short", &closed, &c);
+    let (c, o) = try_referral(&closed, referral);
+    assert_eq!(o.status_code, 0);
+    assert_eq!(o.outbound_intents, first.outbound_intents);
+    assert!(o.event_intents.is_empty());
+    vectors += &t::vector::<SandboxOrder>("closed-referral-retry-exact", &closed, &c);
+    let settled = t::applied(&closed, &o);
+    let req = SandboxReleaseDaughter {
+        operator: [0x66; 32],
+        order: 7,
+    }
+    .to_canonical();
+    for (name, funding) in [
+        ("closed-daughter-one-short", release - 1),
+        ("closed-daughter-exact", release),
+    ] {
+        let mut c = Call::new(
+            order,
+            Caller::Internal(t::at(5)),
+            id(SANDBOX_RELEASE_DAUGHTER),
+            common::abi_bytes(&req),
+            T0 + 21,
+        );
+        c.value = vec![(SHELL_CURRENCY_ID, funding)];
+        c.balance = c.value.clone();
+        let o = t::call::<SandboxOrder>(&settled, c.clone());
+        if funding < release {
+            assert_eq!(o.status_code, status::NOT_COVERED);
+            assert!(
+                o.state_update.is_none()
+                    && o.outbound_intents.is_empty()
+                    && o.callback_intents.is_empty()
+            );
+        } else {
+            assert_eq!(t::applied(&settled, &o), settled);
+            let [m] = o.outbound_intents.as_slice() else {
+                panic!("single release")
+            };
+            assert_eq!(m.fuel_fee_shells, SANDBOX_RELEASE_DAUGHTER_FUEL);
+            assert!(m.extra.is_empty());
+            assert_eq!(o.callback_intents.len(), 1);
+        }
+        vectors += &t::vector::<SandboxOrder>(name, &settled, &c);
+    }
+    if let Some(path) = std::env::var_os("SANDBOX_FUNDING_REGRESSION_VECTORS") {
+        std::fs::write(path, vectors).unwrap();
+    }
+}
+
+#[test]
+fn configured_root_order_retains_full_vector_and_authorization_layout() {
+    let mut raw = vector().to_vec();
+    raw.extend_from_slice(b"ROOT");
+    raw.extend_from_slice(&[0x91; 32]);
+    let anchored = sbc3::Vector::parse(&raw).unwrap();
+    let mut terms = terms();
+    terms.seller_wallet = sbc3::wallet(&NETWORK, &anchored, &pk(5)).unwrap();
+    let init = OrderInit {
+        network: NETWORK,
+        market_package_vector: anchored,
+        terms,
+    };
+    let bytes = init.to_canonical();
+    let out = deploy(&bytes, pk(1), pk(1), &sbc3::order_salt(&NONCE), R + FEES);
+    assert_eq!(out.status_code, 0);
+    let data = t::state(&out);
+    assert_eq!(data.len(), CONFIGURED_STATE_LEN);
+    let mut state = State::from_bytes(&data).unwrap();
+    assert_eq!(state.vector, anchored);
+    assert_eq!(
+        state.customer_wallet,
+        sbc3::wallet(&NETWORK, &anchored, &pk(1)).unwrap()
+    );
+    assert_ne!(state.customer_wallet, wallet(1));
+    state.authorizations.push(([0x31; 32], false));
+    state.authorizations.push(([0x32; 32], true));
+    let encoded = state.to_bytes();
+    assert_eq!(encoded.len(), CONFIGURED_STATE_LEN + 2 * AUTHORIZATION_LEN);
+    assert_eq!(State::from_bytes(&encoded).unwrap(), state);
+    let mut malformed = encoded.clone();
+    malformed[1 + 32 + 352] ^= 1;
+    assert!(State::from_bytes(&malformed).is_none());
+    malformed = encoded;
+    malformed[1 + 32 + 356..1 + 32 + 388].fill(0);
+    assert!(State::from_bytes(&malformed).is_none());
+}
+
+#[test]
+fn ordinary_funded_referral_callback_exact_output_modes() {
+    let (order, mut state, delivery) = covered_delivery();
+    let buyer = wallet(BUYER);
+    let signer = sk(30);
+    let mut requests = Vec::new();
+    let first = covered_order(order, &delivery);
+    for i in 0..3u8 {
+        let purchase = CoveredOrder {
+            nonce: first.nonce + u64::from(i),
+            authorization_id: [0x1d + i; 32],
+            ..first.clone()
+        };
+        let sent = authorize_call(
+            order,
+            &state,
+            buyer,
+            &delivery,
+            &purchase,
+            &signer,
+            SANDBOX_REFERRAL_FUNDING,
+        );
+        assert_eq!(sent.status_code, 0);
+        assert_eq!(sent.outbound_intents.len(), 1);
+        let handler = sent.callback_intents[0].handler_method_id;
+        requests.push((sent.outbound_intents[0].destination, handler));
+        state = t::applied(&state, &sent);
+    }
+    let mut vectors = String::new();
+    for (i, outcome) in [(0usize, 0u32), (1, status::CLOSED)] {
+        let (from, handler) = requests[i];
+        for (mode, shape) in [
+            (StateOutputMode::FullReplace, "full"),
+            (StateOutputMode::DataPatchList, "patch"),
+        ] {
+            let mut c = Call::new(order, Caller::Internal(from), handler, Vec::new(), T0 + 20);
+            c.callback = Some(CallbackHeader {
+                cause_msg_hash: [0xcc + i as u8; 32],
+                cause_address: order,
+                status_code: outcome,
+            });
+            c.mode = mode;
+            c.fuel = tee_market_api::CALLBACK_FEE;
+            let direct = t::call::<SandboxOrder>(&state, c.clone());
+            assert_eq!(direct.status_code, 0);
+            assert!(direct.outbound_intents.is_empty());
+            if outcome == 0 {
+                assert!(direct.event_intents.is_empty());
+            } else {
+                assert_eq!(direct.event_intents.len(), 1);
+            }
+            let actual = t::applied(&state, &direct);
+            let before = State::from_bytes(&state).unwrap();
+            let after = State::from_bytes(&actual).unwrap();
+            let mut expected = before;
+            if outcome != 0 {
+                expected.authorizations[i].1 = true;
+            }
+            assert_eq!(after, expected);
+            let mut raw = t::raw_input(&state, &c);
+            let ordinary_len = 176 + c.value.len() * 20 + c.body.len();
+            let at = raw.len() - 4 - ordinary_len;
+            raw[at + 1] = 1;
+            let h = c.callback.unwrap();
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(&h.cause_msg_hash);
+            hdr.extend_from_slice(&h.cause_address.dapp_id);
+            hdr.extend_from_slice(&h.cause_address.account_id);
+            hdr.extend_from_slice(&h.status_code.to_le_bytes());
+            raw[at - 4..at].copy_from_slice(&((ordinary_len + hdr.len()) as u32).to_le_bytes());
+            raw.splice(at + 176..at + 176, hdr);
+            let decoded = decode_message_input(&raw).unwrap();
+            assert!(decoded.message.is_callback());
+            let output = SandboxOrder::process_message(decoded);
+            assert_eq!(
+                encode_message_output(&output).unwrap(),
+                encode_message_output(&direct).unwrap()
+            );
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            vectors.push_str(&format!("{{\"name\":\"ordinary-callback-{i}-{shape}\",\"entrypoint\":\"process_message\",\"input\":\"{}\",\"output\":\"{}\",\"vm_status\":0,\"fuel_budget\":1000000,\"output_cap\":1048576,\"direct\":true}}\n", hex(&raw),hex(&encode_message_output(&output).unwrap())));
+        }
+    }
+    if let Ok(path) = std::env::var("SANDBOX_CALLBACK_ORACLE") {
+        std::fs::write(path, vectors).unwrap();
+    }
 }

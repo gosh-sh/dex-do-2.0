@@ -19,7 +19,8 @@ fn book_round(v: BookState) {
         .iter()
         .filter(|record| matches!(record, book::RetainedBookRecord::Deploy { .. }))
         .count() as u32;
-    assert_eq!(&raw[at..at + 4], &(v.deploying - named).to_le_bytes());
+    assert_eq!(v.deploying, named);
+    assert_eq!(&raw[at..at + 4], &named.to_le_bytes());
     let at = book::FAILED_COUNT;
     assert_eq!(&raw[at..at + 4], &(v.failed.0.len() as u32).to_le_bytes());
     assert_eq!(BookState::from_bytes(&raw).unwrap(), v);
@@ -31,13 +32,6 @@ fn book_round(v: BookState) {
 
 fn round<T: Encode + Decode + PartialEq + core::fmt::Debug>(v: T) {
     round_legacy(v, usize::MAX);
-}
-
-/// `round` of a record whose trailing 32-byte id a sender built before B §5
-/// leaves out.
-fn round_hash_tail<T: Encode + Decode + PartialEq + core::fmt::Debug>(v: T) {
-    let legacy = v.to_bytes().len() - 32;
-    round_legacy(v, legacy);
 }
 
 /// `round`, where the body of a sender built before B §5 (`legacy` bytes,
@@ -83,29 +77,35 @@ fn round_legacies<T: Encode + Decode + PartialEq + core::fmt::Debug>(v: T, legac
 fn g12_calls_have_one_exact_length_and_no_signal_tag() {
     let seller_wallet = Address([0x66; 64]);
     let closed = ClosedArgs {
-        n: 0x0102_0304_0506_0708,
-        entry: entry(),
+        report_hash: [0xa1; 32],
+        amount: 42,
+        commission_bp: 50,
+        list: invoice_list(0x0102_0304_0506_0708),
         seller_wallet,
-        prices: offer().prices,
+        rates: offer().rates,
         provider_id: [0x9d; 32],
     };
-    let mut fields = closed.n.to_le_bytes().to_vec();
-    fields.extend_from_slice(&closed.entry.to_bytes());
+    let mut fields = closed.report_hash.to_vec();
+    fields.extend_from_slice(&closed.amount.to_le_bytes());
+    fields.extend_from_slice(&closed.commission_bp.to_le_bytes());
+    fields.extend_from_slice(&closed.list.to_bytes());
     fields.extend_from_slice(&seller_wallet.0);
-    fields.extend_from_slice(&closed.prices.to_bytes());
+    fields.extend_from_slice(&closed.rates.to_bytes());
     fields.extend_from_slice(&closed.provider_id);
-    assert_eq!(fields.len(), 8 + 51 + 64 + 24 + 32);
+    assert_eq!(fields.len(), 32 + 16 + 4 + 2 + 51 + 64 + 109 + 32);
     assert_eq!(closed.to_bytes(), fields);
     assert_eq!(closed.to_body(), k1::abi_bytes(&fields));
     assert_eq!(ClosedArgs::from_body(&closed.to_body()).unwrap(), closed);
 
     let paid = PaidArgs {
         model_hash: [0xac; 32],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
+        flags: 0,
         totals: EpochTotals::default(),
         provider_id: [0xbd; 32],
     };
-    assert_eq!(paid.to_body().len(), 4 + 32 + 68 + 32);
-    assert_eq!(&paid.to_body()[104..], &paid.provider_id);
+    assert_eq!(paid.to_body().len(), 4 + 32 + 128 + 8 + 68 + 32);
+    assert_eq!(&paid.to_body()[240..], &paid.provider_id);
     assert_eq!(&paid.to_body()[4..36], &paid.model_hash);
     let ended = EndedArgs {
         handover: true,
@@ -164,8 +164,7 @@ fn shared() -> Shared {
 fn values() -> MarketValues {
     MarketValues {
         offer_lifetime_s: 300,
-        closing_s: 1_200,
-        stream_idle_s: 3_600,
+        invoice_s: 60,
         book_keep: 7,
         top_up: 3,
         commission_bp: 50,
@@ -197,34 +196,37 @@ fn tee() -> TeeResult {
     }
 }
 
+fn one_row(input: u64, cached: u64, output: u64, up_to: u32) -> Rates {
+    Rates::from_chat(vec![RateRow {
+        up_to,
+        prices: Prices {
+            input,
+            cached,
+            write_short: input,
+            write_long: input,
+            output,
+        },
+    }])
+}
 fn offer() -> Offer {
     Offer {
-        prices: Prices {
-            input: 3,
-            cached: 1,
-            output: 9,
-        },
+        rates: one_row(3, 1, 9, 131_072),
         provider: b"https://api.example.com/v1".to_vec(),
-        context_length: 131_072,
+        text: vec![],
     }
 }
 
-fn entry() -> ClosedEntry {
-    ClosedEntry {
-        status: 1,
-        code: 200,
-        input: 10,
-        cached: 2,
-        output: 7,
-        first_token_ms: 300,
-        generation_ms: 900,
-        amount: 42,
+fn invoice_list(n: u64) -> InvoiceList {
+    InvoiceList {
+        rows: vec![InvoiceRow::chat(n, 10, 7, 2, 3, 4, 300, 900, 1, 200)],
     }
 }
 
 fn terms() -> StreamTerms {
     StreamTerms {
         model_hash: [7; 32],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
+        flags: 0,
         buyer_wallet: Address([8; 64]),
         buyer_pubkey: [9; 32],
         buyer_box_pubkey: [0xbc; 32],
@@ -232,16 +234,9 @@ fn terms() -> StreamTerms {
             wallet: Address([2; 64]),
             miner_pubkey: [3; 32],
             tls_spki_sha256: [4; 32],
-            prices: Prices {
-                input: 1,
-                cached: 1,
-                output: 1,
-            },
-            context_length: 4_096,
+            rates: one_row(1, 1, 1, 4096),
             provider: b"https://openrouter.ai/api/v1".to_vec(),
         },
-        closing_s: 1_200,
-        stream_idle_s: 3_600,
         commission_bp: 50,
         deal_money: 50_000_000,
         handover_backing: 50_000_000,
@@ -288,16 +283,17 @@ fn book_records_roundtrip() {
         provider: vec![0xD1; 32],
         buyer_pubkey: [5; 32],
         buyer_box_pubkey: [0xbc; 32],
-        prices: offer().prices,
-        context_length: 8,
+        rates: one_row(3, 1, 9, 8),
         covered: None,
         protected: None,
     });
-    round_hash_tail(ClosedArgs {
-        n: 3,
-        entry: entry(),
+    round(ClosedArgs {
+        report_hash: [0xa1; 32],
+        amount: 42,
+        commission_bp: 50,
+        list: invoice_list(3),
         seller_wallet: Address([2; 64]),
-        prices: offer().prices,
+        rates: offer().rates,
         provider_id: [0x9d; 32],
     });
     round(EndedArgs {
@@ -306,13 +302,15 @@ fn book_records_roundtrip() {
     });
     round(BookInit {
         shared: shared(),
-        model_hash: [1; 32],
+        model_hash: <sha2::Sha256 as sha2::Digest>::digest(b"model").into(),
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
         flags: 0,
     });
     book_round(BookState {
         init: BookInit {
             shared: shared(),
-            model_hash: [1; 32],
+            model_hash: <sha2::Sha256 as sha2::Digest>::digest(b"model").into(),
+            model_name: tee_market_api::ModelName::new(b"model").unwrap(),
             flags: 0,
         },
         offers: vec![StoredOffer {
@@ -320,7 +318,8 @@ fn book_records_roundtrip() {
             provider_id: [9; 32],
             wallet_pubkey: [2; 32],
             registration: reg(),
-            offer: offer(),
+            provider: offer().provider,
+            rates_sha256: offer().rates.digest(),
             signed_at: 5,
             offer_sig: [6; 64],
             expires_at: 305,
@@ -336,39 +335,44 @@ fn book_records_roundtrip() {
         fund_next: 2,
         market: Some(values()),
         boosts: BookBoosts::default(),
-        deploying: 2,
-        retained: vec![
-            book::RetainedBookRecord::OfferReplay {
-                key: [7; 32],
-                signed_at: 5,
-                expires_at: 305,
-            },
-            book::RetainedBookRecord::Deploy {
-                account: [8; 32],
-                counter: 1,
-                handover_backing: 6,
-            },
-            book::RetainedBookRecord::FailedBacking {
+        deploying: 1,
+        retained: [
+            vec![
+                book::RetainedBookRecord::OfferReplay {
+                    key: [7; 32],
+                    signed_at: 5,
+                    expires_at: 305,
+                },
+                book::RetainedBookRecord::ReferralPurchase {
+                    binding: [11; 32],
+                    lease: [12; 32],
+                    ends_at: 3600,
+                    consumed: true,
+                },
+                book::RetainedBookRecord::ReferralAuthorization {
+                    key: [13; 32],
+                    beneficiary: [14; 32],
+                    ends_at: 3600,
+                },
+                book::RetainedBookRecord::CoveredStream {
+                    account: [15; 32],
+                    beneficiary: [16; 32],
+                    referral_bp: 25,
+                },
+                book::RetainedBookRecord::Deploy {
+                    account: [8; 32],
+                    counter: 1,
+                    handover_backing: 6,
+                },
+            ],
+            book::stream_init_records([8; 32], 1, &terms().to_bytes()),
+            vec![book::RetainedBookRecord::FailedBacking {
                 account: [10; 32],
                 handover_backing: 7,
-            },
-            book::RetainedBookRecord::ReferralPurchase {
-                binding: [11; 32],
-                lease: [12; 32],
-                ends_at: 3600,
-                consumed: true,
-            },
-            book::RetainedBookRecord::ReferralAuthorization {
-                key: [13; 32],
-                beneficiary: [14; 32],
-                ends_at: 3600,
-            },
-            book::RetainedBookRecord::CoveredStream {
-                account: [15; 32],
-                beneficiary: [16; 32],
-                referral_bp: 25,
-            },
-        ],
+            }],
+            book::stream_init_records([10; 32], 2, &terms().to_bytes()),
+        ]
+        .concat(),
         failed: FailedDeploys(vec![FailedDeploy {
             stream: Address([3; 64]),
             amount: 7,
@@ -391,7 +395,7 @@ fn stream_records_roundtrip() {
     );
     assert_eq!(
         terms().to_bytes().len(),
-        361 + terms().seller.provider.len()
+        562 + terms().seller.provider.len()
     );
     assert_eq!(k1::stream_init(&terms()), terms().to_bytes());
     let mut t = terms();
@@ -405,7 +409,7 @@ fn stream_records_roundtrip() {
         }
         .to_bytes()
         .len(),
-        372 + t.seller.provider.len()
+        573 + t.seller.provider.len()
     );
     let state = StreamState {
         terms: terms(),
@@ -435,8 +439,8 @@ fn stream_records_roundtrip() {
         },
     };
     let mut legacy = state.to_bytes();
-    let end = 317 + state.terms.seller.provider.len();
-    legacy.drain(316..end);
+    let end = 526 + state.terms.seller.provider.len();
+    legacy.drain(525..end);
     assert!(StreamState::from_bytes(&legacy).is_err());
     let remaining = RemainingAllocations {
         buyer: 11,
@@ -487,12 +491,27 @@ fn stream_records_roundtrip() {
     round(state);
     round(RefusalArgs {
         n: 4,
-        cert: Certificate([7; CERT_LEN]),
+        cert: Certificate(
+            Tmu5 {
+                miner_pubkey: [1; 32],
+                context: [2; 32],
+                model_hash: [3; 32],
+                first_token_ms: 0,
+                generation_ms: 0,
+                status: 3,
+                code: 502,
+                usage: vec![],
+            }
+            .preimage()
+            .into_iter()
+            .chain([7; 64])
+            .collect(),
+        ),
     });
     round(InvoiceArgs {
         registration: reg(),
-        n: 1,
-        cert: Certificate([7; CERT_LEN]),
+        list: invoice_list(1),
+        signature: [7; 64],
     });
 }
 
@@ -593,19 +612,18 @@ fn wallet_mining_store_parameters_and_verifier_records_roundtrip() {
             Err(error)
         );
     }
-    round_legacy(
-        BoostsCounts {
-            offers: 1,
-            deals: u32::MAX,
-            earned_from: 0,
-            earned_to: 0,
-            endpoint: [0x9d; 32],
-            wallet_key: [0x7e; 32],
-        },
-        24,
-    );
-    round_hash_tail(PaidArgs {
+    round(BoostsCounts {
+        offers: 1,
+        deals: u32::MAX,
+        earned_from: 0,
+        earned_to: 0,
+        endpoint: [0x9d; 32],
+        wallet_key: [0x7e; 32],
+    });
+    round(PaidArgs {
         model_hash: [7; 32],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
+        flags: 0,
         totals: EpochTotals {
             epoch: 5_000_001,
             input: 4,
@@ -618,7 +636,7 @@ fn wallet_mining_store_parameters_and_verifier_records_roundtrip() {
         },
         provider_id: [8; 32],
     });
-    round_hash_tail(BoostsPaidArgs {
+    round(BoostsPaidArgs {
         stream: Address::new([4; 32], [5; 32]),
         model_hash: [6; 32],
         wallet_key: [7; 32],
@@ -633,12 +651,16 @@ fn wallet_mining_store_parameters_and_verifier_records_roundtrip() {
     round(DealOpenedArgs {
         role: DEAL_SELLER,
         model_hash: [7; 32],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
+        flags: 0,
         money: 1_000,
-        prices: offer().prices,
+        rates: offer().rates,
     });
     round(DealEndedArgs {
         role: DEAL_BUYER,
         model_hash: [7; 32],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
+        flags: 0,
         refunded: 9,
         paid_total: 8,
         opened: true,
@@ -725,26 +747,28 @@ fn wallet_mining_store_parameters_and_verifier_records_roundtrip() {
 }
 
 #[test]
-fn tmu3_layout() {
-    let t = Tmu3 {
+fn tmu5_layout() {
+    let t = Tmu5 {
         miner_pubkey: [1; 32],
         context: [2; 32],
         model_hash: [3; 32],
-        input_tokens: 0x01020304,
-        output_tokens: 5,
-        cached_tokens: 6,
-        first_token_ms: 7,
+        first_token_ms: 0x01020304,
         generation_ms: 8,
         status: 1,
         code: 0x01f4,
+        usage: vec![
+            LineCount { line: 5, count: 7 },
+            LineCount { line: 9, count: 10 },
+        ],
     };
     let p = t.preimage();
-    assert_eq!(p.len(), 123);
-    assert_eq!(&p[..4], b"TMU3");
+    assert_eq!(p.len(), 125);
+    assert_eq!(&p[..4], b"TMU5");
     assert_eq!(&p[100..104], &[1, 2, 3, 4]);
-    assert_eq!((p[120], p[121], p[122]), (1, 0x01, 0xf4));
-    assert_eq!(Tmu3::parse(&p), Some(t));
-    assert_eq!(Tmu3::parse(&p[..122]), None);
+    assert_eq!(&p[108..113], &[1, 1, 244, 0, 2]);
+    assert_eq!(&p[113..], &[0, 5, 0, 0, 0, 7, 0, 9, 0, 0, 0, 10]);
+    assert_eq!(Tmu5::parse(&p), Some(t));
+    assert!(Tmu5::parse(&p[..124]).is_none());
 }
 
 #[test]
@@ -824,17 +848,28 @@ fn k1_addresses_follow_the_identity_table() {
         k1::account_id(&[17; 32], &DAPP, &[5; 32], &init)
     );
     assert_eq!(w.dapp_id(), w.account_id());
-    let b = k1::book(&s, &[6; 32], 0);
+    let b = k1::book(&s, &tee_market_api::ModelName::new(b"model").unwrap(), 0);
     assert_eq!(
         b.account_id(),
-        k1::account_id(&[16; 32], &DAPP, &k1::book_salt(&[6; 32], 0), &init)
+        k1::account_id(
+            &[16; 32],
+            &DAPP,
+            &k1::book_salt(&tee_market_api::ModelName::new(b"model").unwrap(), 0),
+            &init
+        )
     );
     assert_eq!(b.dapp_id(), b.account_id());
     assert_eq!(
-        k1::book_of_salt(&k1::book_salt(&[6; 32], 9)),
-        Some(([6; 32], 9))
+        k1::book_of_salt(&k1::book_salt(
+            &tee_market_api::ModelName::new(b"model").unwrap(),
+            9
+        )),
+        Some((tee_market_api::ModelName::new(b"model").unwrap(), 9))
     );
-    assert_ne!(k1::book(&s, &[6; 32], 1), b);
+    assert_ne!(
+        k1::book(&s, &tee_market_api::ModelName::new(b"model").unwrap(), 1),
+        b
+    );
     let v: Vec<_> = [platform::TDX, platform::SNP, platform::NITRO]
         .iter()
         .map(|p| k1::verifier(&s, *p).unwrap())
@@ -902,7 +937,7 @@ fn k1_addresses_follow_the_identity_table() {
         )
     );
     let t = terms();
-    assert_eq!(k1::stream_init(&t).len(), 361 + t.seller.provider.len());
+    assert_eq!(k1::stream_init(&t).len(), 562 + t.seller.provider.len());
     assert_eq!(
         k1::stream(&b, &[0x51; 32], 3, &t).account_id(),
         k1::account_id(
@@ -943,18 +978,21 @@ fn blake3_matches_the_reference_on_several_chunks() {
 }
 
 #[test]
-fn market_values_place_book_keep_after_stream_idle_in_wire_bytes() {
+fn market_values_place_book_keep_after_invoice_in_wire_bytes() {
     let m = values();
     let bytes = m.to_bytes();
-    assert_eq!(bytes.len(), 36);
+    assert_eq!(bytes.len(), 32);
     assert_eq!(&bytes[..4], &m.offer_lifetime_s.to_le_bytes());
-    assert_eq!(&bytes[4..8], &m.closing_s.to_le_bytes());
-    assert_eq!(&bytes[8..12], &m.stream_idle_s.to_le_bytes());
-    assert_eq!(&bytes[12..20], &m.book_keep.to_le_bytes());
-    assert_eq!(&bytes[20..28], &m.top_up.to_le_bytes());
-    assert_eq!(&bytes[28..32], &m.commission_bp.to_le_bytes());
-    assert_eq!(&bytes[32..], &m.referral_bp.to_le_bytes());
-    assert!(MarketValues::from_bytes(&bytes[..32]).is_err());
+    assert_eq!(&bytes[4..8], &m.invoice_s.to_le_bytes());
+    assert_eq!(&bytes[8..16], &m.book_keep.to_le_bytes());
+    assert_eq!(&bytes[16..24], &m.top_up.to_le_bytes());
+    assert_eq!(&bytes[24..28], &m.commission_bp.to_le_bytes());
+    assert_eq!(&bytes[28..], &m.referral_bp.to_le_bytes());
+    assert!(MarketValues::from_bytes(&bytes[..28]).is_err());
+    let mut previous = bytes.clone();
+    previous.splice(4..4, 1_200u32.to_le_bytes());
+    previous.splice(12..12, 3_600u32.to_le_bytes());
+    assert!(MarketValues::from_bytes(&previous).is_err());
 }
 
 #[test]
@@ -1065,6 +1103,7 @@ fn remaining_call_bodies_roundtrip_at_integer_and_collection_edges() {
     assert_eq!(ReclaimArgs::from_body(&reclaim.to_body()).unwrap(), reclaim);
     round(OfferNotice {
         model_hash: [0xff; 32],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
         flags: u64::MAX,
         earned_from: 0,
         earned_to: 0,
@@ -1072,6 +1111,7 @@ fn remaining_call_bodies_roundtrip_at_integer_and_collection_edges() {
     });
     let earned = OfferNotice {
         model_hash: [0xff; 32],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
         flags: u64::MAX,
         earned_from: 1,
         earned_to: u64::MAX,
@@ -1105,9 +1145,8 @@ fn remaining_call_bodies_roundtrip_at_integer_and_collection_edges() {
         provider: [0xfe; 32],
         code: [0xfd; 32],
     };
-    let len = with_code.to_bytes().len();
-    round_legacies(with_code, &[len - 64, len - 32]);
-    round_hash_tail(Idle {
+    round(with_code);
+    round(Idle {
         wallet_key: [0xff; 32],
         endpoint: [0xfe; 32],
         earned_from: u64::MAX,
@@ -1143,49 +1182,44 @@ fn remaining_call_bodies_roundtrip_at_integer_and_collection_edges() {
         calc_reward_num: u32::MAX,
         network_start: u32::MAX,
     });
-    round_legacies(
-        TapReward {
+    round(TapReward {
+        epoch: 1000,
+        wallet_key: [0xff; 32],
+        portions: vec![Tap {
             epoch: 1000,
-            wallet_key: [0xff; 32],
-            portions: vec![Tap {
+            level: (MAMABOARD_LEVELS - 1) as u8,
+            amount: u128::MAX,
+            provider: [0xfd; 32],
+        }],
+        code: [0xfc; 32],
+    });
+    round(TapReward {
+        epoch: 1000,
+        wallet_key: [0xff; 32],
+        portions: vec![
+            Tap {
                 epoch: 1000,
-                level: (MAMABOARD_LEVELS - 1) as u8,
-                amount: u128::MAX,
+                level: 0,
+                amount: 1,
                 provider: [0xfd; 32],
-            }],
-            code: [0xfc; 32],
-        },
-        &[8 + 32 + 2 + Tap::LEGACY_LEN, 8 + 32 + 2 + Tap::LEN],
-    );
-    round_legacies(
-        TapReward {
-            epoch: 1000,
-            wallet_key: [0xff; 32],
-            portions: vec![
-                Tap {
-                    epoch: 1000,
-                    level: 0,
-                    amount: 1,
-                    provider: [0xfd; 32],
-                };
-                2
-            ],
-            code: [0xfc; 32],
-        },
-        &[8 + 32 + 2 + 2 * Tap::LEN],
-    );
+            };
+            2
+        ],
+        code: [0xfc; 32],
+    });
 }
 
 #[test]
 fn verified_idle_wire_payloads_have_the_canonical_lengths() {
     let notice = OfferNotice {
         model_hash: [1; 32],
+        model_name: tee_market_api::ModelName::new(b"model").unwrap(),
         flags: 0,
         earned_from: 10,
         earned_to: 20,
         endpoint: [0x9d; 32],
     };
-    assert_eq!(notice.to_body().len(), 4 + 88);
+    assert_eq!(notice.to_body().len(), 4 + 216);
     assert_eq!(method::WALLET_OFFER_ON, 0xcce67d88d31e303d);
     let counts = BoostsCounts {
         offers: 1,
@@ -1286,18 +1320,44 @@ fn reward_codecs_refuse_invalid_discriminants_and_portion_counts() {
     assert_eq!(TapReward::from_body(&max.to_body()).unwrap(), max);
 }
 
-/// Market G10: the v3 offer preimage, field by field, as the native Book
+#[test]
+fn compact_reward_preserves_every_ordered_portion_and_legacy_decode() {
+    for count in [1, 2, MAX_CLAIM_PORTIONS] {
+        let claim = TapReward {
+            epoch: 2_000,
+            wallet_key: [7; 32],
+            portions: (0..count)
+                .map(|i| Tap {
+                    epoch: 2_000,
+                    level: (i % MAMABOARD_LEVELS) as u8,
+                    amount: u128::MAX.saturating_sub(i as u128),
+                    provider: [(i % 251) as u8; 32],
+                })
+                .collect(),
+            code: [9; 32],
+        };
+        let mut compact =
+            TapReward::compact_body_header(claim.epoch, claim.wallet_key, count).unwrap();
+        for p in &claim.portions {
+            p.level.encode(&mut compact);
+            p.amount.encode(&mut compact);
+            p.provider.encode(&mut compact);
+        }
+        claim.code.encode(&mut compact);
+        assert_eq!(TapReward::from_body(&compact).unwrap(), claim);
+        assert_eq!(TapReward::from_body(&claim.to_body()).unwrap(), claim);
+        assert_eq!(claim.to_body().len() - compact.len(), 8 * count);
+    }
+}
+
+/// Market G10: the V4 offer preimage, field by field, as the native Book
 /// verifies it; the miner's offer test signs the same fixed vector.
 #[test]
-fn g10_v3_offer_preimage_reference_vector() {
+fn g10_v5_offer_preimage_reference_vector() {
     let offer = Offer {
-        prices: Prices {
-            input: 100,
-            cached: 25,
-            output: 200,
-        },
+        rates: one_row(100, 25, 200, 4096),
         provider: b"https://bench.example/v1".to_vec(),
-        context_length: 4096,
+        text: vec![],
     };
     let backing = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128;
     let preimage = offer_preimage_with_boost(
@@ -1313,15 +1373,12 @@ fn g10_v3_offer_preimage_reference_vector() {
     )
     .unwrap();
     let expected = [
-        hex::encode(b"tee-market/v3/offer\0"),
+        hex::encode(b"tee-market/v5/offer\0"),
         "11".repeat(64),
         "22".repeat(32),
-        "0000000000000064".into(),
-        "0000000000000019".into(),
-        "00000000000000c8".into(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85500050000000000100000000000000000640100000000100000000000000000190200000000100000000000000000640300000000100000000000000000640400000000100000000000000000c8".into(),
         "18".into(),
         hex::encode(b"https://bench.example/v1"),
-        "00001000".into(),
         "00000003".into(),
         "0102030405060708090a0b0c0d0e0f10".into(),
         "00000000f4865700".into(),
@@ -1331,7 +1388,7 @@ fn g10_v3_offer_preimage_reference_vector() {
     ]
     .concat();
     assert_eq!(hex::encode(&preimage), expected);
-    assert_eq!(preimage.len(), 221);
+    assert_eq!(preimage.len(), 302);
     let bad = Offer {
         provider: b"https://Bench.example/v1".to_vec(),
         ..offer
@@ -1455,8 +1512,7 @@ fn x11_extensions_roundtrip_and_refuse_bad_masks() {
         provider: vec![0xD1; 32],
         buyer_pubkey: [5; 32],
         buyer_box_pubkey: [0xbc; 32],
-        prices: offer().prices,
-        context_length: 8,
+        rates: one_row(3, 1, 9, 8),
         protected: Some(protected),
         covered: Some(CoveredOrder {
             authorization_id: [0xC1; 32],
@@ -1545,87 +1601,25 @@ fn book_fresh_records_roundtrip_and_reject_legacy_payment_tails() {
     assert!(R::read(&partial).is_err());
 }
 
-/// The exact published v7 bytes keep every original allocation field.
+/// Old test-release payment-progress records are not current state.
 #[test]
-fn book_v7_native_partial_reclaim_and_payment_records_roundtrip_without_loss() {
+fn old_book_payment_record_tags_are_refused() {
     use book::RetainedBookRecord as R;
-    let mut raw = vec![0; R::LEN];
-    raw[0] = 5;
-    raw[1..33].fill(3);
-    raw[33..49].copy_from_slice(&100_000_000u128.to_le_bytes());
-    raw[49..65].copy_from_slice(&100_000_000u128.to_le_bytes());
-    raw[73..77].copy_from_slice(&1u32.to_le_bytes());
-    assert_eq!(
-        R::read(&raw).unwrap(),
-        R::LegacyFailedBacking {
-            account: [3; 32],
-            handover_backing: 100_000_000,
-            paid: 100_000_000,
-            pending: 0,
-            sends: 1,
-        }
-    );
-    let mut encoded = Vec::new();
-    R::read(&raw).unwrap().write(&mut encoded);
-    assert_eq!(encoded, raw);
-    for r in [
-        R::LegacyStreamReserve {
-            account: [1; 32],
-            amount: 11,
-            handler: 13,
-            sent: true,
-        },
-        R::LegacyFailedBacking {
-            account: [2; 32],
-            handover_backing: 7,
-            paid: 5,
-            pending: 2,
-            sends: 3,
-        },
-        R::LegacyCoveredStream {
-            account: [3; 32],
-            beneficiary: [4; 32],
-            referral_bp: 2500,
-            outstanding: 3,
-            ended: true,
-        },
-        R::LegacyReferralJoin {
-            account: [3; 32],
-            n: 9,
-            entitlement: 17,
-            state: 1,
-        },
-        R::LegacyReferralPayout {
-            account: [3; 32],
-            n: 9,
-            amount: 17,
-            refused: false,
-        },
-        R::LegacyOfferReturn {
-            seller: [4; 32],
-            identity: [5; 16],
-            signed_at: 19,
-            amount: 23,
-            refused: true,
-        },
-    ] {
-        let mut bytes = Vec::new();
-        r.write(&mut bytes);
-        assert_eq!(R::read(&bytes).unwrap(), r);
-        let mut exact = Vec::new();
-        R::read(&bytes).unwrap().write(&mut exact);
-        assert_eq!(exact, bytes);
+    for tag in [3, 5, 8, 9, 10, 12] {
+        let mut raw = vec![0; R::LEN];
+        raw[0] = tag;
+        assert!(R::read(&raw).is_err());
     }
 }
 
 #[test]
-fn book_configured_root_metadata_keeps_the_deployed_header_and_index_offsets() {
-    let mut shared = shared();
-    shared.root_account = [0x64; 32];
+fn book_header_padding_has_no_root_metadata() {
+    let shared = shared();
     let head = book::Header {
         init: BookInit {
             shared,
-            model_hash: [1; 32],
+            model_hash: <sha2::Sha256 as sha2::Digest>::digest(b"model").into(),
+            model_name: tee_market_api::ModelName::new(b"model").unwrap(),
             flags: 0,
         },
         order_counter: 7,
@@ -1638,10 +1632,12 @@ fn book_configured_root_metadata_keeps_the_deployed_header_and_index_offsets() {
         expiry_root: book::NONE,
         liabilities: 0,
         failed: 0,
+        retained_count: 0,
+        group_count: 0,
     };
     let raw = head.encode();
-    assert_eq!(raw.len(), 4152);
-    assert_eq!(&raw[raw.len() - 32..], &shared.root_account);
+    assert_eq!(raw.len(), book::HEADER_LEN);
+    assert_eq!(&raw[raw.len() - 32..], &[0; 32]);
     let decoded = book::Header::decode(&raw).unwrap();
     assert_eq!(decoded.init, head.init);
     assert_eq!(decoded.order_counter, 7);
@@ -1698,4 +1694,755 @@ fn migration_wire_vectors_match_the_service_codec() {
     assert_eq!(k1::wallet_deploy_method(false), 0);
     assert_eq!(k1::wallet_deploy_method(true), method::INIT_WITH_MIGRATION);
     round(signed);
+}
+
+/// Vote §5: every body names its provider, so a body that ends before it is refused.
+#[test]
+fn a_body_that_ends_before_its_provider_is_refused() {
+    fn refused<T: Encode + Decode + PartialEq + core::fmt::Debug>(whole: T, tails: &[usize]) {
+        let raw = whole.to_bytes();
+        assert_eq!(T::from_bytes(&raw).unwrap(), whole);
+        for tail in tails {
+            assert!(T::from_bytes(&raw[..raw.len() - tail]).is_err(), "{tail}");
+        }
+    }
+    let totals = EpochTotals {
+        epoch: 5_000_001,
+        amount: 1_000,
+        paid_n: 3,
+        ..EpochTotals::default()
+    };
+    let model_name = ModelName::new(b"model").unwrap();
+    let paid = PaidArgs {
+        model_hash: [7; 32],
+        model_name,
+        flags: 0,
+        totals,
+        provider_id: [9; 32],
+    };
+    refused(paid, &[32]);
+    let work = BoostsPaidArgs {
+        stream: Address::new([4; 32], [5; 32]),
+        model_hash: [6; 32],
+        wallet_key: [7; 32],
+        totals,
+        provider_id: [9; 32],
+    };
+    refused(work, &[32]);
+    let tap = TapInput {
+        amount: 5,
+        epoch: 1_000,
+        level: 3,
+        wallet_key: [7; 32],
+        provider: [9; 32],
+        code: [8; 32],
+    };
+    refused(tap, &[32, 64]);
+    let reward = TapReward {
+        epoch: 1_000,
+        wallet_key: [7; 32],
+        portions: vec![Tap {
+            epoch: 1_000,
+            level: 3,
+            amount: 5,
+            provider: [9; 32],
+        }],
+        code: [8; 32],
+    };
+    refused(reward, &[32, 64]);
+    let counts = BoostsCounts {
+        offers: 1,
+        deals: 2,
+        earned_from: 10,
+        earned_to: 20,
+        endpoint: [9; 32],
+        wallet_key: [7; 32],
+    };
+    refused(counts, &[32, 64]);
+    let notice = OfferNotice {
+        model_hash: [1; 32],
+        model_name,
+        flags: 0,
+        earned_from: 10,
+        earned_to: 20,
+        endpoint: [9; 32],
+    };
+    refused(notice, &[32]);
+}
+
+/// S1, X11.1: `market.reclaim` of the longest endpoint has 832, 898, 1006 and 1070 body bytes with
+/// no extension, the protected one, the covered one and both, including the G12 prefix.
+#[test]
+fn the_reclaim_body_of_the_longest_endpoint_has_the_stated_lengths() {
+    let protected = Protected {
+        tee_profile_sha256: [1; 32],
+        offer_evidence_sha256: [2; 32],
+    };
+    let covered = CoveredTerms {
+        lease: Address([3; 64]),
+        beneficiary: Address([4; 64]),
+        authorization_id: [5; 32],
+        referral_bp: 6,
+        lease_ends_at: 7,
+    };
+    let lengths = [
+        (None, None),
+        (Some(protected), None),
+        (None, Some(covered)),
+        (Some(protected), Some(covered)),
+    ]
+    .map(|(protected, covered)| {
+        let mut terms = StreamTerms {
+            protected,
+            covered,
+            ..terms()
+        };
+        terms.seller.provider = [b"https://".as_slice(), &[b'p'; 247]].concat();
+        assert_eq!(terms.seller.provider.len(), 255);
+        let body = ReclaimArgs { counter: 9, terms }.to_body();
+        let inner = u32::from_le_bytes(body[..4].try_into().unwrap());
+        assert_eq!(inner as usize, body.len() - 4);
+        body.len()
+    });
+    assert_eq!(lengths, [832, 898, 1006, 1070]);
+}
+
+#[test]
+fn book_init_codec_requires_canonical_hash_bound_model_name() {
+    use sha2::{Digest, Sha256};
+    use tee_market_api::codec::Fixed;
+
+    let hash_at = Shared::LEN;
+    let name_at = hash_at + Hash::LEN;
+    let flags_at = name_at + ModelName::LEN;
+    let name_max = [b'X'; ModelName::MAX_LEN];
+    for exact in [&b"Org/Model-v1.2"[..], &name_max[..]] {
+        let init = BookInit {
+            shared: shared(),
+            model_hash: Sha256::digest(exact).into(),
+            model_name: ModelName::new(exact).unwrap(),
+            flags: 0,
+        };
+        let raw = init.to_bytes();
+        assert_eq!(BookInit::LEN, flags_at + u64::LEN);
+        assert_eq!(raw.len(), BookInit::LEN);
+        assert_eq!(&raw[..hash_at], init.shared.to_bytes());
+        assert_eq!(&raw[hash_at..name_at], &init.model_hash);
+        assert_eq!(&raw[name_at..name_at + exact.len()], exact);
+        assert!(raw[name_at + exact.len()..flags_at].iter().all(|&b| b == 0));
+        assert_eq!(&raw[flags_at..], &0u64.to_le_bytes());
+        assert_eq!(BookInit::from_bytes(&raw), Ok(init));
+        assert_eq!(BookInit::read(&raw), init);
+        assert_eq!(BookInit::from_body(&init.to_body()), Ok(init));
+        assert_eq!(
+            BookInit::from_bytes(&raw[..raw.len() - 1]),
+            Err(DecodeError::Truncated)
+        );
+        assert_eq!(
+            BookInit::from_bytes(&[raw.as_slice(), &[0]].concat()),
+            Err(DecodeError::Trailing)
+        );
+        let mut bad = raw.clone();
+        bad[hash_at] ^= 1;
+        assert_eq!(BookInit::from_bytes(&bad), Err(DecodeError::Invalid));
+        for malformed in [0, b' ', 0x7f, 0xff] {
+            let mut bad = raw.clone();
+            bad[name_at] = malformed;
+            assert_eq!(BookInit::from_bytes(&bad), Err(DecodeError::Invalid));
+        }
+        let mut empty = raw.clone();
+        empty[name_at..flags_at].fill(0);
+        empty[hash_at..name_at].copy_from_slice(&Sha256::digest([]));
+        assert_eq!(BookInit::from_bytes(&empty), Err(DecodeError::Invalid));
+        if exact.len() < ModelName::LEN {
+            let mut noncanonical = raw.clone();
+            noncanonical[flags_at - 1] = b'Z';
+            assert_eq!(
+                BookInit::from_bytes(&noncanonical),
+                Err(DecodeError::Invalid)
+            );
+        }
+        let mut case_changed = raw.clone();
+        case_changed[name_at] = case_changed[name_at].to_ascii_lowercase();
+        assert_eq!(
+            BookInit::from_bytes(&case_changed),
+            Err(DecodeError::Invalid)
+        );
+    }
+}
+
+#[test]
+fn epoch_level_update_wire_is_disjoint_from_legacy() {
+    for imported in [0, 900] {
+        let update = tee_market_api::LevelUpdate {
+            wallet_key: [7; 32],
+            join: true,
+            old_level: 0,
+            new_level: 1,
+            unlocked: 0,
+            imported,
+        };
+        let old = update.to_body();
+        let new = tee_market_api::EpochLevelUpdate(update).to_body();
+        assert_eq!(new.len(), old.len() + 1);
+        assert_eq!(
+            tee_market_api::EpochLevelUpdate::from_body(&new).unwrap().0,
+            update
+        );
+        assert!(tee_market_api::EpochLevelUpdate::from_body(&old).is_err());
+        assert!(tee_market_api::LevelUpdate::from_body(&new).is_err());
+        let mut bad = new;
+        *bad.last_mut().unwrap() = 0;
+        assert!(tee_market_api::EpochLevelUpdate::from_body(&bad).is_err());
+        assert!(tee_market_api::LevelUpdate::from_body(&bad).is_err());
+    }
+}
+
+#[test]
+fn constructor_join_allows_versioned_import_at_existing_zero_level_only() {
+    use tee_market_api::{EpochLevelUpdate, LevelUpdate};
+    let update = LevelUpdate {
+        wallet_key: [7; 32],
+        join: false,
+        old_level: 0,
+        new_level: 90,
+        unlocked: 0,
+        imported: 123,
+    };
+    assert!(LevelUpdate::from_body(&update.to_body()).is_err());
+    assert_eq!(
+        EpochLevelUpdate::from_body(&EpochLevelUpdate(update).to_body())
+            .unwrap()
+            .0,
+        update
+    );
+    for invalid in [
+        LevelUpdate {
+            old_level: 1,
+            ..update
+        },
+        LevelUpdate {
+            unlocked: 1,
+            ..update
+        },
+    ] {
+        assert!(EpochLevelUpdate::from_body(&EpochLevelUpdate(invalid).to_body()).is_err());
+    }
+}
+
+fn pricing_fixture_rates(rows: usize) -> Rates {
+    let mut r = Vec::new();
+    for n in 0..rows {
+        let d = n as u64;
+        r.push(RateRow {
+            up_to: if n + 1 == rows {
+                131072
+            } else {
+                (n as u32 + 1) * 32000
+            },
+            prices: Prices {
+                input: 3 + d,
+                cached: 1 + d,
+                write_short: 4 + d,
+                write_long: 5 + d,
+                output: 9 + d,
+            },
+        });
+    }
+    Rates::from_chat(r)
+}
+fn pricing_fixture_offer(id: u8, rows: usize) -> StoredOffer {
+    StoredOffer {
+        seller_wallet: Address([id; 64]),
+        provider_id: [id; 32],
+        wallet_pubkey: [id; 32],
+        registration: reg(),
+        rates_sha256: pricing_fixture_rates(rows).digest(),
+        provider: offer().provider,
+        signed_at: 5,
+        offer_sig: [6; 64],
+        expires_at: 305,
+        funds: DEAL_NETWORK_FEE,
+        eligible: true,
+        stored_at: 5,
+        slot_backing: DEAL_NETWORK_FEE,
+        remaining_slots: 1,
+        replay_horizon: 305,
+        protected: None,
+    }
+}
+fn pricing_fixture_book(offers: Vec<StoredOffer>) -> BookState {
+    BookState {
+        init: BookInit {
+            shared: shared(),
+            model_hash: <sha2::Sha256 as sha2::Digest>::digest(b"model").into(),
+            model_name: ModelName::new(b"model").unwrap(),
+            flags: 0,
+        },
+        offers,
+        order_counter: 1,
+        fund_next: 2,
+        market: Some(values()),
+        boosts: BookBoosts::default(),
+        deploying: 0,
+        failed: FailedDeploys(vec![]),
+        retained: vec![],
+    }
+}
+#[test]
+fn book_pricing_whole_state_vectors() {
+    // All vectors include ROLE_BOOK; BK10 stores a price-list digest rather than rates.
+    let cases = [
+        ("empty.bin", 0),
+        ("one-row.bin", 1),
+        ("two-rows.bin", 2),
+        ("three-rows.bin", 3),
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/book-pricing");
+    for (name, rows) in cases {
+        let v = pricing_fixture_book(if rows == 0 {
+            vec![]
+        } else {
+            vec![pricing_fixture_offer(1, rows)]
+        });
+        let raw = v.to_bytes();
+        assert_eq!(&raw[..4], b"BK10");
+        assert_eq!(BookState::from_bytes(&raw).unwrap(), v);
+        assert_eq!(
+            raw.len(),
+            book::HEADER_LEN + v.offers.len() * book::OFFER_LEN
+        );
+        for old in [b"BK4\0", b"BK5\0", b"BK6\0", b"BK7\0", b"BK8\0", b"BK9\0"] {
+            let mut bad = raw.clone();
+            bad[..4].copy_from_slice(old);
+            assert!(BookState::from_bytes(&bad).is_err());
+        }
+        let mut previous = raw.clone();
+        previous[..4].copy_from_slice(b"BK9\0");
+        previous.splice(570..570, 1_200u32.to_le_bytes());
+        previous.splice(578..578, 3_600u32.to_le_bytes());
+        assert_eq!(previous.len(), raw.len() + 8);
+        assert!(BookState::from_bytes(&previous).is_err());
+        if rows > 0 {
+            let at = book::HEADER_LEN + book::OFFER_DATA + 209;
+            assert_eq!(&raw[at..at + 32], &pricing_fixture_rates(rows).digest());
+            // The former rate payload cannot be appended to the fresh record.
+            let mut bad = raw.clone();
+            bad.extend_from_slice(&pricing_fixture_rates(rows).to_bytes());
+            assert!(BookState::from_bytes(&bad).is_err());
+        }
+        let mut data = vec![ROLE_BOOK];
+        data.extend_from_slice(&raw);
+        let path = dir.join(name);
+        if std::env::var_os("UPDATE_BOOK_PRICING_FIXTURES").is_some() {
+            assert_eq!(
+                tee_market_api::STREAM_EXTRA_RENT_BYTES,
+                0,
+                "canonical fixture regeneration requires legacy funding"
+            );
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, &data).unwrap();
+        }
+        let mut expected = std::fs::read(path).unwrap();
+        // Pre-anchor checked golden state has no root_account field. The only
+        // fresh control addition is an explicit zero anchor at this offset.
+        expected.splice(1 + 4 + 384..1 + 4 + 384, [0u8; 32]);
+        {
+            // Derive only the two actual native-rent balance fields from the
+            // previously checked whole-state fixture; no wire/layout change.
+            let mut baseline = BookState::from_bytes(&expected[1..]).unwrap();
+            for offer in &mut baseline.offers {
+                let rent_delta = tee_market_api::STREAM_EXTRA_RENT_BYTES * 4_800;
+                let close_delta = 62 * tee_market_api::FEE_UNIT;
+                offer.funds = offer.funds + rent_delta - close_delta;
+                offer.slot_backing = offer.slot_backing + rent_delta - close_delta;
+            }
+            expected.truncate(1);
+            expected.extend_from_slice(&baseline.to_bytes());
+        }
+        assert_eq!(
+            <sha2::Sha256 as sha2::Digest>::digest(expected),
+            <sha2::Sha256 as sha2::Digest>::digest(data),
+            "fixture {name}"
+        );
+    }
+}
+#[test]
+fn fresh_pricing_max_book_and_hour_fields() {
+    let mut offers = Vec::new();
+    for i in 0..2000u32 {
+        let mut o = pricing_fixture_offer(1, 3);
+        o.seller_wallet.0[..4].copy_from_slice(&i.to_be_bytes());
+        offers.push(o);
+    }
+    let mut v = pricing_fixture_book(offers);
+    v.boosts.current.keys = vec![
+        KeyTotal {
+            key: RateKey {
+                kind: 2,
+                size: 0,
+                variant: 0,
+            },
+            count: 12,
+            paid: 23,
+        },
+        KeyTotal {
+            key: RateKey {
+                kind: 3,
+                size: 0,
+                variant: 0,
+            },
+            count: 34,
+            paid: 45,
+        },
+    ];
+    v.boosts.current.n = 2;
+    v.boosts.current.k = 68;
+    v.boosts.current.effective_length = 46;
+    v.boosts.current.class = SellerClass::Multiple;
+    let raw = v.to_bytes();
+    assert_eq!(BookState::from_bytes(&raw).unwrap(), v);
+    assert_eq!(raw.len(), book::HEADER_LEN + 2000 * book::OFFER_LEN);
+    assert!(raw.len() < 4 * 1024 * 1024);
+    let mut bad = raw.clone();
+    bad[2] = b'6';
+    assert!(BookState::from_bytes(&bad).is_err());
+}
+
+/// B: the first three series have the same 24 steps, scaled by one, two and eight.
+#[test]
+fn the_first_three_series_preserve_each_legacy_price() {
+    use tee_market_api::mamaboard::{CHANCES_PPB, PRICES};
+    let base = [
+        1000, 1500, 5000, 5000, 5000, 7500, 20000, 20000, 25000, 30000, 40000, 45000, 45000, 50000,
+        80000, 90000, 90000, 90000, 90000, 90000, 120000, 120000, 120000, 120000,
+    ];
+    for (series, factor) in [1, 2, 8].into_iter().enumerate() {
+        for (i, price) in base.iter().enumerate() {
+            let at = 24 * series + i;
+            assert_eq!(PRICES[at], price * factor, "level {}", at + 1);
+            assert_eq!(CHANCES_PPB[at], 1_000_000_000);
+        }
+    }
+}
+
+/// TMU5: independent offsets, variable usage, status and refusal rules.
+#[test]
+fn the_variable_counts_and_both_times_have_fixed_offsets() {
+    for status in 0..=7 {
+        let usage = if status == 1 || status == 6 {
+            vec![
+                LineCount {
+                    line: 0,
+                    count: 600,
+                },
+                LineCount {
+                    line: 1,
+                    count: 200,
+                },
+                LineCount {
+                    line: 2,
+                    count: 300,
+                },
+                LineCount {
+                    line: 3,
+                    count: 100,
+                },
+                LineCount {
+                    line: 4,
+                    count: 800,
+                },
+            ]
+        } else {
+            vec![]
+        };
+        let t = Tmu5 {
+            miner_pubkey: [0x31; 32],
+            context: [0x32; 32],
+            model_hash: [0x33; 32],
+            usage: usage.clone(),
+            first_token_ms: 0x10203,
+            generation_ms: 0x40506,
+            status,
+            code: 502,
+        };
+        let mut bytes = b"TMU5".to_vec();
+        bytes.extend([0x31; 32]);
+        bytes.extend([0x32; 32]);
+        bytes.extend([0x33; 32]);
+        bytes.extend([0, 1, 2, 3, 0, 4, 5, 6, status, 1, 246]);
+        bytes.extend((usage.len() as u16).to_be_bytes());
+        for u in &usage {
+            bytes.extend(u.line.to_be_bytes());
+            bytes.extend(u.count.to_be_bytes());
+        }
+        assert_eq!(t.preimage(), bytes);
+        assert_eq!(
+            Tmu5::parse(&bytes),
+            matches!(status, 1 | 3..=6).then_some(t)
+        );
+        bytes[3] = b'4';
+        assert!(Tmu5::parse(&bytes).is_none());
+    }
+}
+
+/// K4: release id followed by one little-endian timestamp, with no trailing fields.
+#[test]
+fn retirement_is_one_id_and_one_time() {
+    let mut raw = vec![0x51; 32];
+    raw.extend([8, 7, 6, 5, 4, 3, 2, 1]);
+    let value = RetireArgs {
+        release_id: [0x51; 32],
+        retire_at: 0x0102_0304_0506_0708,
+    };
+    assert_eq!(RetireArgs::from_bytes(&raw), Ok(value));
+    assert_eq!(value.to_bytes(), raw);
+    assert!(RetireArgs::from_bytes(&raw[..39]).is_err());
+    raw.push(0);
+    assert!(RetireArgs::from_bytes(&raw).is_err());
+}
+
+#[test]
+fn a_stored_offer_keeps_the_exact_endpoint_beside_its_digest() {
+    use sha2::{Digest, Sha256};
+    let short = b"https://a.co".to_vec();
+    let mut long = b"https://a.co/".to_vec();
+    long.resize(255, b'a');
+    for endpoint in [short, long] {
+        assert!(canonical_endpoint(&endpoint));
+        let mut offer = pricing_fixture_offer(1, 3);
+        offer.provider_id = Sha256::digest(&endpoint).into();
+        offer.provider = endpoint.clone();
+        let bytes = book::offer_record(&offer);
+        let digest = offer.provider_id;
+        assert_eq!(book::offer_provider(&bytes).unwrap(), digest);
+        let saved = book::read_offer(&bytes).unwrap();
+        assert_eq!(saved.provider_id, digest);
+        assert_eq!(saved.provider, offer.provider);
+        let mut other = offer.clone();
+        other.provider[8] = b'b';
+        assert_ne!(<[u8; 32]>::from(Sha256::digest(&other.provider)), digest);
+        let read = book::read_offer(&book::offer_record(&other)).unwrap();
+        assert_ne!(read.provider, saved.provider);
+        assert_eq!(read.provider_id, digest);
+    }
+}
+
+/// G12: the Book reads the same model hash that names the event class.
+/// Changing case or flags must not alias an existing subscription.
+#[test]
+fn book_init_and_the_event_class_bind_the_unpadded_model() {
+    use sha2::{Digest, Sha256};
+    let mut seen = Vec::new();
+    for raw in [b"a".as_slice(), b"M-1", b"m-1", &[b'x'; 128]] {
+        let model_hash = Sha256::digest(raw).into();
+        let model_name = ModelName::new(raw).unwrap();
+        for flags in [0u64, 1, u64::MAX] {
+            let value = BookInit {
+                shared: shared(),
+                model_hash,
+                model_name,
+                flags,
+            };
+            let bytes = value.to_bytes();
+            assert_eq!(BookInit::from_bytes(&bytes), Ok(value));
+            let mut preimage = b"TEE_MARKET_BOOK_VALUES".to_vec();
+            preimage.extend_from_slice(&model_hash);
+            preimage.extend_from_slice(&flags.to_le_bytes());
+            let digest = blake3::hash(&preimage);
+            let class = u64::from_le_bytes(digest[..8].try_into().unwrap());
+            assert_eq!(book::market_event_class(&model_hash, flags), class);
+            assert!(!seen.contains(&class));
+            seen.push(class);
+            let mut padded = value;
+            if raw.len() == 128 {
+                continue;
+            }
+            padded.model_hash = Sha256::digest(model_name.to_bytes()).into();
+            assert!(BookInit::from_bytes(&padded.to_bytes()).is_err());
+        }
+    }
+}
+
+#[test]
+fn registration_accepts_only_the_supported_platforms() {
+    let mut registration = Registration {
+        miner_pubkey: [1; 32],
+        tls_spki_sha256: [2; 32],
+        platform: 1,
+        release_id: [3; 32],
+        issued_at: 4,
+        expires_at: 5,
+    };
+    for platform in 0u8..=u8::MAX {
+        registration.platform = platform;
+        let decoded = Registration::from_bytes(&registration.to_bytes());
+        assert_eq!(
+            decoded.is_ok(),
+            tee_market_api::platform::name(platform).is_some(),
+            "platform {platform}"
+        );
+    }
+}
+
+#[test]
+fn short_old_counts_without_endpoint_and_wallet_key_are_refused() {
+    let old = [0u8; 24];
+    assert!(BoostsCounts::from_bytes(&old).is_err());
+}
+
+#[test]
+fn fresh_stream_fixture_preserves_exact_two_length_numeric_terms() {
+    let old = include_bytes!("fixtures/stream-pricing/two-rows.bin");
+    assert!(StreamState::from_bytes(&old[1..]).is_err());
+    let v5 = include_bytes!("fixtures/stream-pricing/two-lengths-v5.bin");
+    assert!(StreamState::from_bytes(&v5[1..]).is_err());
+    let raw = include_bytes!("fixtures/stream-pricing/two-lengths-v6.bin");
+    let state = StreamState::from_bytes(&raw[1..]).unwrap();
+    assert_eq!(state.to_bytes(), raw[1..]);
+    assert_eq!(state.terms.seller.rates, pricing_fixture_rates(2));
+    assert_eq!(k1::stream_init(&state.terms), raw[1..660]);
+}
+
+#[test]
+fn full_441_key_hour_ring_and_two_thousand_offers_fit_book_storage() {
+    let keys: Vec<_> = (0u8..=25)
+        .flat_map(|kind| {
+            (0u8..=8).flat_map(move |size| {
+                (0u8..=10).map(move |variant| RateKey {
+                    kind,
+                    size,
+                    variant,
+                })
+            })
+        })
+        .filter(|k| k.valid())
+        .map(|key| KeyTotal {
+            key,
+            count: 1,
+            paid: 2,
+        })
+        .collect();
+    assert_eq!(keys.len(), 441);
+    let hourly = HourTotals {
+        keys: keys.clone(),
+        n: 1,
+        k: 882,
+        effective_length: 441,
+        class: SellerClass::Multiple,
+    };
+    let snapshot = HourTotals {
+        keys: keys
+            .iter()
+            .map(|k| KeyTotal {
+                count: 24,
+                paid: 48,
+                ..*k
+            })
+            .collect(),
+        n: 24,
+        k: 24 * 882,
+        effective_length: 24 * 441,
+        class: SellerClass::Multiple,
+    };
+    let mut offers = Vec::new();
+    for i in 0..2000u32 {
+        let mut offer = pricing_fixture_offer(1, 3);
+        offer.seller_wallet.0[..4].copy_from_slice(&i.to_be_bytes());
+        offers.push(offer);
+    }
+    let mut state = pricing_fixture_book(offers);
+    state.boosts = BookBoosts {
+        first_paid: Some(1),
+        hour: 24,
+        current: hourly.clone(),
+        buckets: (0..24)
+            .map(|hour| HourBucket {
+                hour,
+                totals: hourly.clone(),
+            })
+            .collect(),
+        snapshot,
+    };
+    assert_eq!(state.boosts.to_bytes().len(), 2995 + 26 * 441 * 27);
+    assert_eq!(state.boosts.to_bytes().len(), book::BOOSTS_CAPACITY);
+    let raw = state.to_bytes();
+    let header = book::header_len(&raw).unwrap();
+    // Old max payload was 312161 bytes, the new one is 312577.
+    // The benchmark growth remains 400 bytes; removing two u32 fields saves eight more.
+    assert_eq!(book::HEADER_LEN, 5352);
+    assert_eq!(book::BOOSTS_CAPACITY, 312577);
+    assert_eq!(header, 313272);
+    assert_eq!(header - 312848, 424);
+    let layout = book::boosts_layout(&raw).unwrap();
+    let current_start = book::BOOSTS + 17;
+    assert_eq!(
+        &raw[current_start + 24..current_start + 40],
+        &441u128.to_le_bytes()
+    );
+    for (hour, start, end) in layout.buckets {
+        assert_eq!(&raw[start..start + 8], &hour.to_le_bytes());
+        assert_eq!(&raw[start + 8 + 24..start + 8 + 40], &441u128.to_le_bytes());
+        assert_eq!(end - start, 8 + 107 + 441 * 27);
+    }
+    let snapshot_start = layout.snapshot_start;
+    assert_eq!(
+        &raw[snapshot_start + 24..snapshot_start + 40],
+        &(24 * 441u128).to_le_bytes()
+    );
+    assert_eq!(layout.end, header);
+    assert_eq!(book::OFFER_LEN, 763);
+    assert_eq!(raw.len(), header + 2000 * 763);
+    assert!(raw.len() < 4 * 1024 * 1024);
+    assert_eq!(BookState::from_bytes(&raw).unwrap(), state);
+    // Strict keys prevent arbitrary or duplicate benchmark identities in state.
+    let mut duplicate = hourly.clone();
+    duplicate.keys[1].key = duplicate.keys[0].key;
+    assert!(HourTotals::from_bytes(&duplicate.to_bytes()).is_err());
+    let mut invalid = hourly;
+    invalid.keys[0].key.kind = 255;
+    assert!(HourTotals::from_bytes(&invalid.to_bytes()).is_err());
+}
+
+#[test]
+fn bk9_effective_length_has_independent_exact_u128_wire_and_no_old_tail() {
+    let value = HourTotals {
+        keys: vec![KeyTotal {
+            key: RateKey {
+                kind: 17,
+                size: 5,
+                variant: 1,
+            },
+            count: 8,
+            paid: 12,
+        }],
+        n: 1,
+        k: 12,
+        effective_length: 0x0102_0304_0506_0708_1112_1314_1516_1718,
+        class: SellerClass::Sole(Address([0x42; 64])),
+    };
+    let mut expected = Vec::new();
+    expected.extend(1u64.to_le_bytes());
+    expected.extend(12u128.to_le_bytes());
+    expected.extend([
+        0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 8, 7, 6, 5, 4, 3, 2, 1,
+    ]);
+    expected.push(1);
+    expected.extend([0x42; 64]);
+    expected.extend([1, 0]);
+    expected.extend([17, 5, 1]);
+    expected.extend(8u64.to_le_bytes());
+    expected.extend(12u128.to_le_bytes());
+    assert_eq!(expected.len(), 107 + 27);
+    assert_eq!(value.to_bytes(), expected);
+    assert_eq!(HourTotals::from_bytes(&expected).unwrap(), value);
+    let mut old = expected.clone();
+    old.drain(24..40);
+    assert!(HourTotals::from_bytes(&old).is_err());
+    // Exact fresh decoder preserves zero and full field widths without narrowing.
+    for length in [0, u128::MAX] {
+        let mut edge = value.clone();
+        edge.effective_length = length;
+        assert_eq!(HourTotals::from_bytes(&edge.to_bytes()).unwrap(), edge);
+    }
 }

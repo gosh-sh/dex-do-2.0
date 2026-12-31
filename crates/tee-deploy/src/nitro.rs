@@ -8,19 +8,24 @@ use crate::{HttpsMinerTransport, MinerAttestation, MinerTransport};
 use async_trait::async_trait;
 use avm_network_client::Connection;
 use axum::serve::Listener;
+use ed25519_dalek::SigningKey;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
-use tee_miner_provider_api::{select_public_ip, Origins, Profile};
+use tee_miner_provider_api::{room::Room, select_public_ip, Origins, Profile, Watch};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UnixListener},
+    sync::Semaphore,
     task::JoinHandle,
 };
 use tokio_vsock::{VsockAddr, VsockListener, VsockStream, VMADDR_CID_ANY};
@@ -31,12 +36,13 @@ pub const API_PORT: u16 = 8700;
 pub const EGRESS_PORT: u32 = 8701;
 /// The parent instance's vsock CID in AWS Nitro Enclaves.
 const PARENT_CID: u32 = 3;
-/// The only port of a section 22.1 miner or daughter check.
-const MINER_PORT: u16 = 8700;
 /// A destination line holds `host:port` with a DNS name of at most 253 bytes.
 const MAX_DESTINATION: usize = 253 + 1 + 5;
 /// Relay sockets live on the enclave's tmpfs.
 const RELAY_DIRECTORY: &str = "/run/tee-deploy";
+
+/// The buffer of one direction of a relay, as that of `tokio::io::copy`.
+const BUFFER: usize = 8 * 1024;
 
 /// A vsock endpoint; tests substitute a local TCP address.
 #[derive(Clone, Copy)]
@@ -48,18 +54,23 @@ pub(crate) enum Endpoint {
 
 impl Endpoint {
     /// Connects, writes `preface`, then carries bytes both ways until either
-    /// side ends.
-    async fn carry(self, local: impl AsyncRead + AsyncWrite + Unpin, preface: Vec<u8>) {
+    /// side ends. `module`: as in `splice`.
+    async fn carry(
+        self,
+        local: impl AsyncRead + AsyncWrite + Unpin,
+        preface: Vec<u8>,
+        module: bool,
+    ) {
         match self {
             Self::Vsock(address) => {
                 if let Ok(remote) = VsockStream::connect(address).await {
-                    splice(local, remote, &preface).await;
+                    splice(local, remote, &preface, module).await;
                 }
             }
             #[cfg(test)]
             Self::Tcp(address) => {
                 if let Ok(remote) = TcpStream::connect(address).await {
-                    splice(local, remote, &preface).await;
+                    splice(local, remote, &preface, module).await;
                 }
             }
         }
@@ -68,20 +79,45 @@ impl Endpoint {
 
 /// Writes `preface` to `remote`, then carries bytes both ways. When either
 /// direction ends, both streams close, so a peer that keeps its side open
-/// cannot hold the connection after the other side has closed.
-async fn splice(
+/// cannot hold the connection after the other side has closed. When `local` is
+/// the `module`'s own client, an answer sent before the whole request was read
+/// still reaches it: a refused write waits for the rest of the answer, and the
+/// client closes after its end.
+pub(crate) async fn splice(
     local: impl AsyncRead + AsyncWrite + Unpin,
     mut remote: impl AsyncRead + AsyncWrite + Unpin,
     preface: &[u8],
+    module: bool,
 ) {
     if remote.write_all(preface).await.is_err() {
         return;
     }
     let (mut local_read, mut local_write) = tokio::io::split(local);
     let (mut remote_read, mut remote_write) = tokio::io::split(remote);
+    let send = async {
+        let mut buffer = vec![0; BUFFER];
+        while let Ok(length @ 1..) = local_read.read(&mut buffer).await {
+            if remote_write.write_all(&buffer[..length]).await.is_err() {
+                if module {
+                    std::future::pending::<()>().await;
+                }
+                return;
+            }
+        }
+    };
     tokio::select! {
-        _ = tokio::io::copy(&mut local_read, &mut remote_write) => {}
+        () = send => return,
         _ = tokio::io::copy(&mut remote_read, &mut local_write) => {}
+    }
+    if module {
+        drop((remote_read, remote_write));
+        let _ = local_write.shutdown().await;
+        // Only the in-process Unix client needs its upload drained after EOF:
+        // a broken pipe can hide an early TLS reply. Release the parent TCP
+        // socket and its watch even if the enclave never writes again.
+        if !preface.is_empty() {
+            let _ = tokio::io::copy(&mut local_read, &mut tokio::io::sink()).await;
+        }
     }
 }
 
@@ -126,7 +162,7 @@ impl Relays {
         Ok(tokio::spawn(async move {
             loop {
                 let (local, _) = Listener::accept(&mut listener).await;
-                tokio::spawn(parent.carry(local, line.clone()));
+                tokio::spawn(parent.carry(local, line.clone(), true));
             }
         }))
     }
@@ -186,7 +222,7 @@ impl Relays {
         origin: &str,
         roots: &rustls::RootCertStore,
         deadline: Instant,
-    ) -> io::Result<impl Connection + Send + use<>> {
+    ) -> io::Result<NodeConnection> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid node origin");
         let (host, port) = origin
             .strip_prefix("https://")
@@ -222,6 +258,7 @@ impl Relays {
         };
         Ok(NodeConnection {
             stream: rustls::StreamOwned::new(connection, stream),
+            reached: Default::default(),
             _relay: relay,
         })
     }
@@ -258,10 +295,9 @@ pub(crate) fn stand_client(
 }
 
 /// The section 22.1 miner and daughter checks from inside the enclave. Each call has its own
-/// relay to exactly `<IP>:8700`, under the unchanged HTTPS checks.
+/// relay to exactly the machine's address, under the unchanged HTTPS checks.
 pub struct NitroMinerTransport {
     relays: Relays,
-    roots: rustls::RootCertStore,
     #[cfg(any(test, feature = "test-certificates"))]
     pub(crate) diagnostics: Option<crate::diagnostics::Diagnostics>,
 }
@@ -278,28 +314,15 @@ impl NitroMinerTransport {
     pub fn new() -> Self {
         Self {
             relays: Relays::enclave(),
-            roots: tee_miner::miner_certificate_roots(),
             #[cfg(any(test, feature = "test-certificates"))]
             diagnostics: None,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn roots(&self) -> &rustls::RootCertStore {
-        &self.roots
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(relays: Relays, roots: Vec<Vec<u8>>) -> Self {
-        let mut store = rustls::RootCertStore::empty();
-        for der in roots {
-            store
-                .add(rustls::pki_types::CertificateDer::from(der))
-                .expect("test TLS root");
-        }
+    pub(crate) fn for_test(relays: Relays) -> Self {
         Self {
             relays,
-            roots: store,
             diagnostics: None,
         }
     }
@@ -315,8 +338,10 @@ impl Default for NitroMinerTransport {
 struct Relay(JoinHandle<()>, PathBuf);
 
 /// A node connection with the relay that carries it.
-struct NodeConnection {
+pub struct NodeConnection {
     stream: rustls::StreamOwned<rustls::ClientConnection, DeadlineStream>,
+    /// Set before the first request byte can leave for the authenticated node.
+    pub(crate) reached: Arc<AtomicBool>,
     _relay: Relay,
 }
 
@@ -328,6 +353,11 @@ impl Read for NodeConnection {
 
 impl Write for NodeConnection {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        // The handshake ends first, so a failure in it proves that no request byte left.
+        while self.stream.conn.is_handshaking() {
+            self.stream.conn.complete_io(&mut self.stream.sock)?;
+        }
+        self.reached.store(true, Ordering::Relaxed);
         self.stream.write(buffer)
     }
 
@@ -385,17 +415,14 @@ impl Drop for Relay {
 }
 
 impl NitroMinerTransport {
-    /// The HTTPS transport to the public `<address>:8700` and the relay that carries it.
-    fn connect(&self, address: &str) -> Result<(HttpsMinerTransport, Relay), String> {
-        let ip: IpAddr = address
-            .parse()
-            .map_err(|_| "invalid miner address".to_owned())?;
-        let destination = SocketAddr::new(ip, MINER_PORT).to_string();
+    /// The HTTPS transport to the public `address` and the relay that carries it.
+    fn connect(&self, address: SocketAddr) -> Result<(HttpsMinerTransport, Relay), String> {
+        let destination = address.to_string();
         if !public_miner(&destination) {
             return Err("invalid miner address".to_owned());
         }
         let socket = self.relays.socket()?;
-        let transport = HttpsMinerTransport::through(self.roots.clone(), &socket)?;
+        let transport = HttpsMinerTransport::new(None, Some(&socket))?;
         #[cfg(any(test, feature = "test-certificates"))]
         let transport = HttpsMinerTransport {
             diagnostics: self.diagnostics.clone(),
@@ -408,18 +435,23 @@ impl NitroMinerTransport {
 
 #[async_trait]
 impl MinerTransport for NitroMinerTransport {
-    async fn attest(&self, address: &str, nonce: [u8; 32]) -> Result<MinerAttestation, String> {
+    async fn attest(
+        &self,
+        address: SocketAddr,
+        nonce: [u8; 32],
+    ) -> Result<MinerAttestation, String> {
         let (transport, _relay) = self.connect(address)?;
         transport.attest(address, nonce).await
     }
 
     async fn daughter_boot(
         &self,
-        address: &str,
+        address: SocketAddr,
         challenge: [u8; 32],
+        key: &SigningKey,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let (transport, _relay) = self.connect(address)?;
-        transport.daughter_boot(address, challenge).await
+        transport.daughter_boot(address, challenge, key).await
     }
 }
 
@@ -488,12 +520,12 @@ const SPECIAL_IPV4: [(u32, u32); 4] = [
     (u32::from_be_bytes([192, 175, 48, 0]), 24), // AS112 direct delegation
 ];
 
-/// `<miner address>:8700`, the only destination of a section 22.1 check: a
+/// `<miner address>:<port>`, the only destination of a section 22.1 check: a
 /// public IPv4 address outside every special-purpose entry, or a bracketed
-/// RFC 5952 IPv6 address in `2000::/3` outside every special-purpose entry. The
-/// NAT64 prefixes lie outside `2000::/3`.
+/// RFC 5952 IPv6 address in `2000::/3` outside every special-purpose entry, and
+/// a port from 1024. The NAT64 prefixes lie outside `2000::/3`.
 pub(crate) fn public_miner(destination: &str) -> bool {
-    let Some(host) = destination.strip_suffix(":8700") else {
+    let Some((host, _)) = tee_miner_provider_api::endpoint::host_port(destination) else {
         return false;
     };
     match host
@@ -539,11 +571,24 @@ async fn read_destination(stream: &mut (impl AsyncRead + Unpin)) -> Option<Strin
 }
 
 /// Forwards each connection on the parent's TCP port to the enclave's vsock
-/// port byte for byte; TLS ends inside the enclave.
-pub(crate) async fn serve_ingress<L: Listener>(mut listener: L, enclave: Endpoint) {
+/// port byte for byte; TLS ends inside the enclave. At most `table` connections are open
+/// (section 17) while the free memory covers them; a further one is closed before its leg to
+/// the enclave opens, so the module's own connections find their place.
+pub(crate) async fn serve_ingress<L: Listener>(mut listener: L, enclave: Endpoint, table: usize) {
+    let places = Arc::new(Semaphore::new(table.min(Semaphore::MAX_PERMITS)));
     loop {
         let (client, _) = listener.accept().await;
-        tokio::spawn(enclave.carry(client, Vec::new()));
+        let mut buffers = Room::default();
+        let Ok(place) = places.clone().try_acquire_owned() else {
+            continue;
+        };
+        if !buffers.holds(2 * BUFFER) {
+            continue;
+        }
+        tokio::spawn(async move {
+            enclave.carry(client, Vec::new(), false).await;
+            drop((place, buffers));
+        });
     }
 }
 
@@ -551,8 +596,11 @@ pub(crate) async fn serve_ingress<L: Listener>(mut listener: L, enclave: Endpoin
 /// whatever it names (section 22): the parent is untrusted and cannot know the
 /// network nodes that the AVM SDK selects.
 pub(crate) async fn serve_egress<L: Listener>(mut listener: L) {
+    // The latest successful dial and the latest one on a different IP.
+    let recent = Arc::new(std::sync::Mutex::new([None::<SocketAddr>; 2]));
     loop {
         let (mut module, _) = listener.accept().await;
+        let recent = recent.clone();
         tokio::spawn(async move {
             let Some(destination) = read_destination(&mut module).await else {
                 return;
@@ -560,8 +608,27 @@ pub(crate) async fn serve_egress<L: Listener>(mut listener: L) {
             println!("outbound connect attempt destination={destination}");
             match TcpStream::connect(destination.as_str()).await {
                 Ok(remote) => {
+                    let Ok(address) = remote.peer_addr() else {
+                        return;
+                    };
+                    {
+                        let mut peers = recent.lock().unwrap();
+                        if peers[0].is_some_and(|last| last.ip() != address.ip()) {
+                            peers[1] = peers[0];
+                        }
+                        peers[0] = Some(address);
+                    }
+                    let _watch = Watch::relay(&remote, move || {
+                        recent
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .find(|other| other.ip() != address.ip())
+                    });
                     println!("outbound connect success destination={destination}");
-                    splice(module, remote, &[]).await;
+                    splice(module, remote, &[], true).await;
                 }
                 Err(_) => println!("outbound connect failure destination={destination}"),
             }
@@ -578,6 +645,8 @@ pub async fn parent(enclave_cid: u32) -> Result<(), String> {
     let egress = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, EGRESS_PORT))
         .map_err(|_| "cannot bind the vsock egress port")?;
     let enclave = Endpoint::Vsock(VsockAddr::new(enclave_cid, API_PORT.into()));
-    tokio::join!(serve_ingress(ingress, enclave), serve_egress(egress));
+    // Each connection holds two descriptors here: half of those left stay for the module's own.
+    let table = tee_miner::tls::table();
+    tokio::join!(serve_ingress(ingress, enclave, table), serve_egress(egress));
     Ok(())
 }

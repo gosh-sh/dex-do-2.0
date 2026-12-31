@@ -52,9 +52,38 @@ fn fresh_challenge(actions: &[Action]) -> bool {
 
 fn challenge(seller: &mut Seller, id: u8, nonce: [u8; 32], issued_at: u64, expires_at: u64) {
     seller.observe(Event {
+        chain_order: String::new(),
         id: vec![id], source: VERIFIER, name: "tee.challenge".into(), block_time: issued_at,
         data: json!({"caller":hex::encode(SELLER_WALLET), "nonce":hex::encode(nonce), "expires_at":expires_at}),
     }).unwrap();
+}
+
+#[test]
+fn a_live_challenge_survives_a_guest_clock_ahead_by_its_lifetime() {
+    let mut seller = seller();
+    seller.check_clock((NOW + 600) * 1000, NOW * 1000).unwrap();
+    challenge(&mut seller, 1, [0x81; 32], NOW, NOW + 600);
+    let actions = seller.tick();
+    assert!(actions.iter().any(|action| matches!(action,
+        Action::Attest { nonce } if *nonce == [0x81; 32])));
+    assert!(!fresh_challenge(&actions));
+    seller
+        .attested(json!({"nonce":hex::encode([0x81;32]),"evidence":"LOCAL DUMMY ATTESTATION"}))
+        .unwrap();
+    let actions = seller.tick();
+    assert!(!fresh_challenge(&actions));
+    let verify = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Wallet(call) if call.method == "verify" => Some(call),
+            _ => None,
+        })
+        .unwrap();
+    assert!(seller.call_allowed(verify));
+    seller
+        .check_clock((NOW + 600) * 1000, (NOW + 600) * 1000)
+        .unwrap();
+    assert!(!seller.call_allowed(verify));
 }
 
 #[test]
@@ -97,10 +126,9 @@ fn p4_p5_queued_attestation_or_verify_cannot_resume_after_its_challenge_expires(
                 )
                 .unwrap();
         }
-        // P13: a newer block that is not later than the guest clock, 700 s
-        // later than it, leaves the clock past the challenge's expiry.
+        // V3: the newest block has reached the expiry even with the guest ahead.
         seller
-            .check_clock((NOW + 700) * 1000, NOW * 1000 + 1)
+            .check_clock((NOW + 700) * 1000, (NOW + 600) * 1000)
             .unwrap();
         let actions = seller.tick();
         assert!(

@@ -18,7 +18,7 @@ HEADER, CURRENCY, LAST_PAID = 39, 20, 4
 # contracts/wallet `the_largest_state_of_an_ordering_wallet`. W2: anyone can send it any currency, up to the
 # runtime's max_extra_currencies_per_account.
 WALLET_STATE, MAX_CURRENCIES = 897, 64
-ORDER_STATE, AUTHORIZATION = 884, 33
+ORDER_STATE, AUTHORIZATION = 883, 33
 # contracts/common `MAX_STATE_BYTES`, the runtime's max_account_data_bytes.
 MAX_STATE = 4_194_304
 
@@ -85,7 +85,7 @@ def main(sdk, work, source):
     measure(stand, customer, ordering, "new ordering wallet")
 
     terms = dict(network=network.hex(), vector=vector.hex(), customer=keys["developer"],
-                 selected_seller=keys["package_owner"], access_key=keys["user"], minutes=1, price_per_minute=1,
+                 selected_seller=keys["package_owner"], access_key=keys["user"], seconds=1, price_per_second=1,
                  profile=dict(vcpu=1, ram_mib=1024, disk_mib=1024), nonce="55" * 32,
                  package=stand.code_ids(artifacts["order"])[32:64].hex())
     init = sandbox_bodies("order_init", **terms)

@@ -8,7 +8,7 @@
 //! submits `sandbox.rekey` to the order. The new binding is current only after the order's own
 //! verified `tee.sandbox.rekey`. A consumed authorization is kept and resent unchanged, never
 //! replaced (X12.2 "Preserve original openings on unknown outcome"); a sent `sandbox.rekey` is
-//! sent again only after its proven refusal.
+//! sent again only after its proven refusal or the proof that it never ran (P19).
 //!
 //! After a restart, or once the order commits a generation this run did not send, the parent
 //! recovers the original Delivery, its stamped carrier and evidence and the committed lineage
@@ -108,6 +108,11 @@ impl Committed {
         true
     }
 
+    /// The outcome of the sent `sandbox.rekey` that the order did not commit yet.
+    pub(super) fn awaited(&self) -> Option<Outcome> {
+        self.sent.as_ref().map(|sent| sent.2)
+    }
+
     /// M G11: the order refused the sent `sandbox.rekey`.
     pub(super) fn refused(&mut self) {
         if let Some(sent) = self.sent.as_mut() {
@@ -122,7 +127,7 @@ impl Lifecycle {
     /// One step of a transport replacement of the rental's daughter, `placed` on the direct
     /// route; the authenticated placement when the endpoint changed.
     pub(super) async fn rekey(
-        &mut self,
+        &self,
         market: &dyn Market,
         hosting: &dyn Hosting,
         appraiser: &dyn Appraiser,
@@ -130,19 +135,22 @@ impl Lifecycle {
         placed: &Placed,
     ) -> Option<Placed> {
         let order = rental.order.order;
-        let work = self.work.get(&order)?;
-        let committed = work
-            .committed
-            .as_deref()
-            .filter(|c| {
+        let committed = {
+            let state = self.state();
+            let work = state.work.get(&order)?;
+            let ours = |c: &&Committed| {
                 work.delivered
                     .is_some_and(|d| d.digest == c.delivery.sha256())
-            })?
-            .clone();
+            };
+            work.committed.as_deref().filter(ours)?.clone()
+        };
         if let Some(sent) = &committed.sent {
-            if sent.2 == Outcome::Refused {
+            if sent.2 == Outcome::Refused
+                || sent.2 == Outcome::Unknown
+                    && self.never_ran(market, &order, "sandbox.rekey", None).await
+            {
                 let outcome = self
-                    .send(market, sandbox::rekey_call(&order, &sent.0))
+                    .send(market, &order, sandbox::rekey_call(&order, &sent.0))
                     .await;
                 self.update(&order, |c| {
                     if let Some(sent) = c.sent.as_mut() {
@@ -152,7 +160,7 @@ impl Lifecycle {
             }
             return None;
         }
-        let (mut connection, current) = reach(hosting, rental, placed).await?;
+        let (mut connection, current) = self.reach(hosting, rental, placed).await?;
         let moved = (current != *placed).then(|| current.clone());
         let authorized = match committed.authorized.clone() {
             Some(authorized) => *authorized,
@@ -187,7 +195,9 @@ impl Lifecycle {
         let Some(call) = handoff(connection.as_mut(), &authorized, &committed).await else {
             return moved;
         };
-        let outcome = self.send(market, sandbox::rekey_call(&order, &call)).await;
+        let outcome = self
+            .send(market, &order, sandbox::rekey_call(&order, &call))
+            .await;
         let boot = authorized.boot.record;
         self.update(&order, |c| c.sent = Some(Box::new((call, boot, outcome))));
         moved
@@ -196,20 +206,22 @@ impl Lifecycle {
     /// Recovers the committed binding of the rental's daughter, `placed` on the direct route;
     /// the authenticated placement when the endpoint changed.
     pub(super) async fn recover(
-        &mut self,
+        &self,
         hosting: &dyn Hosting,
         appraiser: &dyn Appraiser,
         rental: &Rental,
         placed: &Placed,
     ) -> Option<Placed> {
         let order = rental.order.order;
-        let work = self.work.get(&order)?;
-        let digest = work
-            .delivered
+        let (delivered, chain) = {
+            let state = self.state();
+            let work = state.work.get(&order)?;
+            (work.delivered, work.rekeys.clone())
+        };
+        let digest = delivered
             .filter(|d| d.seller_wallet == self.inputs.seller_wallet)?
             .digest;
-        let chain = work.rekeys.clone();
-        let (mut connection, current) = reach(hosting, rental, placed).await?;
+        let (mut connection, current) = self.reach(hosting, rental, placed).await?;
         let moved = (current != *placed).then(|| current.clone());
         let found = self
             .lineage(
@@ -221,8 +233,11 @@ impl Lifecycle {
                 &chain,
             )
             .await;
-        let work = self.work.get_mut(&order)?;
+        let mut state = self.state();
+        let work = state.work.get_mut(&order)?;
         match found {
+            // A generation committed meanwhile is recovered next.
+            Some(Ok(_)) if work.rekeys != chain => {}
             Some(Ok(committed)) => work.committed = Some(Box::new(committed)),
             Some(Err(what)) => {
                 work.lost = true;
@@ -267,7 +282,6 @@ impl Lifecycle {
             || l.seller_wallet != seller_wallet
             || l.terms_sha256 != order.terms_sha256
             || l.tls_spki_sha256 != connection.spki_sha256()
-            || l.endpoint != placed.endpoint
         {
             return None;
         }
@@ -352,8 +366,37 @@ impl Lifecycle {
         }))
     }
 
-    fn update(&mut self, order: &sandbox::A64, change: impl FnOnce(&mut Committed)) {
-        if let Some(committed) = self.work.get_mut(order).and_then(|w| w.committed.as_mut()) {
+    /// A connection to the rental's daughter at `placed`, else at the endpoint the authenticated
+    /// allocation lookup names for the same placement, and that placement.
+    async fn reach(
+        &self,
+        hosting: &dyn Hosting,
+        rental: &Rental,
+        placed: &Placed,
+    ) -> Option<(Box<dyn Connection>, Placed)> {
+        if let Some(connection) = self.connect(hosting, rental, &placed.endpoint).await {
+            return Some((connection, placed.clone()));
+        }
+        match hosting.find(rental).await {
+            Ok(Found::Placed(found))
+                if found.placement == placed.placement && found.endpoint != placed.endpoint =>
+            {
+                Some((
+                    self.connect(hosting, rental, &found.endpoint).await?,
+                    *found,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn update(&self, order: &sandbox::A64, change: impl FnOnce(&mut Committed)) {
+        if let Some(committed) = self
+            .state()
+            .work
+            .get_mut(order)
+            .and_then(|w| w.committed.as_mut())
+        {
             change(committed);
         }
     }
@@ -401,8 +444,9 @@ impl Lifecycle {
     }
 
     /// The fresh Boot and rekey-purpose Session of the candidate key on this exact connection,
-    /// appraised independently; only the key, the endpoint and the Boot digest differ from the
-    /// current binding. The measured core signs H(RekeyAuthorization) of the next generation.
+    /// appraised independently; only the key, the endpoint, the Boot nonce, the Boot digest and
+    /// the address box of the Session, which only the customer opens, differ from the current
+    /// binding. The measured core signs H(RekeyAuthorization) of the next generation.
     async fn authorize(
         &self,
         market: &dyn Market,
@@ -431,9 +475,11 @@ impl Lifecycle {
             endpoint: placed.endpoint,
             spki_sha256: spki,
         };
+        let presented = daughter::attest_response::<Boot>(&response, &boot_challenge)?;
         let expected_boot = Boot {
             tls_spki_sha256: spki,
             endpoint: placed.endpoint,
+            nonce: presented.record.nonce,
             ..committed.boot.clone()
         };
         // Extensions X12: on the module route the module operator's proved recheck of the
@@ -447,15 +493,14 @@ impl Lifecycle {
                 let (at, hw) = market
                     .module_recheck(&placed.placement, lineage, &expected_boot.sha256())
                     .await?;
-                let boot = daughter::attest_response::<Boot>(&response, &boot_challenge)?;
                 let d = daughter::appraised(
                     appraiser,
-                    &boot,
+                    &presented,
                     sbc3::STAGE_BOOT,
                     &release,
                     &placed.placement,
                 )?;
-                (d.hw_identity == hw).then_some((boot, Some((at, hw))))?
+                (d.hw_identity == hw).then_some((presented, Some((at, hw))))?
             }
         };
         let session_challenge = challenge();
@@ -469,7 +514,7 @@ impl Lifecycle {
         let expected_session = Session {
             boot_sha256: expected_boot.sha256(),
             tls_spki_sha256: spki,
-            endpoint: placed.endpoint,
+            endpoint: session.record.endpoint,
             ..committed.session.clone()
         };
         let session_daughter = daughter::appraised(
@@ -486,7 +531,7 @@ impl Lifecycle {
             return None;
         }
         // Both appraisals are recorded at the order's newest verified block.
-        let block = self.work.get(&order.order)?.checkpoint?.0;
+        let block = self.state().work.get(&order.order)?.checkpoint?.0;
         let view = appraiser.view(&block)?;
         let authorization = RekeyAuthorization {
             network,
@@ -521,26 +566,6 @@ impl Lifecycle {
             boot,
             session,
         })
-    }
-}
-
-/// A connection to the rental's daughter at `placed`, else at the endpoint the authenticated
-/// allocation lookup names for the same placement, and that placement.
-async fn reach(
-    hosting: &dyn Hosting,
-    rental: &Rental,
-    placed: &Placed,
-) -> Option<(Box<dyn Connection>, Placed)> {
-    if let Some(connection) = hosting.connect(&placed.endpoint).await {
-        return Some((connection, placed.clone()));
-    }
-    match hosting.find(rental).await {
-        Ok(Found::Placed(found))
-            if found.placement == placed.placement && found.endpoint != placed.endpoint =>
-        {
-            Some((hosting.connect(&found.endpoint).await?, *found))
-        }
-        _ => None,
     }
 }
 

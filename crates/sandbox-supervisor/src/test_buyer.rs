@@ -12,39 +12,38 @@ use async_trait::async_trait;
 use axum::{
     body::{Body, Bytes},
     extract::State,
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::Response,
     routing::post,
     Router,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use sandbox_records::InferencePolicy;
 use serde_json::{json, Value};
 use std::{
     future::Future,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 use tee_buyer::{Allow, Buyer, Offer, Reply, Sent, Wallet};
-use tee_market_api::Prices;
+use tee_miner_provider_api::endpoint::market_model;
 use tee_seller::{
     k1,
     network::{Account, NetworkChain},
     Event, Fees,
 };
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 /// Why the policy refuses a call before any order or dispatch.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CallRefusal {
     /// The model is not in the policy's allowlist.
     Model,
-    /// `max_tokens` is not a positive integer within `max_tokens_per_request`.
+    /// `max_tokens` or `max_completion_tokens` is not a positive integer within
+    /// `max_tokens_per_request`.
     Limit,
-    /// No current committed lease: before the committed Delivery or after a terminal stop.
+    /// No current committed lease: before the committed Delivery, during a suspension or after a
+    /// terminal stop.
     Stopped,
 }
 
@@ -61,61 +60,93 @@ pub fn allows(
     offer: &Offer,
     max_tokens: Option<u64>,
 ) -> bool {
-    let [input, cached, output] = offer.prices;
-    let prices = Prices {
-        input,
-        cached,
-        output,
-    };
     let protected = offer.protected.is_some();
-    offer_allowed(policy, model, &offer.provider, offer.prices, protected)
+    offer_allowed(policy, model, &offer.provider, &offer.rates, protected)
         && (!policy.receipt_required || protected)
-        && request_reserve(policy, &prices, offer.context_length, max_tokens).is_some()
+        && request_reserve(policy, &offer.rates, max_tokens).is_some()
 }
 
 /// GOSH Sandbox §5: the body the buyer sends for a call: an allowed model and `max_tokens`
-/// within `max_tokens_per_request`, which is the default when the call sets none.
+/// within `max_tokens_per_request`, which is the default when the call sets none. A provider may
+/// answer up to a `max_completion_tokens` instead, so the policy limits it too.
 pub fn request_body(policy: &InferencePolicy, mut body: Value) -> Result<Value, CallRefusal> {
-    let model = body["model"].as_str().unwrap_or_default();
+    // M K1: the policy has the market name.
+    let model = market_model(body["model"].as_str().unwrap_or_default());
     if !policy.models.iter().any(|m| m == model) {
         return Err(CallRefusal::Model);
     }
-    let limit = match &body["max_tokens"] {
-        Value::Null => policy.max_tokens_per_request,
-        value => value.as_u64().ok_or(CallRefusal::Limit)?,
+    let limit = |name| match &body[name] {
+        Value::Null => Ok(policy.max_tokens_per_request),
+        value => value
+            .as_u64()
+            .filter(|limit| (1..=policy.max_tokens_per_request).contains(limit))
+            .ok_or(CallRefusal::Limit),
     };
-    if limit == 0 || limit > policy.max_tokens_per_request {
-        return Err(CallRefusal::Limit);
-    }
-    body["max_tokens"] = json!(limit);
+    limit("max_completion_tokens")?;
+    body["max_tokens"] = json!(limit("max_tokens")?);
     Ok(body)
 }
 
 /// GOSH Sandbox §5, Interfaces §5: the current committed-lease authority of the test buyer. It
-/// opens only after the committed W4 Delivery and closes for good on a terminal stop; every
-/// native spend and private dispatch checks it.
+/// opens only after the committed W4 Delivery, pauses while the lease is suspended and closes for
+/// good on a terminal stop; every native spend and private dispatch checks it.
 #[derive(Default)]
-pub struct Gate(AtomicBool, Notify);
+pub struct Gate(watch::Sender<Phase>);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Closed,
+    Open,
+    Suspended,
+}
 
 impl Gate {
     pub fn open(&self) {
-        self.0.store(true, Ordering::SeqCst)
+        self.0.send_replace(Phase::Open);
     }
     pub fn is_open(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        *self.0.borrow() == Phase::Open
     }
     pub(crate) fn close(&self) {
-        self.0.store(false, Ordering::SeqCst);
-        self.1.notify_waiters();
+        self.0.send_replace(Phase::Closed);
     }
-    /// Resolves once the gate is closed: what runs under it is cancelled.
-    pub async fn closed(&self) {
-        let notified = self.1.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+    /// Pauses the open gate until `resume`.
+    pub(crate) fn suspend(&self) {
+        self.turn(Phase::Open, Phase::Suspended)
+    }
+    /// Opens the gate again after `suspend`; a closed one stays closed.
+    pub(crate) fn resume(&self) {
+        self.turn(Phase::Suspended, Phase::Open)
+    }
+    fn turn(&self, from: Phase, to: Phase) {
+        self.0.send_if_modified(|phase| {
+            let turns = *phase == from;
+            if turns {
+                *phase = to;
+            }
+            turns
+        });
+    }
+    /// Resolves once the gate is closed: the background work under it ends.
+    async fn closed(&self) {
+        let _ = self
+            .0
+            .subscribe()
+            .wait_for(|phase| *phase == Phase::Closed)
+            .await;
+    }
+    /// Resolves once the gate is not open, or was not since this wait began: the private
+    /// exchange under it is cancelled.
+    async fn interrupted(&self) {
+        let mut phase = self.0.subscribe();
         if self.is_open() {
-            notified.await;
+            let _ = phase.changed().await;
         }
+    }
+    /// The private delivery `answer`, which a suspension or a stop ends.
+    fn guard<S: Stream>(self: Arc<Self>, answer: S) -> impl Stream<Item = S::Item> {
+        answer.take_until(async move { self.interrupted().await })
     }
 }
 
@@ -137,14 +168,13 @@ impl TestBuyer {
         let policy = Arc::new(policy);
         let admits = policy.clone();
         let allow: Allow = Arc::new(move |model, offer, body| {
-            let limit = body["max_tokens"].as_u64();
+            let limit = body["max_tokens"]
+                .as_u64()
+                .max(body["max_completion_tokens"].as_u64());
             allows(&admits, model, offer, limit)
         });
         *buyer.allow.lock().unwrap() = Some(allow);
-        buyer.protected.required.store(
-            policy.receipt_required || policy.secure_required,
-            Ordering::SeqCst,
-        );
+        buyer.require_protected(policy.receipt_required || policy.secure_required);
         // C11: the buyer's background duties run only under the gate and end with it.
         let (follow, until) = (buyer.clone(), gate.clone());
         tokio::spawn(async move {
@@ -162,16 +192,15 @@ impl TestBuyer {
         }
     }
 
-    /// C0: one call of the application under the policy, only under the current committed lease.
-    pub async fn chat(&self, body: Value) -> Result<Reply, CallRefusal> {
+    /// C0: one call of the application, its body and its header `x-session-id`, under the policy,
+    /// only under the current committed lease.
+    pub async fn chat(&self, body: Value, session: Option<&str>) -> Result<Reply, CallRefusal> {
         let body = request_body(&self.policy, body)?;
-        if !self.gate.is_open() {
-            return Err(CallRefusal::Stopped);
-        }
-        // A stop cancels the private dispatch in flight.
+        // A suspension or a stop cancels the private dispatch in flight.
         tokio::select! {
-            reply = self.buyer.chat(body, None) => Ok(reply),
-            () = self.gate.closed() => Err(CallRefusal::Stopped),
+            biased;
+            () = self.gate.interrupted() => Err(CallRefusal::Stopped),
+            reply = self.buyer.chat(body, session) => Ok(reply),
         }
     }
 
@@ -181,11 +210,13 @@ impl TestBuyer {
     }
 
     /// Security Protocol S6, GOSH Sandbox §5: a terminal stop ends the buyer's authority: no
-    /// further native spend or private dispatch, and the wallet's key copy is dropped. The
+    /// further native spend or private dispatch, and the wallet's key copy is dropped. The buyer's
+    /// background work ends too, also that of a cancelled order, and with it its C2 keys. The
     /// submitted obligations stay on the disk for customer recovery.
     pub fn stop(&self) {
         self.gate.close();
         self.native.close();
+        self.buyer.stop();
     }
 }
 
@@ -252,12 +283,13 @@ impl PolicyWallet {
         value: u128,
         send: impl Future<Output = Sent> + Send,
     ) -> Sent {
-        if !self.gate.is_open() {
-            return Sent::Refused;
-        }
         let Some(balance) = self.funds.balance().await else {
             return Sent::Refused;
         };
+        // After the read, which a suspension may outrun.
+        if !self.gate.is_open() {
+            return Sent::Refused;
+        }
         let purchase = matches!(method, "market.order" | "market.next");
         {
             let mut spent = self.spent.lock().unwrap();
@@ -280,6 +312,10 @@ impl PolicyWallet {
 /// wallet that cannot.
 #[async_trait]
 impl Wallet for PolicyWallet {
+    fn signer_status(&self) -> Option<String> {
+        self.inner.signer_status()
+    }
+
     async fn deploy(&self) {}
     async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> Sent {
         let send = self.inner.send(to, method, fields, value);
@@ -298,15 +334,92 @@ impl Wallet for PolicyWallet {
             .send_allocated(to, method, fields, value, allocated);
         self.effect(method, value, send).await
     }
+    async fn send_funded(
+        &self,
+        to: [u8; 64],
+        method: &str,
+        fields: Vec<u8>,
+        value: u128,
+        fuel: u128,
+        allocated: &mut (dyn FnMut(u64) -> bool + Send),
+    ) -> Sent {
+        let send = self
+            .inner
+            .send_funded(to, method, fields, value, fuel, allocated);
+        self.effect(method, value, send).await
+    }
+
+    async fn send_order(
+        &self,
+        book: [u8; 64],
+        fields: Vec<u8>,
+        value: u128,
+        fuel: u128,
+        reserved: Option<u64>,
+        allocated: &mut (dyn FnMut(u64) -> bool + Send),
+    ) -> Option<Sent> {
+        let mut known = true;
+        let send = async {
+            self.inner
+                .send_order(book, fields, value, fuel, reserved, allocated)
+                .await
+                .unwrap_or_else(|| {
+                    known = false;
+                    Sent::Unknown(reserved)
+                })
+        };
+        let outcome = self.effect("market.order", value, send).await;
+        known.then_some(outcome)
+    }
+
+    async fn order_shortfall(
+        &self,
+        value: u128,
+        fuel: u128,
+        fields: &[u8],
+    ) -> Option<(u128, u128)> {
+        self.inner.order_shortfall(value, fuel, fields).await
+    }
+
     fn allocates(&self) -> bool {
         self.inner.allocates()
     }
     async fn balance(&self, account: [u8; 64]) -> Option<u128> {
         self.funds.account_balance(account).await
     }
+    fn admission_ready(&self) -> bool {
+        self.gate.is_open() && self.inner.admission_ready()
+    }
     async fn reserve(&self, count: u64) -> Option<(u64, u128)> {
         self.inner.reserve(count).await
     }
+    async fn submit_funded(
+        &self,
+        nonce: u64,
+        to: [u8; 64],
+        method: &str,
+        fields: Vec<u8>,
+        value: u128,
+        fuel: u128,
+    ) -> Option<bool> {
+        let mut known = true;
+        let send = async {
+            match self
+                .inner
+                .submit_funded(nonce, to, method, fields, value, fuel)
+                .await
+            {
+                Some(false) => Sent::Refused,
+                result => {
+                    known = result.is_some();
+                    Sent::Unknown(Some(nonce))
+                }
+            }
+        };
+        let outcome = self.effect(method, value, send).await;
+        known.then_some(outcome != Sent::Refused)
+    }
+
     async fn send_at(
         &self,
         nonce: u64,
@@ -332,6 +445,12 @@ impl Wallet for PolicyWallet {
     }
     fn network_id(&self) -> Option<[u8; 32]> {
         self.inner.network_id()
+    }
+    fn verifier_code(&self, hash: &[u8; 32]) -> Option<Arc<[u8]>> {
+        self.inner.verifier_code(hash)
+    }
+    fn waiting_for_effect(&self, waiting: bool) {
+        self.inner.waiting_for_effect(waiting)
     }
     fn follow(&self, account: [u8; 64]) {
         self.inner.follow(account)
@@ -400,14 +519,15 @@ pub fn router(lease: Arc<Lease>) -> Router {
         .with_state(lease)
 }
 
-async fn chat(State(lease): State<Arc<Lease>>, body: Bytes) -> Response {
-    let Some(buyer) = lease.test_buyer() else {
+async fn chat(State(lease): State<Arc<Lease>>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(buyer) = lease.ready_buyer().await else {
         return Refusal::NOT_FOUND.response();
     };
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return Refusal::MALFORMED.response();
     };
-    let reply = match buyer.chat(body).await {
+    let session = headers.get("x-session-id").and_then(|v| v.to_str().ok());
+    let reply = match buyer.chat(body, session).await {
         Ok(reply) => reply,
         Err(CallRefusal::Stopped) => return Refusal::NOT_READY.response(),
         Err(_) => return Refusal::MALFORMED.response(),
@@ -417,12 +537,7 @@ async fn chat(State(lease): State<Arc<Lease>>, body: Bytes) -> Response {
         Reply::Json(status, value) => (status, "application/json", Body::from(value.to_string())),
         Reply::Stream(read, rest) => {
             let head = futures_util::stream::once(async move { Ok(Bytes::from(read)) });
-            // A stop ends the private delivery in flight.
-            let gate = buyer.gate();
-            let rest = rest
-                .bytes_stream()
-                .take_until(async move { gate.closed().await });
-            let body = Body::from_stream(head.chain(rest));
+            let body = Body::from_stream(buyer.gate().guard(head.chain(rest.bytes_stream())));
             (200, "text/event-stream", body)
         }
         Reply::Nothing => return Refusal::NOT_READY.response(),
@@ -450,10 +565,11 @@ pub struct BuyerInputs {
 /// daughter's network inputs.
 pub async fn start(
     inputs: &BuyerInputs,
+    wallet_id: [u8; 32],
     seed: &[u8; 32],
     policy: InferencePolicy,
     gate: Arc<Gate>,
-) -> TestBuyer {
+) -> Option<TestBuyer> {
     let BuyerInputs {
         chain,
         packages,
@@ -461,15 +577,13 @@ pub async fn start(
         fees,
         disk,
     } = inputs;
-    let key = ed25519_dalek::SigningKey::from_bytes(seed)
-        .verifying_key()
-        .to_bytes();
-    let address = k1::wallet(packages, gosh, &key);
+    let address = k1::wallet(packages, gosh, &wallet_id);
     let funds = Arc::new(NetworkFunds {
         chain: chain.clone(),
         address,
     });
-    let network: Arc<dyn Native> = Arc::new(NetworkWallet::new(chain.clone(), seed, address));
+    let network: Arc<dyn Native> =
+        Arc::new(NetworkWallet::from_seed(chain.clone(), seed, address).ok()?);
     let wallet = Arc::new(PolicyWallet::new(
         network.clone(),
         &policy,
@@ -487,5 +601,53 @@ pub async fn start(
         disk.clone(),
     )
     .await;
-    TestBuyer::new(buyer, policy, gate, network)
+    Some(TestBuyer::new(buyer, policy, gate, network))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{stream, FutureExt};
+
+    /// GOSH Sandbox §5, Interfaces §5: an answer still streaming ends at a suspension and at a
+    /// stop; one that goes on under the open gate is whole, also after a replacement.
+    #[tokio::test]
+    async fn a_suspension_ends_the_answer_in_flight() {
+        let gate = Arc::new(Gate::default());
+        let answer = || Box::pin(gate.clone().guard(stream::repeat(1)));
+        assert_eq!(answer().next().await, None);
+        gate.open();
+        let mut early = answer();
+        assert_eq!(early.next().await, Some(1));
+        gate.suspend();
+        assert_eq!(answer().next().await, None);
+        gate.resume();
+        // The replacement does not bring back an answer of before the suspension.
+        assert_eq!(early.next().await, None);
+        let mut late = answer();
+        assert_eq!(late.next().await, Some(1));
+        assert_eq!(late.next().await, Some(1));
+        gate.close();
+        assert_eq!(late.next().await, None);
+    }
+
+    /// GOSH Sandbox §5: only the stop ends the background work, and nothing opens the gate again.
+    #[tokio::test]
+    async fn only_a_stop_closes_the_gate_for_good() {
+        let gate = Gate::default();
+        gate.suspend();
+        gate.resume();
+        assert!(!gate.is_open(), "nothing opens it before the delivery");
+        gate.open();
+        gate.suspend();
+        assert!(!gate.is_open());
+        assert!(gate.closed().now_or_never().is_none());
+        gate.resume();
+        assert!(gate.is_open());
+        gate.suspend();
+        gate.close();
+        gate.resume();
+        assert!(!gate.is_open());
+        assert!(gate.closed().now_or_never().is_some());
+    }
 }

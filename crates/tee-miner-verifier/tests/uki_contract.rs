@@ -54,11 +54,22 @@ fn code<T>(result: &Result<T, VerifyError>) -> u16 {
 
 #[cfg(feature = "snp")]
 fn expected(case: &Value) -> Value {
-    if case["expected_error"].is_null() {
-        json!({"v":1,"ok":true,"verified":case["expected_verified"]})
-    } else {
-        json!({"v":1,"ok":false,"error":case["expected_error"]})
-    }
+    // The historical corpus retains its original signed v1 bytes and recorded
+    // outcomes. Calls that reach manifest validation now refuse that version;
+    // failures earlier in platform authentication keep their original code.
+    let error = match case["name"].as_str().unwrap() {
+        "positive_5a"
+        | "positive_5b"
+        | "matching_entry_is_first"
+        | "matching_entry_is_second"
+        | "relabelled_5b_nonce"
+        | "uki1_approved_but_unbound"
+        | "uki2_placeholder_not_full_positive"
+        | "wrong_manifest"
+        | "provider_b_rejected" => "invalid_manifest",
+        _ => case["expected_error"].as_str().expect("frozen negative"),
+    };
+    json!({"v":1,"ok":false,"error":error})
 }
 
 #[cfg(feature = "snp")]
@@ -499,8 +510,9 @@ fn uki_policy_bounds_accept_32_reject_33_and_forbid_unsafe_unused_entries() {
     let result = cold(&at, corpus["now_seconds"].as_u64().unwrap());
     println!("frozen case=uki_bounds_at_32 actual_code={}", code(&result));
     assert_eq!(
-        serde_json::to_value(result.expect("entry 32 is approved")).unwrap(),
-        corpus["cases"][0]["expected_verified"]
+        code(&result),
+        VerifyError::InvalidManifest as u16,
+        "entry 32 passes platform appraisal but the original v1 manifest is refused"
     );
     entries.push(approved.clone());
     at["policy"]["snp"]["uki"] = json!(entries);
@@ -615,8 +627,8 @@ fn prepared_cache_binds_uki_policy_and_keeps_fresh_nonce_and_expiry_checks() {
     let cached = json!({"v":1,"evidence":prep.submission.evidence,"cache":STANDARD.encode(&first.cache),
         "expected_cache_hash":hex::encode(first.cache_hash),"policy":corpus["base_call"]["policy"],"expected_nonce":"5a".repeat(32)});
     let decoded = decode_cached_call(&serde_json::to_vec(&cached).unwrap()).unwrap();
-    assert_eq!(code(&verify_cached_call(&decoded, now)), 0);
-    assert_eq!(code(&verify_cached_call(&decoded, 1_796_777_999)), 0);
+    assert_eq!(code(&verify_cached_call(&decoded, now)), 5);
+    assert_eq!(code(&verify_cached_call(&decoded, 1_796_777_999)), 5);
     assert_eq!(code(&verify_cached_call(&decoded, 1_796_778_000)), 8);
     for field in [
         "release_id",
@@ -661,4 +673,107 @@ fn prepared_cache_binds_uki_policy_and_keeps_fresh_nonce_and_expiry_checks() {
             "cached/cold parity after changing {field}"
         );
     }
+}
+
+/// T §7.1. The signed 5a capture predates manifest v2. Authenticate the
+/// platform and UKI before checking the precise boundary of that refusal.
+#[cfg(feature = "snp")]
+#[test]
+fn signed_turin_5a_requires_collateral_before_manifest_appraisal() {
+    let corpus = corpus();
+    let case = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "positive_5a")
+        .unwrap();
+    let value = call(&corpus, case);
+    let now = corpus["now_seconds"].as_u64().unwrap();
+    assert_eq!(now, 1_793_463_366);
+    let platform = &value["policy"]["snp"]["platforms"][0];
+    assert_eq!(platform["product"], "turin");
+    assert_eq!(platform["key_type"], "vcek");
+    assert_eq!(platform["allowed_report_versions"], json!([5]));
+    let raw = hex::decode(
+        String::from_utf8(fixture("uki2-bound-5a.hex"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    let carrier = hex::decode(
+        value["submission"]["evidence"]["attestation"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut document: Value = rmp_serde::from_slice(&carrier).unwrap();
+    assert_eq!(document["platform"]["data"]["report"], json!(raw));
+    let row = &value["policy"]["snp"]["uki"][0];
+    let measurement = hex::encode(&raw[0x90..0xc0]);
+    assert_eq!(measurement, "979208c066b4e9b6c1bc4483fc79911245a595fd560fba84b8c74af7d4649b6615e82530499313816d942f8586a072e9");
+    assert_eq!(measurement, row["measurement"]);
+    assert_eq!(u64::from_le_bytes(raw[8..16].try_into().unwrap()), 196608);
+    assert_eq!(row["guest_policy"], 196608);
+    let manifest = STANDARD
+        .decode(
+            value["submission"]["evidence"]["key_manifest"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    let mut binding = Sha512::new();
+    binding.update(b"tee-miner/v1/attest\0");
+    binding.update([0x5a; 32]);
+    binding.update(Sha256::digest(manifest));
+    assert_eq!(&raw[0x50..0x90], binding.finalize().as_slice());
+    let mut preparation = value.clone();
+    preparation
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_nonce");
+    let input = decode_preparation_call(&serde_json::to_vec(&preparation).unwrap()).unwrap();
+    let prepared = prepare_call(&input, now).expect("T7.1: authentic Turin chain and CRL");
+    assert_eq!(prepared.collateral_expires_at, 1_796_778_000);
+    assert_eq!(
+        code(&cold(&value, now)),
+        VerifyError::InvalidManifest as u16,
+        "T7.1: only the historical manifest is refused"
+    );
+
+    let mut missing = value.clone();
+    missing["submission"]["collateral"]["data"]["crls_der"] = json!([]);
+    assert_eq!(
+        code(&cold(&missing, now)),
+        VerifyError::InvalidSnpEvidence as u16,
+        "T7.1: missing SNP revocation list"
+    );
+
+    let mut bad_leaf = value.clone();
+    let leaf = &mut bad_leaf["submission"]["collateral"]["data"]["vek_der"];
+    let mut der = STANDARD.decode(leaf.as_str().unwrap()).unwrap();
+    *der.last_mut().unwrap() ^= 1;
+    *leaf = json!(STANDARD.encode(der));
+    assert_eq!(
+        code(&cold(&bad_leaf, now)),
+        8,
+        "T7.1: altered VCEK signature"
+    );
+
+    let mut wrong_row = value.clone();
+    wrong_row["policy"]["snp"]["uki"][0]["measurement"] = json!("01".repeat(48));
+    assert_eq!(
+        code(&cold(&wrong_row, now)),
+        VerifyError::MeasurementRejected as u16,
+        "T7.1: unlisted launch measurement"
+    );
+
+    let mut forged = value;
+    document["platform"]["data"]["report"][0x2a0] = json!(raw[0x2a0] ^ 1);
+    forged["submission"]["evidence"]["attestation"] =
+        json!(hex::encode(packed::messagepack(&document)));
+    assert_eq!(
+        code(&cold(&forged, now)),
+        VerifyError::InvalidSnpEvidence as u16,
+        "T7.1: altered report signature"
+    );
 }

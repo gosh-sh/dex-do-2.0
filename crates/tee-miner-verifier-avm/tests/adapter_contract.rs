@@ -160,6 +160,20 @@ fn collateral_cache_helpers_are_typed_additions_to_the_native_adapter() {
     ) -> Result<VerifiedTee, VerifyError> = tee_miner_verifier_avm::verify_attestation_cached;
 }
 
+/// The recorded call with a current manifest, which its genuine report does not name.
+#[cfg(any(feature = "snp", feature = "tdx"))]
+fn unbound(call: &str) -> tee_miner_verifier::CollateralPreparationCall {
+    let mut call: tee_miner_verifier::CollateralPreparationCall =
+        serde_json::from_str(call).unwrap();
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/tee-verifier/fixtures/synthetic-https-v2/manifest_v2_vectors.json"
+    ))
+    .unwrap();
+    let manifest = vectors["cases"][0]["manifest"].as_str().unwrap();
+    call.submission.evidence.key_manifest = manifest.as_bytes().to_vec();
+    call
+}
+
 #[test]
 #[cfg(feature = "snp")]
 fn cache_wrappers_use_runtime_block_seconds_for_preparation_and_renewal() {
@@ -171,10 +185,9 @@ fn cache_wrappers_use_runtime_block_seconds_for_preparation_and_renewal() {
             Ok(_) => panic!("invalid evidence/cache unexpectedly admitted"),
         }
     }
-    let call: tee_miner_verifier::CollateralPreparationCall = serde_json::from_str(include_str!(
+    let call = unbound(include_str!(
         "../../../tests/tee-verifier/fixtures/cache_preparation_call.json"
-    ))
-    .unwrap();
+    ));
     let raw = canonical_input(1_793_318_400);
     let input = avm_contract_sdk::decode_message_input(&raw).unwrap();
     // canonical_input contains conflicting untrusted body time 999; using it
@@ -226,10 +239,9 @@ fn cache_wrappers_use_runtime_block_seconds_for_preparation_and_renewal() {
 #[test]
 #[cfg(feature = "tdx")]
 fn tdx_cache_wrappers_forward_the_runtime_time_and_callers_nonce() {
-    let mut call: tee_miner_verifier::CollateralPreparationCall = serde_json::from_str(
-        include_str!("../../../tests/tee-verifier/fixtures/legacy/derived/preparation-call.json"),
-    )
-    .unwrap();
+    let mut call = unbound(include_str!(
+        "../../../tests/tee-verifier/fixtures/legacy/derived/preparation-call.json"
+    ));
     // TEE_Market.md V4: a prepared TDX collateral carries the machine's PCK
     // chain; the Legacy carrier's quote holds that chain.
     let carrier = &call.submission.evidence.attestation;
@@ -358,5 +370,41 @@ fn disabled_platform_failures_forward_as_unsupported_on_all_native_wrappers() {
             assert_eq!(error, VerifyError::UnsupportedEvidence);
             assert_eq!(contract_status(error), 1_203);
         }
+    }
+}
+
+#[cfg(feature = "snp")]
+#[path = "../../../tests/tee-verifier/fixtures/genuine_v2.rs"]
+mod capture;
+
+#[test]
+#[cfg(feature = "snp")]
+fn genuine_v2_adapter() {
+    for call in [capture::turin(), capture::milan()] {
+        let raw = canonical_input(capture::RECORDED);
+        let input = avm_contract_sdk::decode_message_input(&raw).unwrap();
+        let verified = verify_attestation(
+            &input,
+            &call.submission.evidence,
+            &call.submission.collateral,
+            &call.policy,
+            call.expected_nonce,
+        )
+        .expect("recorded adapter admission");
+        let core = tee_miner_verifier::verify_call(&call, u64::from(capture::RECORDED)).unwrap();
+        assert_eq!(verified, core, "complete adapter verdict");
+        let mut wrong = call.expected_nonce;
+        wrong[0] ^= 1;
+        assert_eq!(
+            verify_attestation(
+                &input,
+                &call.submission.evidence,
+                &call.submission.collateral,
+                &call.policy,
+                wrong
+            )
+            .unwrap_err(),
+            VerifyError::InvalidBinding
+        );
     }
 }

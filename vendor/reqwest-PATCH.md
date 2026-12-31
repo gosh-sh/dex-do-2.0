@@ -11,10 +11,16 @@ Technical specification §11.4 requires the miner to add only `Host`,
 values. The workspace applies this local dependency override rather than
 changing the specification or introducing another HTTP transport.
 
-Only `src/async_impl/client.rs` differs from the published archive: remove the
-default `headers.insert(ACCEPT, HeaderValue::from_static("*/*"))`, the unused
-`ACCEPT` import and the now-unneeded `mut` on the initial header map. There
-are no other package changes. Explicit plugin `Accept` remains supported.
+`src/async_impl/client.rs` and `src/connect.rs` differ from the published archive:
+
+- The default `headers.insert(ACCEPT, HeaderValue::from_static("*/*"))`, the
+  unused `ACCEPT` import and the now-unneeded `mut` on the initial header map
+  are gone.
+- `transport_write_gate` lets the caller stop the writes of a connection and
+  watch it; with it the four built-in TCP keep-alive defaults are off.
+- A bracketed IPv6 literal is checked without its brackets as the TLS name.
+
+There are no other package changes. Explicit plugin `Accept` remains supported.
 
 The provider API HTTPS tests verify the three default wire headers, absence
 of unsolicited `Accept`, and preservation of an explicit `Accept` along with

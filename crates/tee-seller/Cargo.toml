@@ -12,8 +12,6 @@ test-certificates = ["dep:capnp"]
 
 [dependencies]
 tee-miner-provider-api = { path = "../tee-miner-provider-api" }
-# `TEE_Market.md` 3.1: the event proof with the AVM's own code.
-tee-event-proof = { path = "../tee-event-proof" }
 # GOSH Sandbox Interfaces §§1-2: the canonical Sandbox records.
 sandbox-records = { path = "../sandbox-records", features = ["std"] }
 # X6.1: the admitted protected profiles of the measured release.
@@ -23,9 +21,8 @@ tee-confidential-verify = { path = "../tee-confidential-verify" }
 tee-market-api = { path = "../tee-market-api" }
 # Market K3: the contract's own JSON reading of the `add_daughter` body.
 common = { path = "../../contracts/common" }
-# GOSH Sandbox Interfaces §4.2, §3: the shared verifier core appraises the daughters and the
-# deployment module, a Nitro Enclave.
-tee-miner-verifier = { path = "../tee-miner-verifier", features = ["nitro"] }
+# GOSH Sandbox Interfaces §4.2: the daughter appraisal of the shared verifier core.
+tee-miner-verifier = { path = "../tee-miner-verifier" }
 capnp = { version = "=0.27.0", features = ["unaligned"], optional = true }
 async-trait.workspace = true
 blake3 = "1"
@@ -38,11 +35,15 @@ serde_json.workspace = true
 zeroize.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 libc = "=0.2.191"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util", "process","signal"] }
 sha2 = "0.10"
 base64 = "0.22"
+# Market K4: a Block Manager gives the block that published a code packed with zstd.
+ruzstd = "0.7"
 hex = "0.4"
-ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+# T §22.6: the address box, HPKE with the suite of T §10.11.
+hpke = { version = "0.12", features = ["x25519"] }
+ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 json-patch = "4"
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
@@ -55,11 +56,14 @@ hyper-util = { version = "0.1", features = ["tokio", "service"] }
 http-body-util = "0.1"
 x509-parser = "0.16"
 webpki-roots = "1"
-# AVM SDK `runtime-limits.md`: the network's storage price, the pin of `tee-event-proof`.
+# AVM SDK `runtime-limits.md`: the network's storage price.
 avm-config = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
 # The Boosts migration: the signed external Init of a wallet in the migration mode.
 avm-message-codec = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
 avm-network-client = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }
+
+# B5: use the root contract calculation when its snapshot is still pending.
+mining_root = { path = "../../contracts/mining_root" }
 
 [dev-dependencies]
 p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
@@ -68,7 +72,7 @@ socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 common = { path = "../../contracts/common", features = ["testing"] }
-mining_root = { path = "../../contracts/mining_root" }
+wallet = { path = "../../contracts/wallet" }
 avm-contract-sdk = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "5f7d218ca7d947fb60c00ca772c006674ea427f7" }
 # A traced stand execution's inbound message, built with the native codec of the proved reader.
 avm-types = { git = "https://github.com/gosh-sh/avm-sdk.git", rev = "9e56dad96f38491373796e544e8101a222c761fc" }

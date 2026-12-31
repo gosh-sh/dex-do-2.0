@@ -1,11 +1,10 @@
-//! The daughter's verified chain reading over proven events (GOSH Sandbox §§2-5,
+//! The daughter's verified chain reading over events (GOSH Sandbox §§2-5,
 //! Interfaces §§4.2-4.3; `TEE_Market.md` 3.1).
 //!
-//! Every fact comes from an event proven with the AVM's own code together with the
-//! inbound message of its transaction (`tee_event_proof::prove_event_message`): the
+//! Every fact comes from an event of the exact contract and its parts: the
 //! order's verified funded created event and Terms, its `lease_delivered` with the
-//! linked W4 `stream.invoice` carrier, its `lease_closed`, and the seller wallet's
-//! newest W3 `tee.registration`. A fact that is absent or does not verify is `None`
+//! stamped W4 carrier and the Delivery, its `lease_closed`, and the seller wallet's
+//! newest W3 `tee.registration_v2`. A fact that is absent or does not verify is `None`
 //! (`503 not_ready`).
 
 use crate::{
@@ -14,7 +13,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
-use sandbox_client::lifecycle::{self, observe_lease, Lifecycle};
+use sandbox_client::lifecycle::{observe_lease, Lifecycle};
 use sandbox_records::{sbc3, Checkpoint, InferencePolicy, NetworkRelease, Placement, A64};
 use std::{
     collections::BTreeMap,
@@ -24,48 +23,69 @@ use std::{
     },
     time::Duration,
 };
-use tee_event_proof::{Event, Inbound};
 use tee_seller::{
+    avm_events::Event,
     daughter_chain::{
-        admission, code_store, extends_known, module_lineage, nitro_epoch, rechecked_at_epoch,
-        recorded_since, selection, verifier, Lineage, ModuleChain, ACCOUNT_INIT, CODE_SELECTED,
-        DAUGHTER_RECHECKED, DEPLOY_RESULT,
+        active_module, admission, code_store, csp_admission, module_lineage, module_wallets,
+        nitro_epoch, rechecked_at_epoch, recorded_since, selection, verifier, Lineage, ModuleChain,
+        ACCOUNT_INIT, CODE_SELECTED, DAUGHTER_RECHECKED, DEPLOY_RESULT, VERIFIED,
     },
+    network::code::current,
     policy_opening::policy_opening,
     sandbox::{Outcome, VerifiedOrder},
 };
 
 /// `TEE_Market.md` G12: the event of the stored W3 registration.
-pub const REGISTRATION: &str = "tee.registration";
+pub const REGISTRATION: &str = "tee.registration_v2";
 
-/// Proven events of one account, and the daughter's one native send.
+/// Events and the cursor after the last one.
+pub type Read = (Vec<Event>, Option<String>);
+
+/// Events of one account, and the daughter's one native send.
 #[async_trait]
 pub trait Events: Send + Sync {
-    /// The events of `account`, of `name` if given, each proven with its inbound message.
+    /// The events of `account`, of `name` if given, after the cursor `after`.
     async fn events(
         &self,
         account: &A64,
         name: Option<&str>,
-    ) -> Result<Vec<(Event, Inbound)>, String>;
-    /// V12, X12: the answers of the Nitro verifier contract `nitro` to the orders of `wallet` since
-    /// `from` (`daughter_chain::recorded_since`): its `deploy.result` and, of any order, its
-    /// `deploy.daughter.rechecked`.
+        after: Option<String>,
+    ) -> Result<Read, String>;
+    /// V12, X12: the answers `name` of the Nitro verifier contract `nitro` since `from`
+    /// (`daughter_chain::recorded_since`) after the cursor `after`: its `deploy.result` to the
+    /// orders of `wallet` or, of any order, its `deploy.daughter.rechecked`.
     async fn answers(
         &self,
         nitro: &A64,
         _wallet: &A64,
+        name: &str,
         from: u64,
-    ) -> Result<Vec<(Event, Inbound)>, String> {
-        let mut rows = self.events(nitro, Some(DEPLOY_RESULT)).await?;
-        rows.extend(self.events(nitro, Some(DAUGHTER_RECHECKED)).await?);
-        rows.retain(|(event, _)| event.time >= from);
-        Ok(rows)
+        after: Option<String>,
+    ) -> Result<Read, String> {
+        let (mut rows, after) = self.events(nitro, Some(name), after).await?;
+        rows.retain(|event| event.time >= from);
+        Ok((rows, after))
+    }
+    /// M K4: the executables of the selections `rows` of the verifier `contract`, from the network,
+    /// else from the image's `files`.
+    async fn codes(
+        &self,
+        _contract: &A64,
+        _rows: &[Event],
+        files: &[&[u8]],
+    ) -> Result<Vec<Arc<[u8]>>, String> {
+        Ok(files.iter().map(|file| Arc::from(*file)).collect())
     }
     /// The time of the newest block, sampled before a reading's events (3.1), seconds.
     async fn newest_block_time(&self) -> Result<u64, String>;
     /// Security Protocol S8.2: the external Init of the K1 wallet of the key `seed`
     /// (`NetworkChain::init_wallet`); a reading without a native sender sends nothing.
-    async fn init_wallet(&self, _seed: &[u8; 32]) -> Result<(), tee_seller::SendError> {
+    async fn init_wallet(
+        &self,
+        _payer: A64,
+        _nonce: [u8; 32],
+        _seed: &[u8; 32],
+    ) -> Result<(), tee_seller::SendError> {
         Err(tee_seller::SendError::Refused("no native sender".into()))
     }
 }
@@ -76,39 +96,66 @@ impl Events for tee_seller::network::NetworkChain {
         &self,
         account: &A64,
         name: Option<&str>,
-    ) -> Result<Vec<(Event, Inbound)>, String> {
-        Ok(self.proved_events(account, name, None).await?.0)
+        after: Option<String>,
+    ) -> Result<Read, String> {
+        self.events(Some(account), name, after).await
     }
     async fn answers(
         &self,
         nitro: &A64,
         wallet: &A64,
+        name: &str,
         from: u64,
-    ) -> Result<Vec<(Event, Inbound)>, String> {
-        self.module_answers(nitro, wallet, from).await
+        after: Option<String>,
+    ) -> Result<Read, String> {
+        self.module_answers_after(nitro, wallet, name, from, after)
+            .await
+    }
+    async fn codes(
+        &self,
+        contract: &A64,
+        rows: &[Event],
+        files: &[&[u8]],
+    ) -> Result<Vec<Arc<[u8]>>, String> {
+        self.codes(contract, rows, files).await
     }
     async fn newest_block_time(&self) -> Result<u64, String> {
         tee_seller::network::NetworkChain::newest_block_time(self).await
     }
-    async fn init_wallet(&self, seed: &[u8; 32]) -> Result<(), tee_seller::SendError> {
-        tee_seller::network::NetworkChain::init_wallet(self, seed).await
+    async fn init_wallet(
+        &self,
+        payer: A64,
+        nonce: [u8; 32],
+        seed: &[u8; 32],
+    ) -> Result<(), tee_seller::SendError> {
+        tee_seller::network::NetworkChain::init_wallet(
+            self,
+            tee_seller::network::WalletDescriptor {
+                owner: payer,
+                nonce,
+                migrate: false,
+            },
+            seed,
+        )
+        .await
     }
 }
 
-/// Scoped tests read the local stand's native event frames and linked executions.
+/// Scoped tests read the local stand's native event frames.
 #[cfg(feature = "test-stand")]
 #[async_trait]
-impl Events for tee_seller::stand::StandProofs {
+impl Events for tee_seller::stand::StandEvents {
     async fn events(
         &self,
         account: &A64,
         name: Option<&str>,
-    ) -> Result<Vec<(Event, Inbound)>, String> {
-        Ok(self.proved(Some(account), name, None).await?.0)
+        after: Option<String>,
+    ) -> Result<Read, String> {
+        self.account_events(Some(account), name, after).await
     }
 
     async fn newest_block_time(&self) -> Result<u64, String> {
-        tee_seller::stand::StandProofs::newest_block_time(self).await
+        tee_seller::stand::StandEvents::newest_block_time(self).await
     }
 }
 
@@ -127,7 +174,7 @@ fn hex_bytes<const N: usize>(value: &str) -> Option<[u8; N]> {
     (hex::encode(out) == value).then_some(out)
 }
 
-/// `TEE_Market.md` W3: the stored registration of `wallet` as its `tee.registration`
+/// `TEE_Market.md` W3: the stored registration of `wallet` as its `tee.registration_v2`
 /// event carries it, in the 113 bytes that W4 stamps (G12).
 pub fn registration(event: &Event, wallet: &A64) -> Option<sbc3::Registration> {
     let fields = [
@@ -137,7 +184,7 @@ pub fn registration(event: &Event, wallet: &A64) -> Option<sbc3::Registration> {
         ("platform", "data"),
         ("release_id", "data"),
         ("tls_spki_sha256", "data"),
-        ("wallet_pubkey", "data"),
+        ("wallet_id", "data"),
     ];
     let source = [&event.src_dapp_id[..], &event.src_account[..]].concat();
     if event.event_name != REGISTRATION
@@ -157,6 +204,10 @@ pub fn registration(event: &Event, wallet: &A64) -> Option<sbc3::Registration> {
                 .flatten()
         })
         .collect::<Option<_>>()?;
+    hex_bytes::<32>(values[6])?;
+    if wallet[..32] != wallet[32..] {
+        return None;
+    }
     let expires_at: u64 = values[0].parse().ok()?;
     let issued_at: u64 = values[1].parse().ok()?;
     let mut r = [0u8; sbc3::REGISTRATION_LEN];
@@ -173,23 +224,61 @@ pub fn registration(event: &Event, wallet: &A64) -> Option<sbc3::Registration> {
 /// seller program reads them.
 pub use tee_seller::sandbox::{rekey, REKEY};
 
-type AuthorityViews = Mutex<BTreeMap<(A64, Option<&'static str>), Vec<(Event, Inbound)>>>;
+/// What the daughter has read of one scope: its rows and the cursor after the last one. One read of
+/// a scope runs at a time.
+type Scope = Arc<tokio::sync::Mutex<Read>>;
+type AuthorityViews = Mutex<BTreeMap<(A64, Option<&'static str>), Scope>>;
+
+/// Interfaces §4, M W3: the key of the newest registration of a module of `operator`.
+pub async fn module_key(
+    events: &impl Events,
+    release: &NetworkRelease,
+    operator: &[u8; 32],
+) -> Result<Option<[u8; 32]>, String> {
+    let nitro = verifier(release, "nitro").ok_or("invalid market contracts")?;
+    let (verified, _) = events.events(&nitro, Some(VERIFIED), None).await?;
+    for wallet in module_wallets(&nitro, operator, &verified) {
+        let (rows, _) = events.events(&wallet, None, None).await?;
+        if let Some((key, _)) = active_module(release, &wallet, operator, &rows) {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
+/// The module of a module placement.
+struct Module {
+    operator: [u8; 32],
+    /// Its `module_pubkey`, and whether an unknown key was refused after this one was read.
+    key: Mutex<([u8; 32], bool)>,
+}
 
 /// The production [`Chain`] of a daughter.
 pub struct ProvedChain<E> {
     release: NetworkRelease,
     /// The K3 release id of this daughter.
     daughter_release: [u8; 32],
+    /// The cloud of a direct placement (Security Protocol S2).
+    direct_csp: Option<Vec<u8>>,
+    module: Option<Module>,
     events: E,
     /// GOSH Sandbox §5: the network inputs of the daughter's test buyer, if it runs one.
     buyer: Option<BuyerInputs>,
-    /// K4, T §15: the daughter's platform and the code hash of the image's `verifier.wasm`, the
-    /// exact executable of that platform's verifier from the approved release, when it holds the
-    /// opening of that platform.
-    verifier: Option<(&'static str, [u8; 32])>,
+    /// K4, T §15: the daughter's platform and the image's `verifier.wasm`, the exact executable of
+    /// that platform's verifier from the approved release.
+    verifier: Option<(&'static str, Option<Vec<u8>>)>,
+    /// The code hash of the last executable that opened a selection for that platform.
+    opened: Mutex<Option<[u8; 32]>>,
     nitro_verifier_wasms: Vec<Vec<u8>>,
     authority_views: AuthorityViews,
     newest_time: AtomicU64,
+}
+
+/// The rows of the scope `known` with those of `read`, which follow them.
+fn extended(known: &mut Read, (rows, after): Read) -> Vec<Event> {
+    known.0.extend(rows);
+    known.1 = after;
+    known.0.clone()
 }
 
 impl<E: Events> ProvedChain<E> {
@@ -197,23 +286,65 @@ impl<E: Events> ProvedChain<E> {
         Self {
             release,
             daughter_release,
+            direct_csp: None,
+            module: None,
             events,
             buyer: None,
             verifier: None,
+            opened: Mutex::default(),
             nitro_verifier_wasms: Vec::new(),
             authority_views: Mutex::default(),
             newest_time: AtomicU64::default(),
         }
     }
 
-    /// K4, T §15: the image's `verifier.wasm` of the daughter's `platform`; without it, or
-    /// without its opening for that platform, no selection opens. It is opened once here.
-    pub fn with_verifier(mut self, platform: &'static str, wasm: Option<Vec<u8>>) -> Self {
-        self.verifier = wasm.and_then(|wasm| {
-            let code_hash = sandbox_records::crypto::blake3(&wasm);
-            let opening = policy_opening(&wasm, &code_hash)?;
-            (opening.scope.split(':').next() == Some(platform)).then_some((platform, code_hash))
+    /// Security Protocol S2, S3: on the direct route the designated miner release and its cloud
+    /// also limit this daughter.
+    pub fn with_placement(mut self, placement: &Placement) -> Self {
+        if let Placement::Vlek { csp_id, .. } = placement {
+            self.direct_csp = Some(csp_id.clone());
+        }
+        self
+    }
+
+    /// Interfaces §4: the operator and the key of the module of a module placement.
+    pub fn with_module(mut self, module: Option<([u8; 32], [u8; 32])>) -> Self {
+        self.module = module.map(|(operator, key)| Module {
+            operator,
+            key: Mutex::new((key, false)),
         });
+        self
+    }
+
+    /// Interfaces §4: whether `key` is the module's. A restarted module has a new one, so after
+    /// another key the next pass of [`Self::follow`] reads it again.
+    pub fn knows_module(&self, key: &[u8; 32]) -> bool {
+        let Some(module) = &self.module else {
+            return false;
+        };
+        let mut known = module.key.lock().unwrap_or_else(|e| e.into_inner());
+        known.1 |= known.0 != *key;
+        known.0 == *key
+    }
+
+    /// The module's key again if an unknown one was refused.
+    async fn read_module(&self) {
+        let Some(module) = &self.module else {
+            return;
+        };
+        let known = || module.key.lock().unwrap_or_else(|e| e.into_inner());
+        if !std::mem::take(&mut known().1) {
+            return;
+        }
+        if let Ok(Some(key)) = module_key(&self.events, &self.release, &module.operator).await {
+            known().0 = key;
+        }
+    }
+
+    /// K4, T §15: the daughter's `platform` and the image's `verifier.wasm`, for a selection whose
+    /// code the network does not give.
+    pub fn with_verifier(mut self, platform: &'static str, wasm: Option<Vec<u8>>) -> Self {
+        self.verifier = Some((platform, wasm));
         self
     }
 
@@ -231,56 +362,62 @@ impl<E: Events> ProvedChain<E> {
         if now < self.newest_time.load(Ordering::SeqCst) {
             return None;
         }
+        let files: Vec<_> = self
+            .nitro_verifier_wasms
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let codes = self.events.codes(&verifier, &rows, &files).await.ok()?;
         nitro_epoch(
             &self.release,
             &rows,
-            self.nitro_verifier_wasms.iter().map(Vec::as_slice),
+            codes.iter().map(|code| &code[..]),
             now,
         )
     }
 
-    /// S3: each decision reads the complete relevant scope and must retain
-    /// the authenticated rows already seen in that scope. A failed or regressing
-    /// read must not renew authority or forget the high-water observation.
+    fn scope(&self, scope: (A64, Option<&'static str>)) -> Scope {
+        let mut views = self
+            .authority_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        views.entry(scope).or_default().clone()
+    }
+
+    /// S3: each decision uses the complete relevant scope: the authenticated rows already read,
+    /// which are never read again nor forgotten, and those that follow them now. A failed read
+    /// must not renew authority.
     async fn current_events(
         &self,
         account: &A64,
         name: Option<&'static str>,
-    ) -> Option<Vec<(Event, Inbound)>> {
-        let rows = self.events.events(account, name).await.ok()?;
-        self.retained((*account, name), rows)
+    ) -> Option<Vec<Event>> {
+        let scope = self.scope((*account, name));
+        let mut known = scope.lock().await;
+        let read = self.events.events(account, name, known.1.clone()).await;
+        Some(extended(&mut known, read.ok()?))
     }
 
     /// The module's answers to the orders of `wallet` since `from`, retained as `current_events`
     /// does.
-    async fn current_answers(&self, wallet: &A64, from: u64) -> Option<Vec<(Event, Inbound)>> {
+    async fn current_answers(&self, wallet: &A64, from: u64) -> Option<Vec<Event>> {
         let nitro = verifier(&self.release, "nitro")?;
-        let rows = self.events.answers(&nitro, wallet, from).await.ok()?;
-        self.retained((*wallet, Some(DEPLOY_RESULT)), rows)
-    }
-
-    fn retained(
-        &self,
-        scope: (A64, Option<&'static str>),
-        rows: Vec<(Event, Inbound)>,
-    ) -> Option<Vec<(Event, Inbound)>> {
-        let mut held = self
-            .authority_views
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let known = held.entry(scope).or_default();
-        if !extends_known(known, &rows) {
-            return None;
+        let mut answers = Vec::new();
+        for name in [DEPLOY_RESULT, DAUGHTER_RECHECKED] {
+            let scope = self.scope((*wallet, Some(name)));
+            let mut known = scope.lock().await;
+            let after = known.1.clone();
+            let read = self.events.answers(&nitro, wallet, name, from, after).await;
+            answers.extend(extended(&mut known, read.ok()?));
         }
-        *known = rows;
-        Some(known.clone())
+        Some(answers)
     }
 
     /// GOSH Sandbox S3, M K4: the current selection of the daughter's platform verifier opens
-    /// with the image's executable for that platform. Otherwise new sensitive operations are
+    /// with its executable for that platform. Otherwise new sensitive operations are
     /// refused; the cutoff C does not depend on it.
     async fn current_selection_opens(&self) -> bool {
-        let Some((platform, opened)) = self.verifier else {
+        let Some((platform, file)) = &self.verifier else {
             return false;
         };
         let Some(verifier) = verifier(&self.release, platform) else {
@@ -288,7 +425,7 @@ impl<E: Events> ProvedChain<E> {
         };
         // X12: read the complete named selection scope, and only fall back to
         // Init if no selection has ever been observed. S3: current_events
-        // rejects an omitted previously proved selection, even an empty replay.
+        // keeps a previously proved selection, even at an empty replay.
         let Some(mut rows) = self.current_events(&verifier, Some(CODE_SELECTED)).await else {
             return false;
         };
@@ -298,19 +435,31 @@ impl<E: Events> ProvedChain<E> {
             };
             // A concurrent decision may have observed a selection while Init
             // was being read. Do not authorize the superseded Init in that case.
-            let views = self
-                .authority_views
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if views
-                .get(&(verifier, Some(CODE_SELECTED)))
-                .is_some_and(|known| !known.is_empty())
-            {
+            let selections = self.scope((verifier, Some(CODE_SELECTED)));
+            if !selections.lock().await.0.is_empty() {
                 return false;
             }
             rows = init;
         }
-        selection(&verifier, &rows).is_some_and(|current| current.2 == opened)
+        let opened = || self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        let known = *opened();
+        if known.is_some_and(|code| selection(&verifier, &rows, &code).is_some()) {
+            return true;
+        }
+        let files: Vec<_> = file.iter().map(Vec::as_slice).collect();
+        let codes = self.events.codes(&verifier, current(&rows), &files).await;
+        let Some(code) = codes.ok().and_then(|codes| codes.last().cloned()) else {
+            return false;
+        };
+        let code_hash = sandbox_records::crypto::blake3(&code);
+        let opening = policy_opening(&code, &code_hash);
+        if !opening.is_some_and(|o| o.scope.split(':').next() == Some(platform))
+            || selection(&verifier, &rows, &code_hash).is_none()
+        {
+            return false;
+        }
+        *opened() = Some(code_hash);
+        true
     }
 
     /// GOSH Sandbox §5: the daughter runs its test buyer with these network inputs.
@@ -325,7 +474,15 @@ impl<E: Events> ProvedChain<E> {
     pub async fn lifecycle(&self, lease: &A64) -> Option<(VerifiedOrder, Lifecycle, u64)> {
         let now = self.events.newest_block_time().await.ok()?;
         self.newest_time.fetch_max(now, Ordering::SeqCst);
-        let events = self.current_events(lease, None).await?;
+        let mut events = self.current_events(lease, None).await?;
+        let payer = events.iter().find_map(tee_seller::sandbox::funding_payer)?;
+        events.extend(
+            self.current_events(
+                &payer,
+                Some(tee_market_api::wallet_account::OPERATIONAL_KEY_EVENT),
+            )
+            .await?,
+        );
         let (order, state) = observe_lease(&self.release, lease, &events).ok()??;
         // Still accept an authenticated terminal close; an older time cannot
         // authorize new work or renew an existing cutoff.
@@ -338,23 +495,43 @@ impl<E: Events> ProvedChain<E> {
     }
 
     /// GOSH Sandbox S3: the cutoff C of the daughter's work, the committed paid end or
-    /// the daughter release's earlier K3 `retire_at`; `None` while the K3 admission of
-    /// the release is unknown.
+    /// the earlier K3 `retire_at` of the daughter release or, on the direct route, of its
+    /// designated miner release; `None` while a K3 admission of these is unknown.
     async fn cutoff(&self, paid_end: u64) -> Option<u64> {
         let k3 = code_store(&self.release)?;
         let events = self.current_events(&k3, None).await?;
         let admission = admission(&k3, &self.daughter_release, &events)?;
-        Some(admission.retire_at.map_or(paid_end, |at| at.min(paid_end)))
+        let mut cutoff = admission.retire_at.map_or(paid_end, |at| at.min(paid_end));
+        if let Some(csp_id) = &self.direct_csp {
+            let miner = admission.vlek_miner_release?;
+            let (csp_ids, retire_at) = csp_admission(&k3, &miner, &events, &mut Vec::new())?;
+            if !csp_ids.iter().any(|id| id.as_bytes() == csp_id) {
+                // Security Protocol S2: no continuation once the release leaves this cloud out.
+                return Some(0);
+            }
+            cutoff = retire_at.map_or(cutoff, |at| at.min(cutoff));
+        }
+        Some(cutoff)
     }
 
-    /// GOSH Sandbox S3, §5: one reading per `period`, the network's block production
-    /// time (3.1), advances the lease's chain time and lowers its cutoff to a known
-    /// retirement; a verified CLOSED stops the lease. An unknown view neither extends
-    /// nor ends the existing cutoff. Before that, the inference wallet's Init once its
-    /// address is funded (Security Protocol S8.2).
-    pub async fn follow(&self, lease: Arc<Lease>, period: Duration) {
+    /// GOSH Sandbox S3, §5: one reading advances the lease's chain time and lowers its cutoff to a
+    /// known retirement; a verified CLOSED stops the lease. M 3.1: a reading starts every `idle`,
+    /// and per `block`, the network's block production time, while the daughter waits for the
+    /// effect of its own message. An unknown view neither extends nor ends the existing cutoff.
+    /// Before that, the inference wallet's Init once its address is funded (Security Protocol
+    /// S8.2). A pass also reads the module's key again if an unknown one was refused (Interfaces
+    /// §4).
+    pub async fn follow(&self, lease: Arc<Lease>, idle: Duration, block: Duration) {
         loop {
-            tokio::time::sleep(period).await;
+            // An assignment can come during the idle pause and shortens it.
+            let started = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(block.min(idle)).await;
+                if lease.waiting_for_effect() || started.elapsed() >= idle {
+                    break;
+                }
+            }
+            self.read_module().await;
             let Some(id) = lease.assigned_lease() else {
                 continue;
             };
@@ -369,6 +546,7 @@ impl<E: Events> ProvedChain<E> {
                     let paid_end = w.delivered.ends_at;
                     let cutoff = self.cutoff(paid_end).await.unwrap_or(paid_end);
                     lease.observe(now, cutoff);
+                    lease.refresh_buyer().await;
                 }
                 _ => {}
             }
@@ -380,11 +558,12 @@ impl<E: Events> ProvedChain<E> {
 impl<E: Events> Chain for ProvedChain<E> {
     async fn start_test_buyer(
         &self,
+        wallet_id: [u8; 32],
         seed: &[u8; 32],
         policy: InferencePolicy,
         gate: Arc<Gate>,
     ) -> Option<TestBuyer> {
-        Some(test_buyer::start(self.buyer.as_ref()?, seed, policy, gate).await)
+        test_buyer::start(self.buyer.as_ref()?, wallet_id, seed, policy, gate).await
     }
     async fn pending_order(&self, lease: &A64) -> Option<PendingOrder> {
         if !self.current_selection_opens().await {
@@ -392,6 +571,7 @@ impl<E: Events> Chain for ProvedChain<E> {
         }
         match self.lifecycle(lease).await? {
             (order, Lifecycle::Pending, chain_time_s) => Some(PendingOrder {
+                payer: order.payer,
                 terms: order.terms,
                 chain_time_s,
             }),
@@ -408,7 +588,12 @@ impl<E: Events> Chain for ProvedChain<E> {
             .current_events(seller_wallet, Some(REGISTRATION))
             .await?;
         // One wallet holds at most one registration, the newest (W3).
-        let registration = registration(&events.last()?.0, seller_wallet)?;
+        let event = events.last()?;
+        let registration = registration(event, seller_wallet)?;
+        let id = hex_bytes::<32>(event.fields.last()?.value.as_deref()?)?;
+        if self.release.seller_wallet(&id).ok()? != *seller_wallet {
+            return None;
+        }
         if now < self.newest_time.load(Ordering::SeqCst) || registration.expires_at() <= now {
             return None;
         }
@@ -494,32 +679,56 @@ impl<E: Events> Chain for ProvedChain<E> {
         (found == *at).then_some(hw)
     }
 
-    async fn init_buyer_wallet(&self, key: &SigningKey) -> Outcome {
-        sandbox_client::sandbox::outcome(self.events.init_wallet(key.as_bytes()).await)
+    async fn init_buyer_wallet(&self, payer: A64, nonce: [u8; 32], key: &SigningKey) -> Outcome {
+        sandbox_client::sandbox::outcome(
+            self.events.init_wallet(payer, nonce, key.as_bytes()).await,
+        )
     }
 
-    fn buyer_wallet(&self, buyer_wallet_pubkey: &[u8; 32]) -> Option<A64> {
+    fn buyer_wallet(&self, wallet_id: &[u8; 32]) -> Option<A64> {
         let (network, vector) = (&self.release.network, &self.release.market_package_vector);
-        sbc3::wallet(network, vector, buyer_wallet_pubkey).ok()
+        sbc3::wallet(network, vector, wallet_id).ok()
     }
 
-    async fn buyer_wallet_init(&self, buyer_wallet_pubkey: &[u8; 32]) -> Option<Checkpoint> {
+    async fn buyer_wallet_init(
+        &self,
+        payer: A64,
+        lease: A64,
+        identity: sandbox_records::BuyerWalletIdentity,
+        wallet_id: &[u8; 32],
+    ) -> Option<Checkpoint> {
         let (network, vector) = (&self.release.network, &self.release.market_package_vector);
-        let wallet = sbc3::wallet(network, vector, buyer_wallet_pubkey).ok()?;
-        let events = self
-            .current_events(&wallet, Some(lifecycle::ACCOUNT_INIT))
-            .await?;
-        lifecycle::buyer_wallet_init(&self.release, buyer_wallet_pubkey, &events)
+        let wallet = sbc3::wallet(network, vector, wallet_id).ok()?;
+        let events = self.current_events(&wallet, None).await?;
+        tee_seller::daughter_chain::prepared_buyer(&self.release, &payer, &lease, identity, &events)
     }
 
-    /// Extensions X12: the newest proven `tee.sandbox.rekey{binding_sha256,generation,
-    /// session_sha256}` that the order itself emitted.
+    async fn buyer_authorized(
+        &self,
+        payer: A64,
+        lease: A64,
+        identity: sandbox_records::BuyerWalletIdentity,
+    ) -> bool {
+        let Some(wallet) = self.buyer_wallet(&identity.wallet_id()) else {
+            return false;
+        };
+        let Some(events) = self.current_events(&wallet, None).await else {
+            return false;
+        };
+        tee_seller::daughter_chain::buyer_authorized(
+            &self.release,
+            &payer,
+            &lease,
+            identity,
+            &events,
+        )
+    }
+
+    /// Extensions X12: the newest `tee.sandbox.rekey` that the order itself emitted.
     async fn rekey_binding(&self, lease: &A64) -> Option<(u64, [u8; 32])> {
         let events = self.current_events(lease, Some(REKEY)).await?;
-        events
-            .iter()
-            .rev()
-            .find_map(|(event, _)| rekey(event, lease))
+        let rekeyed = events.iter().rev().find_map(|event| rekey(event, lease))?;
+        Some((rekeyed.generation, rekeyed.binding_sha256))
     }
 
     async fn delivery(&self, lease: &A64) -> Option<CommittedDelivery> {

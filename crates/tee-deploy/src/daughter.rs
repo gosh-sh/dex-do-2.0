@@ -11,9 +11,10 @@
 
 use crate::orders::DeployOrder;
 use sandbox_records::{
-    canon::Reader, sbc3, AttestationOpening, Boot, BootKey, DaughterOrder, Placement, Record,
+    canon::{Origin, Reader},
+    sbc3, AttestationOpening, Boot, BootKey, DaughterOrder, Placement, Record,
 };
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use tee_miner_verifier::Collateral;
 
 /// What the module provisioned.
@@ -23,8 +24,8 @@ pub struct Expected {
     pub placement: Placement,
     /// The requested daughter release.
     pub release_id: [u8; 32],
-    /// The certified IP of the machine.
-    pub ip: IpAddr,
+    /// The certified IP and port of the machine.
+    pub address: SocketAddr,
     /// SHA-256 of the console machine ID (GOSH Sandbox §4 Boot `machine_id_sha256`).
     pub machine_id_sha256: [u8; 32],
 }
@@ -59,8 +60,8 @@ pub fn check_boot(
     let [opening] = collateral.as_slice() else {
         return Err("the daughter Boot must carry exactly one collateral opening".into());
     };
-    let typed = serde_json::from_slice::<Collateral>(opening)
-        .map_err(|_| "invalid daughter Boot collateral")?;
+    let typed =
+        tee_seller::daughter::read_collateral(opening).ok_or("invalid daughter Boot collateral")?;
     let report_data = sbc3::report_data(sbc3::STAGE_BOOT, challenge, &record.sha256());
     let verified_release_id = verify(&evidence, &typed, &report_data)?;
     let bound = record.tls_spki_sha256 == *connection_spki_sha256
@@ -68,7 +69,7 @@ pub fn check_boot(
         && record.placement == expected.placement
         && record.daughter_release == expected.release_id
         && verified_release_id == expected.release_id
-        && record.endpoint.0 == expected.ip
+        && record.endpoint == Origin(expected.address.ip(), expected.address.port())
         && record.key == BootKey::MachineIdSha256(expected.machine_id_sha256);
     if !bound {
         return Err("the daughter Boot does not bind the provisioned machine".to_owned());
@@ -102,14 +103,20 @@ pub enum BuyerOrder {
         nonce: [u8; 32],
         init_hash: [u8; 32],
         seller_wallet: [u8; 64],
-        /// `Terms.minutes`, the paid term.
-        minutes: u64,
+        /// `Terms.seconds`, the paid term.
+        seconds: u64,
+        paid_at: u64,
         /// The rent its contract pays at the delivery.
         rent: u128,
     },
 }
 
 impl BuyerOrder {
+    pub(super) fn expired_before_delivery(&self, now: u64) -> bool {
+        matches!(self, Self::Pending { paid_at, seconds, .. }
+            if now.saturating_sub(*paid_at) > *seconds)
+    }
+
     /// Market D5: the funded order is proved CLOSED, or chain time `now` has reached its paid end.
     pub fn ended(&self, now: u64) -> bool {
         match self {
@@ -148,6 +155,9 @@ pub struct Facts {
     /// The frozen delivery answer hash of the R7 deletion request (`deploy.delete.order`);
     /// zero for an undelivered order.
     pub delete: Option<[u8; 32]>,
+    /// The TDA2 answers that the Nitro verifier accepted for an order whose R7 deletion request
+    /// names no delivery.
+    pub undelivered: Vec<Vec<u8>>,
     /// R7 completed the deletion (`deploy.delete.completed`).
     pub deleted: bool,
     /// A refused notification that V12 still requires and permits the current module to
@@ -162,6 +172,8 @@ pub struct Facts {
 /// Nitro TDD1 outcome 0 or 2 whose R7 call refused".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Relay {
+    pub wallet_id: [u8; 32],
+    pub generation: u64,
     pub mode: RelayMode,
     /// The original signed TDA2 (certify, record) or TDD1 (dispose) of the proved original
     /// accepted Nitro transaction.
@@ -169,7 +181,8 @@ pub struct Relay {
     pub answer_sig: [u8; 64],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// In the order of the effects that they acknowledge: of two required relays the later goes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RelayMode {
     Certify,
     Record,
@@ -177,6 +190,8 @@ pub enum RelayMode {
 }
 
 impl RelayMode {
+    pub const ALL: [Self; 3] = [Self::Certify, Self::Record, Self::Dispose];
+
     /// The V12 `relay` field value.
     pub fn name(self) -> &'static str {
         match self {
@@ -262,7 +277,8 @@ pub fn gate(
             nonce,
             init_hash,
             seller_wallet,
-            minutes: _,
+            seconds: _,
+            paid_at: _,
             rent: _,
         } => {
             // GOSH Sandbox Canon Changes: "The module independently verifies the funded

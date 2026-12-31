@@ -8,9 +8,9 @@ use http::Method;
 use serde_json::Value;
 use tee_confidential_verify::{encode_ppq_capture, CaptureRoute, MAX_EVIDENCE_BYTES};
 use tee_miner_provider_api::{
-    endpoint::canonical_endpoint, ModelEntry, OperationHandle, Origins, PluginError, Prepared,
-    Profile, ProviderPlugin, Qualified, QualifiedPreparation, QualifiedState, Request, Session,
-    Spend, StreamFormat,
+    endpoint::{canonical_endpoint, market_model},
+    ModelEntry, OperationHandle, Origins, PluginError, Prepared, Profile, ProviderPlugin,
+    Qualified, QualifiedPreparation, QualifiedState, Request, Session, Spend, StreamFormat,
 };
 use tee_miner_provider_openai::{discovered, OpenAiCompatible};
 use zeroize::Zeroizing;
@@ -96,6 +96,7 @@ impl ProviderPlugin for PpqCapturePlugin {
         _model: &ModelEntry,
         _body: Value,
         _stream: bool,
+        _cache_long_s: u32,
         _operation: OperationHandle,
     ) -> Result<Prepared, PluginError> {
         Err(PluginError::BadRequest(
@@ -110,10 +111,6 @@ impl ProviderPlugin for PpqCapturePlugin {
         _session: &Session,
     ) -> Result<Option<Spend>, PluginError> {
         Ok(None)
-    }
-
-    fn probe_body(&self) -> Value {
-        OpenAiCompatible.probe_body()
     }
 
     async fn qualify(
@@ -139,7 +136,7 @@ impl ProviderPlugin for PpqCapturePlugin {
     ) -> Result<(Qualified, Option<QualifiedState>), PluginError> {
         self.check_profile(profile)
             .map_err(PluginError::BadRequest)?;
-        if model.canonical != model.provider_model
+        if model.canonical != market_model(&model.provider_model)
             || !discovered(session).is_some_and(|models| models.contains_key(&model.provider_model))
         {
             return Err(PluginError::BadRequest("PPQ model unavailable".to_owned()));
@@ -225,6 +222,7 @@ impl ProviderPlugin for PpqCapturePlugin {
         qualification: QualifiedPreparation<'_>,
         _body: Value,
         _stream: bool,
+        _cache_long_s: u32,
         _operation: OperationHandle,
     ) -> Result<Prepared, PluginError> {
         let unavailable = || PluginError::BadRequest(DESTINATION_UNAVAILABLE.to_owned());
@@ -343,6 +341,7 @@ mod tests {
                     },
                     json!({"model":"private/model"}),
                     false,
+                    0,
                     operation.clone(),
                 )
                 .await;
@@ -362,6 +361,7 @@ mod tests {
                     },
                     json!({"model":"private/model"}),
                     true,
+                    0,
                     operation.clone(),
                 )
                 .await;

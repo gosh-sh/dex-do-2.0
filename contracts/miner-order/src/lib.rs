@@ -14,6 +14,10 @@ use avm_contract_sdk::{
     CODE_UPGRADE_METHOD_ID, OWNER_KEY_BYTES,
 };
 mod daughter;
+mod indexed;
+
+#[path = "../../common/src/json_order.rs"]
+mod json_order;
 
 use serde::{
     de::{self, DeserializeOwned, MapAccess, Visitor},
@@ -29,19 +33,21 @@ const NOT_ADMITTED: u32 = 1802;
 const UNKNOWN_PROVIDER: u32 = 1803;
 const SHELL: u32 = 2;
 const OWNER_KEY_OFFSET: u32 = 4;
-// The pinned AVM runtime permits this many replacement bytes in a patch.
-// This contract replaces the whole state in one patch.
-const MAX_PATCH_BYTES: usize = 262_144;
+// Fresh indexed machine history is distinct from the bounded native patch
+// budget. Preserve legacy JSON capacity and its drain/transition semantics.
+const MAX_INDEXED_STATE_BYTES: usize = 1_048_576;
+const MAX_LEGACY_STATE_BYTES: usize = common::MAX_PATCH_BYTES;
+const MAX_PATCH_BYTES: usize = common::MAX_PATCH_BYTES;
 const MAX_HOSTING_BYTES: usize = 410;
 const MAX_U64_DIGITS: usize = 20;
 // The fixed delivery fee of a route that may be paid (G6). AVM alone selects
 // the route and charges nothing on a local-free one.
-pub const PAID_DELIVERY_FEE: u128 = 1;
+pub const PAID_DELIVERY_FEE: u128 = tee_market_api::DELIVERY_FEE;
 /// G6: the FUEL reserve, in SHELL, that this contract sets for its `receive` (#19), the change to the
 /// ordering wallet (R2) and `transfer` to the operator (R3), a wallet or the GOSH multisig: the larger cost
 /// of their handlers, measured in `.github/contract-memory/outbound-reserves.json`. The sender supplies
 /// this reserve on every route.
-pub const RECEIVE_RESERVE: u128 = 1;
+pub const RECEIVE_RESERVE: u128 = tee_market_api::MINER_ORDER_RECEIVE_FUEL;
 
 /// The class of every event this contract emits: the AVM method id of its name, precomputed so that
 /// emitting an event hashes nothing (`event_classes_are_blake3_of_their_names`).
@@ -148,6 +154,10 @@ struct State {
     orders: u64,
     /// R6: each id with its `retire_at`, `u64::MAX` while it is not retired.
     admitted: Vec<([u8; 32], u64)>,
+    #[serde(skip)]
+    indexed: Option<indexed::Layout>,
+    #[serde(skip)]
+    legacy_had_daughters: bool,
 }
 
 #[derive(Deserialize)]
@@ -213,36 +223,46 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput, u32> {
         hosting: Vec::new(),
         orders: 0,
         admitted: Vec::new(),
+        indexed: None,
+        legacy_had_daughters: false,
     };
     let mut output = commit(input, &state)?;
     output
         .event_intents
-        .push(hosting_event(input.destination, &state.hosting)?);
+        .extend(hosting_events(input.destination, &state.hosting)?);
     Ok(output)
 }
 
 fn process(input: &MessageInput<'_>) -> Result<MessageOutput, u32> {
-    let saved = decode_bytes(input.state)?;
-    let mut state: State =
-        serde_json::from_slice::<JsonObject<State>>(saved.get(OWNER_KEY_BYTES..).ok_or(MALFORMED)?)
-            .map_err(|_| MALFORMED)?
-            .0;
-    daughter::read_legacy(&mut state)?;
+    // Native callback flags, cause and caller are authenticated by the SDK/runtime.
+    // The fixed callback budget must not depend on the saved JSON state size.
+    if input.message.is_callback() && input.message.method_id() == TRANSFER {
+        return daughter::turnover_refused(input);
+    }
+    let method = input.message.method_id();
+    let load_metadata = matches!(
+        method,
+        ORDER | SET_HOSTING | ADMIT | RETIRE | ADMIT_DAUGHTER | RETIRE_DAUGHTER
+    );
+    let mut state = indexed::decode(input.state, load_metadata)?;
+    daughter::prune(&mut state);
     if input.message.is_deploy() {
         return Err(MALFORMED);
     }
     // R6: from its `retire_at` on a release is not in `admitted`.
     let now = u64::from(input.context.block_time);
+    let admitted_count = state.admitted.len();
     state.admitted.retain(|(_, retire_at)| now < *retire_at);
+    if method == ORDER && state.admitted.len() == admitted_count {
+        // Both R2 variants only change the order counter/record. Keep the
+        // validated immutable metadata bytes unless expiry actually pruned it.
+        indexed::preserve_cold_metadata(&mut state);
+    }
     // K1, K4: the GOSH multisig, whose account id is the GOSH DApp's id.
     let gosh = AccountAddress {
         dapp_id: state.code_store.dapp_id,
         account_id: state.code_store.dapp_id,
     };
-    let method = input.message.method_id();
-    if input.message.is_callback() && method == TRANSFER {
-        return daughter::turnover_refused(input, &state);
-    }
     if input.message.is_callback() && method != CODE_UPGRADE_METHOD_ID {
         return Err(UNAUTHORIZED);
     }
@@ -293,7 +313,7 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput, u32> {
         let mut output = commit(input, &state)?;
         output
             .event_intents
-            .push(hosting_event(input.destination, &state.hosting)?);
+            .extend(hosting_events(input.destination, &state.hosting)?);
         Ok(output)
     } else if method == ADMIT {
         authorize(input, state.code_store.into())
@@ -364,8 +384,8 @@ fn place_order(input: &MessageInput<'_>, mut state: State) -> Result<MessageOutp
         Ok(order) => order,
         // R7: the daughter class has its own exact body.
         Err(error) => {
-            return match decode_json::<daughter::OrderArgs>(message.body) {
-                Ok(args) => daughter::order(input, &mut state, args),
+            return match decode_json::<daughter::OrderArgsV2>(message.body) {
+                Ok(args) => daughter::order_v2(input, &mut state, args),
                 Err(_) => Err(error),
             }
         }
@@ -386,6 +406,16 @@ fn place_order(input: &MessageInput<'_>, mut state: State) -> Result<MessageOutp
         .find(|entry| entry.currency_id == SHELL)
         .map_or(0, |entry| entry.amount);
     let change = attached.checked_sub(hosting.price).ok_or(UNDERPAID)?;
+    let refund = change_after_fee(change)?;
+    // Do not pay a change route out of this hosting price or any other held
+    // daughter order. The caller's actual attached surplus funds the route.
+    if refund.is_some()
+        && daughter::reserved(&state)?
+            .checked_add(attached)
+            .is_none_or(|required| required > balance(input))
+    {
+        return Err(daughter::NOT_COVERED);
+    }
     state.orders = state.orders.checked_add(1).ok_or(MALFORMED)?;
     let mut output = commit(input, &state)?;
     if message.has_callback_request() {
@@ -402,7 +432,7 @@ fn place_order(input: &MessageInput<'_>, mut state: State) -> Result<MessageOutp
     // The change always carries the measured reserve of the wallet's `receive`,
     // never the inbound reserve (G6, R2), and pays its fixed outgoing funding;
     // AVM alone selects the route.
-    if let Some(amount) = change_after_fee(change) {
+    if let Some(amount) = refund {
         output
             .outbound_intents
             .push(receive_intent(message.source, amount)?);
@@ -412,10 +442,17 @@ fn place_order(input: &MessageInput<'_>, mut state: State) -> Result<MessageOutp
 
 /// The change of an order after its fixed outgoing funding (R2, G6): the
 /// `receive` reserve and the fixed delivery fee; zero change is not sent.
-fn change_after_fee(change: u128) -> Option<u128> {
+fn change_after_fee(change: u128) -> Result<Option<u128>, u32> {
+    if change == 0 {
+        return Ok(None);
+    }
+    // A nonzero attachment must not be silently retained merely because it
+    // cannot cover the outgoing native reserve and still return a value.
     change
         .checked_sub(RECEIVE_RESERVE + PAID_DELIVERY_FEE)
         .filter(|amount| *amount != 0)
+        .map(Some)
+        .ok_or(daughter::NOT_COVERED)
 }
 
 fn balance(input: &MessageInput<'_>) -> u128 {
@@ -475,23 +512,164 @@ fn commit_with_reserve(
     state: &State,
     reserved: usize,
 ) -> Result<MessageOutput, u32> {
+    if state.indexed.is_some() || (!state.legacy_had_daughters && !state.daughters.is_empty()) {
+        return indexed::commit(input, state, reserved);
+    }
     let mut data = vec![0; OWNER_KEY_BYTES];
     data.extend_from_slice(&serde_json::to_vec(state).map_err(|_| MALFORMED)?);
     let mut data = encode_bytes(&data)?;
     set_owner_key(&mut data, OWNER_KEY_OFFSET, state.owner.account_id).map_err(|_| MALFORMED)?;
-    if data.len() + reserved > MAX_PATCH_BYTES {
+    if data
+        .len()
+        .checked_add(reserved)
+        .is_none_or(|v| v > MAX_LEGACY_STATE_BYTES)
+    {
         return Err(FULL);
     }
     let state = data;
     let update = match input.required_state_output_mode {
         StateOutputMode::FullReplace => StateUpdate::FullReplace(state),
-        StateOutputMode::DataPatchList => StateUpdate::DataPatchList(vec![StatePatch {
-            offset: 0,
-            old_len: input.state.len().try_into().map_err(|_| MALFORMED)?,
-            new_bytes: state,
-        }]),
+        StateOutputMode::DataPatchList => {
+            StateUpdate::DataPatchList(state_patches(input.state, state)?)
+        }
     };
     Ok(MessageOutput::success(update))
+}
+
+// Only differing blocks need a byte scan. Compare equal words directly;
+// the SDK's Wasm target otherwise meters a byte-oriented slice comparison.
+const PATCH_SCAN_BLOCK: usize = 256;
+
+fn same_bytes(old: &[u8], new: &[u8]) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    let (a, tail_a) = old.as_chunks::<8>();
+    let (b, tail_b) = new.as_chunks::<8>();
+    a.iter()
+        .zip(b)
+        .all(|(a, b)| u64::from_le_bytes(*a) == u64::from_le_bytes(*b))
+        && tail_a == tail_b
+}
+
+fn prefix_len(old: &[u8], new: &[u8]) -> usize {
+    let mut matched = 0;
+    for (a, b) in old[..old.len().min(new.len())]
+        .chunks(PATCH_SCAN_BLOCK)
+        .zip(new[..old.len().min(new.len())].chunks(PATCH_SCAN_BLOCK))
+    {
+        if !same_bytes(a, b) {
+            return matched + a.iter().zip(b).take_while(|(a, b)| a == b).count();
+        }
+        matched += a.len();
+    }
+    matched
+}
+
+fn suffix_len(old: &[u8], new: &[u8]) -> usize {
+    let len = old.len().min(new.len());
+    let mut matched = 0;
+    for (a, b) in old[old.len() - len..]
+        .rchunks(PATCH_SCAN_BLOCK)
+        .zip(new[new.len() - len..].rchunks(PATCH_SCAN_BLOCK))
+    {
+        if !same_bytes(a, b) {
+            return matched
+                + a.iter()
+                    .rev()
+                    .zip(b.iter().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+        }
+        matched += a.len();
+    }
+    matched
+}
+
+fn changed_span(old: &[u8], new: &[u8], base: usize) -> Option<StatePatch> {
+    let prefix = prefix_len(old, new);
+    let suffix = suffix_len(&old[prefix..], &new[prefix..]);
+    let end = new.len() - suffix;
+    let old_len = old.len() - prefix - suffix;
+    if old_len == 0 && end == prefix {
+        return None;
+    }
+    Some(StatePatch {
+        offset: (base + prefix) as u32,
+        old_len: old_len as u32,
+        new_bytes: new[prefix..end].to_vec(),
+    })
+}
+
+/// Produce exactly the canonical replacement bytes, retaining the native
+/// aggregate patch limit independently of durable indexed-state capacity.
+fn checked_patch_budget(patches: Vec<StatePatch>) -> Result<Vec<StatePatch>, u32> {
+    if patches.len() > common::MAX_PATCH_RANGES
+        || patches
+            .iter()
+            .map(|p| p.new_bytes.len())
+            .try_fold(0usize, usize::checked_add)
+            .is_none_or(|bytes| bytes > MAX_PATCH_BYTES)
+    {
+        return Err(FULL);
+    }
+    Ok(patches)
+}
+
+fn state_patches(old: &[u8], new: Vec<u8>) -> Result<Vec<StatePatch>, u32> {
+    if new.len() > MAX_INDEXED_STATE_BYTES {
+        return Err(FULL);
+    }
+    if old.len() > u32::MAX as usize {
+        return Err(MALFORMED);
+    }
+    if old.is_empty() {
+        return checked_patch_budget(if new.is_empty() {
+            Vec::new()
+        } else {
+            vec![StatePatch {
+                offset: 0,
+                old_len: 0,
+                new_bytes: new,
+            }]
+        });
+    }
+    let mut patches = Vec::new();
+    if old.len() != new.len() {
+        // The serialized state begins with a 4-byte ABI length. Handle it
+        // separately so an inserted/deleted JSON field does not cause the
+        // otherwise unchanged prefix to be rewritten with that header.
+        let header = 4.min(old.len()).min(new.len());
+        patches.extend(changed_span(&old[..header], &new[..header], 0));
+        patches.extend(changed_span(&old[header..], &new[header..], header));
+        return checked_patch_budget(patches);
+    }
+    for (index, (a, b)) in old
+        .chunks(PATCH_SCAN_BLOCK)
+        .zip(new.chunks(PATCH_SCAN_BLOCK))
+        .enumerate()
+    {
+        if same_bytes(a, b) {
+            continue;
+        }
+        let patch = changed_span(a, b, index * PATCH_SCAN_BLOCK).expect("differing blocks");
+        // Adjacent changes can be sent together. If there are too many
+        // disjoint ranges, fall back to one exact trimmed replacement rather
+        // than refusing an otherwise valid state.
+        if let Some(last) = patches
+            .last_mut()
+            .filter(|last: &&mut StatePatch| last.offset + last.old_len == patch.offset)
+        {
+            last.old_len += patch.old_len;
+            last.new_bytes.extend_from_slice(&patch.new_bytes);
+        } else {
+            patches.push(patch);
+            if patches.len() > common::MAX_PATCH_RANGES {
+                return checked_patch_budget(changed_span(old, &new, 0).into_iter().collect());
+            }
+        }
+    }
+    checked_patch_budget(patches)
 }
 
 fn receive_intent(destination: AccountAddress, amount: u128) -> Result<OutboundIntent, u32> {
@@ -511,26 +689,43 @@ fn receive_intent(destination: AccountAddress, amount: u128) -> Result<OutboundI
 
 /// R1: `miner.order.hosting` with the stored list; X3: a list with a daughter entry emits
 /// `miner.order.hosting_v2{hosting_sha256}`, SHA-256 of the same compact JSON array, instead.
-fn hosting_event(destination: AccountAddress, hosting: &[Hosting]) -> Result<EventIntent, u32> {
+fn hosting_events(
+    destination: AccountAddress,
+    hosting: &[Hosting],
+) -> Result<Vec<EventIntent>, u32> {
     let list = serde_json::to_vec(hosting).map_err(|_| MALFORMED)?;
     if hosting.iter().all(|entry| entry.profile_sha256.is_none()) {
-        return event(
+        return Ok(vec![event(
             destination,
             "miner.order.hosting",
             vec![EventField {
                 name: "hosting".into(),
                 value: EventValue::Data(list),
             }],
-        );
+        )?]);
     }
-    event(
+    let mut events = vec![event(
         destination,
         "miner.order.hosting_v2",
         vec![EventField {
             name: "hosting_sha256".into(),
             value: EventValue::Data(sandbox_records::crypto::sha256(&list).to_vec()),
         }],
-    )
+    )?];
+    let name = "miner.order.hosting_list";
+    events.extend(common::numbered_events(
+        name,
+        event_class(name),
+        common::addr(destination),
+        "data",
+        &list,
+        &[],
+        1,
+    ));
+    if events.len() > common::MAX_EVENTS_PER_CALL {
+        return Err(FULL);
+    }
+    Ok(events)
 }
 
 fn locked_event(input: &MessageInput<'_>) -> Result<EventIntent, u32> {
@@ -617,7 +812,9 @@ fn method_id(name: &str) -> u64 {
 }
 
 fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, u32> {
-    serde_json::from_slice::<JsonObject<T>>(decode_bytes(bytes)?)
+    let raw = decode_bytes(bytes)?;
+    json_order::validate(raw).map_err(|_| MALFORMED)?;
+    serde_json::from_slice::<JsonObject<T>>(raw)
         .map(|object| object.0)
         .map_err(|_| MALFORMED)
 }
@@ -689,9 +886,102 @@ fn decode_release(value: &str) -> Result<[u8; 32], u32> {
 
 avm_contract_sdk::export_message_contract!(MinerOrder);
 
+/// Test/diagnostic projection of either persisted state representation.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn inspect_saved_json(raw: &[u8]) -> Result<Vec<u8>, u32> {
+    indexed::inspect_json(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_state_patches_preserve_exact_bytes_and_noop_is_empty() {
+        let check = |old: &[u8], new: &[u8]| {
+            let patches = state_patches(old, new.to_vec()).unwrap();
+            assert_eq!(common::testing::apply(old, &patches), new);
+            assert!(patches.len() <= common::MAX_PATCH_RANGES);
+            avm_contract_sdk::encode_message_output(&MessageOutput::success(
+                StateUpdate::DataPatchList(patches.clone()),
+            ))
+            .expect("canonical SDK patch encoding");
+            patches
+        };
+        let old = vec![b'a'; MAX_PATCH_BYTES];
+        assert!(check(&old, &old).is_empty());
+        let mut new = old.clone();
+        new[32] = b'b';
+        new[MAX_PATCH_BYTES - 32] = b'c';
+        let patches = check(&old, &new);
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches.iter().map(|p| p.new_bytes.len()).sum::<usize>(), 2);
+        let mut inserted = old.clone();
+        inserted.splice(100..100, *b"bc");
+        inserted.truncate(MAX_PATCH_BYTES);
+        let patches = check(&old, &inserted);
+        assert_eq!(patches.iter().map(|p| p.new_bytes.len()).sum::<usize>(), 2);
+        // A real length-prefix change plus one variable JSON region keeps
+        // the surrounding canonical state bytes in both directions.
+        let short = b"prefix-middle-unchanged-suffix";
+        let long = b"prefix-inserted-middle-unchanged-suffix";
+        let short = [&(short.len() as u32).to_le_bytes()[..], short].concat();
+        let long = [&(long.len() as u32).to_le_bytes()[..], long].concat();
+        let insert = check(&short, &long);
+        assert_eq!(insert.len(), 2);
+        assert_eq!(insert[1].old_len, 0);
+        let remove = check(&long, &short);
+        assert_eq!(remove.len(), 2);
+        assert_eq!(remove[1].new_bytes.len(), 0);
+        // A variable-length patch beginning directly after the ABI prefix
+        // must be canonical even when the previous range touches it.
+        let touching = check(b"abcdPAYLOAD-tail", b"abcEX-tail");
+        assert_eq!(touching.len(), 2);
+        assert_eq!(touching[0].offset + touching[0].old_len, touching[1].offset);
+        let init = check(b"", b"new canonical state");
+        assert_eq!(init[0].offset, 0);
+        assert_eq!(init[0].old_len, 0);
+    }
+
+    #[test]
+    fn changed_state_patches_respect_native_range_and_byte_caps() {
+        let old = vec![b'a'; MAX_PATCH_BYTES];
+        let mut new = old.clone();
+        for at in (0..)
+            .step_by(PATCH_SCAN_BLOCK)
+            .take(common::MAX_PATCH_RANGES + 1)
+        {
+            new[at] = b'b';
+        }
+        let patches = state_patches(&old, new.clone()).unwrap();
+        assert_eq!(common::testing::apply(&old, &patches), new);
+        assert_eq!(patches.len(), 1, "range cap falls back without refusal");
+        assert!(patches.iter().map(|p| p.new_bytes.len()).sum::<usize>() <= MAX_PATCH_BYTES);
+        assert_eq!(
+            state_patches(&old, vec![b'b'; MAX_PATCH_BYTES + 1]),
+            Err(FULL)
+        );
+    }
+
+    #[test]
+    fn message_json_requires_original_key_order_without_narrowing_amounts() {
+        let abi = |raw: &[u8]| {
+            let mut body = (raw.len() as u32).to_le_bytes().to_vec();
+            body.extend_from_slice(raw);
+            body
+        };
+        let raw = br#"{"a":340282366920938463463374607431768211455,"b":{"a":1,"b":2}}"#;
+        let decoded: serde_json::Value = decode_json(&abi(raw)).unwrap();
+        assert_eq!(decoded["a"].to_string(), u128::MAX.to_string());
+        for raw in [
+            &br#"{"b":2,"a":1}"#[..],
+            &br#"{"a":{"b":2,"a":1}}"#[..],
+            &br#"{"a":1,"a":2}"#[..],
+        ] {
+            assert_eq!(decode_json::<serde_json::Value>(&abi(raw)), Err(MALFORMED));
+        }
+    }
 
     #[test]
     fn method_ids_are_blake3_of_their_names() {

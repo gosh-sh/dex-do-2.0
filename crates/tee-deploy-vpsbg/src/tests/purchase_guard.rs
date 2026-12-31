@@ -287,7 +287,7 @@ async fn purchase_guard_create_hook_failure_prevents_polling_and_ack_allows_it()
             .0;
         let result = Console::new(&net, &session)
             .unwrap()
-            .create(&plan(), crate::Inspections::NOW)
+            .create(&plan(), crate::Inspections::ZERO)
             .await;
         assert_eq!(result.is_ok(), accepted);
         assert_eq!(
@@ -396,12 +396,16 @@ async fn purchase_guard_create_https_reproduction() {
             };
             let console = Console::new(&net, &session).unwrap();
             let result = console
-                .create(&purchase_plan(), crate::Inspections::NOW)
+                .create(&purchase_plan(), crate::Inspections::ZERO)
                 .await;
             if status == 201 {
                 assert!(result.is_ok());
             } else {
-                assert!(matches!(result, Err(PluginError::Provider(actual)) if actual == status));
+                let error = result.unwrap_err();
+                match status {
+                    422 => assert!(error.is_invalid()),
+                    _ => assert!(matches!(error, PluginError::Provider(s) if s == status)),
+                }
                 assert_eq!(console.progress().step, DeployStep::Order);
                 assert!(console.progress().server_id.is_none());
             }
@@ -492,6 +496,7 @@ async fn purchase_guard_rejected_create_preserves_deployment_order_step() {
         for status in [400, 422] {
             let dummy = Dummy::start(vec![
                 Reply::json(json!({"data":[{"key":"cloud-vps-1gb"}]})),
+                Reply::json(json!([])),
                 Reply::status(status, json!({"message":"synthetic rejection"})),
             ])
             .await;
@@ -520,7 +525,11 @@ async fn purchase_guard_rejected_create_preserves_deployment_order_step() {
                     &session,
                     UKI,
                     &input,
-                    "ffcad8b23638b8c9b89d01f72aec338448a6ed2a44eb60c286408a246ae10ce5".into(),
+                    tee_miner_provider_api::OrderLabel {
+                        digest: "ffcad8b23638b8c9b89d01f72aec338448a6ed2a44eb60c286408a246ae10ce5",
+                        locator: [0x4d; 40],
+                        port: 23456,
+                    },
                     &Progress,
                 )
                 .await
@@ -540,10 +549,10 @@ async fn purchase_guard_rejected_create_preserves_deployment_order_step() {
             } else {
                 assert!(matches!(failure.error, PluginError::Provider(actual) if actual == status));
             }
-            assert_eq!(dummy.methods(), ["GET", "POST"]);
+            assert_eq!(dummy.methods(), ["GET", "GET", "POST"]);
             let mut expected = purchase_plan();
             expected["amd_sev_level"] = json!(3);
-            let mut body: Value = serde_json::from_slice(&dummy.requests()[1].body).unwrap();
+            let mut body: Value = serde_json::from_slice(&dummy.requests()[2].body).unwrap();
             assert!(body.as_object_mut().unwrap().remove("password").is_some());
             assert_eq!(body, expected);
         }
@@ -714,7 +723,7 @@ async fn bootstrap_password_never_enters_guard_evidence_or_results() {
             .0;
         let result = Console::new(&net, &session)
             .unwrap()
-            .create(&purchase_plan(), crate::Inspections::NOW)
+            .create(&purchase_plan(), crate::Inspections::ZERO)
             .await;
         let requests = dummy.requests();
         let body: Value = serde_json::from_slice(&requests[1].body).unwrap();

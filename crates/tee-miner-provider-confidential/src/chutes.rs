@@ -17,12 +17,12 @@ use tee_confidential_verify::{
     chutes_gpu_nonce, encode_chutes_capture, CaptureRoute, ChutesCapture, MAX_EVIDENCE_BYTES,
 };
 use tee_miner_provider_api::{
-    endpoint::{canonical_endpoint, model_id},
-    Decoder, KeyOrigin, LiveConnection, ModelEntry, OperationHandle, Origins, PluginError,
-    Prepared, Profile, ProviderPlugin, Qualified, QualifiedPreparation, QualifiedState, Request,
-    SecretRedactor, Session, Spend, StreamFormat,
+    endpoint::{canonical_endpoint, market_model, model_id},
+    CacheWrites, Decoder, KeyOrigin, LiveConnection, ModelEntry, OperationHandle, Origins,
+    PluginError, Prepared, Profile, ProviderPlugin, Qualified, QualifiedPreparation,
+    QualifiedState, Request, SecretRedactor, Session, Spend, StreamFormat,
 };
-use tee_miner_provider_openai::{chat_parser, OpenAiCompatible};
+use tee_miner_provider_openai::chat_parser;
 use zeroize::Zeroizing;
 
 const NRAS_ORIGIN: &str = "https://nras.attestation.nvidia.com";
@@ -229,7 +229,7 @@ impl ProviderPlugin for ChutesCapturePlugin {
         let mut models = BTreeMap::new();
         for model in catalog.data {
             if let Some(chute) = model.chute_id.filter(|id| valid_segment(id)) {
-                if model_id(&model.id) && models.insert(model.id, chute).is_some() {
+                if model_id(market_model(&model.id)) && models.insert(model.id, chute).is_some() {
                     return Err(unavailable());
                 }
             }
@@ -252,6 +252,7 @@ impl ProviderPlugin for ChutesCapturePlugin {
         _model: &ModelEntry,
         _body: Value,
         _stream: bool,
+        _cache_long_s: u32,
         _operation: OperationHandle,
     ) -> Result<Prepared> {
         // Preparation must consume the appraised instance key and a single
@@ -269,10 +270,6 @@ impl ProviderPlugin for ChutesCapturePlugin {
         _session: &Session,
     ) -> Result<Option<Spend>> {
         Ok(None)
-    }
-
-    fn probe_body(&self) -> Value {
-        OpenAiCompatible.probe_body()
     }
 
     async fn qualify(
@@ -302,7 +299,7 @@ impl ProviderPlugin for ChutesCapturePlugin {
             .state
             .downcast_ref::<Working>()
             .ok_or_else(unavailable)?;
-        if model.canonical != model.provider_model {
+        if model.canonical != market_model(&model.provider_model) {
             return Err(unavailable());
         }
         let chute = working
@@ -429,6 +426,7 @@ impl ProviderPlugin for ChutesCapturePlugin {
         qualification: QualifiedPreparation<'_>,
         mut body: Value,
         stream: bool,
+        cache_long_s: u32,
         _operation: OperationHandle,
     ) -> Result<Prepared> {
         let QualifiedPreparation {
@@ -486,6 +484,7 @@ impl ProviderPlugin for ChutesCapturePlugin {
         let mut nonce =
             HeaderValue::from_maybe_shared(Bytes::from_owner(nonce)).map_err(|_| unavailable())?;
         nonce.set_sensitive(true);
+        let writes = CacheWrites::new(&body, cache_long_s);
         let encrypted =
             encrypt_nonstream(&state.key, &body, MAX_RESPONSE_BYTES, MAX_RESPONSE_BYTES)?;
         Ok(Prepared {
@@ -526,7 +525,7 @@ impl ProviderPlugin for ChutesCapturePlugin {
                 credential,
                 invocation_nonce,
             })),
-            parser: chat_parser(false),
+            parser: chat_parser(false, writes),
         })
     }
 }
@@ -646,6 +645,7 @@ mod tests {
                 },
                 json!({"model":"model","messages":[{"role":"user","content":"hello"}]}),
                 false,
+                0,
                 OperationHandle::new(
                     [2; 32],
                     SessionRef {
@@ -843,6 +843,7 @@ mod tests {
                     },
                     json!({"model":"model"}),
                     stream,
+                    0,
                     operation.clone(),
                 )
                 .await
@@ -862,6 +863,7 @@ mod tests {
                     },
                     json!({"model":"model"}),
                     false,
+                    0,
                     operation.clone(),
                 )
                 .await

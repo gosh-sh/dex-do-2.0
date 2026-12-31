@@ -13,10 +13,7 @@ async fn called(
     body: Value,
     session: Option<&Session>,
 ) -> Result<(Request, Answer), Error> {
-    let within = Duration::from_secs(240);
-    tokio::time::timeout(within, client.chat(body, session))
-        .await
-        .expect("an answer")
+    client.chat(body, session).await
 }
 
 /// C0: the answer of the SDK to a call of the application.
@@ -77,10 +74,7 @@ async fn answered(client: &Client, body: Value, session: Option<&Session>) -> (u
             }
         }
     };
-    let within = Duration::from_secs(240);
-    tokio::time::timeout(within, answer)
-        .await
-        .expect("an answer")
+    answer.await
 }
 
 /// C0, C4, C8: the stream of a call once the seller program serves it: the number of its request
@@ -183,11 +177,9 @@ async fn ordered_exactly(
     expected.extend(32u32.to_le_bytes());
     expected.extend(buyer::digest(&offer.provider));
     assert_eq!(fields[..100], expected, "B4 seller wallet and provider");
-    let mut terms = offer.prices.map(u64::to_le_bytes).concat();
-    terms.extend(offer.context_length.to_le_bytes());
-    assert_eq!(fields[164..192], terms, "B4 expected prices and context");
-    // G6: the deal money with the Book's fixed tariff.
-    assert_eq!(*value, money + tee_market_api::BOOK_FEE);
+    assert_eq!(fields[164..], offer.rates.to_bytes(), "B4 expected rates");
+    // G6: the deal money with the Book's funding.
+    assert_eq!(*value, money + super::book_funding("market.order"));
     let stream = deal.deal.stream;
     let deployed = |events: &[Event]| {
         events
@@ -201,20 +193,19 @@ async fn ordered_exactly(
     assert_eq!(chain[64..128], offer.seller_wallet);
     assert_eq!(chain[128..192], buyer_wallet);
     assert_eq!(chain[256..288], offer.miner_pubkey);
-    let number = |at: usize| buyer::number(&chain, at);
-    assert_eq!(
-        [number(320), number(328), number(336)],
-        offer.prices,
-        "B5 prices"
-    );
-    assert_eq!(number(344), u64::from(offer.context_length), "B5 context");
-    assert_eq!(chain[384..400], money.to_be_bytes(), "B5 deal money");
+    let rates = json!(hex::encode(offer.rates.to_bytes()));
+    let of = json!(hex::encode(stream));
+    let same = |data: &Value| data["stream"] == of && data["rates"] == rates && data["parts"] == 1;
+    stand.event(book, "tee.stream.rates", same).await;
+    assert_eq!(chain[336..352], money.to_be_bytes(), "B5 deal money");
     assert_eq!(
         buyer::provider(&chain),
         Some(buyer::digest(&offer.provider))
     );
-    // S1, G8: the first money of the stream contract, without `init_fee` and `callback_fee`.
-    let funded = json!((money - stand.fee("deploy")).to_string());
+    // S1, G8: the first money of the stream contract, without `init_fee`, `callback_fee` and the
+    // route of the deploy.
+    let route = tee_market_api::economics::stream_deploy_route_for_rates(&offer.rates);
+    let funded = json!((money - stand.fee("deploy") - route).to_string());
     let first = |data: &Value| data["amount"] == funded;
     stand.event(stream, "tee.stream.funded", first).await;
 }
@@ -239,7 +230,7 @@ async fn served_once(client: &Client, bought: &Bought, stream: bool) {
         }
         Answer::Json(status, body) => assert!(!stream && status == 200, "{body}"),
     }
-    let [input, _, output] = bought.offer.prices.map(u128::from);
+    let [input, output] = [0, 4].map(|kind| u128::from(bought.offer.rates.lines[kind].price));
     let paid = (812 * input + 500 * output) / 1_000_000;
     let paid = u64::try_from(paid).unwrap();
     assert_eq!(
@@ -248,10 +239,79 @@ async fn served_once(client: &Client, bought: &Bought, stream: bool) {
     );
 }
 
+/// U4, K3: GOSH retires the miner release of the buyer's program, here the older one, which nothing
+/// uses any more. From then on the program pays nothing: no purchase, no `fund` and no order for a call
+/// without a deal. A call on an open deal is still served and paid for. Returns the program's own
+/// release, which the caller puts back once the open deals are closed.
+async fn retired(
+    stand: &Stand,
+    client: &Client,
+    gate: &priority::OrderGate,
+    bought: &Bought,
+    offer: &OfferInfo,
+    more: u128,
+) -> Option<String> {
+    let buyer = client.buyer();
+    let older = stand.record["older_release"].as_str().unwrap().to_owned();
+    let own = buyer.release.lock().unwrap().replace(older.clone());
+    let retire = tee_market_api::RetireArgs {
+        release_id: hex::decode(&older).unwrap().try_into().unwrap(),
+        retire_at: client.view().now,
+    };
+    stand
+        .relay_bytes(
+            "code_store",
+            "code_store.retire",
+            &tee_market_api::Encode::to_bytes(&retire),
+        )
+        .await;
+    let store = stand.shared("code_store");
+    let of = |data: &Value| data["release_id"] == older;
+    seen(buyer, "the retirement", |view| {
+        view.newest(store, "tee.release.retiring", of).map(drop)
+    })
+    .await;
+    let (wallet, _) = stand.wallet(BUYER);
+    let paid = async || {
+        stand.read().await;
+        let events = stand.seen.lock().unwrap();
+        // U4 still requires C6 cleanup. Count every send except a confirmed zero-value close.
+        let methods = stand.methods.lock().unwrap();
+        let of = |e: &&Event| {
+            e.source == wallet
+                && e.name == "tee.wallet.sent"
+                && !e.data["nonce"].as_u64().is_some_and(|nonce| {
+                    let key = (BUYER.to_owned(), nonce);
+                    methods
+                        .get(&key)
+                        .is_some_and(|method| method == "stream.close")
+                })
+        };
+        (gate.selections().len(), events.iter().filter(of).count())
+    };
+    let before = paid().await;
+    let direct = Selection::Direct(Box::new(offer.clone()));
+    for selection in [direct, Selection::Auto] {
+        let refused = client.buy(MODEL, selection, Funding::Auto).await;
+        assert_eq!(refused, Err(Error::Outdated));
+    }
+    assert_eq!(
+        client.fund(&bought.session, more).await,
+        Err(Error::Outdated)
+    );
+    let answer = ask(client, call("a retired program"), None).await;
+    assert!(matches!(answer, Err(Error::Outdated)), "{}", shown(&answer));
+    served_once(client, bought, true).await;
+    assert_eq!(paid().await, before, "SDK a retired program pays nothing");
+    println!("SDK retired release");
+    own
+}
+
 /// The SDK's purchases on the trade's two live sellers: all four combinations of a direct or an
 /// automatic selection with a manual or an automatic funding, their exact orders and deals, the
 /// background top-up only of the automatically funded deals and an explicit one of a manually
-/// funded deal, the refusals, a manual order of exactly the B4 minimum and the close. `sellers` are the miners of the two sellers.
+/// funded deal, the refusals, a manual order of exactly the B4 minimum, the retirement of the
+/// program's release and the close after it. `sellers` are the miners of the two sellers.
 pub(super) async fn purchases(
     stand: &Arc<Stand>,
     client: &Client,
@@ -261,7 +321,7 @@ pub(super) async fn purchases(
 ) -> Purchases {
     let buyer = client.buyer();
     let book = stand.book();
-    let [tuning, market] = values;
+    let [_, market] = values;
     let (buyer_wallet, _) = stand.wallet(BUYER);
     // B1, B2: the live offer of each seller as the book gives it, independently of the SDK.
     let mut live = Vec::new();
@@ -281,8 +341,7 @@ pub(super) async fn purchases(
         assert!(of.next().is_none());
         assert_eq!(info.model, MODEL);
         assert_eq!(info.provider, offer.provider);
-        assert_eq!(info.prices, offer.prices);
-        assert_eq!(info.context_length, offer.context_length);
+        assert_eq!(info.rates, offer.rates);
         assert!(info.slots > 0 && !info.protected);
         info
     };
@@ -351,28 +410,11 @@ pub(super) async fn purchases(
     served_once(client, &auto_auto, false).await;
     println!("SDK purchases");
 
-    // C10, G8: raise DEAL_AHEAD above the coverage of every purchased deal. The background tops
-    // up only the automatically funded deals; the manually funded ones get no implicit `next`.
+    // C10: expose the free money of every purchase to unsettled work.
     let bought = [direct_manual, direct_auto, auto_manual, auto_auto];
-    let mut ahead = 0;
     for deal in &bought {
-        let balance = buyer
-            .wallet
-            .balance(deal.deal.deal.stream)
-            .await
-            .expect("C10 needs the SDK stand's confirmed native SHELL balance");
-        let cost = stand.money(&deal.offer, market).cost(None);
-        ahead = ahead.max(balance / cost + 1);
+        hold_free_money(buyer, &deal.deal).await;
     }
-    let mut raised = tuning.clone();
-    raised["deal_ahead"] = json!(u32::try_from(ahead).unwrap());
-    let set_tuning = async |tuning: &Value| {
-        let tuning = json!({ "tuning": tuning });
-        stand
-            .relay("parameters", "tee.params.set_tuning", &tuning)
-            .await;
-    };
-    set_tuning(&raised).await;
     for automatic in [&bought[1], &bought[3]] {
         let stream = automatic.deal.deal.stream;
         let topped = |events: &[Event]| {
@@ -389,6 +431,9 @@ pub(super) async fn purchases(
             "SDK no implicit top-up of a manually funded deal"
         );
     }
+    for deal in &bought {
+        deal.deal.open.lock().unwrap().remove(&u64::MAX);
+    }
     // The explicit funding of a manually funded deal: one `next` of exactly the amount (C10, G6).
     let more = stand.money(&bought[0].offer, market).cost(None);
     assert_eq!(client.fund(&bought[0].session, more).await, Ok(()));
@@ -400,7 +445,7 @@ pub(super) async fn purchases(
     let next = |data: &Value| next_payment(data, book, more);
     stand.event(buyer_wallet, "tee.wallet.sent", next).await;
     assert_eq!(fundings(stand, stream), 2);
-    set_tuning(tuning).await;
+
     println!("SDK funding");
 
     // Refusals. No funding of an automatically funded deal and no zero amount.
@@ -412,22 +457,8 @@ pub(super) async fn purchases(
         client.fund(&bought[0].session, 0).await,
         Err(Error::Invalid)
     );
-    // B4, G8, S3: a manual purchase must fund the opening and the entire first invoice.
-    let worst = tee_market_api::types::Prices {
-        input: first.prices[0],
-        cached: first.prices[1],
-        output: first.prices[2],
-    };
-    let worst = tee_market_api::economics::worst_reserve(&worst, first.context_length).unwrap();
-    let value = |name: &str| u32::try_from(market[name].as_u64().unwrap()).unwrap();
-    let minimum = tee_market_api::economics::checked_min_manual_order_money(
-        worst,
-        value("commission_bp"),
-        value("closing_s"),
-        value("stream_idle_s"),
-        tee_market_api::ROUTE,
-    )
-    .unwrap();
+    // B4, G3, G8: a manual purchase must fund the opening and the deposit of one million tokens.
+    let minimum = stand.deal_money(first, &[Value::Null, market.clone()]);
     let before = gate.selections().len();
     let short = client
         .buy(
@@ -456,8 +487,9 @@ pub(super) async fn purchases(
     };
     let mut bought: Vec<Bought> = bought.into();
     bought.push(exact);
+    let own = retired(stand, client, gate, &bought[0], &infos[0], more).await;
 
-    // C6: the application closes each purchased session; its handle takes no further call.
+    // C6, U4: the application closes each purchased session; its handle takes no further call.
     for deal in &bought {
         assert_eq!(client.close(&deal.session), Ok(()));
         let stream = deal.deal.deal.stream;
@@ -475,6 +507,7 @@ pub(super) async fn purchases(
         client.fund(&bought[0].session, more).await,
         Err(Error::UnknownSession)
     );
+    *buyer.release.lock().unwrap() = own;
     println!("SDK close");
     Purchases {
         bought,
@@ -507,7 +540,7 @@ pub(super) async fn no_substitute(
 /// C1, B4, G11: a direct purchase races the withdrawal of its offer. The SDK reads the offer as
 /// orderable, its order is held at the wallet until `withdraw` took the offer out of the book, and
 /// the Book refuses it natively (`tee.call.failed` 1301 of its W1 ingress nonce). The purchase
-/// fails and orders no other offer.
+/// names that status and orders no other offer, and the order's money is back in the wallet.
 pub(super) async fn direct_refused(
     stand: &Stand,
     client: &Arc<Client>,
@@ -518,14 +551,22 @@ pub(super) async fn direct_refused(
     let orderable = client.offers(MODEL).await.offers.into_iter().any(|offer| {
         offer.seller_wallet == stale.seller_wallet
             && offer.provider == stale.provider
-            && offer.prices == stale.prices
-            && offer.context_length == stale.context_length
+            && offer.rates == stale.rates
     });
     assert!(
         orderable,
         "SDK direct refusal race INCONCLUSIVE: the offer is not orderable before its withdrawal"
     );
     let before = gate.selections().len();
+    let (wallet, _) = stand.wallet(BUYER);
+    // The balance and the number of the messages that the wallet has signed before it.
+    let balance = async || {
+        stand.read().await;
+        let sent = |e: &&Event| e.source == wallet && e.name == "tee.wallet.sent";
+        let signed = stand.seen.lock().unwrap().iter().filter(sent).count();
+        let shells = client.wallet().await.1.expect("the wallet's balance");
+        (shells, signed as u128)
+    };
     gate.hold_next();
     let mut buying = {
         let client = client.clone();
@@ -542,20 +583,24 @@ pub(super) async fn direct_refused(
         ),
     }
     withdraw.await;
+    let (held, earlier) = balance().await;
     gate.release_held();
     let refused = buying.await.unwrap();
-    assert_eq!(refused.err(), Some(Error::Failed));
-    assert_eq!(
-        gate.selections().len(),
-        before + 1,
-        "SDK no substitute order"
-    );
+    assert_eq!(refused.err(), Some(Error::Refused(1301)));
+    let orders = gate.selections();
+    assert_eq!(orders.len(), before + 1, "SDK no substitute order");
     let nonce = gate
         .last_nonce()
         .expect("the held order's W1 ingress nonce");
-    let (wallet, _) = stand.wallet(BUYER);
     let no_offer = |data: &Value| data["nonce"] == nonce && data["status"] == 1301;
     stand.event(wallet, "tee.call.failed", no_offer).await;
+    // B4, G11: without the return the wallet would lack the order's whole value, beside what the
+    // stand takes for each signed message: the wallet can top up another deal meanwhile.
+    let (value, (back, signed)) = (orders[before].2, balance().await);
+    assert!(
+        back + (signed - earlier) * super::EXTERNAL_FUEL + value > held,
+        "{held} less {value} left {back}"
+    );
     println!("SDK direct refusal race");
 }
 

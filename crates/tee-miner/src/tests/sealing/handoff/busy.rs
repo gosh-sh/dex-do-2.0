@@ -4,12 +4,11 @@ use super::*;
 /// certificate can travel in the seller program's stored state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_2_a_handoff_waits_for_the_busy_receipt() {
-    let ca = Arc::new(Ca::new());
-    let b = instance(&Disk::new(), &TestChip::new(2), &ca, true, &["seller"], 0).await;
+    let b = instance(&Disk::new(), &TestChip::new(2), true, &["seller"], 0).await;
     admit(&b.stand, 5, &measurements()).await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let disk = Disk::new();
-    let a = old_instance(&disk, &ca, &owner, b.port).await;
+    let a = old_instance(&disk, &owner, b.port).await;
     let miner = a.stand.miner();
     let profile = &miner.profile("bench").unwrap();
     let limit = u32::try_from(profile.limit.load(std::sync::atomic::Ordering::SeqCst)).unwrap();
@@ -90,5 +89,14 @@ async fn t6_2_a_handoff_waits_for_the_busy_receipt() {
     );
     let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
     assert_eq!(answer.unwrap(), (200, json_body(json!({"seq":2}))));
+    // TM-24. The qualified request that produced a signed busy receipt before
+    // handoff cannot obtain another one after the final erase.
+    refused(
+        a.stand
+            .call("seller", Method::POST, &path, b"{}".to_vec())
+            .await,
+        503,
+        "not_ready",
+    );
     assert_eq!(b.stand.state().await, (200, state));
 }

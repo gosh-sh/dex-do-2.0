@@ -6,7 +6,10 @@
 //! `sdk_key_file` hands a key to the pinned AVM SDK in that SDK's key file
 //! format, and the SDK builds and sends each message.
 
+pub mod address;
+pub mod avm_events;
 mod calls;
+pub mod client_key;
 pub mod daughter;
 pub mod daughter_chain;
 pub mod daughter_tls;
@@ -22,6 +25,7 @@ pub mod sdk_key_file;
 mod state;
 pub mod stream_opening;
 mod transport;
+pub mod update;
 
 /// The shared test fixtures name this crate as its dependents do.
 #[cfg(test)]
@@ -45,13 +49,20 @@ pub fn hide_panic_payloads() {
     std::panic::set_hook(Box::new(|_| println!("tee-seller: status=500")));
 }
 
-pub use calls::{method_id, offer_request, send_body, tariff, VERIFIER_CALL_FEE};
+pub use calls::{
+    invoice_attempt, method_id, offer_request, send_body, sign_bill, sign_invoice, tariff,
+    VERIFIER_CALL_FEE,
+};
 pub use state::{
-    expire_at, Action, Admission, BookAccount, BookOf, BuyerRequest, Event, Fees, GuestClock,
-    Identities, Seller, SellerError, SystemClock, WalletCall,
+    expire_at, report_rows, Action, Admission, BookAccount, BookOf, BuyerRequest, Event, Fees,
+    GuestClock, Identities, Seller, SellerError, SystemClock, WalletCall,
 };
-pub use tee_miner_provider_api::StreamFormat;
+pub use tee_miner_provider_api::{endpoint::market_model, select_public_ip, StreamFormat};
 pub use transport::{
-    retry_wallet_refusal, wallet_nonce, Chain, ChainUpdate, NativeAccount, Runtime, SandboxRun,
-    SendError, TlsIdentity,
+    retry_wallet_refusal, wallet_nonce, Chain, ChainUpdate, Funds, NativeAccount, Runtime,
+    SandboxRun, SendError, TlsIdentity,
 };
+
+/// Active market balance in native base units.
+pub use tee_market_api::{message_fuel, sandbox_fuel};
+pub use tee_market_api::{ACCOUNT_MINIMUM, ACCOUNT_START};

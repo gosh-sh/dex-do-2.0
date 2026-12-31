@@ -26,6 +26,9 @@ fn chain() -> LocalChain {
     chain.validate_call(2, &handover(true)).unwrap();
     chain
 }
+fn offered_rates() -> tee_market_api::Rates {
+    tee_seller::test_market::one_row([1_000_000, 250_000, 2_000_000], 4096)
+}
 fn sell(signed_at: u64, value: u128) -> WalletCall {
     sell_for(PROFILE, signed_at, value)
 }
@@ -40,16 +43,14 @@ fn signed_sell(
     backing: u64,
     value: u128,
 ) -> WalletCall {
-    let mut preimage = b"tee-market/v3/offer\0".to_vec();
+    let mut preimage = b"tee-market/v5/offer\0".to_vec();
     preimage.extend_from_slice(&BOOK);
     preimage.extend_from_slice(&tee_seller::test_market::wallet_key());
-    for price in [1_000_000u64, 250_000, 2_000_000] {
-        preimage.extend_from_slice(&price.to_be_bytes());
-    }
+    let rates = hex::encode(tee_market_api::Encode::to_bytes(&offered_rates()));
+    preimage.extend_from_slice(&hex::decode(&rates).unwrap());
     preimage.push(provider.len() as u8);
     preimage.extend_from_slice(provider.as_bytes());
-    preimage.extend_from_slice(&4096u32.to_be_bytes());
-    // G10 v3: exact authorized allotments, a 300 s expiry, no Boost interval.
+    // G10: exact authorized allotments, a 300 s expiry, no Boost interval.
     preimage.extend_from_slice(&slots.to_be_bytes());
     preimage.extend_from_slice(&u128::from(backing).to_be_bytes());
     for value in [signed_at + 300, 0, 0, signed_at] {
@@ -58,8 +59,8 @@ fn signed_sell(
     WalletCall {
         to: BOOK,
         method: "sell".into(),
-        body: json!({"offer":{"prices":[1_000_000u64,250_000,2_000_000],"provider":provider,
-            "context_length":4096},"add_slots":slots,"slot_backing":backing,
+        body: json!({"offer":{"rates":rates,"provider":provider,
+                "text":hex::encode(tee_seller::test_market::LIST_TEXT)},"add_slots":slots,"slot_backing":backing,
             "expires_at":signed_at + 300,"boost_previous_signed_at":0,"boost_through":0,
             "signed_at":signed_at,
             "offer_sig":hex::encode(key().sign(&Sha256::digest(preimage)).to_bytes())}),
@@ -96,40 +97,59 @@ async fn events(chain: &LocalChain) -> Vec<Event> {
     events
 }
 fn call(n: u64, status: u8) -> WalletCall {
-    let mut context = b"tee-market/v1/context\0".to_vec();
-    context.extend_from_slice(&STREAM);
-    context.extend_from_slice(&n.to_be_bytes());
-    let mut preimage = b"TMU3".to_vec();
-    preimage.extend_from_slice(&key().verifying_key().to_bytes());
-    preimage.extend_from_slice(&Sha256::digest(context));
-    preimage.extend_from_slice(&Sha256::digest(MODEL.as_bytes()));
-    for value in [8u32, 4, 0, 1, 2] {
-        preimage.extend_from_slice(&value.to_be_bytes());
-    }
-    preimage.push(status);
-    preimage.extend_from_slice(&(if status == 1 { 200u16 } else { 502 }).to_be_bytes());
-    let sig = key().sign(&Sha256::digest(&preimage));
+    use tee_market_api::{invoice_digest, Address, Encode, InvoiceList, InvoiceRow};
+    let answer = status == 1;
+    let list = InvoiceList {
+        rows: vec![InvoiceRow {
+            n,
+            first_token_ms: u32::from(answer),
+            generation_ms: 2,
+            status,
+            code: if answer { 200 } else { 502 },
+            usage: if answer {
+                vec![
+                    tee_market_api::LineCount { line: 0, count: 8 },
+                    tee_market_api::LineCount { line: 4, count: 4 },
+                ]
+            } else {
+                vec![]
+            },
+        }],
+    };
+    let model_hash = Sha256::digest(MODEL.as_bytes()).into();
+    let sig = key().sign(&invoice_digest(&Address(STREAM), &model_hash, &list));
     WalletCall {
         to: STREAM,
-        method: if status == 1 { "invoice" } else { "refusal" }.into(),
-        body: json!({"n":n,"cert":{"preimage":hex::encode(preimage),"sig":hex::encode(sig.to_bytes())}}),
+        method: "invoice".into(),
+        body: json!({"list":hex::encode(list.to_bytes()),"sig":hex::encode(sig.to_bytes())}),
         value: 0,
     }
 }
 fn mutate(mut call: WalletCall, offset: usize) -> WalletCall {
-    let mut preimage = hex::decode(call.body["cert"]["preimage"].as_str().unwrap()).unwrap();
-    preimage[offset] ^= 1;
-    // Re-sign all mutations except the signature-specific test: context/model/status
-    // rejection must not accidentally pass only because a signature was invalid.
-    call.body["cert"]["preimage"] = json!(hex::encode(&preimage));
-    call.body["cert"]["sig"] = json!(hex::encode(
-        key().sign(&Sha256::digest(preimage)).to_bytes()
-    ));
+    let mut list = hex::decode(call.body["list"].as_str().unwrap()).unwrap();
+    // G4 binds Stream, model and the complete ordered usage.
+    let mut stream = STREAM;
+    let mut model: [u8; 32] = Sha256::digest(MODEL.as_bytes()).into();
+    match offset {
+        36 => stream[0] ^= 1,
+        68 => model[0] ^= 1,
+        128 => list[18] = 2,
+        _ => unreachable!(),
+    }
+    let bytes = [
+        b"tee-market/v1/invoice\0".as_slice(),
+        &stream,
+        &model,
+        &list,
+    ]
+    .concat();
+    call.body["list"] = json!(hex::encode(list));
+    call.body["sig"] = json!(hex::encode(key().sign(&Sha256::digest(bytes)).to_bytes()));
     call
 }
 
 #[test]
-fn invoices_validate_tmu3_and_replay_before_recording_paid_closed_and_mining() {
+fn invoices_validate_signed_lists_and_replay_before_recording_paid_closed_and_mining() {
     let chain = chain();
     let invoice = call(1, 1);
     chain.validate_call(NOW * 1000, &invoice).unwrap();
@@ -146,8 +166,8 @@ fn invoices_validate_tmu3_and_replay_before_recording_paid_closed_and_mining() {
     assert!(summary["invoices"][0].get("request_network_fee").is_none());
 }
 
-/// S3, G8: an invoice takes only its payment from the deal and a refusal
-/// takes nothing; no request pays a synthetic network fee.
+/// S3, G8: a positive group pays one payout route and its commission.
+/// A refusal still reports, with no payout. The local report route costs zero.
 #[test]
 fn requests_take_only_the_actual_payment_from_the_deal() {
     let chain = chain();
@@ -158,14 +178,14 @@ fn requests_take_only_the_actual_payment_from_the_deal() {
     };
     let before = balance();
     chain.validate_call(NOW * 1000, &call(1, 1)).unwrap();
-    assert_eq!(balance(), before - 16);
+    assert_eq!(balance(), before - 16 - 1 - 3);
     chain.validate_call(NOW * 1000 + 1, &call(2, 4)).unwrap();
-    assert_eq!(balance(), before - 16);
+    assert_eq!(balance(), before - 16 - 1 - 3);
 }
 
 #[test]
 fn valid_signatures_cannot_authorize_wrong_context_model_status_or_stream() {
-    for offset in [36, 68, 120] {
+    for offset in [36, 68, 128] {
         assert!(chain()
             .validate_call(NOW * 1000, &mutate(call(1, 1), offset))
             .is_err());
@@ -174,7 +194,11 @@ fn valid_signatures_cannot_authorize_wrong_context_model_status_or_stream() {
     invoice.to[0] ^= 1;
     assert!(chain().validate_call(NOW * 1000, &invoice).is_err());
     let mut invoice = call(1, 1);
-    invoice.body["cert"]["sig"] = json!(hex::encode([0u8; 64]));
+    invoice.body["sig"] = json!(hex::encode([0u8; 64]));
+    assert!(chain().validate_call(NOW * 1000, &invoice).is_err());
+    // G8, S3: the deal pays for the Book's report, so a bill carries no money.
+    let mut invoice = call(1, 1);
+    invoice.value = 1;
     assert!(chain().validate_call(NOW * 1000, &invoice).is_err());
 }
 
@@ -200,7 +224,9 @@ fn refusal_is_terminal_and_neither_paid_nor_mined_and_closed_deals_reject() {
     let summary = chain.summary();
     assert_eq!(summary["closed"].as_array().unwrap().len(), 1);
     assert_eq!(summary["closed"][0]["amount"], 0);
-    assert!(summary["invoices"].as_array().unwrap().is_empty());
+    assert_eq!(summary["invoices"].as_array().unwrap().len(), 1);
+    assert_eq!(chain.load_summary()["deals"][0]["invoices"], 0);
+    assert_eq!(chain.load_summary()["deals"][0]["refusals"], 1);
     assert!(summary["mining"].as_array().unwrap().is_empty());
     chain.set_now(NOW + 3601);
     chain
@@ -209,7 +235,7 @@ fn refusal_is_terminal_and_neither_paid_nor_mined_and_closed_deals_reject() {
             &WalletCall {
                 to: STREAM,
                 method: "close".into(),
-                body: json!({"reason":0}),
+                body: json!({}),
                 value: 0,
             },
         )
@@ -235,7 +261,7 @@ async fn sell_requires_signed_backing_and_the_order_takes_one_whole_slot() {
         "B2 requires the entire signed backing of both slots"
     );
     let backing = u128::from(BACKING);
-    let below = chain.validate_call(3, &sell(NOW, backing)).unwrap_err();
+    let below = chain.validate_call(3, &sell(NOW, RENT - 1)).unwrap_err();
     assert!(
         below.contains("offer rent"),
         "B1 SHELL below offer_rent: {below}"
@@ -262,33 +288,35 @@ async fn sell_requires_signed_backing_and_the_order_takes_one_whole_slot() {
     );
     let names: Vec<_> = others.into_iter().map(|e| (e.name, e.data)).collect();
     assert_eq!(names[0].0, "tee.offer.stored");
+    assert_eq!(names[1].0, "tee.offer.list");
     assert_eq!(
-        names[2].0, "tee.offer.deleted",
+        names[4].0, "tee.offer.deleted",
         "B5 consumes the only signed slot even when more SHELL came with it"
     );
     assert_eq!(
-        names[2].1["signed_at"], NOW,
+        names[4].1["signed_at"], NOW,
         "the deletion names the offer by its signed_at"
     );
-    assert_eq!(names[1].0, "tee.stream.deployed");
-    let terms = hex::decode(names[1].1["terms"].as_str().unwrap()).unwrap();
+    assert_eq!(names[2].0, "tee.stream.deployed");
+    assert_eq!(names[3].0, "tee.stream.rates");
+    let terms = hex::decode(names[2].1["terms"].as_str().unwrap()).unwrap();
     // M G12, B5: the compact terms name the endpoint by its SHA-256 digest.
-    assert_eq!(terms.len(), 369 + 32);
+    assert_eq!(terms.len(), 321 + 32);
     assert_eq!(&terms[..32], &STREAM[32..]);
-    assert_eq!(terms[368], 32);
-    assert_eq!(&terms[369..], Sha256::digest(PROFILE.as_bytes()).as_slice());
+    assert_eq!(terms[320], 32);
+    assert_eq!(&terms[321..], Sha256::digest(PROFILE.as_bytes()).as_slice());
     // B5: the book's current `market.commission_bp`.
-    assert_eq!(u64::from_be_bytes(terms[336..344].try_into().unwrap()), 50);
+    assert_eq!(u64::from_be_bytes(terms[288..296].try_into().unwrap()), 50);
     assert_eq!(
-        names[3],
+        names[5],
         ("tee.stream.funded".into(), json!({"amount":FUNDED}))
     );
     assert_eq!(chain.summary()["offers"][0]["funds"], BACKING);
 }
 
 /// S9: the stream contract takes a later handover (an address change) while
-/// the deal is not done and, if it is closing, until `ends_at`; only the first
-/// returns the handover fee.
+/// the deal is not done, also if it is closing; only the first returns the
+/// handover fee.
 #[tokio::test]
 async fn handover_is_signed_then_again_until_a_closing_deal_ends_and_gates_the_deal() {
     let chain = LocalChain::new_at(key().verifying_key().to_bytes(), [0x13; 32], NOW);
@@ -319,19 +347,23 @@ async fn handover_is_signed_then_again_until_a_closing_deal_ends_and_gates_the_d
     assert_eq!(handover_event.source, STREAM);
     assert_eq!(chain.summary()["handovers"][0], handover_event.data);
     chain.validate_call(6, &call(1, 1)).unwrap();
-    let key_change = WalletCall {
+    let close = WalletCall {
         to: STREAM,
         method: "close".into(),
-        body: json!({"reason":1}),
+        body: json!({}),
         value: 0,
     };
-    chain.validate_call(7, &key_change).unwrap();
+    assert!(chain.validate_call(7, &close).is_err());
     chain.validate_call(8, &handover(true)).unwrap();
+    // S5: the seller was heard at `NOW`, so anyone may end the deal only 1,200 s later.
+    chain.set_now(NOW + 1200);
+    assert!(chain.validate_call(9, &close).is_err());
     chain.set_now(NOW + 1201);
+    chain.validate_call(10, &close).unwrap();
     assert_eq!(
-        chain.validate_call(9, &handover(true)).unwrap_err(),
+        chain.validate_call(11, &handover(true)).unwrap_err(),
         "closed",
-        "a closing deal past `ends_at` takes no handover"
+        "an ended deal takes no handover"
     );
 }
 
@@ -342,16 +374,14 @@ fn a_late_handover_is_refused_and_the_deal_returns_exactly_its_money() {
     let close = WalletCall {
         to: STREAM,
         method: "close".into(),
-        body: json!({"reason":0}),
+        body: json!({}),
         value: 0,
     };
-    // S5: idle past `stream_idle_s`, the deal closes and ends `closing_s` later.
-    chain.set_now(NOW + 3601);
+    // S5: the seller was silent for more than 1,200 s, so the close ends the deal.
+    chain.set_now(NOW + 1201);
     chain.validate_call(2, &close).unwrap();
-    chain.set_now(NOW + 3601 + 1201);
     let error = chain.validate_call(3, &handover(true)).unwrap_err();
     assert_eq!(error, "closed");
-    chain.validate_call(4, &close).unwrap();
     let summary = chain.summary();
     assert_eq!(summary["refunds"][0]["amount"], FUNDED);
     assert!(summary["handovers"].as_array().unwrap().is_empty());
@@ -382,7 +412,10 @@ async fn a_lagging_event_view_delays_only_the_events() {
     let chain = LocalChain::new_at(key().verifying_key().to_bytes(), [0x13; 32], NOW);
     chain.set_lag(5);
     let history = chain.next_events().await.unwrap();
-    assert!(history.events.iter().any(|e| e.name == "tee.registration"));
+    assert!(history
+        .events
+        .iter()
+        .any(|e| e.name == "tee.registration_v2"));
     assert_eq!(history.block_time_ms, (NOW - 5) * 1000);
     chain.validate_call(1, &sell(NOW, TWO_SLOTS)).unwrap();
     chain.set_now(NOW + 5);
@@ -410,7 +443,7 @@ async fn a_top_up_is_in_the_balance_at_once_and_its_event_follows_the_lag() {
     chain.validate_call(3, &call(1, 1)).unwrap();
     assert_eq!(
         chain.stream_balance(STREAM).await,
-        Some(keep + FUNDED as u128 - 16)
+        Some(keep + FUNDED as u128 - 20)
     );
     chain.validate_call(4, &call(2, 1)).unwrap();
     assert_eq!(
@@ -424,18 +457,18 @@ async fn a_top_up_is_in_the_balance_at_once_and_its_event_follows_the_lag() {
             deal["top_ups"].clone(),
             deal["amount"].clone()
         ),
-        (json!(FUNDED + 32), json!(1), json!(32))
+        (json!(FUNDED + 40), json!(1), json!(32))
     );
     chain.set_now(NOW + 5);
     let early = chain.next_events().await.unwrap().events;
     assert!(early
         .iter()
-        .all(|e| e.name != "tee.stream.funded" || e.data["amount"] != 32));
+        .all(|e| e.name != "tee.stream.funded" || e.data["amount"] != 40));
     chain.set_now(NOW + 6);
     let late = chain.next_events().await.unwrap().events;
     let funded: Vec<_> = late
         .iter()
-        .filter(|e| e.name == "tee.stream.funded" && e.data["amount"] == 32)
+        .filter(|e| e.name == "tee.stream.funded" && e.data["amount"] == 40)
         .collect();
     assert_eq!(funded.len(), 1);
     assert_eq!(funded[0].source, STREAM);
@@ -494,7 +527,10 @@ async fn a_late_registration_is_delivered_by_the_next_read_in_the_same_second() 
     chain.register([0x13; 32]);
     let update = chain.next_events().await.unwrap();
     assert!(
-        update.events.iter().any(|e| e.name == "tee.registration"),
+        update
+            .events
+            .iter()
+            .any(|e| e.name == "tee.registration_v2"),
         "{:?}",
         update.events
     );

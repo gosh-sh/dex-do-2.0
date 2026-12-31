@@ -33,23 +33,13 @@ fn answer(sample: &Value, provider: [u8; 16]) -> Value {
         bytes.push(value.len() as u8);
         bytes.extend_from_slice(value.as_bytes());
     }
-    json!({"answer":hex::encode(&bytes),"answer_sig":hex::encode(signing.sign(&Sha256::digest(&bytes)).to_bytes())})
+    json!({"answer":hex::encode(&bytes),"answer_sig":hex::encode(signing.sign(&owner::digest(&bytes)).to_bytes())})
 }
 
 fn refuse_provider(malformed: [u8; 16]) {
     let mut f = Fixture::new();
-    let nonce = f.challenge(OWNER, 0);
-    let sample = nitro_fixture(nonce, OWNER);
-    assert_eq!(
-        f.call(store(), "tee.admit", &sample["admit"]).status_code,
-        0
-    );
-    result(&f.call(OWNER, "tee.verify", &sample["verify"]), OWNER, 0);
-    let public = SigningKey::from_bytes(&[0x11; 32])
-        .verifying_key()
-        .to_bytes();
-    let sender = wallet_address(&public);
-
+    let (sample, _) = verified_module(&mut f, 0, true);
+    let sender = module_address();
     let mut provider = [0; 16];
     provider[..5].copy_from_slice(b"dummy");
     let valid = answer(&sample, provider);
@@ -60,7 +50,10 @@ fn refuse_provider(malformed: [u8; 16]) {
         output.outbound_intents[0].fuel_fee_shells,
         tee_verifier_contract::DEPLOY_ORDER_RESERVE
     );
-    assert_eq!(tee_verifier_contract::DEPLOY_ORDER_RESERVE, 12);
+    assert_eq!(
+        tee_verifier_contract::DEPLOY_ORDER_RESERVE,
+        tee_market_api::VERIFIER_DEPLOY_RESULT_FUEL
+    );
     assert_eq!(forwarded["answer"], valid["answer"]);
     assert_eq!(forwarded["answer_sig"], valid["answer_sig"]);
 

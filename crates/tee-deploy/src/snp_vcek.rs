@@ -1,4 +1,4 @@
-//! Fixed-origin, untrusted VCEK delivery for one SNP certification attempt.
+//! Fixed-origin, untrusted VCEK and CRL delivery for one SNP certification attempt.
 
 use crate::Error;
 use futures_util::StreamExt;
@@ -12,9 +12,9 @@ use tee_miner_provider_api::{Origins, Profile, Request};
 use tee_miner_verifier::{
     snp_collateral_product, snp_host_refused, snp_report_product, snp_row_applies, Collateral,
     EvidenceEnvelope, SnpCollateral, SnpKeyType, SnpProduct, VerificationPolicy,
-    MAX_ATTESTATION_BYTES, MAX_CERT_BYTES,
+    MAX_ATTESTATION_BYTES, MAX_CERT_BYTES, MAX_CRL_BYTES,
 };
-use tokio::time::Instant;
+use x509_parser::{parse_x509_certificate, parse_x509_crl};
 
 pub(super) struct SnpVcekResolver {
     net: Origins,
@@ -81,103 +81,128 @@ impl SnpVcekResolver {
         Self { net }
     }
 
+    /// The supplied collateral with the report's own VCEK, and the bytes of AMD's current
+    /// revocation list of its product. The caller judges the list; without one the packaged list
+    /// stays, so nothing about it fails the lookup.
     pub(super) async fn resolve(
         &self,
         evidence: &EvidenceEnvelope,
         supplied: &SnpCollateral,
         policy: &VerificationPolicy,
-        certification_deadline: Instant,
         #[cfg(any(test, feature = "test-certificates"))] diagnostic: Option<
             crate::diagnostics::Diagnostics,
         >,
         #[cfg(any(test, feature = "test-certificates"))] nonce: [u8; 32],
-    ) -> Result<SnpCollateral, Error> {
-        let now = Instant::now();
-        if now >= certification_deadline {
-            return Err(Error::provider());
-        }
-        // T §22.4: the lookup has no time of its own; the readiness round that
-        // issued its challenge bounds it.
-        let deadline = certification_deadline;
-        let path = Self::lookup_path(evidence, supplied, policy).inspect_err(|_| {
-            #[cfg(any(test, feature = "test-certificates"))]
-            if let Some(sink) = &diagnostic {
-                sink.record("resolver_local_refused", nonce, serde_json::json!({}));
-            }
-        })?;
+    ) -> Result<Option<(SnpCollateral, Option<Vec<u8>>)>, Error> {
+        // T §22.4: the lookup has no time of its own; it ends with its answer or its connection.
+        // `None`: the VCEK got no answer.
+        let (path, crl_path) =
+            Self::lookup_paths(evidence, supplied, policy).inspect_err(|_| {
+                #[cfg(any(test, feature = "test-certificates"))]
+                if let Some(sink) = &diagnostic {
+                    sink.record("resolver_local_refused", nonce, || serde_json::json!({}));
+                }
+            })?;
         #[cfg(any(test, feature = "test-certificates"))]
         if let Some(sink) = &diagnostic {
-            sink.record("resolver_get", nonce, serde_json::json!({"path":path}));
+            sink.record("resolver_get", nonce, || serde_json::json!({"path":path}));
         }
-        let vek_der = tokio::time::timeout_at(deadline, async {
-            let (head, mut stream) = self
-                .net
-                .send_stream(Request {
-                    origin: "kds".to_owned(),
-                    subdomain: None,
-                    method: http::Method::GET,
-                    path,
-                    headers: Vec::new(),
-                    body: Vec::new(),
+        let vek_der = async {
+            let body = self
+                .get(path, MAX_CERT_BYTES, |_status| {
+                    #[cfg(any(test, feature = "test-certificates"))]
+                    if let Some(sink) = &diagnostic {
+                        sink.record(
+                            "resolver_status",
+                            nonce,
+                            || serde_json::json!({"status":_status}),
+                        );
+                    }
                 })
-                .await
-                .map_err(|_| Error::provider())?;
-            #[cfg(any(test, feature = "test-certificates"))]
-            if let Some(sink) = &diagnostic {
-                sink.record(
-                    "resolver_status",
-                    nonce,
-                    serde_json::json!({"status":head.status}),
-                );
+                .await?;
+            let certificate = Certificate::from_der(&body).map_err(|_| Some(Error::provider()))?;
+            if certificate.to_der().map_err(|_| Some(Error::provider()))? != body {
+                return Err(Some(Error::provider()));
             }
-            if head.status != 200 {
-                return Err(Error::provider());
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|_| Error::provider())?;
-                if chunk.len() > MAX_CERT_BYTES - body.len() {
-                    return Err(Error::provider());
-                }
-                body.extend_from_slice(&chunk);
-            }
-            if body.is_empty() {
-                return Err(Error::provider());
-            }
-            let certificate = Certificate::from_der(&body).map_err(|_| Error::provider())?;
-            if certificate.to_der().map_err(|_| Error::provider())? != body {
-                return Err(Error::provider());
-            }
-            Ok(body)
-        })
+            Ok::<_, Option<Error>>(body)
+        }
         .await;
         #[cfg(any(test, feature = "test-certificates"))]
         if let Some(sink) = &diagnostic {
             let result = match &vek_der {
-                Err(_) => "timeout",
-                Ok(Err(_)) => "failed",
-                Ok(Ok(_)) => "ok",
+                Err(None) => "unanswered",
+                Err(Some(_)) => "failed",
+                Ok(_) => "ok",
             };
-            sink.record("resolver_result", nonce, serde_json::json!({"result":result,
-                "vcek_der":vek_der.as_ref().ok().and_then(|result| result.as_ref().ok()).map(hex::encode)}));
+            sink.record("resolver_result", nonce, || {
+                serde_json::json!({"result":result,
+                "vcek_der":vek_der.as_ref().ok().map(hex::encode)})
+            });
         }
-        let vek_der = vek_der.map_err(|_| Error::provider())??;
+        let vek_der = match vek_der {
+            Ok(vek_der) => vek_der,
+            Err(None) => return Ok(None),
+            Err(Some(error)) => return Err(error),
+        };
         let mut collateral = supplied.clone();
         collateral.vek_der = vek_der;
-        Ok(collateral)
+        let crl = self.get(crl_path, MAX_CRL_BYTES, |_| {}).await.ok();
+        Ok(Some((collateral, crl)))
     }
 
+    /// One GET of a nonempty body of at most `limit` bytes with HTTP status 200. The error `None`:
+    /// it got no answer.
+    async fn get(
+        &self,
+        path: String,
+        limit: usize,
+        status: impl FnOnce(u16),
+    ) -> Result<Vec<u8>, Option<Error>> {
+        let (head, mut stream) = self
+            .net
+            .send_stream(Request {
+                origin: "kds".to_owned(),
+                subdomain: None,
+                method: http::Method::GET,
+                path,
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await
+            .map_err(|_| None)?;
+        status(head.status);
+        if matches!(head.status, 408 | 429 | 500..=599) {
+            return Err(None);
+        }
+        if head.status != 200 {
+            return Err(Some(Error::provider()));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| None)?;
+            if chunk.len() > limit - body.len() {
+                return Err(Some(Error::provider()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if body.is_empty() {
+            return Err(Some(Error::provider()));
+        }
+        Ok(body)
+    }
+
+    /// The paths of the report's VCEK and of its product's revocation list.
     /// Proposed technical section 22.4: the report's product, which the pinned
     /// `sev` identifies from its CPUID, must be the unique VCEK product of the
     /// packaged rows that pin the ARK of its supplied collateral.
-    fn lookup_path(
+    fn lookup_paths(
         evidence: &EvidenceEnvelope,
         supplied: &SnpCollateral,
         policy: &VerificationPolicy,
-    ) -> Result<String, Error> {
+    ) -> Result<(String, String), Error> {
         let report = snp_report(evidence).ok_or_else(Error::provider)?;
         // This decode supplies lookup hints only. The ordinary verifier must
-        // authenticate the report and all collateral after the one GET.
+        // authenticate the report and all collateral after the lookup.
         let report = AttestationReport::from_bytes(&report).map_err(|_| Error::provider())?;
         let (product, hwid_length) = match snp_report_product(&report)
             .filter(|&product| lookup_product(supplied, policy) == Some(product))
@@ -211,8 +236,43 @@ impl SnpVcekResolver {
             let fmc = tcb.fmc.ok_or_else(Error::provider)?;
             path.push_str(&format!("&fmcSPL={fmc}"));
         }
-        Ok(path)
+        Ok((path, format!("/vcek/v1/{product}/crl")))
     }
+}
+
+/// Technical section 22.4: the ARK `ark_der` signed the revocation list `crl_der`, which is valid at
+/// `now_seconds`. Its other fields and what it revokes are not judged here: the verifier judges the
+/// list with the rest of the collateral.
+pub(super) fn crl_is_current(ark_der: &[u8], crl_der: &[u8], now_seconds: u64) -> bool {
+    let (Ok((_, ark)), Ok((rest, crl)), Ok(now)) = (
+        parse_x509_certificate(ark_der),
+        parse_x509_crl(crl_der),
+        i64::try_from(now_seconds),
+    ) else {
+        return false;
+    };
+    let list = &crl.tbs_cert_list;
+    // AMD signs with RSASSA-PSS over SHA-384, with a salt of the digest's length.
+    let schemes = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+    let signed = schemes
+        .mapping
+        .iter()
+        .filter(|(scheme, _)| *scheme == rustls::SignatureScheme::RSA_PSS_SHA384)
+        .flat_map(|(_, algorithms)| *algorithms)
+        .any(|algorithm| {
+            algorithm
+                .verify_signature(
+                    &ark.public_key().subject_public_key.data,
+                    list.as_ref(),
+                    &crl.signature_value.data,
+                )
+                .is_ok()
+        });
+    signed
+        && rest.is_empty()
+        && list.issuer.as_raw() == ark.subject().as_raw()
+        && list.this_update.timestamp() <= now
+        && list.next_update.is_some_and(|end| now < end.timestamp())
 }
 
 /// The raw SNP report of the UKI evidence form, undecoded and unauthenticated.

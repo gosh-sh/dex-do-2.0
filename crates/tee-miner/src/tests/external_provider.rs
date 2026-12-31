@@ -221,16 +221,17 @@ async fn external_provider_crate_uses_existing_core_with_a_different_protocol() 
         (certificate.status, certificate.input, certificate.output),
         (1, 5, 7)
     );
-    assert_error(
-        operator_client
-            .get(format!("{url}/v1/purchase-report?profile=fixture"))
+    for (client, base) in [
+        (&operator_client, url.as_str()),
+        (&tool_client, "http://localhost"),
+    ] {
+        let reply = client
+            .get(format!("{base}/v1/purchase-report?profile=fixture"))
             .send()
             .await
-            .unwrap(),
-        409,
-        "unsupported",
-    )
-    .await;
+            .unwrap();
+        assert_error(reply, 409, "unsupported").await;
+    }
     operator_task.abort();
     tool_task.abort();
 }
@@ -266,7 +267,7 @@ async fn fixture_decoder_replaces_its_key() {
     );
     let body = json!({"prompt":"hi"});
     let prepared = fixture
-        .prepare(&net, &profile, &session, &model, body, true, operation)
+        .prepare(&net, &profile, &session, &model, body, true, 0, operation)
         .await
         .unwrap();
     let mut decoder = prepared.decoder.expect("the key decoder");
@@ -337,6 +338,7 @@ async fn fixture_parser_rejects_an_unfinished_record() {
                 &model,
                 json!({"prompt":"hi"}),
                 true,
+                0,
                 operation,
             )
             .await

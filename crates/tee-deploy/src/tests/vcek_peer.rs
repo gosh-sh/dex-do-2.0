@@ -25,10 +25,15 @@ use tokio_rustls::{
 pub(super) enum ReplyMode {
     Der(Vec<u8>),
     Status(u16),
+    /// A certificate or list under another status than 200.
+    DerStatus(u16, Vec<u8>),
+    /// This status for the first request, the certificate for the next ones.
+    DerAfter(u16, Vec<u8>),
     Redirect(String),
     HoldHeaders,
     HoldBody,
-    Oversized,
+    /// This many bytes, then a body that does not end.
+    Oversized(usize),
 }
 
 pub(super) struct KdsPeer {
@@ -53,7 +58,11 @@ impl KdsPeer {
     pub async fn sink() -> Self {
         Self::start(ReplyMode::Status(404)).await
     }
+    /// `mode` answers every VCEK request, and no list is served.
     pub async fn start(mode: ReplyMode) -> Self {
+        Self::start_with_list(mode, ReplyMode::Status(404)).await
+    }
+    pub async fn start_with_list(vcek: ReplyMode, list: ReplyMode) -> Self {
         let certificate = generate_simple_self_signed(vec!["kdsintf.amd.com".to_owned()]).unwrap();
         let root_der = certificate.cert.der().to_vec();
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -89,7 +98,7 @@ impl KdsPeer {
                 let names = names.clone();
                 let sent = sent.clone();
                 let gate = gate.clone();
-                let mode = mode.clone();
+                let (vcek, list) = (vcek.clone(), list.clone());
                 tokio::spawn(async move {
                     let Ok(mut stream) = acceptor.accept(stream).await else {
                         return;
@@ -139,20 +148,37 @@ impl KdsPeer {
                         headers,
                         body: raw[end..end + length].to_vec(),
                     });
+                    let mode = if first[1].ends_with("/crl") {
+                        list
+                    } else {
+                        vcek
+                    };
                     if matches!(mode, ReplyMode::HoldHeaders) && gate.acquire().await.is_err() {
                         return;
                     }
+                    let first = seen.lock().unwrap().len() == 1;
+                    let mode = match mode {
+                        ReplyMode::DerAfter(status, _) if first => ReplyMode::Status(status),
+                        ReplyMode::DerAfter(_, bytes) => ReplyMode::Der(bytes),
+                        mode => mode,
+                    };
                     let (status, body, extra, held) = match mode {
                         ReplyMode::Der(bytes) => (200, bytes, String::new(), false),
+                        ReplyMode::DerAfter(..) => unreachable!(),
                         ReplyMode::Status(status) => {
                             (status, TOKEN.as_bytes().to_vec(), String::new(), false)
+                        }
+                        ReplyMode::DerStatus(status, bytes) => {
+                            (status, bytes, String::new(), false)
                         }
                         ReplyMode::Redirect(location) => {
                             (302, Vec::new(), format!("location: {location}\r\n"), false)
                         }
                         ReplyMode::HoldHeaders => (200, Vec::new(), String::new(), false),
                         ReplyMode::HoldBody => (200, vec![0x30], String::new(), true),
-                        ReplyMode::Oversized => (200, vec![0x30; 16385], String::new(), true),
+                        ReplyMode::Oversized(length) => {
+                            (200, vec![0x30; length], String::new(), true)
+                        }
                     };
                     let framing = if held {
                         "transfer-encoding: chunked\r\n".to_owned()

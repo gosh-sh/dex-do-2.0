@@ -3,9 +3,7 @@
 //! (`sandbox_supervisor::bootstrap`) in this process with the NoCloud seed that the API got and
 //! with synthetic SNP reports.
 
-use crate::{
-    stand_chain, synthetic, Ca, LocalWorkload, Served, StandEvents, StandProofs, Supervisor,
-};
+use crate::{stand_chain, synthetic, LocalWorkload, Served, StandEvents, Supervisor};
 use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Bytes},
@@ -14,8 +12,9 @@ use axum::{
     response::{IntoResponse, Response},
     Json, Router,
 };
-use rcgen::KeyPair;
-use sandbox_records::{canon::Origin, crypto::sha256, Artifacts, Boot, NetworkRelease, Profile};
+use ed25519_dalek::SigningKey;
+use rustls::{pki_types::PrivatePkcs8KeyDer, server::NoClientAuth, sign::SingleCertAndKey};
+use sandbox_records::{canon::Origin, crypto::sha256, Artifacts, NetworkRelease, Profile};
 use sandbox_supervisor::{
     bootstrap,
     image::{self, Machine},
@@ -27,12 +26,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard},
 };
 use tee_deploy::{HttpsMinerTransport, MinerAttestation, MinerTransport};
+use tee_miner::tls::TlsIdentity;
 use tee_miner_provider_api::daughter_locator;
-use tee_seller::daughter_tls::TlsExchange;
+use tee_seller::daughter_tls::{Tls, TlsExchange};
 
 /// The daughter's launch artifact, whose SHA-256 is its release id, and the artifacts inside it.
 pub const DAUGHTER_UKI: &[u8] = b"MZ\0test-only synthetic daughter UKI";
@@ -67,6 +67,7 @@ impl tee_miner::Attestor for SyntheticVcek {
 
 /// A started daughter and the module's transport to it, over a relay as in the enclave.
 struct Daughter {
+    endpoint: Origin,
     supervisor: Supervisor,
     transport: Arc<HttpsMinerTransport>,
     _relay: Served,
@@ -107,9 +108,9 @@ pub struct Daughters {
 
 pub struct Vpsbg {
     daughters: Daughters,
-    ca: Ca,
-    /// Where the API listens.
+    /// Where the API listens, and its self-signed certificate.
     api: SocketAddr,
+    root: reqwest::Certificate,
     account: Mutex<Account>,
 }
 
@@ -118,17 +119,26 @@ type Answer = Result<(StatusCode, Value), StatusCode>;
 impl Vpsbg {
     /// Starts the API on a local port.
     pub async fn start(daughters: Daughters) -> Result<Arc<Self>, String> {
-        let ca = Ca::new()?;
-        let key = KeyPair::generate().map_err(|_| "cannot generate the API key")?;
-        let transport = Transport::new(ca.issue(HOST.to_owned(), &key)?)?;
+        let api = rcgen::generate_simple_self_signed([HOST.to_owned()])
+            .map_err(|_| "cannot certify the API")?;
+        let root =
+            reqwest::Certificate::from_der(api.cert.der()).map_err(|_| "invalid API root")?;
+        let certificate = rustls::sign::CertifiedKey::from_der(
+            vec![api.cert.into()],
+            PrivatePkcs8KeyDer::from(api.key_pair.serialize_der()).into(),
+            &rustls::crypto::ring::default_provider(),
+        )
+        .map_err(|_| "invalid API key")?;
+        let certificate = Arc::new(SingleCertAndKey::from(certificate));
+        let transport = Transport::new(certificate, Arc::new(NoClientAuth))?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|_| "cannot bind the API")?;
         let api = listener.local_addr().map_err(|_| "no local address")?;
         let vpsbg = Arc::new(Self {
             daughters,
-            ca,
             api,
+            root,
             account: Mutex::default(),
         });
         let router = Router::new().fallback(answer).with_state(vpsbg.clone());
@@ -138,12 +148,10 @@ impl Vpsbg {
 
     /// The module's HTTP client: the API's own origin, at this double.
     pub fn client(&self) -> Result<reqwest::Client, String> {
-        let root =
-            reqwest::Certificate::from_der(self.ca.root.der()).map_err(|_| "invalid API root")?;
         reqwest::Client::builder()
             .use_rustls_tls()
             .tls_built_in_root_certs(false)
-            .add_root_certificate(root)
+            .add_root_certificate(self.root.clone())
             .https_only(true)
             .tls_info(true)
             .no_proxy()
@@ -161,36 +169,37 @@ impl Vpsbg {
         self.account().servers.len()
     }
 
-    /// What `of` gives of the daughter that runs at `address`.
-    fn at<T>(&self, address: IpAddr, of: impl FnOnce(&Daughter) -> T) -> Option<T> {
-        self.account()
-            .servers
-            .values()
-            .find(|server| IpAddr::V4(server.address) == address)?
-            .daughter
-            .as_ref()
-            .map(of)
+    /// What `of` gives of the daughter that runs at `endpoint`.
+    fn at<T>(&self, endpoint: &Origin, of: impl FnOnce(&Daughter) -> T) -> Option<T> {
+        let account = self.account();
+        let mut daughters = account.servers.values().filter_map(|s| s.daughter.as_ref());
+        daughters.find(|d| d.endpoint == *endpoint).map(of)
     }
 
-    /// A new TLS connection to the daughter at `endpoint`, validated for its IP.
-    pub async fn open(&self, endpoint: &Origin) -> Option<TlsExchange> {
-        let address = self.at(endpoint.0, |d| d.supervisor.address)?;
-        self.ca.tls.open_at(address, endpoint.0).await.ok()
+    /// A new TLS connection of the client with `key` to the daughter at `endpoint`.
+    pub async fn open(&self, endpoint: &Origin, key: &SigningKey) -> Option<TlsExchange> {
+        let address = self.at(endpoint, |d| d.supervisor.address)?;
+        Tls::new()
+            .ok()?
+            .open_at(address, endpoint.0, key)
+            .await
+            .ok()
     }
 
     /// The daughter's measured boot on the machine at `address` with the NoCloud `seed`.
     async fn boot(&self, address: Ipv4Addr, seed: &str) -> Result<Daughter, String> {
         let d = &self.daughters;
-        let (locator, machine) = daughter_locator::parse(seed.as_bytes())?;
+        let (locator, machine, port) = daughter_locator::parse(seed.as_bytes())?;
         let dir = tempfile::tempdir().map_err(|_| "cannot create the runtime directory")?;
         for (name, value) in [
             (image::R2_LOCATOR, locator.to_vec()),
             (image::PUBLIC_IP, address.to_string().into_bytes()),
             (image::MACHINE_ID, machine.to_string().into_bytes()),
+            (image::PORT, port.to_string().into_bytes()),
         ] {
             std::fs::write(dir.path().join(name), value).map_err(|_| "cannot write the seed")?;
         }
-        let events = StandEvents(StandProofs::new(d.endpoint.clone())?);
+        let events = StandEvents(tee_seller::stand::StandEvents::new(d.endpoint.clone())?);
         let observed = Machine {
             vcpu: d.profile.vcpu,
             // The workspace quota is dedicated beside the RAM.
@@ -205,25 +214,19 @@ impl Vpsbg {
             &LOADED,
             async || {
                 serde_json::from_slice(&synthetic::vcek_collateral())
-                    .map_err(|_| "invalid synthetic collateral".to_owned())
+                    .map_err(|_| "invalid synthetic collateral".into())
             },
         )
         .await?;
-        let key = KeyPair::generate().map_err(|_| "cannot generate the TLS key")?;
+        let tls = TlsIdentity::new()?;
         let (host, release_id) = (inputs.host, inputs.manifest.release_id);
         let endpoint = host.endpoint;
-        let boot = Boot {
-            network: inputs.release.network,
-            placement: host.placement,
-            daughter_release: release_id,
-            profile: host.profile,
-            tls_spki_sha256: sha256(&key.public_key_der()),
-            endpoint,
-            key: host.key,
-        };
+        let boot = host.boot(inputs.release.network, release_id, tls.spki_sha256());
         let chain = stand_chain(inputs.release, release_id, d.endpoint.clone())?
             .with_verifier(inputs.manifest.platform(), Some(d.verifier_wasm.clone()))
-            .with_nitro_verifiers(vec![d.nitro_verifier_wasm.clone()]);
+            .with_nitro_verifiers(vec![d.nitro_verifier_wasm.clone()])
+            .with_module(inputs.module);
+        let chain = Arc::new(chain);
         let workload = Arc::new(LocalWorkload::default());
         let lease = Lease::new(
             boot,
@@ -231,10 +234,12 @@ impl Vpsbg {
             inputs.artifacts,
             host.collateral,
             Arc::new(SyntheticVcek),
-            Arc::new(chain) as Arc<dyn Chain>,
+            chain.clone() as Arc<dyn Chain>,
             workload.clone(),
         )?;
-        let supervisor = Supervisor::start(&self.ca, &key, endpoint, lease, workload).await?;
+        let known = inputs.known;
+        let known = move |key: &[u8; 32]| known.contains(key) || chain.knows_module(key);
+        let supervisor = Supervisor::start(&tls, lease, workload, known).await?;
         let daughter = supervisor.address;
         let relay = Served::new(move |listener| async move {
             while let Ok((mut from, _)) = listener.accept().await {
@@ -245,13 +250,10 @@ impl Vpsbg {
                 });
             }
         })?;
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(self.ca.root.der().clone())
-            .map_err(|_| "invalid daughter root")?;
         Ok(Daughter {
+            endpoint,
             supervisor,
-            transport: Arc::new(HttpsMinerTransport::through(roots, &relay.socket)?),
+            transport: Arc::new(HttpsMinerTransport::new(None, Some(&relay.socket))?),
             _relay: relay,
         })
     }
@@ -413,17 +415,18 @@ async fn answer(State(vpsbg): State<Arc<Vpsbg>>, request: Request) -> Response {
 /// relay. The double starts no miner.
 #[async_trait]
 impl MinerTransport for Vpsbg {
-    async fn attest(&self, _address: &str, _nonce: [u8; 32]) -> Result<MinerAttestation, String> {
+    async fn attest(&self, _: SocketAddr, _nonce: [u8; 32]) -> Result<MinerAttestation, String> {
         Err("no miner here".to_owned())
     }
     async fn daughter_boot(
         &self,
-        address: &str,
+        address: SocketAddr,
         challenge: [u8; 32],
+        key: &SigningKey,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        let ip = address.parse().map_err(|_| "invalid daughter address")?;
-        let transport = self.at(ip, |d| d.transport.clone());
+        let endpoint = Origin(address.ip(), address.port());
+        let transport = self.at(&endpoint, |d| d.transport.clone());
         let transport = transport.ok_or("no daughter at the address")?;
-        transport.daughter_boot(address, challenge).await
+        transport.daughter_boot(address, challenge, key).await
     }
 }

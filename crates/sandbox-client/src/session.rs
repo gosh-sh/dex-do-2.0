@@ -31,7 +31,8 @@ pub struct Module<'a> {
 /// Interfaces §4.3: the original DeliveryEvidence opens exactly the committed hashes of the
 /// delivered Delivery, under the stamped parent and the original allocation key: the direct Boot
 /// key, or on the module route the dedicated ordering-wallet key of the authenticated delivery,
-/// whose K3 certification, R7 recording and V12 answer the evidence names.
+/// whose K3 certification, R7 recording and V12 answer the evidence names. `appraiser` is the one
+/// of the time of the delivery (Security Protocol S5).
 pub fn check_evidence(
     selected: &VerifiedDelivery,
     evidence: &DeliveryEvidence,
@@ -67,7 +68,7 @@ pub fn check_evidence(
             if evidence.module != Some(named) {
                 return Err(bad("module evidence"));
             }
-            l.ordering_pubkey
+            l.ordering_signer
         }
         _ => return Err(bad("placement")),
     };
@@ -131,12 +132,12 @@ pub fn check_evidence(
 /// RekeyEvidence: the candidate openings and the authorization the original stamped parent
 /// signed for exactly them. On the module route the authorization names the successful recheck of
 /// the original delivery (V12 mode 1) whose signed TDA2 commits its Boot, on that recheck's
-/// hardware.
+/// hardware. `appraisers` has the one of the time of each replacement (Security Protocol S5).
 pub fn current_binding(
     selected: &VerifiedDelivery,
     evidence: &DeliveryEvidence,
     rekeys: &[RekeyOpening],
-    appraiser: &dyn Appraiser,
+    appraisers: &[&dyn Appraiser],
     module: Option<&Module<'_>>,
 ) -> Result<Session> {
     let bad = |what| Error::Unverified(what);
@@ -144,7 +145,10 @@ pub fn current_binding(
     let delivery_sha256 = selected.delivery.sha256();
     let mut previous = delivery_sha256;
     let mut current = original.clone();
-    for (i, opening) in rekeys.iter().enumerate() {
+    if appraisers.len() != rekeys.len() {
+        return Err(bad("rekey"));
+    }
+    for (i, (opening, &appraiser)) in rekeys.iter().zip(appraisers).enumerate() {
         let r = &opening.record;
         let e = &opening.evidence;
         let a = &e.authorization;
@@ -341,11 +345,12 @@ pub struct Openings {
 }
 
 /// Extensions X12.1: reads on the same connection the original DeliveryEvidence and every
-/// RekeyOpening of generation 1..current, each checked against the digest that commits it; the
-/// live opening this connection already retained from `/attest` is reused when its H is
-/// `live_sha256`, otherwise it is read.
+/// RekeyOpening of generation 1..current, each checked against the digest that commits it or the
+/// delivered daughter's signature; the live opening this connection already retained from `/attest`
+/// is reused when its H is `live_sha256`, otherwise it is read.
 pub async fn read_openings(
     exchange: &mut dyn Exchange,
+    selected: &VerifiedDelivery,
     scope: &Scope,
     offer: &Offer,
     live: &AttestationOpening<Session>,
@@ -369,6 +374,13 @@ pub async fn read_openings(
         let opening =
             RekeyOpening::from_canonical(&read(exchange, scope, "rekey", generation).await?)
                 .map_err(|_| bad("evidence read"))?;
+        // The answer itself names how many there are: only what the daughter signed is kept.
+        let key = &selected.delivery.manifest.accounting_pubkey;
+        if opening.record.generation != generation
+            || !verify_strict(key, &opening.record.sha256(), &opening.signature)
+        {
+            return Err(bad("rekey"));
+        }
         rekeys.push(opening);
     }
     Ok(Openings {
@@ -389,6 +401,7 @@ async fn read(
     let request = read_request(scope, opening, generation);
     match call(exchange, http::Method::POST, SESSION, &json, request).await? {
         (200, body) => Ok(body),
+        (status @ (429 | 500..), _) => Err(Error::Status(status)),
         _ => Err(Error::Unverified("evidence read")),
     }
 }
@@ -396,7 +409,8 @@ async fn read(
 /// Interfaces §4.3, Extensions X12.1: the whole session response and its read openings against
 /// the verified delivery, the fresh live opening of this connection and its actual key: the
 /// original evidence, the replacement lineage up to the current binding and generation the
-/// response names, and the live opening of that binding; returns the Access to sign.
+/// response names, and the live opening of that binding; returns the Access to sign. `appraiser`
+/// judges the live opening now, `originals` the delivery and each replacement at its own time.
 #[allow(clippy::too_many_arguments)]
 pub fn check_offer(
     selected: &VerifiedDelivery,
@@ -406,6 +420,7 @@ pub fn check_offer(
     live: &AttestationOpening<Session>,
     spki_sha256: &[u8; 32],
     appraiser: &dyn Appraiser,
+    originals: &[&dyn Appraiser],
     module: Option<&Module<'_>>,
 ) -> Result<Access> {
     if offer.delivery != selected.delivery_bytes
@@ -415,8 +430,11 @@ pub fn check_offer(
         return Err(Error::Unverified("session delivery"));
     }
     let evidence = &openings.evidence;
-    check_evidence(selected, evidence, appraiser, module)?;
-    let current = current_binding(selected, evidence, &openings.rekeys, appraiser, module)?;
+    let (&delivery, replacements) = originals
+        .split_first()
+        .ok_or(Error::Unverified("original attestation"))?;
+    check_evidence(selected, evidence, delivery, module)?;
+    let current = current_binding(selected, evidence, &openings.rekeys, replacements, module)?;
     let binding = openings
         .rekeys
         .last()

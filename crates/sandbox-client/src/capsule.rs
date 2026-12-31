@@ -75,7 +75,9 @@ pub fn open(
 pub struct Recovered {
     pub seed: Zeroizing<[u8; 32]>,
     pub buyer_wallet_pubkey: [u8; 32],
-    /// The canonical K1 inference wallet of the key.
+    /// The committed stable ID remains independent of the recovered key.
+    pub buyer_wallet_id: [u8; 32],
+    /// The canonical K1 inference address of that ID.
     pub wallet: A64,
 }
 
@@ -94,14 +96,23 @@ pub fn recover(
     }
     let seed = open(recovery_secret, &session.network, &session.lease, capsule).ok_or_else(bad)?;
     let key = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-    if key != inference.buyer_wallet_pubkey {
+    let sandbox_records::BuyerWalletIdentity::Stable {
+        wallet_id,
+        operational_key,
+        generation,
+    } = inference.buyer_wallet
+    else {
+        return Err(bad());
+    };
+    if generation != 1 || key != operational_key {
         return Err(bad());
     }
-    let wallet =
-        sbc3::wallet(&release.network, &release.market_package_vector, &key).map_err(|_| bad())?;
+    let wallet = sbc3::wallet(&release.network, &release.market_package_vector, &wallet_id)
+        .map_err(|_| bad())?;
     Ok(Recovered {
         seed,
         buyer_wallet_pubkey: key,
+        buyer_wallet_id: wallet_id,
         wallet,
     })
 }

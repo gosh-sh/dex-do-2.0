@@ -28,6 +28,9 @@ impl DeploymentChain for Chain {
     async fn next_event(&self) -> Result<(), String> {
         panic!("the finite fixture must not start an event loop")
     }
+    async fn wallet_key(&self, _: &[u8; 64], _: u64) -> Result<Option<[u8; 32]>, String> {
+        Ok(Some(ordering_key().verifying_key().to_bytes()))
+    }
     async fn send(
         &self,
         target: [u8; 64],
@@ -78,6 +81,7 @@ pub(super) fn delivered() -> ChainSnapshot {
     ChainSnapshot {
         orders: vec![order],
         results: vec![result],
+        module_authority: Some(super::support::installed_module()),
         ..Default::default()
     }
 }
@@ -97,6 +101,7 @@ pub(super) async fn deploy(module: Arc<Deployment>, provider: &str) -> Answer {
     let chain = Chain {
         snapshot: Mutex::new(ChainSnapshot {
             registration_active: true,
+            module_authority: Some(super::support::installed_module()),
             ..Default::default()
         }),
         ..Default::default()
@@ -129,7 +134,13 @@ pub(super) async fn deploy(module: Arc<Deployment>, provider: &str) -> Answer {
     VerifyingKey::from_bytes(&answer.module_pubkey)
         .unwrap()
         .verify_strict(
-            &Sha256::digest(&envelope.answer),
+            &Sha256::digest(tee_market_api::module_identity::preimage(
+                tee_market_api::module_identity::ANSWER,
+                &inputs.shared(),
+                &inputs.module_id(),
+                1,
+                &Sha256::digest(&envelope.answer).into(),
+            )),
             &Signature::from_bytes(&envelope.answer_sig),
         )
         .unwrap();
@@ -153,7 +164,7 @@ fn success_or_code(answer: &Answer) -> Value {
             image_id,
         } => json!({
             "deploy_cert": certificate, "machine_id": machine_id,
-            "address": address, "image_id": image_id,
+            "address": opened(&answer.wallet, address).unwrap().ip(), "image_id": image_id,
         }),
         AnswerBody::Failure { code, .. } => json!({"code": code}),
     }

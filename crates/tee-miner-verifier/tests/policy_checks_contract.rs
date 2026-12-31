@@ -82,7 +82,7 @@ mod snp_dstack {
             "provider": {"level": "a"},
         }))
         .unwrap();
-        let vector = &json_fixture("binding_vectors.json")["cases"][0];
+        let vector = &json_fixture("synthetic-https-v2/manifest_v2_vectors.json")["cases"][0];
         let nonce: [u8; 32] = hex::decode(vector["nonce"].as_str().unwrap())
             .unwrap()
             .try_into()
@@ -334,17 +334,16 @@ mod snp_uki {
             .unwrap()
     }
 
-    fn status(result: Result<VerifiedTee, VerifyError>) -> String {
-        match result {
-            Ok(verified) => verified.tcb_status,
-            Err(error) => panic!("genuine miner-bound report refused: {error}"),
-        }
+    // Passing platform checks reaches the mandatory v1 refusal. The genuine
+    // signed captures stay unchanged; they are not current v2 admissions.
+    fn current_manifest_refused(result: Result<VerifiedTee, VerifyError>) {
+        assert_eq!(code(&result), VerifyError::InvalidManifest as u16);
     }
 
     #[test]
     fn minimum_decides_up_to_date_and_out_of_date_including_fmc() {
         let no_rules = json!({"rules": []});
-        assert_eq!(status(verify(json!({}), no_rules.clone())), "UpToDate");
+        current_manifest_refused(verify(json!({}), no_rules.clone()));
         for minimum in [
             turin(2, 3, 2, 6, 98),
             turin(1, 4, 2, 6, 98),
@@ -354,7 +353,7 @@ mod snp_uki {
         ] {
             let below = json!({ "up_to_date_tcb": minimum });
             assert_eq!(code(&verify(below.clone(), no_rules.clone())), POLICY);
-            assert_eq!(status(verify(below.clone(), grace(now() + 1))), "OutOfDate");
+            current_manifest_refused(verify(below.clone(), grace(now() + 1)));
             assert_eq!(code(&verify(below, grace(now()))), POLICY);
         }
     }
@@ -371,7 +370,7 @@ mod snp_uki {
         let no_rules = json!({"rules": []});
         let present = json!({"required_current_mit_vector": 0xfff,
             "required_launch_mit_vector": 0xfff});
-        assert_eq!(status(verify(present, no_rules.clone())), "UpToDate");
+        current_manifest_refused(verify(present, no_rules.clone()));
         for field in ["required_current_mit_vector", "required_launch_mit_vector"] {
             assert_eq!(
                 code(&verify(json!({ field: 0x1000 }), no_rules.clone())),
@@ -388,10 +387,7 @@ mod snp_uki {
     fn required_platform_info_bits_must_be_set() {
         let no_rules = json!({"rules": []});
         let ecc_and_alias_check = json!({"required_platform_info": 0x24});
-        assert_eq!(
-            status(verify(ecc_and_alias_check, no_rules.clone())),
-            "UpToDate"
-        );
+        current_manifest_refused(verify(ecc_and_alias_check, no_rules.clone()));
         // TSME_EN (bit 1) is clear in this report.
         assert_eq!(
             code(&verify(json!({"required_platform_info": 0x02}), no_rules)),
@@ -405,7 +401,7 @@ mod tdx_legacy {
     //! The reconstructed Legacy TD10 carrier of `tests/legacy_fixture.rs`. Its
     //! signed TCB Info and QE Identity both carry `tcbEvaluationDataNumber` 18;
     //! its REPORT_DATA is not miner-bound, so a quote that passes every policy
-    //! check ends in `invalid_binding` (6).
+    //! check ends in `invalid_manifest` (5), since its key manifest is v1.
     use super::*;
     use tee_miner_verifier::{
         prepare_collateral, verify_attestation, verify_attestation_cached, Collateral,
@@ -413,7 +409,7 @@ mod tdx_legacy {
     };
 
     const NOW: u64 = 1_771_459_200;
-    const BINDING: u16 = 6;
+    const BINDING: u16 = 5;
     const POLICY: u16 = 9;
 
     fn call(minimum: u32) -> CollateralPreparationCall {

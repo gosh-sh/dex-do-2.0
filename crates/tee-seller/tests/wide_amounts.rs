@@ -35,6 +35,7 @@ fn fresh_with_deploy(deploy: u128) -> Seller {
 }
 fn event(s: &mut Seller, source: [u8; 64], name: &str, data: Value) {
     s.observe(Event {
+        chain_order: String::new(),
         id: event_id(),
         source,
         name: name.into(),
@@ -72,14 +73,14 @@ fn seed(s: &mut Seller) {
     event(
         s,
         SELLER_WALLET,
-        "tee.registration",
+        "tee.registration_v2",
         registration(NOW, NOW + 86400),
     );
     event(
         s,
         BOOK,
         "tee.book.created",
-        json!({"model_hash":hex::encode(sha2::Sha256::digest(MODEL.as_bytes())),"flags":0}),
+        json!({"model_hash":hex::encode(sha2::Sha256::digest(MODEL.as_bytes())),"flags":0,"model_name":MODEL}),
     );
     withdrawn(s, BOOK);
 }
@@ -89,6 +90,12 @@ fn ready(amount: u64) -> Seller {
     let mut s = fresh();
     seed(&mut s);
     event(&mut s, BOOK, "tee.stream.deployed", deployed(STREAM));
+    event(
+        &mut s,
+        BOOK,
+        "tee.stream.rates",
+        rates(&deal_fields(STREAM)),
+    );
     event(
         &mut s,
         STREAM,
@@ -145,6 +152,7 @@ fn wide_deal() -> Seller {
     terms["prices"] = json!([u64::MAX, 0, u64::MAX]);
     terms["context_length"] = json!(2_000_000);
     event(&mut s, BOOK, "tee.stream.deployed", pack(&terms));
+    event(&mut s, BOOK, "tee.stream.rates", rates(&terms));
     event(&mut s, STREAM, "tee.stream.handover", handover());
     s
 }
@@ -155,6 +163,7 @@ thread_local! {
 /// The chain executes the event; the seller reads the stream's balance after it.
 fn on_chain(s: &mut Seller, source: [u8; 64], name: &str, data: Value) {
     let executed = Event {
+        chain_order: String::new(),
         id: event_id(),
         source,
         name: name.into(),
@@ -207,6 +216,7 @@ fn g3_wide_early_funding_is_replayed_after_deployment() {
     terms["prices"] = json!([u64::MAX, 0, u64::MAX]);
     terms["context_length"] = json!(2_000_000);
     event(&mut s, BOOK, "tee.stream.deployed", pack(&terms));
+    event(&mut s, BOOK, "tee.stream.rates", rates(&terms));
     event(&mut s, STREAM, "tee.stream.handover", handover());
     read_balance(&mut s);
     assert_eq!(s.admit(request(1)).unwrap().cost, cost(reserve));
@@ -225,8 +235,18 @@ fn g3_p10_wide_payment_replaces_pending_reserve_with_actual_spend() {
     assert_eq!(s.admit(request(1)).unwrap().cost, cost(payment));
     not_covered(&mut s, 2);
     let mut paid = closed(STREAM, 1, 1, 0);
-    paid["input"] = json!(1_000_000);
-    paid["output"] = json!(1_000_000);
+    let mut report = report(STREAM, 1, 1, 0);
+    report.list.rows[0].usage = vec![
+        tee_market_api::LineCount {
+            line: 0,
+            count: 1_000_000,
+        },
+        tee_market_api::LineCount {
+            line: 4,
+            count: 1_000_000,
+        },
+    ];
+    paid["rows"] = json!(rows(&report.list));
     paid["amount"] = amount(payment);
     on_chain(&mut s, BOOK, "tee.request.closed", paid);
     not_covered(&mut s, 2);
@@ -245,9 +265,13 @@ fn g3_amount_support_does_not_widen_u64_prices_or_request_numbers() {
     bad["models"][MODEL][PROVIDER]["prices"][0] = amount(u64::MAX as u128 + 1);
     assert!(s.configure(&serde_json::to_vec(&bad).unwrap()).is_err());
     let mut paid = closed(STREAM, 1, 1, 0);
-    paid["n"] = amount(u64::MAX as u128 + 1);
+    // G12: request numbers are inside the rows of the report, fixed u64.
+    let mut rows = hex::decode(paid["rows"].as_str().unwrap()).unwrap();
+    rows.splice(8..8, [1; 8]);
+    paid["rows"] = json!(hex::encode(rows));
     assert!(s
         .observe(Event {
+            chain_order: String::new(),
             id: event_id(),
             source: BOOK,
             name: "tee.request.closed".into(),
@@ -278,6 +302,7 @@ fn g3_event_amount_rejects_non_decimal_and_out_of_range_values() {
     ] {
         assert!(s
             .observe(Event {
+                chain_order: String::new(),
                 id: event_id(),
                 source: STREAM,
                 name: "tee.stream.funded".into(),
@@ -319,6 +344,8 @@ fn g10_g12_handover_fee_above_u64_is_signed_and_sold_as_exact_u128() {
     let mut kept = body.clone();
     sent.as_object_mut().unwrap().remove("slot_backing");
     kept.as_object_mut().unwrap().remove("slot_backing");
+    // The miner signs the list, which has the hash of the text.
+    kept.as_object_mut().unwrap().remove("text");
     assert_eq!(sent, kept);
     s.signed_offer(
         &model,

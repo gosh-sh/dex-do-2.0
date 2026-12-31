@@ -1,4 +1,4 @@
-//! Manifest-v2 acceptance; exact bytes preserve the version-1 binding and ABI.
+//! Strict manifest-v2 acceptance; the attestation binding domain and outer ABI stay unchanged.
 
 use crate::{verify_manifest_binding, EvidenceEnvelope, VerificationContext, VerifyError};
 use serde_json::{json, Value};
@@ -125,7 +125,7 @@ fn manifest_v2_rejects_missing_malformed_unknown_and_cross_version_fields() {
                 &report_data(&evidence)
             )),
             5,
-            "strict v1/v2 schema: {value}"
+            "strict v2 schema: {value}"
         );
     }
 }
@@ -204,7 +204,7 @@ mod synthetic;
 
 #[test]
 #[cfg(feature = "snp")]
-fn complete_synthetic_v1_signatures_validate_before_the_v2_extension() {
+fn complete_synthetic_v1_signatures_do_not_authorize_an_old_manifest() {
     let legacy: Value = serde_json::from_str(include_str!(
         "../../../../tests/tee-verifier/fixtures/binding_vectors.json"
     ))
@@ -219,23 +219,39 @@ fn complete_synthetic_v1_signatures_validate_before_the_v2_extension() {
             .to_vec(),
         synthetic::ReportCase::Good,
     );
-    let verified = crate::verify_attestation(
+    assert_eq!(
+        error(crate::verify_attestation(
+            &evidence,
+            &synthetic::collateral(),
+            &synthetic::policy([0x71; 32]),
+            &VerificationContext {
+                now_seconds: synthetic::NOW,
+                expected_nonce: nonce,
+            },
+        )),
+        VerifyError::InvalidManifest as u16
+    );
+    let context = VerificationContext {
+        now_seconds: synthetic::NOW,
+        expected_nonce: nonce,
+    };
+    let policy = synthetic::policy([0x71; 32]);
+    let prepared = crate::prepare_collateral(
         &evidence,
         &synthetic::collateral(),
-        &synthetic::policy([0x71; 32]),
-        &VerificationContext {
-            now_seconds: synthetic::NOW,
-            expected_nonce: nonce,
-        },
+        &policy,
+        context.now_seconds,
     )
-    .expect("all synthetic chain, CRL, report and canonical v1 binding signatures");
-    assert_eq!(verified.release_id, [0x71; 32]);
+    .unwrap();
     assert_eq!(
-        verified.hw_identity,
-        crate::HardwareIdentity::Snp {
-            chip_id: synthetic::CHIP_ID,
-            key_type: crate::SnpKeyType::Vcek,
-        }
+        error(crate::verify_attestation_cached(
+            &evidence,
+            &prepared.cache,
+            &prepared.cache_hash,
+            &policy,
+            &context,
+        )),
+        VerifyError::InvalidManifest as u16
     );
 }
 
@@ -243,7 +259,7 @@ fn complete_synthetic_v1_signatures_validate_before_the_v2_extension() {
 #[cfg(feature = "snp")]
 fn synthetic_dstack_reuses_only_launch_fields_and_returns_actual_release_rejected() {
     let legacy: Value = serde_json::from_str(include_str!(
-        "../../../../tests/tee-verifier/fixtures/binding_vectors.json"
+        "../../../../tests/tee-verifier/fixtures/synthetic-https-v2/manifest_v2_vectors.json"
     ))
     .unwrap();
     let nonce = fixed(legacy["cases"][0]["nonce"].as_str().unwrap());
@@ -281,7 +297,7 @@ fn synthetic_dstack_reuses_only_launch_fields_and_returns_actual_release_rejecte
 fn dstack_snp_reports_that_differ_only_in_policy_smt_are_not_both_admitted() {
     use p384::ecdsa::signature::hazmat::PrehashSigner;
     let legacy: Value = serde_json::from_str(include_str!(
-        "../../../../tests/tee-verifier/fixtures/binding_vectors.json"
+        "../../../../tests/tee-verifier/fixtures/synthetic-https-v2/manifest_v2_vectors.json"
     ))
     .unwrap();
     let nonce = fixed(legacy["cases"][0]["nonce"].as_str().unwrap());

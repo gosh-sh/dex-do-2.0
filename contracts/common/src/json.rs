@@ -20,10 +20,21 @@ pub struct Value {
 struct Parser<'a> {
     b: &'a [u8],
     at: usize,
+    ordered: bool,
 }
 
 pub fn parse(b: &[u8]) -> Option<Value> {
-    let mut p = Parser { b, at: 0 };
+    parse_with_order(b, false)
+}
+
+/// Message objects use strictly increasing UTF-8 field names at every depth.
+/// Stored data and trusted construction inputs retain the ordinary parser.
+pub fn parse_ordered(b: &[u8]) -> Option<Value> {
+    parse_with_order(b, true)
+}
+
+fn parse_with_order(b: &[u8], ordered: bool) -> Option<Value> {
+    let mut p = Parser { b, at: 0, ordered };
     let v = p.value(0)?;
     p.ws();
     (p.at == b.len()).then_some(v)
@@ -32,7 +43,7 @@ pub fn parse(b: &[u8]) -> Option<Value> {
 pub fn abi(body: &[u8]) -> Option<Value> {
     let len = u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize;
     let raw = body.get(4..).filter(|r| r.len() == len)?;
-    parse(raw)
+    parse_ordered(raw)
 }
 
 fn hex_digit(c: u8) -> Option<u16> {
@@ -190,7 +201,12 @@ impl Parser<'_> {
                 if !self.eat(b'}') {
                     loop {
                         let key = self.string()?;
-                        if fields.iter().any(|(k, _)| *k == key) || !self.eat(b':') {
+                        let invalid_name = if self.ordered {
+                            fields.last().is_some_and(|(previous, _)| previous >= &key)
+                        } else {
+                            fields.iter().any(|(k, _)| *k == key)
+                        };
+                        if invalid_name || !self.eat(b':') {
                             return None;
                         }
                         fields.push((key, self.value(depth + 1)?));
@@ -444,6 +460,24 @@ mod tests {
         assert_eq!(v.compact(), br#"{"a":[1,"xA",null,true],"b":{}}"#);
         let q = parse(br#""a\"b\u0001""#).unwrap();
         assert_eq!(parse(&q.compact()).unwrap(), q);
+    }
+
+    #[test]
+    fn message_field_order_is_strict_and_recursive() {
+        for raw in [
+            &br#"{"b":1,"a":2}"#[..],
+            &br#"{"a":{"b":1,"a":2}}"#[..],
+            &br#"{"a":[{"b":1,"a":2}]}"#[..],
+            &br#"{"a":1,"a":2}"#[..],
+        ] {
+            assert!(parse_ordered(raw).is_none());
+            let mut body = (raw.len() as u32).to_le_bytes().to_vec();
+            body.extend_from_slice(raw);
+            assert!(abi(&body).is_none());
+        }
+        let raw = br#"{"a":[{"a":1,"b":2}],"b":null}"#;
+        assert_eq!(parse_ordered(raw), parse(raw));
+        assert!(parse(br#"{"b":1,"a":2}"#).is_some());
     }
 
     #[test]

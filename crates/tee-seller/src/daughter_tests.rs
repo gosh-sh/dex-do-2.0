@@ -6,6 +6,8 @@ use sandbox_records::sbc3::STAGE_SESSION;
 use sandbox_records::{Artifacts, ProfileEntry, ServiceBinding, Source};
 use tee_miner_verifier as verifier;
 
+mod daughter_collateral_tests;
+
 #[path = "../../../tests/sandbox/synthetic_daughter.rs"]
 pub(crate) mod synthetic;
 
@@ -42,6 +44,7 @@ fn boot(placement: Placement) -> Boot {
         profile: profile(),
         tls_spki_sha256: SPKI,
         endpoint: origin(),
+        nonce: [0x6e; 32],
         key: BootKey::AssignmentPubkey(
             ed25519_dalek::SigningKey::from_bytes(&[0x41; 32])
                 .verifying_key()
@@ -62,7 +65,6 @@ fn manifest(vlek: bool) -> DaughterManifest {
         service_binding: ServiceBinding {
             service_package: [3; 32],
             order_package: [4; 32],
-            sponsor: [0; 64],
         },
         source: Source {
             snapshot_hash: [5; 32],
@@ -203,6 +205,11 @@ fn a_boot_for_another_connection_challenge_or_stage_is_refused() {
             "endpoint",
             Box::new(|b| b.endpoint = Origin::parse("https://203.0.113.8:8700").unwrap()),
         ),
+        // Interfaces §2: the port is the one that the parent chose.
+        (
+            "port",
+            Box::new(|b| b.endpoint = Origin::parse("https://203.0.113.7:8701").unwrap()),
+        ),
         (
             "key",
             Box::new(|b| b.key = BootKey::MachineIdSha256([0x44; 32])),
@@ -220,6 +227,54 @@ fn a_boot_for_another_connection_challenge_or_stage_is_refused() {
     // A collateral element that is not the core's object.
     let garbled = response(&boot(p.clone()), STAGE_BOOT, &CHALLENGE, &[b"{}".to_vec()]);
     assert!(check_boot(&garbled, &CHALLENGE, &scope(&p, &SPKI), &a, None).is_none());
+}
+
+/// Security Protocol S7 "reject wrong/duplicate/extra fields": a genuine Intel collateral is the
+/// core's object, and with one more member it is not.
+#[test]
+fn a_tdx_collateral_with_an_unknown_member_is_refused() {
+    for genuine in [
+        include_str!("../../../tests/tee-verifier/fixtures/dcap07/tdx_quote_collateral.json"),
+        include_str!(
+            "../../../tests/tee-verifier/fixtures/dcap07/tdx_quote_td15ex_collateral.json"
+        ),
+    ] {
+        let data: serde_json::Value = serde_json::from_str(genuine).unwrap();
+        let mut object = serde_json::json!({"kind": "tdx", "data": data});
+        let read = |object: &serde_json::Value| read_collateral(object.to_string().as_bytes());
+        assert!(matches!(read(&object), Some(Collateral::Tdx(_))));
+        object["data"]["unknown"] = 1.into();
+        assert!(read(&object).is_none());
+    }
+}
+
+/// Extensions X14, Security Protocol S7 "reject wrong/duplicate/extra fields": a genuine Intel
+/// collateral that names one of its members twice is no collateral, with the same value too. Only
+/// the PCK chain may be absent.
+#[test]
+fn a_tdx_collateral_with_a_repeated_member_is_refused() {
+    let genuine = include_str!(
+        "../../../tests/tee-verifier/fixtures/dcap07/tdx_quote_td15ex_collateral.json"
+    );
+    let data: serde_json::Value = serde_json::from_str(genuine).unwrap();
+    let object = serde_json::json!({"kind": "tdx", "data": data});
+    let raw = object.to_string();
+    assert!(matches!(
+        read_collateral(raw.as_bytes()),
+        Some(Collateral::Tdx(_))
+    ));
+    let members = object["data"].as_object().unwrap();
+    assert_eq!(members.len(), 10);
+    for (name, value) in members {
+        let member = format!("{:?}:{value}", name);
+        assert_eq!(raw.matches(&member).count(), 1);
+        let twice = raw.replace(&member, &format!("{member},{member}"));
+        assert!(read_collateral(twice.as_bytes()).is_none(), "{name}");
+        let mut without = object.clone();
+        without["data"].as_object_mut().unwrap().remove(name);
+        let read = read_collateral(without.to_string().as_bytes());
+        assert_eq!(read.is_some(), name == "pck_certificate_chain", "{name}");
+    }
 }
 
 /// Extensions X12.2: the response is exactly the AttestationOpening of the requester's challenge.
@@ -248,6 +303,29 @@ fn an_attest_response_with_another_shape_is_refused() {
             "{bad}"
         );
     }
+}
+
+/// GOSH Sandbox S3: the end that an appraisal names is exclusive: the same report is appraised one
+/// second before it and refused at it.
+#[test]
+fn an_appraisal_names_the_exclusive_end_of_its_collateral() {
+    let p = placement(synthetic::CSP_ID.as_bytes());
+    let response = response(
+        &boot(p.clone()),
+        STAGE_BOOT,
+        &CHALLENGE,
+        &[synthetic::collateral()],
+    );
+    let opening = attest_response::<Boot>(&response, &CHALLENGE).unwrap();
+    let at = |now| {
+        let csp_ids = vec![synthetic::CSP_ID.to_owned()];
+        let a = DaughterAppraiser::new(&synthetic::trust(), &manifest(true), csp_ids, now);
+        appraised(&a.unwrap(), &opening, STAGE_BOOT, &RELEASE, &p)
+    };
+    let end = at(synthetic::NOW).unwrap().collateral_expires_at;
+    assert!(end > synthetic::NOW);
+    assert!(at(end - 1).is_some());
+    assert!(at(end).is_none());
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! P8, P17: the seller program follows the parameters contract and the
-//! verifier contract's `tee.policy` events. All events are explicit local
+//! verifier contract's code selections. All events are explicit local
 //! test doubles, never market contracts.
 use super::{
     clock_tests::{event, ready, refusing, wallets, TestClock},
@@ -9,7 +9,7 @@ use super::{
 
 fn signs_length(actions: &[Action], length: u32) -> bool {
     actions.iter().any(|action| {
-        matches!(action, Action::SignOffer { body, .. } if body["context_length"] == length)
+        matches!(action, Action::SignOffer { body, .. } if read_rates(&body["rates"]).context_length() == length)
     })
 }
 
@@ -77,7 +77,7 @@ fn p8_a_new_config_offers_new_prices_and_withdraws_a_dropped_model_at_once() {
     changed["models"][MODEL][PROVIDER]["prices"] = json!([2_000_000, 250_000, 2_000_000]);
     s.configure(&serde_json::to_vec(&changed).unwrap()).unwrap();
     assert!(s.tick().iter().any(|action| {
-        matches!(action, Action::SignOffer { body, .. } if body["prices"][0] == 2_000_000)
+        matches!(action, Action::SignOffer { body, .. } if read_rates(&body["rates"]).lines[0].price == 2_000_000)
     }));
     let mut dropped = config();
     dropped["models"] = json!({});
@@ -101,8 +101,10 @@ fn admitted(actions: Vec<Action>) -> Vec<Value> {
         })
         .collect()
 }
-fn policy(scope: &str, effective_at: u64, critical: u64) -> Value {
-    json!({"scope":scope,"effective_at":effective_at,"critical":critical})
+pub(super) fn select(s: &mut Seller, at: u64, critical: bool) {
+    let (wasm, data) = selected(at, critical);
+    assert!(s.verifier_executable(&wasm));
+    event(s, VERIFIER, "tee.code.selected", data);
 }
 fn release() -> Value {
     json!({"release_id":hex::encode([1u8;32]),"platform":"tdx",
@@ -124,9 +126,9 @@ fn with_market(s: &mut Seller) {
     }
 }
 /// P17, T §10.13: `critical_at` is the latest `effective_at` at or before
-/// chain time among the critical `tee.policy` changes of the miner's
+/// chain time among the critical verifier changes of the miner's
 /// platform; `chain_time` is the newest block, `valid_until` the next known
-/// critical change, and the historical notices have the zero selection.
+/// critical change, and the view names the current code selection.
 #[test]
 fn p17_the_admitted_body_carries_critical_at() {
     let mut s = test_seller();
@@ -140,12 +142,9 @@ fn p17_the_admitted_body_carries_critical_at() {
         ("snp:Milan:*", NOW - 5, 1),
         ("tdx:*:*", NOW + 100, 1),
     ] {
-        event(
-            &mut s,
-            VERIFIER,
-            "tee.policy",
-            policy(scope, effective_at, critical),
-        );
+        if scope.starts_with("tdx:") {
+            select(&mut s, effective_at, critical == 1);
+        }
     }
     let bodies = admitted(s.tick());
     assert_eq!(
@@ -153,7 +152,7 @@ fn p17_the_admitted_body_carries_critical_at() {
         Some(&json!({"releases":[{"release_id":hex::encode([1u8;32]),
             "measurements_sha256":hex::encode([0x81u8;32]),"retire_at":null}],
             "critical_at":NOW - 50,"transfer_critical_at":NOW - 50,"chain_time":NOW,
-            "valid_until":NOW + 100,"policy_selection":hex::encode([0u8; 32])}))
+            "valid_until":NOW + 100,"policy_selection":hex::encode([1u8; 32])}))
     );
 }
 
@@ -244,13 +243,18 @@ fn k4_the_release_verifier_executable_opens_the_selection_of_its_code_hash() {
         let mut s = test_seller();
         read_at(&mut s, 0);
         event(&mut s, RELEASES, "tee.release.admitted", release());
-        assert!(!s.verifier_executable(b"\0asm\x01\0\0\0"), "no record");
+        let empty = b"\0asm\x01\0\0\0";
+        assert!(!s.verifier_executable(empty), "no record");
         if executable_first {
             assert!(s.verifier_executable(&wasm));
-            selected(&mut s, &hex::encode([8u8; 32]));
+            selected(&mut s, &hex::encode(blake3::hash(empty).as_bytes()));
             let cleared = [json!({"release_view":null})];
             assert_eq!(admitted(s.tick()), cleared, "another code hash");
             selected(&mut s, &code_hash);
+            // K4, P17: a critical change of an earlier selection still counts, so no view goes out
+            // before the code of every earlier selection is read.
+            assert!(admitted(s.tick()).is_empty(), "its code is not read");
+            assert!(!s.verifier_executable(empty), "no record");
         } else {
             selected(&mut s, &code_hash);
             let cleared = [json!({"release_view":null})];
@@ -263,7 +267,7 @@ fn k4_the_release_verifier_executable_opens_the_selection_of_its_code_hash() {
 }
 
 /// A WASM whose one data segment holds `record`, or whose custom section does.
-fn executable(record: &[u8], custom: bool) -> Vec<u8> {
+pub(super) fn executable(record: &[u8], custom: bool) -> Vec<u8> {
     let mut wasm = b"\0asm\x01\0\0\0".to_vec();
     if custom {
         wasm.extend([0, record.len() as u8 + 2, 1, b'x']);
@@ -276,7 +280,7 @@ fn executable(record: &[u8], custom: bool) -> Vec<u8> {
     wasm.extend(&data);
     wasm
 }
-fn policy_record(json: &[u8]) -> Vec<u8> {
+pub(super) fn policy_record(json: &[u8]) -> Vec<u8> {
     let mut record = b"tee.policy.v1\0".to_vec();
     record.extend((json.len() as u32).to_le_bytes());
     record.extend(json);
@@ -286,6 +290,141 @@ fn policy_record(json: &[u8]) -> Vec<u8> {
 fn critical_opening() -> Vec<u8> {
     let at = NOW + 50;
     format!(r#"{{"critical":true,"current":{{}},"effective_at":"{at}","previous":{{}},"scope":"tdx:*:*"}}"#).into_bytes()
+}
+
+/// M §3.1: a notice cannot manufacture a selection.
+#[test]
+fn an_unused_notice_grants_no_authority() {
+    let mut s = test_seller();
+    s.0.program().selection = None;
+    read_at(&mut s, 0);
+    event(
+        &mut s,
+        VERIFIER,
+        "tee.policy",
+        json!({"scope":"tdx:*:*","critical":1,"effective_at":NOW-1}),
+    );
+    assert!(admitted(s.tick())
+        .iter()
+        .all(|body| body["release_view"].is_null()));
+    assert!(s.0.program().critical.is_empty());
+}
+
+/// T §15: the openings of the current and the previous selection stay, one supplied for a later
+/// selection waits for it, and an older one is dropped.
+#[test]
+fn t15_only_the_still_required_policy_openings_stay() {
+    let wasm: Vec<_> = (1..=4)
+        .map(|at| {
+            let json = format!(
+                r#"{{"critical":false,"current":{{}},"effective_at":"{at}","previous":{{}},"scope":"tdx:*:*"}}"#
+            );
+            executable(&policy_record(json.as_bytes()), false)
+        })
+        .collect();
+    let code: Vec<_> = wasm.iter().map(|w| *blake3::hash(w).as_bytes()).collect();
+    let mut s = test_seller();
+    read_at(&mut s, 0);
+    event(&mut s, RELEASES, "tee.release.admitted", release());
+    for wasm in &wasm {
+        assert!(s.verifier_executable(wasm));
+    }
+    // The third selection takes the second code again, the fifth returns to it.
+    for (selected, kept) in [
+        (0, vec![0, 1, 2, 3]),
+        (1, vec![0, 1, 2, 3]),
+        (1, vec![0, 1, 2, 3]),
+        (2, vec![1, 2, 3]),
+        (1, vec![1, 2, 3]),
+        (3, vec![1, 3]),
+    ] {
+        let id = hex::encode([selected as u8 + 1; 32]);
+        let code_hash = hex::encode(code[selected]);
+        event(
+            &mut s,
+            VERIFIER,
+            "tee.code.selected",
+            json!({"selected_code_id":id,"code_hash":code_hash}),
+        );
+        let body = admitted(s.tick()).pop().expect("a view");
+        assert_eq!(body["policy_selection"], id);
+        let program = s.0.program();
+        let stays = |i: &usize| {
+            program
+                .openings
+                .contains_key(&crate::daughter_chain::package(&code[*i]))
+        };
+        assert_eq!((0..4).filter(stays).collect::<Vec<_>>(), kept);
+    }
+}
+
+/// K4, T §15: the network gives the earlier selections again after a missing event. The current one
+/// stays and keeps its opening.
+#[test]
+fn k4_earlier_selections_read_again_keep_the_current_one_open() {
+    let mut s = test_seller();
+    read_at(&mut s, 0);
+    event(&mut s, RELEASES, "tee.release.admitted", release());
+    let selections: Vec<_> = [10, 20, 30].map(|at| selected(at, false)).into();
+    for (wasm, _) in &selections {
+        assert!(s.verifier_executable(wasm));
+    }
+    for read in 0..2 {
+        for (order, (_, data)) in selections.iter().enumerate() {
+            s.observe(crate::Event {
+                chain_order: order.to_string(),
+                id: format!("selection-{order}").into_bytes(),
+                source: VERIFIER,
+                name: "tee.code.selected".into(),
+                data: data.clone(),
+                block_time: NOW + order as u64,
+            })
+            .unwrap();
+        }
+        let program = s.0.program();
+        let (id, _, opening) = program.selection.as_ref().unwrap();
+        assert_eq!(json!(hex::encode(id)), selections[2].1["selected_code_id"]);
+        assert!(
+            opening.is_some(),
+            "read {read}: the current policy stays open"
+        );
+    }
+}
+
+/// K4, P17: a missing event of an earlier selection comes after the current one has opened. The
+/// release view is cleared until the code of that selection is read, and then has its critical change.
+/// The same event again clears nothing.
+#[test]
+fn k4_a_late_earlier_selection_clears_the_view_until_its_code_is_read() {
+    let mut s = test_seller();
+    read_at(&mut s, 0);
+    event(&mut s, RELEASES, "tee.release.admitted", release());
+    let select = |s: &mut Seller, order: &str, data: Value| {
+        s.observe(crate::Event {
+            chain_order: order.into(),
+            id: order.into(),
+            source: VERIFIER,
+            name: "tee.code.selected".into(),
+            data,
+            block_time: NOW,
+        })
+        .unwrap();
+        admitted(s.tick()).pop()
+    };
+    let (current, later) = selected(NOW - 20, false);
+    let (missing, earlier) = selected(NOW - 30, true);
+    assert!(s.verifier_executable(&current));
+    let view = select(&mut s, "2", later).expect("a view");
+    assert_eq!(view["critical_at"], 0);
+    let cleared = select(&mut s, "1", earlier.clone());
+    assert_eq!(cleared, Some(json!({"release_view":null})));
+    assert!(s.verifier_executable(&missing));
+    let view = admitted(s.tick()).pop().expect("a view");
+    assert_eq!(view["critical_at"], NOW - 30);
+    assert_eq!(view["transfer_critical_at"], NOW - 30);
+    s.0.program().openings.clear();
+    assert_eq!(select(&mut s, "1", earlier), None);
+    assert!(s.0.program().selection.as_ref().unwrap().2.is_some());
 }
 
 /// K4, P17, T §15: a successful native selection that reuses an existing
@@ -317,6 +456,49 @@ fn k4_the_opened_current_selection_sets_the_critical_cutoff_without_a_notice() {
     assert_eq!(body["critical_at"], NOW + 50);
     assert_eq!(body["transfer_critical_at"], NOW + 50);
     assert_eq!(body["policy_selection"], hex::encode([7u8; 32]));
+}
+
+/// K4, Extensions X12: a verifier that was never upgraded runs the code of its
+/// deploy, whose selection and policy count like those of an upgrade, and the
+/// first upgrade supersedes it. The deploy of another account, or one whose
+/// input the chain read could not prove, selects nothing.
+#[test]
+fn x12_the_deploy_of_the_verifier_is_its_first_code_selection() {
+    const INIT: &str = crate::daughter_chain::ACCOUNT_INIT;
+    let wasm = executable(&policy_record(&critical_opening()), false);
+    let code_hash = hex::encode(blake3::hash(&wasm).as_bytes());
+    let selection =
+        |id: u8| json!({"selected_code_id":hex::encode([id; 32]),"code_hash":code_hash});
+    let seller = || {
+        let mut s = test_seller();
+        read_at(&mut s, 0);
+        event(&mut s, RELEASES, "tee.release.admitted", release());
+        assert!(s.verifier_executable(&wasm));
+        s
+    };
+    let mut s = seller();
+    event(&mut s, VERIFIER, INIT, selection(5));
+    let body = admitted(s.tick()).pop().expect("a view");
+    assert_eq!(body["policy_selection"], hex::encode([5u8; 32]));
+    assert_eq!(body["valid_until"], NOW + 50, "the policy of the deploy");
+    event(&mut s, VERIFIER, "tee.code.selected", selection(7));
+    let body = admitted(s.tick()).pop().expect("a view");
+    assert_eq!(body["policy_selection"], hex::encode([7u8; 32]));
+
+    for (source, data) in [(RELEASES, selection(5)), (VERIFIER, Value::Null)] {
+        let mut s = seller();
+        let deploy = crate::Event {
+            chain_order: String::new(),
+            id: b"deploy".to_vec(),
+            source,
+            name: INIT.into(),
+            data,
+            block_time: NOW,
+        };
+        assert_eq!(s.observe(deploy).is_ok(), source == RELEASES);
+        let body = admitted(s.tick()).pop().expect("a view");
+        assert_eq!(body["policy_selection"], hex::encode([1u8; 32]));
+    }
 }
 
 /// K4: wrong bytes for the selected code hash, a record only in a custom
@@ -382,42 +564,26 @@ fn t10_13_the_admitted_body_carries_the_retire_at_of_the_retiring_event() {
     }
 }
 
-/// P17: a malformed `tee.policy` event changes nothing.
+/// K4: incomplete code selections are malformed.
 #[test]
-fn p17_a_malformed_policy_event_is_refused() {
+fn p17_a_malformed_selection_is_refused() {
     let mut s = ready();
     for data in [
-        policy("tdx:*:*", NOW - 1, 2),
-        json!({"scope":"tdx:*:*","effective_at":NOW - 1}),
+        json!({"selected_code_id":hex::encode([1;32])}),
+        json!({"code_hash":"00"}),
     ] {
         let error = s
             .observe(Event {
+                chain_order: String::new(),
                 id: data.to_string().into_bytes(),
                 source: VERIFIER,
-                name: "tee.policy".into(),
+                name: "tee.code.selected".into(),
                 data,
                 block_time: NOW,
             })
             .unwrap_err();
         assert_eq!(error.code, "malformed");
     }
-    event(&mut s, RELEASES, "tee.release.admitted", release());
-    let bodies = admitted(s.tick());
-    assert_eq!(bodies.len(), 1);
-    assert_eq!(bodies[0]["critical_at"], 0);
-}
-
-/// P17, K4: the canon sets no length of a `tee.policy` `scope`, so a scope
-/// longer than 64 bytes is applied.
-#[test]
-fn p17_a_long_scope_is_applied() {
-    let mut s = test_seller();
-    read_at(&mut s, 0);
-    event(&mut s, RELEASES, "tee.release.admitted", release());
-    let scope = format!("tdx:{}:*", "x".repeat(62));
-    event(&mut s, VERIFIER, "tee.policy", policy(&scope, NOW - 50, 1));
-    let bodies = admitted(s.tick());
-    assert_eq!(bodies.last().unwrap()["critical_at"], NOW - 50);
 }
 
 /// T §4, M P2: a model ID of 128 visible ASCII bytes in the accepted
@@ -452,51 +618,18 @@ fn t4_a_long_ascii_config_model_is_accepted() {
     assert_eq!(s.0.book_model(&BOOK), Some(long));
 }
 
-/// P17: only the verifier contract of the miner's platform states
-/// `tee.policy`; the same event from another source changes nothing.
+/// K4: only the configured verifier can select its code.
 #[test]
-fn p17_a_policy_event_from_another_source_is_ignored() {
-    let mut s = ready();
-    event(&mut s, RELEASES, "tee.release.admitted", release());
-    for source in [PARAMETERS, RELEASES, BOOK] {
-        event(&mut s, source, "tee.policy", policy("tdx:*:*", NOW - 1, 1));
-    }
-    let bodies = admitted(s.tick());
-    assert_eq!(bodies.len(), 1);
-    assert_eq!(bodies[0]["critical_at"], 0);
-}
-
-/// P17, §5.3: a scope that is not ASCII is malformed; only that event is
-/// skipped and the rest of its chain read is applied.
-#[test]
-fn p17_a_non_ascii_scope_is_malformed_and_skipped_alone() {
+fn p17_a_selection_from_another_source_is_ignored() {
     let mut s = test_seller();
-    with_market(&mut s);
-    let policy_event = |id: &[u8], scope: &str, effective_at| Event {
-        id: id.to_vec(),
-        source: VERIFIER,
-        name: "tee.policy".into(),
-        data: policy(scope, effective_at, 1),
-        block_time: NOW,
-    };
-    let error = s
-        .observe(policy_event(b"alone", "tdx:*:\u{e9}", NOW - 2))
-        .unwrap_err();
-    assert_eq!(error.code, "malformed");
-    let clock = TestClock::default();
-    clock.ms.store(NOW * 1000 + 1000, SeqCst);
-    s.0.apply_update(
-        NOW * 1000 + 1000,
-        vec![
-            policy_event(b"bad", "tdx:*:\u{e9}", NOW - 1),
-            policy_event(b"good", "tdx:*:*", NOW - 3),
-        ],
-        &clock,
-    )
-    .unwrap();
-    let bodies = admitted(s.tick());
-    assert_eq!(bodies.len(), 1);
-    assert_eq!(bodies[0]["critical_at"], NOW - 3);
+    read_at(&mut s, 0);
+    event(&mut s, RELEASES, "tee.release.admitted", release());
+    let (wasm, data) = selected(NOW - 1, true);
+    assert!(s.verifier_executable(&wasm));
+    for source in [PARAMETERS, RELEASES, BOOK] {
+        event(&mut s, source, "tee.code.selected", data.clone());
+    }
+    assert_eq!(admitted(s.tick())[0]["critical_at"], 0);
 }
 
 /// P17: without a deal and an offer, a critical change whose `effective_at`
@@ -506,12 +639,7 @@ fn p17_a_non_ascii_scope_is_malformed_and_skipped_alone() {
 fn p17_a_critical_change_is_sent_once_its_effective_at_passes() {
     let mut s = test_seller();
     read_at(&mut s, 0);
-    event(
-        &mut s,
-        VERIFIER,
-        "tee.policy",
-        policy("tdx:*:*", NOW + 3, 1),
-    );
+    select(&mut s, NOW + 3, true);
     s.tick();
     read_at(&mut s, 2);
     assert_eq!(admitted(s.tick())[0]["critical_at"], 0);
@@ -533,18 +661,8 @@ fn p17_the_admitted_body_is_sent_at_each_successful_observation() {
     for at_s in 1..=30 {
         read_at(&mut s, at_s);
         match at_s {
-            5 => event(
-                &mut s,
-                VERIFIER,
-                "tee.policy",
-                policy("tdx:*:*", NOW + 900, 0),
-            ),
-            10 => event(
-                &mut s,
-                VERIFIER,
-                "tee.policy",
-                policy("snp:Milan:*", NOW - 1, 1),
-            ),
+            5 => select(&mut s, NOW + 900, false),
+            10 => select(&mut s, NOW - 1, false),
             15 => {
                 let mut other = release();
                 other["platform"] = json!("snp");
@@ -579,12 +697,7 @@ fn p17_the_admitted_body_does_not_wait_for_the_event_view() {
 fn p17_no_body_after_a_failed_setting_and_that_block_is_not_chain_time() {
     let mut s = ready();
     event(&mut s, RELEASES, "tee.release.admitted", release());
-    event(
-        &mut s,
-        VERIFIER,
-        "tee.policy",
-        policy("tdx:*:*", NOW + 50, 1),
-    );
+    select(&mut s, NOW + 50, true);
     // A block 100 s ahead that the guest clock cannot be set to.
     let clock = refusing();
     clock.ms.store(NOW * 1000 + 1000, SeqCst);
@@ -608,11 +721,13 @@ fn p17_no_body_after_a_failed_setting_and_that_block_is_not_chain_time() {
 #[test]
 fn p17_the_started_state_keeps_the_newest_block_of_the_start_reads() {
     let clock = TestClock::default();
+    let (wasm, data) = selected(NOW + 5, true);
     let critical = || Event {
+        chain_order: String::new(),
         id: b"critical".to_vec(),
         source: VERIFIER,
-        name: "tee.policy".into(),
-        data: policy("tdx:*:*", NOW + 5, 1),
+        name: "tee.code.selected".into(),
+        data: data.clone(),
         block_time: NOW,
     };
     // The start's view: a read with the block at NOW + 10 s and a critical
@@ -620,6 +735,8 @@ fn p17_the_started_state_keeps_the_newest_block_of_the_start_reads() {
     // read comes from a lagging node.
     let mut view = test_seller();
     with_market(&mut view);
+    assert!(view.verifier_executable(&wasm));
+    assert!(view.verifier_executable(&wasm));
     clock.ms.store(NOW * 1000, SeqCst);
     view.0
         .apply_update((NOW + 10) * 1000, vec![critical()], &clock)
@@ -637,6 +754,7 @@ fn p17_the_started_state_keeps_the_newest_block_of_the_start_reads() {
     // The state the start creates, with the kept read and all its events.
     let mut s = test_seller();
     with_market(&mut s);
+    assert!(s.verifier_executable(&wasm));
     s.0.clock_started(&view.0);
     let _ = s.0.apply_update((NOW + 1) * 1000, vec![critical()], &clock);
     s.0.admitted_delivered(delivered);
@@ -653,6 +771,7 @@ fn p8_a_deletion_without_signed_at_is_malformed_and_skipped_alone() {
     let mut s = ready();
     let wallet = hex::encode(SELLER_WALLET);
     let deleted = |id: &[u8], data: Value| Event {
+        chain_order: String::new(),
         id: id.to_vec(),
         source: BOOK,
         name: "tee.offer.deleted".into(),
@@ -716,6 +835,7 @@ fn observe_verified(
         data["hw_identity"] = hw;
     }
     s.observe(Event {
+        chain_order: String::new(),
         id: [
             b"verified".as_slice(),
             &ID.fetch_add(1, SeqCst).to_be_bytes(),
@@ -736,7 +856,7 @@ fn registered(s: &mut Seller) {
     event(
         s,
         SELLER_WALLET,
-        "tee.registration",
+        "tee.registration_v2",
         registration(NOW, NOW + 90_000),
     );
 }
@@ -852,6 +972,7 @@ fn p4_only_the_wallets_well_formed_machine_counts() {
         json!({"nitro_epoch":6}),
     ] {
         let refused = s.observe(Event {
+            chain_order: String::new(),
             id: serde_json::to_vec(&data).unwrap(),
             source: SELLER_WALLET,
             name: "tee.machine".into(),
@@ -887,8 +1008,7 @@ fn p4_verify_carries_no_certificate() {
         program.challenge_nonce = Some([0x51; 32]);
         program.challenge_expires_at = Some(NOW + 600);
     }
-    s.0.attested(json!({"evidence":"LOCAL DUMMY"}), NOW + 10)
-        .unwrap();
+    s.0.attested(json!({"evidence":"LOCAL DUMMY"})).unwrap();
     let verify = wallets(&mut s)
         .into_iter()
         .find(|call| call.method == "verify")
@@ -914,8 +1034,7 @@ fn p2_verify_carries_the_raw_collateral_of_config() {
         program.challenge_nonce = Some([0x51; 32]);
         program.challenge_expires_at = Some(NOW + 600);
     }
-    s.0.attested(json!({"evidence":"LOCAL DUMMY"}), NOW + 10)
-        .unwrap();
+    s.0.attested(json!({"evidence":"LOCAL DUMMY"})).unwrap();
     let verify = wallets(&mut s)
         .into_iter()
         .find(|call| call.method == "verify")
@@ -945,8 +1064,7 @@ fn p2_verify_selects_the_cache_key_next_to_raw_collateral() {
         program.challenge_nonce = Some([0x51; 32]);
         program.challenge_expires_at = Some(NOW + 600);
     }
-    s.0.attested(json!({"evidence":"LOCAL DUMMY"}), NOW + 10)
-        .unwrap();
+    s.0.attested(json!({"evidence":"LOCAL DUMMY"})).unwrap();
     let verify = wallets(&mut s)
         .into_iter()
         .find(|call| call.method == "verify")
@@ -1037,8 +1155,13 @@ fn closes(actions: &[Action]) -> Vec<([u8; 64], Value)> {
     };
     actions.iter().filter_map(close).collect()
 }
-fn key_change(to: [u8; 64]) -> ([u8; 64], Value) {
-    (to, json!({"reason":1}))
+/// P15: the deals that get their last bill among `actions`.
+fn last_bills(actions: &[Action]) -> Vec<[u8; 64]> {
+    let bill = |a: &Action| match a {
+        Action::Bill { stream, last: true } => Some(*stream),
+        _ => None,
+    };
+    actions.iter().filter_map(bill).collect()
 }
 fn offers(actions: &[Action]) -> bool {
     actions.iter().any(|a| {
@@ -1057,6 +1180,7 @@ fn withdraws(s: &Seller, actions: &[Action]) -> Vec<[u8; 64]> {
                 let nonce = NOW * 1000 + NONCE.fetch_add(1, SeqCst);
                 s.0.flight_sent(call, nonce);
                 s.0.observe(Event {
+                    chain_order: String::new(),
                     id: [b"withdraws".as_slice(), &nonce.to_be_bytes()].concat(),
                     source: SELLER_WALLET,
                     name: "tee.wallet.sent".into(),
@@ -1066,6 +1190,7 @@ fn withdraws(s: &Seller, actions: &[Action]) -> Vec<[u8; 64]> {
                 .unwrap();
                 // The policy tests' stored offer was signed at NOW.
                 s.0.observe(Event {
+                    chain_order: String::new(),
                     id: [b"deleted".as_slice(), &nonce.to_be_bytes()].concat(),
                     source: call.to,
                     name: "tee.offer.deleted".into(),
@@ -1102,12 +1227,7 @@ fn before_a_critical_change() -> Seller {
         "tee.offer.stored",
         json!({"seller_wallet":hex::encode(SELLER_WALLET),"provider":hex::encode(provider_digest(PROVIDER)),"miner_pubkey":hex::encode(miner_key()),"signed_at":NOW}),
     );
-    event(
-        &mut s,
-        VERIFIER,
-        "tee.policy",
-        policy("tdx:*:*", NOW + 3, 1),
-    );
+    select(&mut s, NOW + 3, true);
     s
 }
 fn ended(s: &mut Seller, deal: [u8; 64]) {
@@ -1120,8 +1240,8 @@ fn ended(s: &mut Seller, deal: [u8; 64]) {
 }
 
 /// P17, P15: once the `effective_at` of a critical change has passed, the
-/// seller program sends no offer, closes each open deal of its wallet once
-/// with `reason = key_change`, admits nothing more, still sends the
+/// seller program sends no offer, ends each open deal of its key with the last
+/// bill, admits nothing more, still sends the
 /// certificate of a request it admitted before, and sends the miner the new
 /// `critical_at` only after each deal's `tee.stream.ended`; until then it
 /// sends the previous one.
@@ -1130,6 +1250,12 @@ fn p17_a_critical_change_ends_the_deals_before_the_miner_gets_it() {
     const SECOND: [u8; 64] = stream_address(BOOK, 0x73);
     let mut s = before_a_critical_change();
     event(&mut s, BOOK, "tee.stream.deployed", deployed(SECOND));
+    event(
+        &mut s,
+        BOOK,
+        "tee.stream.rates",
+        rates(&deal_fields(SECOND)),
+    );
     event(&mut s, SECOND, "tee.stream.funded", json!({"amount":1000}));
     s.stream_balance(SECOND, Some(keep() + 1000));
     event(&mut s, SECOND, "tee.stream.handover", handover());
@@ -1142,7 +1268,9 @@ fn p17_a_critical_change_ends_the_deals_before_the_miner_gets_it() {
 
     read_at(&mut s, 3);
     let actions = s.tick();
-    assert_eq!(closes(&actions), [key_change(STREAM), key_change(SECOND)]);
+    // P12: the deal without an answer ends now. The running request holds the other one.
+    assert_eq!(closes(&actions), []);
+    assert_eq!(last_bills(&actions), [SECOND]);
     for action in &actions {
         if let Action::Wallet(call) = action {
             assert!(s.0.call_allowed(call, NOW + 3, 0), "{call:?}");
@@ -1156,35 +1284,42 @@ fn p17_a_critical_change_ends_the_deals_before_the_miner_gets_it() {
         admitted(actions),
         [
             json!({"releases":[],"critical_at":0,"transfer_critical_at":NOW + 3,
-            "chain_time":NOW + 3,"valid_until":null,"policy_selection":hex::encode([0u8; 32])})
+            "chain_time":NOW + 3,"valid_until":null,"policy_selection":hex::encode([1u8; 32])})
         ]
     );
     assert_eq!(refused(&s, STREAM, 2, 3), (410, "closed"));
     assert_eq!(refused(&s, SECOND, 1, 3), (410, "closed"));
 
+    let calls =
+        s.0.finish(&admission, Some(certificate(STREAM, 1, 1)), true, None)
+            .unwrap();
+    assert_eq!(calls[0].method, "invoice");
+    assert!(s.0.call_allowed(&calls[0], NOW + 3, 0));
+    assert_eq!(s.0.due_invoices((NOW + 3) * 1000, false).len(), 1);
+    event(&mut s, BOOK, "tee.request.closed", closed(STREAM, 1, 1, 16));
+    let actions = s.tick();
+    assert_eq!(closes(&actions), []);
+    assert_eq!(last_bills(&actions), [STREAM]);
+
     // A new release sends the previous `critical_at` while the deals are open.
     event(&mut s, RELEASES, "tee.release.admitted", release());
-    event(
-        &mut s,
-        STREAM,
-        "tee.stream.closing",
-        json!({"ends_at":NOW + 1203}),
-    );
     read_at(&mut s, 4);
     let actions = s.tick();
     assert_eq!(closes(&actions), []);
     assert!(!offers(&actions));
     assert_eq!(admitted(actions)[0]["critical_at"], 0);
-    let calls =
-        s.0.finish(&admission, Some(certificate(STREAM, 1, 1)), true, None)
-            .unwrap();
-    assert_eq!(calls[0].method, "invoice");
-    assert!(s.0.call_allowed(&calls[0], NOW + 4, 0));
+    assert!(!s.0.call_allowed(&calls[0], NOW + 4, 0));
 
-    // P15 sends the second `close`.
+    // S5, P15: neither last bill was accepted, and the seller is silent for more than 1,200 s.
+    read_at(&mut s, 1200);
+    assert_eq!(closes(&s.tick()), []);
     read_at(&mut s, 1204);
     let actions = s.tick();
-    assert_eq!(closes(&actions), [(STREAM, json!({"reason":0}))]);
+    let closed = closes(&actions);
+    assert_eq!(closed.len(), 2);
+    for stream in [STREAM, SECOND] {
+        assert!(closed.contains(&(stream, json!({}))));
+    }
     // T §10.13: the earlier view's `valid_until` has passed; the same marks.
     let bodies = admitted(actions);
     assert!(bodies.iter().all(|body| body["critical_at"] == 0));
@@ -1202,7 +1337,8 @@ fn p17_a_critical_change_ends_the_deals_before_the_miner_gets_it() {
 /// `tee.stream.funded`, so its deal never exists: beside an open deal, the
 /// critical change reaches the miner once the open deals ended, and no call
 /// goes to the failed stream's address, also after its idle time. A deal
-/// whose first funding comes later is closed and waited for from then on.
+/// whose first funding comes later is waited for from then on; without a handover
+/// no bill can end it, so it ends after the seller's silence.
 #[test]
 fn p17_a_failed_deploy_beside_an_open_deal_holds_nothing_and_gets_no_call() {
     const FAILED: [u8; 64] = stream_address(BOOK, 0x78);
@@ -1216,18 +1352,29 @@ fn p17_a_failed_deploy_beside_an_open_deal_holds_nothing_and_gets_no_call() {
     };
     let mut s = before_a_critical_change();
     event(&mut s, BOOK, "tee.stream.deployed", deployed(FAILED));
+    event(
+        &mut s,
+        BOOK,
+        "tee.stream.rates",
+        rates(&deal_fields(FAILED)),
+    );
     event(&mut s, BOOK, "tee.stream.deployed", deployed(LATE));
+    event(&mut s, BOOK, "tee.stream.rates", rates(&deal_fields(LATE)));
     read_at(&mut s, 3);
     let actions = s.tick();
     assert!(!to_failed(&actions));
-    assert_eq!(closes(&actions), [key_change(STREAM)]);
+    assert_eq!(closes(&actions), []);
+    assert_eq!(last_bills(&actions), [STREAM]);
     assert_eq!(withdraws(&s, &actions), [BOOK]);
     event(&mut s, LATE, "tee.stream.funded", json!({"amount":1000}));
     s.stream_balance(LATE, Some(keep() + 1000));
-    assert_eq!(closes(&s.tick()), [key_change(LATE)]);
+    let actions = s.tick();
+    assert_eq!((closes(&actions), last_bills(&actions)), (vec![], vec![]));
     ended(&mut s, STREAM);
     let actions = s.tick();
     assert_eq!(admitted(actions), Vec::<Value>::new(), "a deal is open");
+    read_at(&mut s, 1201);
+    assert_eq!(closes(&s.tick()), [(LATE, json!({}))]);
     ended(&mut s, LATE);
     read_at(&mut s, 3601);
     let actions = s.tick();
@@ -1235,25 +1382,22 @@ fn p17_a_failed_deploy_beside_an_open_deal_holds_nothing_and_gets_no_call() {
     assert_eq!(admitted(actions)[0]["critical_at"], NOW + 3);
 }
 
-/// B5, P10, P17: a deal read on the request path, whose funding the event
-/// view has not applied yet, exists by its handover: the critical change
-/// reaches the miner only after its `tee.stream.ended`.
+/// P17: a critical change for an open deal reaches the miner only after its `tee.stream.ended`.
 #[test]
-fn p17_a_deal_read_on_the_request_path_holds_the_critical_change() {
+fn p17_a_deal_in_the_view_holds_the_critical_change() {
     const READ: [u8; 64] = stream_address(BOOK, 0x7a);
-    let read = |id: &str, source, name: &str, data| Event {
-        id: id.as_bytes().to_vec(),
-        source,
-        name: name.into(),
-        data,
+    let read = Event {
+        chain_order: String::new(),
+        id: b"handover".to_vec(),
+        source: READ,
+        name: "tee.stream.handover".into(),
+        data: handover(),
         block_time: NOW,
     };
     let mut s = before_a_critical_change();
-    let events = vec![
-        read("deployed", BOOK, "tee.stream.deployed", deployed(READ)),
-        read("handover", READ, "tee.stream.handover", handover()),
-    ];
-    s.apply_read(NOW * 1000, NOW * 1000, events).unwrap();
+    event(&mut s, BOOK, "tee.stream.deployed", deployed(READ));
+    event(&mut s, BOOK, "tee.stream.rates", rates(&deal_fields(READ)));
+    s.apply_read(NOW * 1000, NOW * 1000, vec![read]).unwrap();
     ended(&mut s, STREAM);
     read_at(&mut s, 3);
     let actions = s.tick();
@@ -1305,12 +1449,7 @@ fn p17_a_queued_sell_does_not_go_out_after_the_change() {
         .find(|call| call.method == "sell")
         .unwrap();
     assert!(s.0.call_allowed(&sell, NOW, 0));
-    event(
-        &mut s,
-        VERIFIER,
-        "tee.policy",
-        policy("tdx:*:*", NOW - 5, 1),
-    );
+    select(&mut s, NOW - 5, true);
     let actions = s.tick();
     assert!(!s.0.call_allowed(&sell, NOW, 0));
     withdraws(&s, &actions);
@@ -1346,7 +1485,7 @@ fn p3_an_offer_of_another_key_of_the_wallet_is_withdrawn() {
 }
 
 /// P17, P8: a deal of an old key that appears after the miner accepted the
-/// change is the only one that is closed: this miner's deal and offer stay, and
+/// change gets no call before the seller's silence: this miner's deal and offer stay, and
 /// the `critical_at` that the miner accepted is not lowered. While the miner has
 /// not accepted the change, this miner's deal and offer end too, whatever its
 /// registration says.
@@ -1362,26 +1501,22 @@ fn p17_a_deal_of_an_old_key_ends_no_deal_or_offer_of_the_accepted_change() {
                 "miner_pubkey":hex::encode(miner_key()),"signed_at":NOW}),
         );
         for effective_at in [NOW - 60, NOW - 5] {
-            event(
-                &mut s,
-                VERIFIER,
-                "tee.policy",
-                policy("tdx:*:*", effective_at, 1),
-            );
+            select(&mut s, effective_at, true);
         }
         s.0.admitted_delivered(json!({"releases":[],"critical_at":accepted}));
         let mut old_key = registration(NOW - 70, NOW + 86400);
         old_key["miner_pubkey"] = json!(hex::encode(OLD_KEY));
-        event(&mut s, SELLER_WALLET, "tee.registration", old_key);
+        event(&mut s, SELLER_WALLET, "tee.registration_v2", old_key);
         event(
             &mut s,
             SELLER_WALLET,
-            "tee.registration",
+            "tee.registration_v2",
             registration(NOW, NOW + 86400),
         );
         let mut fields = deal_fields(OLD_KEY_DEAL);
         fields["miner_pubkey"] = json!(hex::encode(OLD_KEY));
         event(&mut s, BOOK, "tee.stream.deployed", pack(&fields));
+        event(&mut s, BOOK, "tee.stream.rates", rates(&fields));
         event(
             &mut s,
             OLD_KEY_DEAL,
@@ -1389,13 +1524,13 @@ fn p17_a_deal_of_an_old_key_ends_no_deal_or_offer_of_the_accepted_change() {
             json!({"amount":1000}),
         );
         let actions = s.tick();
-        let mut closed = vec![key_change(OLD_KEY_DEAL)];
-        let mut withdrawn = vec![];
-        if ends {
-            closed.insert(0, key_change(STREAM));
-            withdrawn.push(BOOK);
-        }
-        assert_eq!(closes(&actions), closed, "{accepted}");
+        let (billed, withdrawn) = if ends {
+            (vec![STREAM], vec![BOOK])
+        } else {
+            (vec![], vec![])
+        };
+        assert_eq!(closes(&actions), [], "{accepted}");
+        assert_eq!(last_bills(&actions), billed, "{accepted}");
         assert_eq!(withdraws(&s, &actions), withdrawn, "{accepted}");
         let lowered = admitted(actions);
         assert!(lowered.iter().all(|b| b["critical_at"] == accepted));
@@ -1421,21 +1556,17 @@ fn p17_keys_made_under_the_previous_critical_at_get_no_offer() {
         };
         ended(&mut s, STREAM);
         for effective_at in [NOW - 60, NOW - 5] {
-            event(
-                &mut s,
-                VERIFIER,
-                "tee.policy",
-                policy("tdx:*:*", effective_at, 1),
-            );
+            select(&mut s, effective_at, true);
         }
         if let Some(issued_at) = old_registration {
             let mut old_key = registration(issued_at, NOW + 86400);
             old_key["miner_pubkey"] = json!(hex::encode(OLD_KEY));
-            event(&mut s, SELLER_WALLET, "tee.registration", old_key);
+            event(&mut s, SELLER_WALLET, "tee.registration_v2", old_key);
         }
         let mut fields = deal_fields(OLD_KEY_DEAL);
         fields["miner_pubkey"] = json!(hex::encode(OLD_KEY));
         event(&mut s, BOOK, "tee.stream.deployed", pack(&fields));
+        event(&mut s, BOOK, "tee.stream.rates", rates(&fields));
         event(
             &mut s,
             OLD_KEY_DEAL,
@@ -1446,12 +1577,12 @@ fn p17_keys_made_under_the_previous_critical_at_get_no_offer() {
         event(
             &mut s,
             SELLER_WALLET,
-            "tee.registration",
+            "tee.registration_v2",
             registration(NOW, NOW + 86400),
         );
         let actions = s.tick();
         assert!(!offers(&actions), "the keys predate the change");
-        assert_eq!(closes(&actions), [key_change(OLD_KEY_DEAL)]);
+        assert_eq!(closes(&actions), []);
         assert!(admitted(actions)
             .iter()
             .all(|b| b["critical_at"] == NOW - 60));
@@ -1477,17 +1608,14 @@ fn p17_an_offer_of_a_key_younger_than_the_change_holds_nothing() {
         .unwrap() = OfferState::default();
     ended(&mut s, STREAM);
     for effective_at in [NOW - 60, NOW - 5] {
-        event(
-            &mut s,
-            VERIFIER,
-            "tee.policy",
-            policy("tdx:*:*", effective_at, 1),
-        );
+        select(&mut s, effective_at, true);
     }
     s.0.admitted_delivered(json!({"releases":[],"critical_at":NOW - 60}));
     let mut young = registration(NOW, NOW + 86400);
     young["miner_pubkey"] = json!(hex::encode(OLD_KEY));
-    event(&mut s, SELLER_WALLET, "tee.registration", young);
+    event(&mut s, SELLER_WALLET, "tee.registration_v2", young);
+    // R2: the predecessor first registered after the change. This key is current again.
+    registered(&mut s);
     event(
         &mut s,
         BOOK,
@@ -1516,7 +1644,7 @@ fn p17_a_critical_change_waits_for_the_withdraw() {
         admitted(first.clone()),
         [
             json!({"releases":[],"critical_at":0,"transfer_critical_at":NOW + 3,
-            "chain_time":NOW + 3,"valid_until":null,"policy_selection":hex::encode([0u8; 32])})
+            "chain_time":NOW + 3,"valid_until":null,"policy_selection":hex::encode([1u8; 32])})
         ]
     );
     assert_eq!(admitted(s.tick()), Vec::<Value>::new(), "not accepted yet");
@@ -1525,15 +1653,15 @@ fn p17_a_critical_change_waits_for_the_withdraw() {
 }
 
 /// P17: a restarted seller program reads from the chain that a critical
-/// change passed while the deals of its keys were open: it closes them and
+/// change passed while the deals of its keys were open: it ends them and
 /// its first body has the previous `critical_at`.
 #[test]
 fn p17_a_restart_before_the_deals_ended_sends_the_previous_critical_at() {
-    for (registered, previous, closed) in [
+    for (registered, previous, billed) in [
         // The keys predate the change at `NOW - 5` only.
-        (NOW - 50, NOW - 60, vec![key_change(STREAM)]),
+        (NOW - 50, NOW - 60, vec![STREAM]),
         // They predate both changes.
-        (NOW - 70, 0, vec![key_change(STREAM)]),
+        (NOW - 70, 0, vec![STREAM]),
         // They predate none.
         (NOW - 5, NOW - 5, vec![]),
     ] {
@@ -1546,30 +1674,29 @@ fn p17_a_restart_before_the_deals_ended_sends_the_previous_critical_at() {
                 .unwrap();
             read_at(s, 0);
             for effective_at in [NOW - 60, NOW - 5] {
-                event(
-                    s,
-                    VERIFIER,
-                    "tee.policy",
-                    policy("tdx:*:*", effective_at, 1),
-                );
+                select(s, effective_at, true);
             }
             // A renewal is not the first registration of the keys.
             for issued_at in [registered, NOW - 1] {
                 event(
                     s,
                     SELLER_WALLET,
-                    "tee.registration",
+                    "tee.registration_v2",
                     registration(issued_at, NOW + 86400),
                 );
             }
             event(s, BOOK, "tee.stream.deployed", deployed(STREAM));
+            event(s, BOOK, "tee.stream.rates", rates(&deal_fields(STREAM)));
             event(s, STREAM, "tee.stream.funded", json!({"amount":1000}));
             s.stream_balance(STREAM, Some(keep() + 1000));
+            event(s, STREAM, "tee.stream.handover", handover());
         }
         let first = admitted(view.tick()).remove(0);
         assert_eq!(first["critical_at"], previous);
         s.0.admitted_delivered(first);
-        assert_eq!(closes(&s.tick()), closed, "{registered}");
+        let actions = s.tick();
+        assert_eq!(closes(&actions), [], "{registered}");
+        assert_eq!(last_bills(&actions), billed, "{registered}");
         ended(&mut s, STREAM);
         let body = admitted(s.tick());
         assert_eq!(body.is_empty(), previous == NOW - 5, "{registered}");
@@ -1577,11 +1704,11 @@ fn p17_a_restart_before_the_deals_ended_sends_the_previous_critical_at() {
     }
 }
 
-/// P3: with the keys lost, the seller program closes once, with `reason =
-/// key_change`, each open deal of its wallet whose `miner_pubkey` is not its
-/// `sign`, serves and hands over none of them, and goes on with its own.
+/// P3, S5: with other keys than before, the seller program serves, hands over and bills no open deal
+/// of its wallet whose `miner_pubkey` is not its `sign`. It is silent there, and once the silence
+/// has passed the ordinary `close` ends each one. Its own deals go on.
 #[test]
-fn p3_lost_keys_close_each_open_deal_of_the_wallet() {
+fn p3_the_deals_of_another_key_end_after_the_silence_of_the_seller() {
     const OTHER_WALLET_DEAL: [u8; 64] = stream_address(BOOK, 0x74);
     const ENDED: [u8; 64] = stream_address(BOOK, 0x75);
     let mut s = test_seller();
@@ -1589,6 +1716,7 @@ fn p3_lost_keys_close_each_open_deal_of_the_wallet() {
     s.configure(&serde_json::to_vec(&config()).unwrap())
         .unwrap();
     read_at(&mut s, 0);
+    registered(&mut s);
     for (stream, wallet) in [
         (OLD_KEY_DEAL, SELLER_WALLET),
         (ENDED, SELLER_WALLET),
@@ -1599,32 +1727,25 @@ fn p3_lost_keys_close_each_open_deal_of_the_wallet() {
         fields["miner_pubkey"] = json!(hex::encode(OLD_KEY));
         fields["tls_spki_sha256"] = json!(hex::encode([0x77; 32]));
         event(&mut s, BOOK, "tee.stream.deployed", pack(&fields));
+        event(&mut s, BOOK, "tee.stream.rates", rates(&fields));
         event(&mut s, stream, "tee.stream.funded", json!({"amount":1000}));
         s.stream_balance(stream, Some(keep() + 1000));
         event(&mut s, stream, "tee.stream.handover", handover());
     }
     ended(&mut s, ENDED);
     let actions = s.tick();
-    assert_eq!(closes(&actions), [key_change(OLD_KEY_DEAL)]);
-    assert!(!actions.iter().any(|a| matches!(a, Action::Handover { .. })));
+    let touches = |a: &Action| matches!(a, Action::Handover { .. } | Action::Bill { .. });
+    assert!(!actions.iter().any(touches));
+    assert_eq!(closes(&actions), []);
+    read_at(&mut s, 1200);
     assert_eq!(closes(&s.tick()), []);
-
-    event(
-        &mut s,
-        OLD_KEY_DEAL,
-        "tee.stream.closing",
-        json!({"ends_at":NOW + 1200}),
-    );
     read_at(&mut s, 1201);
-    assert_eq!(
-        closes(&s.tick()),
-        [(OLD_KEY_DEAL, json!({"reason":0}))],
-        "P15"
-    );
+    assert_eq!(closes(&s.tick()), [(OLD_KEY_DEAL, json!({}))], "P15");
     let mut s = ready();
     let mut fields = deal_fields(OLD_KEY_DEAL);
     fields["miner_pubkey"] = json!(hex::encode(OLD_KEY));
     event(&mut s, BOOK, "tee.stream.deployed", pack(&fields));
+    event(&mut s, BOOK, "tee.stream.rates", rates(&fields));
     event(&mut s, OLD_KEY_DEAL, "tee.stream.handover", handover());
     event(
         &mut s,
@@ -1646,9 +1767,12 @@ fn p3_lost_keys_close_each_open_deal_of_the_wallet() {
         })
         .collect();
     assert_eq!(handed_over, [STREAM]);
-    assert_eq!(closes(&actions), [key_change(OLD_KEY_DEAL)]);
+    assert_eq!(closes(&actions), []);
     assert_eq!(withdraws(&s, &actions), Vec::<[u8; 64]>::new());
+    // P16 changes the endpoint without an execution handoff.
     assert!(s.0.admit(request(STREAM, 1), NOW, 0).is_ok());
+    event(&mut s, STREAM, "tee.stream.handover", handover());
+    assert!(s.0.admit(request(STREAM, 2), NOW, 0).is_ok());
 }
 
 /// P3: the `tee.release.retiring` event of the release of a TDX miner, from
@@ -1683,23 +1807,25 @@ fn p3_a_tdx_miner_ends_its_deals_when_its_release_is_set_to_retire() {
             event(
                 &mut s,
                 SELLER_WALLET,
-                "tee.registration",
+                "tee.registration_v2",
                 registration(NOW, NOW + 86400),
             );
         }
         let actions = s.tick();
         let case = (platform, release, ends);
         let (deals, books) = if ends {
-            (vec![key_change(STREAM)], vec![BOOK])
+            (vec![STREAM], vec![BOOK])
         } else {
             (vec![], vec![])
         };
-        assert_eq!(closes(&actions), deals, "{case:?}");
+        assert_eq!(closes(&actions), [], "{case:?}");
+        assert_eq!(last_bills(&actions), deals, "{case:?}");
         assert_eq!(withdraws(&s, &actions), books, "{case:?}");
         assert!(!offers(&s.tick()), "{case:?}");
         assert_eq!(s.0.admit(request(STREAM, 1), NOW, 0).is_ok(), !ends);
         let error = s
             .observe(Event {
+                chain_order: String::new(),
                 id: b"malformed".to_vec(),
                 source: RELEASES,
                 name: "tee.release.retiring".into(),
@@ -1725,28 +1851,13 @@ fn p2_the_address_bound_follows_the_handover_event_limit() {
     assert!(s.configure(&serde_json::to_vec(&longer).unwrap()).is_err());
 }
 
-/// M K3: the linked `code_store.add` input of `releases`, each a platform
-/// byte, a release id and its exact `measurements`.
-fn add_input(releases: &[(u8, [u8; 32], &[u8])]) -> String {
-    let data = |out: &mut Vec<u8>, bytes: &[u8]| {
-        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(bytes);
-    };
-    let mut args = vec![0x11; 32];
-    args.extend_from_slice(&[0x22; 32]);
-    data(&mut args, b"{}");
-    args.extend_from_slice(&(releases.len() as u32).to_le_bytes());
-    for (platform, id, measurements) in releases {
-        args.push(*platform);
-        args.extend_from_slice(id);
-        data(&mut args, measurements);
-    }
-    data(&mut args, b"[]");
-    // X27: no adapter digests.
-    args.extend_from_slice(&0u32.to_le_bytes());
-    let mut body = Vec::new();
-    data(&mut body, &args);
-    hex::encode(body)
+/// M K3: the joined `tee.release.body` of the admission of the release `id`.
+fn admission_body(id: [u8; 32], measurements: &[u8]) -> String {
+    let measurements = std::str::from_utf8(measurements).unwrap();
+    let id = hex::encode(id);
+    hex::encode(format!(
+        r#"{{"csp_ids":[],"measurements":{measurements},"module":false,"release_id":"{id}"}}"#
+    ))
 }
 
 fn local_openings(actions: Vec<Action>) -> Vec<Value> {
@@ -1761,22 +1872,20 @@ fn local_openings(actions: Vec<Action>) -> Vec<Value> {
 
 /// T §6.2, §10.13, M K3, P2: the seller installs the local public appraisal
 /// opening of the miner's registered release with each release view: the
-/// exact `measurements` opened from the proved `tee.release.admitted` event's
-/// linked `code_store.add` input, whose SHA-256 is the event's digest, and the
-/// raw collateral of the applied `config`; after a continuing empty `add`,
-/// from the entry's `tee.release.added` input. A digest mismatch, a foreign
-/// release, an event without its linked input or a config without raw
-/// collateral installs nothing.
+/// exact `measurements` of the parts of its `tee.release.admitted`, whose
+/// SHA-256 is the event's digest, and the raw collateral of the applied
+/// `config`. A digest mismatch, the body of another release, an event without
+/// its parts or a config without raw collateral installs nothing.
 #[test]
-fn t10_13_the_seller_installs_the_local_opening_from_the_proved_admitted_release() {
+fn t10_13_the_seller_installs_the_local_opening_from_the_admitted_release() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let own = [9u8; 32];
     let measurements = br#"{"os_images":[],"uki":[]}"#;
-    let admitted_event = |id: [u8; 32], digest: [u8; 32], input: Option<String>| {
+    let admitted_event = |id: [u8; 32], digest: [u8; 32], body: Option<String>| {
         let mut data = json!({"release_id":hex::encode(id),"platform":"tdx",
             "measurements_sha256":hex::encode(digest)});
-        if let Some(input) = input {
-            data["input"] = json!(input);
+        if let Some(body) = body {
+            data["body"] = json!(body);
         }
         data
     };
@@ -1789,18 +1898,18 @@ fn t10_13_the_seller_installs_the_local_opening_from_the_proved_admitted_release
     let cases: [(Value, bool); 4] = [
         // The digest of other bytes.
         (
-            admitted_event(own, [0x81; 32], Some(add_input(&[(1, own, measurements)]))),
+            admitted_event(own, [0x81; 32], Some(admission_body(own, measurements))),
             false,
         ),
-        // The input holds another release only.
+        // The body of another release.
         (
-            admitted_event(own, digest, Some(add_input(&[(1, [8; 32], measurements)]))),
+            admitted_event(own, digest, Some(admission_body([8; 32], measurements))),
             false,
         ),
-        // No linked input.
+        // No parts.
         (admitted_event(own, digest, None), false),
         (
-            admitted_event(own, digest, Some(add_input(&[(1, own, measurements)]))),
+            admitted_event(own, digest, Some(admission_body(own, measurements))),
             true,
         ),
     ];
@@ -1823,23 +1932,233 @@ fn t10_13_the_seller_installs_the_local_opening_from_the_proved_admitted_release
         s.0.program().admitted_due = true;
         assert_eq!(local_openings(s.tick()).len(), 1);
     }
-    // M K3: a release that a continuing empty `add` admits takes its bytes from the entry's
-    // `tee.release.added` input, still only with the admitted event's digest.
-    let empty = hex::encode(0u32.to_le_bytes());
-    for (admitted_digest, installs) in [([0x81; 32], false), (digest, true)] {
-        let mut s = ready();
-        with_collateral(&mut s);
-        let added = json!({"snapshot_hash":hex::encode([0x11;32]),
-            "module_release_id":hex::encode([0x22;32]),
-            "input":add_input(&[(1, own, measurements)])});
-        event(&mut s, RELEASES, "tee.release.added", added);
-        let data = admitted_event(own, admitted_digest, Some(empty.clone()));
-        event(&mut s, RELEASES, "tee.release.admitted", data);
-        assert_eq!(local_openings(s.tick()).len(), usize::from(installs));
-    }
     // Without raw collateral in the applied config: nothing.
     let mut s = ready();
-    let data = admitted_event(own, digest, Some(add_input(&[(1, own, measurements)])));
+    let data = admitted_event(own, digest, Some(admission_body(own, measurements)));
     event(&mut s, RELEASES, "tee.release.admitted", data);
     assert_eq!(local_openings(s.tick()), Vec::<Value>::new());
+}
+
+/// K4: "no later selection advancing announced deadline": a later selection
+/// with a later critical cutoff neither moves nor drops the deadline that the
+/// first one announced.
+#[test]
+fn k4_a_later_selection_leaves_an_announced_deadline_in_place() {
+    let mut s = test_seller();
+    read_at(&mut s, 0);
+    event(&mut s, RELEASES, "tee.release.admitted", release());
+    let select = |s: &mut Seller, code: u8, opening: Vec<u8>| {
+        let wasm = executable(&policy_record(&opening), false);
+        assert!(s.verifier_executable(&wasm));
+        let code_hash = hex::encode(blake3::hash(&wasm).as_bytes());
+        let data = json!({"selected_code_id":hex::encode([code;32]),"code_hash":code_hash});
+        event(s, VERIFIER, "tee.code.selected", data);
+        admitted(s.tick()).pop().expect("a view")
+    };
+    assert_eq!(
+        select(&mut s, 7, critical_opening())["valid_until"],
+        NOW + 50
+    );
+    let later = String::from_utf8(critical_opening()).unwrap();
+    let later = later.replace(&(NOW + 50).to_string(), &(NOW + 80).to_string());
+    let body = select(&mut s, 8, later.into_bytes());
+    assert_eq!(body["policy_selection"], hex::encode([8u8; 32]));
+    assert_eq!(
+        (&body["valid_until"], &body["critical_at"]),
+        (&json!(NOW + 50), &json!(0))
+    );
+    for (at_s, critical, until) in [
+        (49, 0, json!(NOW + 50)),
+        (50, NOW + 50, json!(NOW + 80)),
+        (79, NOW + 50, json!(NOW + 80)),
+        (80, NOW + 80, Value::Null),
+    ] {
+        read_at(&mut s, at_s);
+        let body = admitted(s.tick()).pop().expect("a view");
+        assert_eq!(body["critical_at"], critical, "{at_s}");
+        assert_eq!(body["valid_until"], until, "{at_s}");
+    }
+}
+
+/// T §10.13: with a retirement and a critical change ahead `valid_until` is the smaller of the
+/// two; one that passed no longer counts, and after both it is `null`.
+#[test]
+fn t10_13_valid_until_is_the_smaller_of_a_retirement_and_a_critical_change() {
+    let mut s = test_seller();
+    read_at(&mut s, 0);
+    event(&mut s, RELEASES, "tee.release.admitted", release());
+    select(&mut s, NOW + 50, true);
+    let mut valid_until = |retire_s: Option<u64>, at_s: u64| {
+        if let Some(retire_s) = retire_s {
+            let id = hex::encode([1u8; 32]);
+            let retiring = json!({"release_id":id,"retire_at":NOW + retire_s});
+            event(&mut s, RELEASES, "tee.release.retiring", retiring);
+        }
+        read_at(&mut s, at_s);
+        let body = admitted(s.tick()).pop().unwrap();
+        body["valid_until"].as_u64().map(|at| at - NOW)
+    };
+    assert_eq!(valid_until(Some(100), 0), Some(50));
+    assert_eq!(valid_until(Some(30), 1), Some(30));
+    assert_eq!(valid_until(None, 31), Some(50));
+    assert_eq!(valid_until(None, 51), None);
+}
+
+/// P2: "The seller program does not fetch vendor collateral itself": a renewal asks for a challenge, for
+/// a report and for nothing else, and `verify` carries the collateral of `config` as it stands there.
+#[test]
+fn p2_a_renewal_fetches_no_collateral_and_sends_that_of_config() {
+    let mut s = ready();
+    let mut raw = config();
+    raw.as_object_mut().unwrap().remove("cache_key");
+    raw["collateral"] = snp_collateral();
+    s.0.configure(&serde_json::to_vec(&raw).unwrap()).unwrap();
+    // Every action that the program knows is named here: one that fetches has no place.
+    let step = |s: &mut Seller| {
+        let (mut calls, mut reports) = (Vec::new(), 0);
+        for action in s.tick() {
+            match action {
+                Action::Wallet(call) if call.to == VERIFIER => calls.push(call),
+                Action::Attest { .. } => reports += 1,
+                Action::Wallet(_)
+                | Action::SignOffer { .. }
+                | Action::Handover { .. }
+                | Action::Admitted { .. }
+                | Action::LocalOpening { .. }
+                | Action::Book { .. }
+                | Action::SaleCapacity { .. }
+                | Action::Bill { .. }
+                | Action::ProbeClaim { .. } => {}
+            }
+        }
+        (calls, reports)
+    };
+    read_at(&mut s, 43_199);
+    assert!(step(&mut s).0.is_empty());
+    read_at(&mut s, 43_200);
+    let (calls, reports) = step(&mut s);
+    let methods: Vec<_> = calls.iter().map(|call| call.method.as_str()).collect();
+    assert_eq!((methods, reports), (vec!["challenge"], 0));
+    let challenge = json!({"caller":hex::encode(SELLER_WALLET),
+        "nonce":hex::encode([0x51; 32]),"expires_at":NOW + 43_800});
+    event(&mut s, VERIFIER, "tee.challenge", challenge);
+    let (calls, reports) = step(&mut s);
+    assert_eq!((calls.len(), reports), (0, 1));
+    s.0.attested(json!({"evidence":"LOCAL DUMMY"})).unwrap();
+    let (calls, reports) = step(&mut s);
+    assert_eq!((calls.len(), reports), (1, 0));
+    assert_eq!(calls[0].method, "verify");
+    assert_eq!(calls[0].body["collateral"], raw["collateral"]);
+}
+
+fn another_machine(s: &mut Seller) {
+    let mut other = registration(NOW, NOW + 86400);
+    other["miner_pubkey"] = json!(hex::encode(OLD_KEY));
+    event(s, SELLER_WALLET, "tee.registration_v2", other);
+}
+
+fn other_work(s: &mut Seller) {
+    event(
+        s,
+        BOOK,
+        "tee.offer.stored",
+        json!({"seller_wallet":hex::encode(SELLER_WALLET),"provider":hex::encode(provider_digest(PROVIDER)),
+            "miner_pubkey":hex::encode(OLD_KEY),"signed_at":NOW + 1}),
+    );
+    let mut fields = deal_fields(OLD_KEY_DEAL);
+    fields["miner_pubkey"] = json!(hex::encode(OLD_KEY));
+    event(s, BOOK, "tee.stream.deployed", pack(&fields));
+    event(s, BOOK, "tee.stream.rates", rates(&fields));
+    event(s, OLD_KEY_DEAL, "tee.stream.funded", json!({"amount":1000}));
+    read_at(s, 1201);
+}
+
+#[test]
+fn replacement_leaves_the_new_offer_alone() {
+    let mut s = ready();
+    another_machine(&mut s);
+    other_work(&mut s);
+    let actions = s.tick();
+    assert!(withdraws(&s, &actions).is_empty());
+    assert!(!offers(&actions));
+}
+
+#[test]
+fn replacement_closes_only_its_own_silent_deal() {
+    let mut s = ready();
+    another_machine(&mut s);
+    other_work(&mut s);
+    assert_eq!(closes(&s.tick()), [(STREAM, json!({}))]);
+    ended(&mut s, STREAM);
+    assert!(closes(&s.tick()).is_empty());
+}
+
+#[test]
+fn replacement_does_not_challenge_again_or_replay_an_older_registration() {
+    let mut s = ready();
+    another_machine(&mut s);
+    assert!(!asks(&mut s));
+    event(
+        &mut s,
+        SELLER_WALLET,
+        "tee.registration_v2",
+        registration(NOW - 1, NOW + 86400),
+    );
+    assert!(s.0.registration_sha256().is_none());
+    assert!(!asks(&mut s));
+}
+
+#[test]
+fn replacement_waits_for_its_wallet_event_before_cleanup() {
+    let mut s = test_seller();
+    read_at(&mut s, 0);
+    s.configure(&serde_json::to_vec(&config()).unwrap())
+        .unwrap();
+    s.update_status(status(256, 4, true)).unwrap();
+    another_machine(&mut s);
+    other_work(&mut s);
+    let actions = s.tick();
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::Wallet(c) if c.method == "challenge")));
+    assert!(withdraws(&s, &actions).is_empty());
+    assert!(closes(&actions).is_empty());
+    assert!(!offers(&actions));
+    event(
+        &mut s,
+        SELLER_WALLET,
+        "tee.registration_v2",
+        registration(NOW + 1201, NOW + 86400),
+    );
+    let actions = s.tick();
+    assert_eq!(withdraws(&s, &actions), [BOOK]);
+    assert_eq!(closes(&actions), [(OLD_KEY_DEAL, json!({}))]);
+}
+
+#[test]
+fn replacement_rechecks_queued_cleanup_before_send() {
+    let mut s = ready();
+    other_work(&mut s);
+    let actions = s.tick();
+    assert_eq!(
+        closes(&actions),
+        [(STREAM, json!({})), (OLD_KEY_DEAL, json!({}))]
+    );
+    another_machine(&mut s);
+    for action in actions {
+        if let Action::Wallet(call) = action {
+            if matches!(call.method.as_str(), "withdraw" | "close") {
+                assert_eq!(s.0.call_allowed(&call, NOW + 1201, 0), call.to == STREAM);
+            }
+        }
+    }
+}
+
+#[test]
+fn replacement_reports_another_machine() {
+    let mut s = ready();
+    s.0.capacity_applied(5, s.0.sale_capacity(5));
+    another_machine(&mut s);
+    assert!(s.tick().iter().any(|action| matches!(action,
+        Action::SaleCapacity { body } if body["sale_blocked"][MODEL] == "another machine is registered for this wallet")));
 }

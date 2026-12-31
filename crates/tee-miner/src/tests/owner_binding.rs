@@ -127,18 +127,42 @@ async fn binding_unsigned_copied_public_key_cannot_initialize() {
         harness.status().await["key_manifest"]["operator"],
         Value::Null
     );
+    assert_eq!(harness.provider.tcp_connections.load(Ordering::SeqCst), 0);
     assert_eq!(harness.provider.inference_count.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn binding_unbound_operational_paths_are_guarded_before_provider_work() {
     let harness = Harness::start().await;
+    let status = harness.status().await;
+    let grant = secret_request(
+        &SigningKey::from_bytes(&[0x17; 32]),
+        decode32(status["key_manifest"]["sign"].as_str().unwrap()),
+        decode32(status["key_manifest"]["kem"].as_str().unwrap()),
+        "provider_credential",
+        DUMMY,
+        status["last_seq"].as_u64().unwrap() + 1,
+        br#"{"token":"dummy-key-one"}"#,
+    );
+    assert_error(
+        harness
+            .operator
+            .post(harness.operator_url("/v1/secrets"))
+            .json(&grant)
+            .send()
+            .await
+            .unwrap(),
+        409,
+        "no_operator",
+    )
+    .await;
     assert_error(
         harness.infer("success", [0x61; 32]).await,
         409,
         "no_operator",
     )
     .await;
+    assert_eq!(harness.provider.tcp_connections.load(Ordering::SeqCst), 0);
     // Technical section 6: the purchase report needs the binding too.
     assert_error(
         harness.tools[0]
@@ -341,6 +365,22 @@ async fn binding_concurrent_first_setup_pins_one_owner_and_exposes_first_owner_l
     let owner_a = SigningKey::from_bytes(&[0x17; 32]);
     let owner_b = SigningKey::from_bytes(&[0x18; 32]);
     let initial = harness.status().await;
+    let challenge = "49".repeat(32);
+    let response = harness
+        .operator
+        .post(harness.operator_url("/v1/attest"))
+        .json(&json!({"nonce":challenge}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let report: Value = response.json().await.unwrap();
+    assert_eq!(report["nonce"], challenge);
+    let mut invalid = signed_operator_request(&owner_a, &initial);
+    invalid["nonce"] = report["nonce"].clone();
+    resign(&owner_a, &mut invalid);
+    assert_error(put(&harness, &invalid).await, 400, "malformed").await;
+    assert_eq!(harness.status().await["owner_binding"], Value::Null);
     let a = signed_operator_request(&owner_a, &initial);
     let mut b = signed_operator_request(&owner_b, &initial);
     b["owner_contract"]["account_id"] = json!(hex::encode([0x65; 32]));
@@ -384,6 +424,24 @@ async fn binding_other_boot_and_changed_contract_cannot_rebind() {
     let second = Harness::start().await;
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let first_status = first.status().await;
+    let report_nonce = "47".repeat(32);
+    let response = second
+        .operator
+        .post(second.operator_url("/v1/attest"))
+        .json(&json!({"nonce":report_nonce}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let attested: Value = response.json().await.unwrap();
+    assert_eq!(attested["nonce"], report_nonce);
+    let response = second.tools[0]
+        .put("http://localhost/v1/tool/keys/wallet_ed25519")
+        .json(&json!({"value":"73".repeat(32)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
     let second_status = second.status().await;
     for field in ["sign", "kem"] {
         assert_ne!(
@@ -395,9 +453,43 @@ async fn binding_other_boot_and_changed_contract_cannot_rebind() {
         first_status["bootstrap_nonce"],
         second_status["bootstrap_nonce"]
     );
+    assert_eq!(second_status["owner_binding"], Value::Null);
+    let nonce = second_status["bootstrap_nonce"].as_str().unwrap();
+    assert_eq!(hex::decode(nonce).unwrap().len(), 32);
+    assert_ne!(nonce, report_nonce);
+    let mut over_report = signed_operator_request(&owner, &second_status);
+    over_report["nonce"] = json!(report_nonce);
+    resign(&owner, &mut over_report);
+    assert_error(put(&second, &over_report).await, 400, "malformed").await;
+    assert_eq!(second.status().await["bootstrap_nonce"], nonce);
+    assert_eq!(second.status().await["owner_binding"], Value::Null);
     let original = signed_operator_request(&owner, &first_status);
     assert_error(put(&second, &original).await, 400, "malformed").await;
+
+    // Change the old challenge alone, then the instance key alone. The authority
+    // signs both requests correctly for their respective fields.
+    for field in ["nonce", "miner_pubkey"] {
+        let mut mixed = signed_operator_request(&owner, &second_status);
+        mixed[field] = original[field].clone();
+        resign(&owner, &mut mixed);
+        assert_error(put(&second, &mixed).await, 400, "malformed").await;
+        assert_eq!(second.status().await["owner_binding"], Value::Null);
+    }
+    let mut damaged = signed_operator_request(&owner, &second_status);
+    let mut sig = hex::decode(damaged["owner_sig"].as_str().unwrap()).unwrap();
+    sig[40] ^= 1;
+    damaged["owner_sig"] = json!(hex::encode(sig));
+    assert_error(put(&second, &damaged).await, 401, "bad_signature").await;
+    assert_eq!(second.status().await["owner_binding"], Value::Null);
     assert_eq!(put(&first, &original).await.status(), 200);
+    let correct = signed_operator_request(&owner, &second_status);
+    assert_eq!(put(&second, &correct).await.status(), 200);
+    let confirmed = second.status().await;
+    assert_eq!(confirmed["bootstrap_nonce"], nonce);
+    assert_eq!(
+        confirmed["owner_binding"]["owner_pubkey"],
+        correct["owner_pubkey"]
+    );
     let mut changed = original.clone();
     changed["owner_contract"]["account_id"] = json!(hex::encode([0x66; 32]));
     resign(&owner, &mut changed);
@@ -443,4 +535,71 @@ async fn binding_refuses_signatures_that_verify_strict_refuses() {
     assert_error(put(&harness, &changed).await, 400, "malformed").await;
     assert_eq!(harness.status().await["owner_binding"], Value::Null);
     assert_eq!(put(&harness, &valid).await.status(), 200);
+}
+
+#[tokio::test]
+async fn nonce_evidence_and_signed_identity_survive_key_registration_and_idempotent_setup() {
+    let owner = SigningKey::from_bytes(&[0x74; 32]);
+    let mut previous = Value::Null;
+    for round in 0..2 {
+        let h = Harness::start().await;
+        let status = h.status().await;
+        let nonce = status["bootstrap_nonce"].clone();
+        assert_eq!(hex::decode(nonce.as_str().unwrap()).unwrap().len(), 32);
+        assert_ne!(nonce, previous);
+        previous = nonce.clone();
+        assert!(status["owner_binding"].is_null());
+        let signed = signed_operator_request(&owner, &status);
+        let challenge = hex::encode([round + 0x9a; 32]);
+        assert_ne!(nonce, challenge);
+        let attestation = h
+            .operator
+            .post(h.operator_url("/v1/attest"))
+            .json(&json!({"nonce":challenge}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(attestation.status(), 200);
+        assert_eq!(
+            attestation.json::<Value>().await.unwrap()["nonce"],
+            challenge
+        );
+        let tool = h.tools[0]
+            .put("http://localhost/v1/tool/keys/test")
+            .json(&json!({"value":"17".repeat(32)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tool.status(), 200);
+        assert_eq!(h.status().await["bootstrap_nonce"], nonce);
+        let mut wrong = signed.clone();
+        wrong["nonce"] = json!(challenge);
+        resign(&owner, &mut wrong);
+        assert_error(put(&h, &wrong).await, 400, "malformed").await;
+        assert!(h.status().await["owner_binding"].is_null());
+        let valid = put(&h, &signed).await;
+        assert_eq!(valid.status(), 200);
+        let accepted: Value = valid.json().await.unwrap();
+        let now = h.status().await;
+        let proof = &accepted["owner_binding"];
+        verify_proof(
+            proof,
+            &signed,
+            decode32(status["key_manifest"]["sign"].as_str().unwrap()),
+        );
+        let bytes = serde_json::to_vec(&now["key_manifest"]).unwrap();
+        for response in [&accepted, &now] {
+            assert_eq!(response["owner_binding"], *proof);
+            assert_eq!(
+                response["key_manifest_hash"],
+                hex::encode(Sha256::digest(&bytes))
+            );
+        }
+        assert_eq!(now["key_manifest"]["operator"], signed["owner_pubkey"]);
+        assert_eq!(now["bootstrap_nonce"], nonce);
+        assert_eq!(
+            now["key_manifest"]["tools"]["alpha"]["test"],
+            "17".repeat(32)
+        );
+    }
 }

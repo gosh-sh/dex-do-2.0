@@ -3,8 +3,10 @@
 use super::super::router::{self, Provider, Step};
 use super::*;
 use std::collections::BTreeSet;
+use tee_market_api::{Decode as _, Rates};
+use tee_miner_provider_api::prices::PriceList as _;
 
-const WATCHDOG: Duration = MARKET_OBSERVATION;
+const WATCHDOG: Duration = Duration::from_secs(240);
 const A: &str = "priority A";
 const B: &str = "priority B";
 const API_MODEL: &str = "deepseek/deepseek-chat-v3.1";
@@ -369,26 +371,18 @@ impl SellerReads {
         }
     }
 
-    pub(super) fn lookup(&self, stream: [u8; 64]) {
-        if self.enabled.load(Ordering::SeqCst) {
-            self.observed
-                .lock()
-                .unwrap()
-                .request_reads
-                .push((stream, "lookup"));
-        }
-    }
-
     pub(super) fn terminal_send(&self, call: &WalletCall) {
         if self.enabled.load(Ordering::SeqCst) && call.method == "invoice" {
-            if let Some(n) = call.body["n"].as_u64() {
-                self.observed
-                    .lock()
-                    .unwrap()
+            let bytes = hex::decode(call.body["list"].as_str().expect("G12 list")).unwrap();
+            let list = tee_market_api::InvoiceList::from_bytes(&bytes).unwrap();
+            assert!(list.valid_numbers());
+            let mut observed = self.observed.lock().unwrap();
+            for row in list.rows {
+                observed
                     .invoices
-                    .entry((call.to, n))
+                    .entry((call.to, row.n))
                     .or_default()
-                    .push(call.body["cert"].clone());
+                    .push(call.body.clone());
             }
         }
     }
@@ -425,28 +419,23 @@ impl SellerReads {
     }
 }
 
-pub(super) fn coverage(terms: &[u8], stand: &Stand) -> (u128, Duration) {
+pub(super) fn coverage(terms: &[u8], rates: &Rates, stand: &Stand) -> (u128, Duration) {
     let word = |at| u64::from_be_bytes(terms[at..at + 8].try_into().unwrap());
     // G3 and G8 for this exact body (empty messages and no max_tokens),
     // settled predecessors and no retained seller backing after S9.
-    let reserve = u128::from(word(344))
-        .checked_mul(u128::from(word(320).max(word(336))))
+    let reserve = u128::from(rates.context_length())
+        .checked_mul(u128::from(dearest(rates)))
         .unwrap()
         .div_ceil(1_000_000);
     let commission = reserve
-        .checked_mul(u128::from(word(368)))
+        .checked_mul(u128::from(word(320)))
         .unwrap()
         .div_ceil(10_000);
     let payout = stand.fee("payout");
     let protected_close = payout + stand.fee("final_close");
     let total = protected_close + reserve + commission + if reserve == 0 { 0 } else { payout };
-    // T §17's 600 s inference limit and the 300 s G5 delivery margin.
-    let lag_bound = Duration::from_secs(
-        word(352)
-            .checked_sub(600 + 300)
-            .expect("fixture closing time is below T §17 plus G5 margin"),
-    );
-    (total, lag_bound)
+    // P10: the seller's silence of 1,200 s (S5) less the 300 s in which a wallet message can run.
+    (total, Duration::from_secs(900))
 }
 
 pub(super) async fn admission_view(
@@ -456,8 +445,9 @@ pub(super) async fn admission_view(
     case: &str,
     stream: [u8; 64],
     terms: &[u8],
+    rates: &Rates,
 ) {
-    let (funding, lag_bound) = coverage(terms, stand);
+    let (funding, lag_bound) = coverage(terms, rates, stand);
     let (time, newer_at) = chain.observations.covered(stream, funding, case).await;
     assert!(
         clock.now_ms() >= time,
@@ -477,7 +467,7 @@ async fn watch<F: std::future::Future>(case: &str, point: &str, future: F) -> F:
         .unwrap_or_else(|_| panic!("{case} INCONCLUSIVE: watchdog before {point}"))
 }
 
-/// C4 and the miner's §17 stall clock both use Tokio time. The blocking
+/// The programs' pauses use Tokio time. The blocking
 /// watchdog keeps the current-thread clock from auto-advancing while actual
 /// sockets and the Sandbox workload are pending.
 async fn controlled_time<F: std::future::Future>(case: &str, work: F) -> F::Output {
@@ -504,103 +494,100 @@ async fn controlled_time<F: std::future::Future>(case: &str, work: F) -> F::Outp
     })
 }
 
-fn signed_offer(book: &[u8; 64], offer: &Offer) -> bool {
-    let Ok(length) = u8::try_from(offer.provider.len()) else {
-        return false;
-    };
-    let mut preimage = b"tee-market/v3/offer\0".to_vec();
-    preimage.extend_from_slice(book);
-    preimage.extend_from_slice(&offer.wallet_pubkey);
-    for price in offer.prices {
-        preimage.extend_from_slice(&price.to_be_bytes());
-    }
-    preimage.push(length);
-    preimage.extend_from_slice(offer.provider.as_bytes());
-    preimage.extend_from_slice(&offer.context_length.to_be_bytes());
-    preimage.extend_from_slice(&offer.add_slots.to_be_bytes());
-    preimage.extend_from_slice(&offer.slot_backing.to_be_bytes());
-    for seconds in [
-        offer.expires_at,
-        offer.boost[0],
-        offer.boost[1],
-        offer.signed_at,
-    ] {
-        preimage.extend_from_slice(&seconds.to_be_bytes());
-    }
-    VerifyingKey::from_bytes(&offer.miner_pubkey).is_ok_and(|key| {
-        key.verify_strict(
-            &Sha256::digest(preimage),
-            &Signature::from_bytes(&offer.offer_sig),
-        )
-        .is_ok()
-    })
+fn rates_digest(rates: &Rates) -> [u8; 32] {
+    Sha256::digest(rates.to_bytes()).into()
 }
 
-// G10/G12, ordinary fixture only. Open the linked ABI sell without
-// borrowing the buyer's selection, parsing or deletion predicates.
 pub(super) fn open_offer(event: &Event) -> Option<Offer> {
     let source = &event.data;
-    let input = hex::decode(source["input"].as_str()?).ok()?;
+    let data = |name: &str| hex::decode(source[name].as_str()?).ok();
     let endpoint = profile_of(MODEL);
-    let at = 177 + endpoint.len();
-    if input.len() != at + 120
-        || u32::from_le_bytes(input[..4].try_into().ok()?) as usize != input.len() - 4
-        || u32::from_le_bytes(input[173..177].try_into().ok()?) as usize != endpoint.len()
-        || &input[177..at] != endpoint.as_bytes()
-    {
+    let list = data("list")?;
+    let mut reader = tee_market_api::Reader::new(&list);
+    let rates: Rates = reader.get().ok()?;
+    let text = reader.bytes(reader.remaining()).ok()?.to_vec();
+    if rates.text_sha256 != Sha256::digest(&text)[..] {
         return None;
     }
-    let word = |pos: usize| u64::from_le_bytes(input[pos..pos + 8].try_into().unwrap());
     let offer = Offer {
-        seller_wallet: hex::decode(source["seller_wallet"].as_str()?)
-            .ok()?
-            .try_into()
-            .ok()?,
-        wallet_pubkey: input[4..36].try_into().ok()?,
-        miner_pubkey: input[36..68].try_into().ok()?,
-        tls_spki_sha256: input[68..100].try_into().ok()?,
-        prices: [word(149), word(157), word(165)],
+        seller_wallet: data("seller_wallet")?.try_into().ok()?,
+        miner_pubkey: data("miner_pubkey")?.try_into().ok()?,
+        tls_spki_sha256: data("tls_spki_sha256")?.try_into().ok()?,
+        rates,
+        text,
+        ordered: 0,
         provider: endpoint.to_owned(),
-        context_length: u32::from_le_bytes(input[at..at + 4].try_into().ok()?),
-        add_slots: u32::from_le_bytes(input[at + 4..at + 8].try_into().ok()?),
-        slot_backing: u128::from_le_bytes(input[at + 8..at + 24].try_into().ok()?),
-        expires_at: word(at + 24),
-        boost: [word(at + 32), word(at + 40)],
-        signed_at: word(at + 48),
-        offer_sig: input[at + 56..].try_into().ok()?,
+        expires_at: source["expires_at"].as_u64()?,
+        signed_at: source["signed_at"].as_u64()?,
         protected: None,
     };
-    (source["provider"] == hex::encode(Sha256::digest(endpoint))
-        && source["wallet_pubkey"] == hex::encode(offer.wallet_pubkey)
-        && source["miner_pubkey"] == hex::encode(offer.miner_pubkey)
-        && source["tls_spki_sha256"] == hex::encode(offer.tls_spki_sha256)
-        && source["prices"]
-            == hex::encode(
-                offer
-                    .prices
-                    .into_iter()
-                    .flat_map(u64::to_be_bytes)
-                    .collect::<Vec<_>>(),
-            )
-        && source["context_length"] == offer.context_length
-        && source["expires_at"] == offer.expires_at
-        && source["signed_at"] == offer.signed_at
-        && source["offer_sig"] == hex::encode(offer.offer_sig)
-        && offer.prices[1] <= offer.prices[0]
-        && offer.slot_backing > 0
-        && signed_offer(&event.source, &offer))
+    (source["endpoint"] == endpoint
+        && source["provider"] == hex::encode(Sha256::digest(endpoint))
+        && data("rates_sha256")? == rates_digest(&offer.rates)[..]
+        && offer.rates.valid())
     .then_some(offer)
+}
+
+/// B2: a stored offer of a market run with the endpoint of its part, as the reader gives it.
+#[test]
+fn a_recorded_stored_offer_opens() {
+    let mut recorded = json!({
+        "expires_at": 1798411170,
+        "endpoint": "https://bench.example/v1",
+        "miner_pubkey": "2f63cc03cb2278c959880671f162a8f19757aaf29819c57ef75eea61521924ec",
+        "provider": "cd390b7aea7e6f9f17a3b7f99e2df6c3cf030c220c6c5df8c431f0153d327ed4",
+        "seller_wallet": "366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b",
+        "signed_at": 1798324821,
+        "tls_spki_sha256": "e74bdeaa31bd4016d35889d386abc3a268cbb1222f95b9903a2ba612185eee59"
+    });
+    let rates = buyer::one_row([1_000_000, 250_000, 2_000_000], 4096).to_bytes();
+    recorded["rates_sha256"] = json!(hex::encode(Sha256::digest(&rates)));
+    recorded["list"] = json!(hex::encode([rates, buyer::LIST_TEXT.to_vec()].concat()));
+    let mut event = Event {
+        chain_order: String::new(),
+        id: vec![1],
+        source: hex::decode(concat!(
+            "603788676564df546754bf127ffbb78661b5e4015045798b7e448a302898e3a4",
+            "603788676564df546754bf127ffbb78661b5e4015045798b7e448a302898e3a4"
+        ))
+        .unwrap()
+        .try_into()
+        .unwrap(),
+        name: "tee.offer.stored".into(),
+        data: recorded.clone(),
+        block_time: 0,
+    };
+    let offer = open_offer(&event).expect("the recorded offer opens");
+    assert_eq!(offer.signed_at, recorded["signed_at"]);
+    assert_eq!(offer.expires_at, recorded["expires_at"]);
+    for (field, other) in [
+        ("miner_pubkey", json!("00")),
+        ("tls_spki_sha256", json!("00")),
+        ("provider", json!("00")),
+        ("list", json!("00")),
+        ("rates_sha256", json!("00")),
+        ("seller_wallet", json!("00")),
+        ("signed_at", json!("1")),
+        ("expires_at", json!("1")),
+        ("endpoint", json!("https://other.example/v1")),
+    ] {
+        event.data = recorded.clone();
+        event.data[field] = other;
+        assert!(open_offer(&event).is_none(), "{field}");
+    }
 }
 
 fn ordinary_terms(book: [u8; 64], data: &Value) -> Option<Vec<u8>> {
     let raw = hex::decode(data["terms"].as_str()?).ok()?;
-    (raw.len() == 401 && raw[368] == 32).then(|| [&book[..32], &raw[..]].concat())
+    (raw.len() == 353 && raw[320] == 32).then(|| [&book[..32], &raw[..]].concat())
 }
 
 /// B2/B3/B5. Replay this fixture's ordinary pair in native event order.
-/// Reject an unknown producer or an unexplained consumed allotment.
+/// Reject an unknown producer or an unexplained consumed allotment. The `sells` that the seller
+/// program submitted hold the increment and the backing of each stored version.
 fn allotment(
     events: &[Event],
+    sells: &[super::SellSubmission],
     book: [u8; 64],
     seller: [u8; 64],
     sign: [u8; 32],
@@ -608,7 +595,7 @@ fn allotment(
 ) -> Result<Option<(Offer, u32)>, String> {
     let wallet = hex::encode(seller);
     let endpoint = hex::encode(Sha256::digest(profile_of(MODEL)));
-    let mut live: Option<(Offer, u32)> = None;
+    let mut live: Option<(Offer, Value, u32)> = None;
     for event in events.iter().filter(|e| e.source == book) {
         let data = &event.data;
         match event.name.as_str() {
@@ -618,13 +605,18 @@ fn allotment(
                 }
                 let candidate =
                     open_offer(event).ok_or_else(|| format!("unopened sell: {data}"))?;
+                let sell = sells
+                    .iter()
+                    .find(|sell| sell.destination == book && sell.signed_at == candidate.signed_at);
+                let sell = sell.ok_or_else(|| format!("no sell of this offer: {data}"))?;
+                let added = u32::try_from(sell.offer["add_slots"].as_u64().unwrap()).unwrap();
+                let backing = sell.offer["slot_backing"].clone();
                 let previous = live
                     .take()
-                    .filter(|(offer, _)| offer.expires_at > event.block_time);
+                    .filter(|(offer, ..)| offer.expires_at > event.block_time);
                 let remaining = match previous {
-                    Some((offer, slots))
-                        if candidate.signed_at > offer.signed_at
-                            && candidate.slot_backing == offer.slot_backing =>
+                    Some((offer, backed, slots))
+                        if candidate.signed_at > offer.signed_at && backing == backed =>
                     {
                         slots
                     }
@@ -633,9 +625,8 @@ fn allotment(
                 };
                 live = Some((
                     candidate.clone(),
-                    remaining
-                        .checked_add(candidate.add_slots)
-                        .ok_or("allotment overflow")?,
+                    backing,
+                    remaining.checked_add(added).ok_or("allotment overflow")?,
                 ));
             }
             "tee.offer.deleted"
@@ -643,16 +634,16 @@ fn allotment(
             {
                 if live
                     .as_ref()
-                    .is_some_and(|(offer, _)| data["signed_at"] == offer.signed_at)
+                    .is_some_and(|(offer, ..)| data["signed_at"] == offer.signed_at)
                 {
                     live = None;
                 }
             }
             "tee.stream.deployed" => {
                 let terms = ordinary_terms(book, data).ok_or("unopened accepted order")?;
-                if terms[64..128] == seller && terms[401..] == Sha256::digest(profile_of(MODEL))[..]
+                if terms[64..128] == seller && terms[353..] == Sha256::digest(profile_of(MODEL))[..]
                 {
-                    if let Some((_, remaining)) = &mut live {
+                    if let Some((.., remaining)) = &mut live {
                         // B5 may emit deletion before the deployment event for
                         // the last slot; in that case deletion already removed it.
                         *remaining = remaining
@@ -664,6 +655,7 @@ fn allotment(
             _ => {}
         }
     }
+    let live = live.map(|(offer, _, slots)| (offer, slots));
     Ok(live.filter(|(offer, slots)| {
         offer.expires_at > now && offer.miner_pubkey == sign && *slots > 0
     }))
@@ -676,13 +668,12 @@ fn observe_order(case: &str, order: &Order, book: [u8; 64], offer: &Offer) {
     expected.extend(Sha256::digest(offer.provider.as_bytes()));
     assert_eq!(
         order.fields.len(),
-        192,
+        217,
         "{case} FAIL_PRODUCT: ordinary B4 input width; fields={}",
         hex::encode(&order.fields)
     );
     expected.extend_from_slice(&order.fields[100..164]); // The actual two one-use public keys.
-    expected.extend(offer.prices.into_iter().flat_map(u64::to_le_bytes));
-    expected.extend(offer.context_length.to_le_bytes());
+    expected.extend(offer.rates.to_bytes());
     assert_eq!(order.book, book, "{case} FAIL_PRODUCT: B4 destination");
     assert_eq!(
         order.fields, expected,
@@ -697,29 +688,23 @@ fn observe_order(case: &str, order: &Order, book: [u8; 64], offer: &Offer) {
     );
 }
 
-fn ordinary_order_money(stand: &Stand, offer: &Offer, [tuning, market]: &[Value; 2]) -> u128 {
+/// G3: the largest price of a token of `rates`.
+fn dearest(rates: &Rates) -> u64 {
+    rates.lines.iter().map(|line| line.price).max().unwrap()
+}
+
+fn ordinary_order_money(stand: &Stand, offer: &Offer, [_, market]: &[Value; 2]) -> u128 {
     let value = |key: &str| u128::from(market[key].as_u64().unwrap());
-    let reserve = u128::from(offer.context_length)
-        .checked_mul(u128::from(offer.prices[0].max(offer.prices[2])))
-        .unwrap()
-        .div_ceil(1_000_000);
+    let reserve = u128::from(dearest(&offer.rates));
     let commission = reserve
         .checked_mul(value("commission_bp"))
         .unwrap()
         .div_ceil(10_000);
     let payout = stand.fee("payout");
-    // S3: each invoice sets aside one route for its `market.closed`.
-    let report = Fees::MARKET.invoice_report;
+    // S3: what the deal itself pays for the `market.closed` of an invoice.
+    let report = Fees::market().report(&offer.rates, 1, false);
     let request = reserve + commission + if reserve == 0 { 0 } else { payout } + report;
-    let ahead = u128::from(tuning["deal_ahead"].as_u64().unwrap());
-    // Frozen deployment funding of this prepared lane, plus C2's
-    // independent business funding target. No shared buyer quote helper.
-    let rent = stand
-        .fee("rent_per_day")
-        .checked_mul(value("closing_s") + value("stream_idle_s"))
-        .unwrap()
-        .div_ceil(86_400);
-    stand.fee("deploy") + rent + payout + stand.fee("final_close") + 2 * ahead * request
+    tee_market_api::economics::deal_network_fee_for_rates(&offer.rates) + request
 }
 
 async fn on_chain<F, T>(stand: &Stand, case: &str, label: &str, fact: F) -> T
@@ -808,11 +793,8 @@ pub(super) async fn join_full_first(
         .invoices
         .get(&(stream, 1))
         .unwrap_or_else(|| panic!("{case} INCONCLUSIVE: {role} first certificate send absent"));
-    let cert = request_certificate(&sent[0], sign);
-    assert_eq!(
-        sent[0], original_certificate,
-        "{case} FAIL_PRODUCT: {role} W1 did not carry the original received request's certificate"
-    );
+    let cert = request_certificate(&original_certificate, sign);
+    assert_invoice_receipt(&sent[0], stream, 1, sign, &original_certificate);
     let context = Sha256::new()
         .chain_update(b"tee-market/v1/context\0")
         .chain_update(stream)
@@ -864,17 +846,14 @@ async fn stream_init(stand: &Stand, case: &str, terms: &[u8], offer: &Offer) {
     expected.extend_from_slice(&terms[128..256]); // Wallet and the two buyer keys.
     expected.extend_from_slice(&terms[64..128]); // Seller wallet.
     expected.extend_from_slice(&terms[256..320]); // Miner key and TLS hash.
-    expected.extend(offer.prices.into_iter().flat_map(u64::to_le_bytes));
-    expected.extend(offer.context_length.to_le_bytes());
+    expected.extend(offer.rates.to_bytes());
     expected.push(u8::try_from(offer.provider.len()).unwrap());
     expected.extend(offer.provider.as_bytes());
-    for offset in [352, 360, 368] {
-        let value = u64::from_be_bytes(terms[offset..offset + 8].try_into().unwrap());
-        expected.extend(u32::try_from(value).unwrap().to_le_bytes());
-    }
-    let deal_money = u128::from_be_bytes(terms[384..400].try_into().unwrap());
+    let commission_bp = u64::from_be_bytes(terms[320..328].try_into().unwrap());
+    expected.extend(u32::try_from(commission_bp).unwrap().to_le_bytes());
+    let deal_money = u128::from_be_bytes(terms[336..352].try_into().unwrap());
     expected.extend(deal_money.to_le_bytes());
-    expected.extend(offer.slot_backing.to_le_bytes());
+    expected.extend(stand.slot_backing().await.to_le_bytes());
     assert!(
         raw.starts_with(&expected),
         "{case} FAIL_PRODUCT: native Stream Init terms differ, id={}",
@@ -904,7 +883,7 @@ async fn ready(stand: &Stand, case: &str, terms: &[u8], offer: &Offer) -> [u8; 6
         offer.tls_spki_sha256,
         "{case} FAIL_PRODUCT: B5 TLS pin"
     );
-    assert_eq!(terms[401..], Sha256::digest(offer.provider.as_bytes())[..]);
+    assert_eq!(terms[353..], Sha256::digest(offer.provider.as_bytes())[..]);
     stream_init(stand, case, terms, offer).await;
     let handover = on_chain(stand, case, "S9 handover", |events| {
         events
@@ -930,9 +909,10 @@ async fn ready(stand: &Stand, case: &str, terms: &[u8], offer: &Offer) -> [u8; 6
         .verify_strict(&digest, &sig)
         .unwrap_or_else(|e| panic!("{case} FAIL_PRODUCT: S9 signature: {e}"));
     println!("{case} B5 Init={} S9={}", hex::encode(terms), handover.data);
-    let word = |at| u64::from_be_bytes(terms[at..at + 8].try_into().unwrap());
-    assert_eq!([word(320), word(328), word(336)], offer.prices);
-    assert_eq!(word(344), u64::from(offer.context_length));
+    let rates = json!(hex::encode(offer.rates.to_bytes()));
+    let of = json!(hex::encode(stream));
+    let same = |data: &Value| data["stream"] == of && data["rates"] == rates && data["parts"] == 1;
+    stand.event(stand.book(), "tee.stream.rates", same).await;
     stream
 }
 
@@ -1032,7 +1012,8 @@ async fn first_content(
         spki, offer.tls_spki_sha256,
         "{case} FAIL_PRODUCT: {label} C3 peer"
     );
-    let endpoint = format!("https://{}/v1/chat/completions", program.address);
+    let address = program.config["address"].as_str().unwrap();
+    let endpoint = format!("https://{address}/v1/chat/completions");
     assert_eq!(
         rest.url().as_str(),
         endpoint,
@@ -1055,6 +1036,24 @@ async fn first_content(
     );
     let receipt = ReceivedReceipt::from_response(&program.side.miner, &rest, case);
     Ok((initial, rest, receipt))
+}
+
+// G4, P12. The receipt supplies the original, never the wallet. Verify the
+// signature over the entire W1 list, then compare the exact requested row.
+fn assert_invoice_receipt(body: &Value, stream: [u8; 64], n: u64, key: [u8; 32], receipt: &Value) {
+    use tee_market_api::{invoice_digest, Address, InvoiceList, InvoiceRow, Tmu5};
+    let raw = hex::decode(body["list"].as_str().unwrap()).unwrap();
+    let list = InvoiceList::from_bytes(&raw).unwrap();
+    let digest = invoice_digest(&Address(stream), &Sha256::digest(MODEL).into(), &list);
+    let sig = Signature::from_slice(&hex::decode(body["sig"].as_str().unwrap()).unwrap()).unwrap();
+    VerifyingKey::from_bytes(&key)
+        .unwrap()
+        .verify_strict(&digest, &sig)
+        .unwrap();
+    let preimage = hex::decode(receipt["preimage"].as_str().unwrap()).unwrap();
+    let original = Tmu5::parse(&preimage).unwrap();
+    assert!(list.valid_numbers());
+    assert!(list.rows.contains(&InvoiceRow::from_tmu5(n, &original)));
 }
 
 async fn settled(
@@ -1081,19 +1080,25 @@ async fn settled(
         "{case} FAIL_PRODUCT: {label} response differs from the scripted transcript"
     );
     assert!(buyer::terminal_error(&initial).is_none());
-    let data = on_chain(stand, case, "original TMU3 settlement on Book", |events| {
-        events
-            .iter()
-            .find(|e| {
-                e.source == stand.book()
-                    && e.name == "tee.request.closed"
-                    && e.data["stream"] == hex::encode(id)
-                    && e.data["n"] == 1
-            })
-            .map(|e| e.data.clone())
-    })
+    let data = on_chain(
+        stand,
+        case,
+        "original certificate settlement on Book",
+        |events| {
+            events
+                .iter()
+                .find(|e| {
+                    e.source == stand.book()
+                        && e.name == "tee.request.closed"
+                        && e.data["stream"] == hex::encode(id)
+                        && e.data["n"] == 1
+                })
+                .map(|e| e.data.clone())
+        },
+    )
     .await;
-    let paid = (812 * u128::from(offer.prices[0]) + 500 * u128::from(offer.prices[2])) / 1_000_000;
+    let price = |kind: usize| u128::from(offer.rates.lines[kind].price);
+    let paid = (812 * price(0) + 500 * price(4)) / 1_000_000;
     let original_certificate = original.certificate(offer.miner_pubkey, case).await;
     {
         let trace = program.chain.observations.observed.lock().unwrap();
@@ -1107,11 +1112,8 @@ async fn settled(
             "{case} INCONCLUSIVE: native closure has no observed original invoice boundary: {data}"
         )
         });
-        let cert = request_certificate(&sent[0], offer.miner_pubkey);
-        assert_eq!(
-            sent[0], original_certificate,
-            "{case} FAIL_PRODUCT: {label} wrong receipt certificate on W1"
-        );
+        let cert = request_certificate(&original_certificate, offer.miner_pubkey);
+        assert_invoice_receipt(&sent[0], id, 1, offer.miner_pubkey, &original_certificate);
         let context = Sha256::new()
             .chain_update(b"tee-market/v1/context\0")
             .chain_update(id)
@@ -1125,12 +1127,12 @@ async fn settled(
         assert_eq!(
             cert.model_hash[..],
             Sha256::digest(MODEL)[..],
-            "{case} FAIL_PRODUCT: {label} TMU3 model"
+            "{case} FAIL_PRODUCT: {label} certified model"
         );
         assert_eq!(
             (cert.status, cert.code, cert.input, cert.output, cert.cached),
             (1, 200, 812, 500, 0),
-            "{case} FAIL_PRODUCT: {label} original TMU3"
+            "{case} FAIL_PRODUCT: {label} original certificate"
         );
         println!(
             "{case} {label} original cert={:?}, native result={data}",
@@ -1160,7 +1162,7 @@ async fn settled(
         .received(
             offer.seller_wallet,
             id,
-            &[stand.handover_return(offer.slot_backing), paid],
+            &[stand.handover_return(stand.slot_backing().await), paid],
         )
         .await;
 }
@@ -1200,15 +1202,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
     let settings = Some(json!({MODEL:{(profile_of(MODEL)): {
         "prices":stand.record["prices"], "deals":minimum, "context_length":4096
     }}}));
-    let mut program = Program::begin(
-        &stand,
-        "developer",
-        side,
-        &[MODEL],
-        listen().await,
-        settings,
-    )
-    .await;
+    let mut program = Program::begin(&stand, "developer", side, &[MODEL], settings).await;
     let book = stand.book();
     let seller = stand.wallet("developer").0;
     let sign = program.side.sign();
@@ -1216,7 +1210,10 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
         &stand,
         case,
         "independently opened live allotment",
-        |events| allotment(events, book, seller, sign, stand.now()).transpose(),
+        |events| {
+            let sells = program.chain.sells.lock().unwrap();
+            allotment(events, &sells, book, seller, sign, stand.now()).transpose()
+        },
     )
     .await;
     let (offer, remaining) =
@@ -1226,15 +1223,14 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
         "{case} FAIL_TEST: expected {minimum} usable slots, replayed {remaining}"
     );
     println!(
-        "{case} C1 native candidate: wallet={}, provider={}, prices={:?}, slots={}, signature={}",
+        "{case} C1 native candidate: wallet={}, provider={}, rates={:?}, slots={}",
         hex::encode(offer.seller_wallet),
         offer.provider,
-        offer.prices,
-        remaining,
-        hex::encode(offer.offer_sig)
+        offer.rates,
+        remaining
     );
     let registration = stand
-        .event(seller, "tee.registration", |data| {
+        .event(seller, "tee.registration_v2", |data| {
             data["miner_pubkey"] == hex::encode(sign)
         })
         .await;
@@ -1243,7 +1239,6 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
         hex::encode(offer.tls_spki_sha256),
         "{case} FAIL_TEST: signed offer and native registration use different peers"
     );
-    assert_eq!(offer.wallet_pubkey, stand.wallet("developer").1);
     assert!(
         registration.data["expires_at"]
             .as_u64()
@@ -1282,13 +1277,14 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
         &free_buyer
     };
     a_buyer.deploy().await;
-    let packages = k1::PackageIds::WithCatalog(bytes(&stand.record, "ids"));
+    let packages = stand.packages();
     let gosh = account(stand.gosh())[..32].try_into().unwrap();
     for role in [BUYER, CUSTOMER_B] {
-        let (address, key) = stand.wallet(role);
+        let (address, _) = stand.wallet(role);
+        let id = stand.wallet_id(role).await;
         assert_eq!(
             address,
-            k1::wallet(&packages, &gosh, &key),
+            k1::wallet(&packages, &gosh, &id),
             "{case} FAIL_TEST: {role} K1 identity"
         );
         let account = stand
@@ -1317,7 +1313,8 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
     for buyer in [&held_buyer, &free_buyer] {
         seen(buyer, "observed native Book offer", |view| {
             view.newest(book, "tee.offer.stored", |data| {
-                data["offer_sig"] == hex::encode(offer.offer_sig)
+                data["miner_pubkey"] == hex::encode(offer.miner_pubkey)
+                    && data["signed_at"] == offer.signed_at
             })
             .map(|_| ())
         })
@@ -1457,6 +1454,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
                     .unwrap();
                 let before = allotment(
                     &events[..beginning],
+                    &program.chain.sells.lock().unwrap(),
                     book,
                     seller,
                     sign,
@@ -1483,10 +1481,17 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
             .await
             .unwrap();
         stand.read().await;
-        let remaining = allotment(&stand.seen.lock().unwrap(), book, seller, sign, stand.now())
-            .unwrap_or_else(|e| {
-                panic!("{case} INCONCLUSIVE: B's first reply={reply:?}, alternatives={e}")
-            });
+        let remaining = allotment(
+            &stand.seen.lock().unwrap(),
+            &program.chain.sells.lock().unwrap(),
+            book,
+            seller,
+            sign,
+            stand.now(),
+        )
+        .unwrap_or_else(|e| {
+            panic!("{case} INCONCLUSIVE: B's first reply={reply:?}, alternatives={e}")
+        });
         println!(
             "{case} C2 excludes original pair; same-pair inventory at continuation: {:?}",
             remaining
@@ -1506,6 +1511,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
             case,
             held_stream,
             &held_terms,
+            &offer.rates,
         )
         .await;
         held.open();
@@ -1546,6 +1552,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
                 case,
                 held_stream,
                 &held_terms,
+                &offer.rates,
             )
             .await;
             held.open();
@@ -1562,6 +1569,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
                 case,
                 free_stream,
                 &free_terms,
+                &offer.rates,
             )
             .await;
             free.open();
@@ -1583,10 +1591,17 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
                 "{case} INCONCLUSIVE: B's aborted provider transport was not observed"
             );
             stand.read().await;
-            let remaining = allotment(&stand.seen.lock().unwrap(), book, seller, sign, stand.now())
-                .unwrap_or_else(|e| {
-                    panic!("{case} INCONCLUSIVE: original B reply={reply:?}, C4 alternatives={e}")
-                });
+            let remaining = allotment(
+                &stand.seen.lock().unwrap(),
+                &program.chain.sells.lock().unwrap(),
+                book,
+                seller,
+                sign,
+                stand.now(),
+            )
+            .unwrap_or_else(|e| {
+                panic!("{case} INCONCLUSIVE: original B reply={reply:?}, C4 alternatives={e}")
+            });
             println!(
                 "{case} C4 excludes original pair; same-pair inventory at continuation: {:?}",
                 remaining
@@ -1608,7 +1623,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
             assert_eq!(
                 original.context[..],
                 context[..],
-                "{case} FAIL_PRODUCT: original B TMU3 context"
+                "{case} FAIL_PRODUCT: original B certificate context"
             );
             assert_eq!(
                 (
@@ -1619,7 +1634,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
                     original.cached
                 ),
                 (4, 502, 0, 0, 0),
-                "{case} FAIL_PRODUCT: original B TMU3 fields"
+                "{case} FAIL_PRODUCT: original B certificate fields"
             );
             let closed = on_chain(&stand, case, "B original zero-payment refusal", |events| {
                 events
@@ -1638,7 +1653,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
             assert_eq!(closed["amount"], "0", "{case} FAIL_PRODUCT: {closed}");
         } else {
             // Let the Sandbox native polling complete on the running clock
-            // before holding the two C4/stall clocks at first content.
+            // before holding the clock at first content.
             let sandbox = rentals.wait_through(case, 0, 4).await;
             if let Err(stage) = sandbox {
                 println!("{case} INCONCLUSIVE: no witness for Sandbox {stage}; finish both original buyer calls");
@@ -1664,6 +1679,7 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
                 case,
                 free_stream,
                 &free_terms,
+                &offer.rates,
             )
             .await;
             admission_view(
@@ -1673,13 +1689,14 @@ pub(super) async fn run(stand: Arc<Stand>, mode: &str) {
                 case,
                 held_stream,
                 &held_terms,
+                &offer.rates,
             )
             .await;
             let (held_answer, free_answer, overlap) = controlled_time(case, async {
             free.open();
             let free_answer =
                 first_content(case, free_label, free_call, &provider, &program, &offer).await;
-                admission_view(&stand, &program.chain, &program.clock, case, held_stream, &held_terms).await;
+                admission_view(&stand, &program.chain, &program.clock, case, held_stream, &held_terms, &offer.rates).await;
                 held.open();
             let held_answer =
                 first_content(case, held_label, held_call, &provider, &program, &offer).await;

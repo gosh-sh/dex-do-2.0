@@ -5,11 +5,6 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
-[features]
-# Technical section 8.1, "Test builds": the operator API client trusts only the
-# committed test CA of the miner's test builds. Never enabled in a release.
-test-certificates = []
-
 [dependencies]
 tee-seller = { path = "../tee-seller" }
 tee-miner-verifier = { path = "../tee-miner-verifier" }
@@ -50,4 +45,5 @@ boosts = { path = "../../contracts/boosts" }
 mining_root = { path = "../../contracts/mining_root" }
 mining-vote = { path = "../../contracts/mining-vote" }
 book = { path = "../../contracts/book" }
+provider-eligibility-prototype = { path = "../../contracts/provider-eligibility" }
 mamaboard-catalog = { path = "../../contracts/mamaboard-catalog" }

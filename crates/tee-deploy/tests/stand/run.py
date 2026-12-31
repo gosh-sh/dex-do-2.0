@@ -15,15 +15,10 @@ import shutil
 import subprocess
 import sys
 
-SDK_PIN = "5f7d218ca7d947fb60c00ca772c006674ea427f7"
-RUNTIME_PIN = "8fd9a745b2cd7c3b817c2f16842c915bcbd259c9"
-SDK_TAG = "avm-dev-8fd9a745b2cd-sdk-5f7d218ca7d9"
-BUNDLE_SHA256 = "d1d4f8ed58d0a28bf16bcf6d952852d3356add70738ba40155f85b8847e07d17"
-TOOL_HASHES = {
-    "bin/avm-local-stand": "1a5c48ea1927ce07a8ad4a0b1079f5306296d32286dc23250de306ecbb4085b0",
-    "bin/avm-contract-build": "c7e97d5a0387df19e378a820d72ea15f3b99c153084ab076a3a2e92e7b6457b1",
-    "profiles/wasmtime-release-profile.v1": "0e36e6ce01596e053766ce7ab04f3bdb0fdbb05f96db3da3ed6326be4422ae68",
-}
+# The pinned SDK bundle of every stand and tool of the repository.
+SDK = json.loads((Path(__file__).resolve().parents[4] / "contracts/avm-sdk.json").read_text())
+SDK_PIN, RUNTIME_PIN, SDK_TAG = SDK["sdk_commit"], SDK["ackinacki_commit"], SDK["release_tag"]
+BUNDLE_SHA256, TOOL_HASHES = SDK["archive_sha256"], SDK["files_sha256"]
 CAPTURE_ENV = (
     "AVM_MEMORY_VECTOR_STATS", "AVM_GUEST_ARENA_BYTES", "AVM_MEMORY_REPORT",
     "AVM_MEMORY_TEST_PROJECTS", "AVM_MEMORY_TEST_BUILDS", "AVM_MEMORY_TEST_VECTORS",
@@ -174,6 +169,10 @@ def main():
                                "previous_sha256": old_hash, "project": str(project)}
         (output / "memory-inputs.json").write_text(json.dumps(memory_inputs, indent=2) + "\n")
 
+    # The order contract includes the shared JSON reader at this relative path.
+    shared_json = output / "common/src/json_order.rs"
+    shared_json.parent.mkdir(parents=True)
+    shutil.copyfile(root / "contracts/common/src/json_order.rs", shared_json)
     for source, name in [(root / "contracts/miner-order", "order"),
                          (here / "receiver", "receiver"), (here / "owner", "owner")]:
         destination = output / name
@@ -271,7 +270,7 @@ def main():
         config[platform + "_artifacts"] = str(artifacts_by_name[platform])
         config[platform + "_policy_b_artifacts"] = str(artifacts_by_name[platform + "-policy-b"])
     upgrade = "upgrade_flow::owner_contract_upgrades_for_configured_contracts"
-    scenarios = [("legacy", "real_stand_order_failure_retry_success_receipt_and_refund", {}),
+    scenarios = [("legacy", "real_stand_order_without_installed_keys_gets_no_answer_and_an_underpaid_one_its_refund", {}),
                  ("nitro", "verifier_flow::real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet", {}),
                  ("operator", "verifier_flow::an_operators_module_answers_its_order", {}),
                  *((f"upgrade-{contract}", upgrade, {"upgrade_contracts": [contract]})

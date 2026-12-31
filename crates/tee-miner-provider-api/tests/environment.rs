@@ -2,8 +2,10 @@
 //! environment variable. With `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` naming a local listener
 //! and `SSL_CERT_FILE` and `SSL_CERT_DIR` naming the root of a local TLS server, a request through
 //! `Origins::new` uses neither: the listener gets no connection, and no TLS handshake with the
-//! server completes. A client with reqwest's default proxy settings does connect to the listener,
-//! so the variables are in effect in this process.
+//! server completes. `Origins::new` connects only to public addresses, so the server also stands
+//! behind the relay of `Origins::through`, whose connections reach it and have the same client.
+//! A client with reqwest's default proxy settings does connect to the listener, so the variables
+//! are in effect in this process.
 //!
 //! This binary holds only this test: it sets process environment variables, which would disturb
 //! any other test running in the same process.
@@ -27,6 +29,8 @@ fn production_client_ignores_proxy_and_root_certificate_variables() {
     std::fs::write(&root, identity.cert.pem()).unwrap();
     let proxy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let relay = directory.join("relay");
+    let _ = std::fs::remove_file(&relay);
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     // Set before this test starts the runtime and its threads.
     for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
@@ -53,6 +57,21 @@ fn production_client_ignores_proxy_and_root_certificate_variables() {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let handshakes = Arc::new(AtomicUsize::new(0));
         let counted = handshakes.clone();
+        let relayed = Arc::new(AtomicUsize::new(0));
+        let arrived = relayed.clone();
+        let (listener, relay_acceptor) = (
+            tokio::net::UnixListener::bind(&relay).unwrap(),
+            acceptor.clone(),
+        );
+        let relay_counted = handshakes.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                arrived.fetch_add(1, Ordering::SeqCst);
+                if relay_acceptor.accept(socket).await.is_ok() {
+                    relay_counted.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
         tokio::spawn(async move {
             while let Ok((socket, _)) = server.accept().await {
                 if acceptor.accept(socket).await.is_ok() {
@@ -75,7 +94,7 @@ fn production_client_ignores_proxy_and_root_certificate_variables() {
             data_policy: None,
             request_overrides: None,
         };
-        let request = Request {
+        let request = || Request {
             origin: "api".to_owned(),
             subdomain: None,
             method: Method::GET,
@@ -83,8 +102,13 @@ fn production_client_ignores_proxy_and_root_certificate_variables() {
             headers: Vec::new(),
             body: Vec::new(),
         };
-        let result = Origins::new(&profile, [7; 32]).unwrap().send(request).await;
-        assert!(matches!(result, Err(PluginError::Transport(_))));
+        let direct = Origins::new(&profile, [7; 32]).unwrap();
+        let through = Origins::through(&profile, [7; 32], &relay).unwrap();
+        for origins in [direct, through] {
+            let result = origins.send(request()).await;
+            assert!(matches!(result, Err(PluginError::Transport(_))));
+        }
+        assert_eq!(relayed.load(Ordering::SeqCst), 1, "the relay is not in use");
         assert_eq!(
             proxied.load(Ordering::SeqCst),
             0,

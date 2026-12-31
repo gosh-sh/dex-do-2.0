@@ -7,7 +7,7 @@ use crate::lifecycle::{
     observe, observe_lease, verified_delivery, verified_delivery_of, Lifecycle,
 };
 use crate::order::{prepare, Features, Prepared, Request};
-use crate::sandbox::{Chain, Client};
+use crate::sandbox::{Chain, Client, OUTDATED, RELEASE};
 use crate::session;
 use crate::Error;
 use async_trait::async_trait;
@@ -22,9 +22,11 @@ use sandbox_records::{
     SessionInference, TermsInference, A64,
 };
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use tee_event_proof::{Event, EventField, Inbound};
 use tee_miner_verifier as verifier;
+use tee_seller::address;
+use tee_seller::avm_events::{Event, EventField};
 use tee_seller::sandbox::{Closed, Outcome as Submission};
 
 fn key(seed: u8) -> SigningKey {
@@ -36,25 +38,34 @@ fn public(seed: u8) -> [u8; 32] {
 }
 
 const CUSTOMER: u8 = 1;
+/// The operational key of the customer's Wallet, which pays. The order has its own key, `CUSTOMER`.
+const WALLET: u8 = 0x5e;
 const ACCESS: u8 = 2;
 const ACCOUNTING: u8 = 3;
 const PARENT: u8 = 0x31;
 const DIRECT: u8 = 0x41;
 const SELLER: u8 = 0x61;
+const SELLER_ID: [u8; 32] = [0x76; 32];
 const RELEASE_ID: [u8; 32] = [6; 32];
 const SPKI: [u8; 32] = [13; 32];
 const ENDS_AT: u64 = 4_000_000_000;
 
+fn changed_package(release: &NetworkRelease, index: usize) -> sandbox_records::sbc3::Vector {
+    let mut init = release.market_package_vector.to_vec();
+    init[index] ^= 1;
+    sandbox_records::sbc3::Vector::parse(&init).unwrap()
+}
+
 fn release() -> NetworkRelease {
+    let order = tee_market_api::k1::selected_code(&[0x97; 32], &[6; 32], &[7; 32]);
     NetworkRelease {
         network: [1; 32],
-        market_package_vector: [2; sandbox_records::sbc3::VECTOR_LEN],
+        market_package_vector: [2; sandbox_records::sbc3::VECTOR_LEN].into(),
         service_package: [3; 32],
-        order_package: [4; 32],
-        sponsor: [0; 64],
-        order_selected_code_id: [5; 32],
-        order_code_hash: [6; 32],
-        order_descriptor_hash: [7; 32],
+        order_package: order.package_id,
+        order_selected_code_id: order.selected_code_id,
+        order_code_hash: order.wasm_hash,
+        order_descriptor_hash: order.descriptor_hash,
     }
 }
 
@@ -66,14 +77,18 @@ fn profile() -> Profile {
     }
 }
 
+fn funding_wallet() -> sandbox_records::LeaseFundingWallet {
+    fx::funding_wallet()
+}
 fn request() -> Request {
     Request {
+        funding_wallet: funding_wallet(),
         customer_pubkey: public(CUSTOMER),
         access_key: public(ACCESS),
         profile: profile(),
-        minutes: 60,
-        price_per_minute: 5,
-        native_fees: 7,
+        seconds: 60,
+        price_per_second: 5,
+        native_fees: tee_seller::sandbox::order_fees(),
         features: Features::default(),
         seller_wallet: seller_wallet(),
         inference: None,
@@ -125,16 +140,17 @@ fn prepared() -> Prepared {
 
 fn customer_wallet() -> A64 {
     let r = release();
-    sbc3::wallet(&r.network, &r.market_package_vector, &public(CUSTOMER)).unwrap()
+    sbc3::wallet(
+        &r.network,
+        &r.market_package_vector,
+        &funding_wallet().wallet_id,
+    )
+    .unwrap()
 }
 
 fn seller_wallet() -> A64 {
     let r = release();
-    sbc3::wallet(&r.network, &r.market_package_vector, &public(SELLER)).unwrap()
-}
-
-fn split(a: &A64) -> ([u8; 32], [u8; 32]) {
-    (a[..32].try_into().unwrap(), a[32..].try_into().unwrap())
+    sbc3::wallet(&r.network, &r.market_package_vector, &SELLER_ID).unwrap()
 }
 
 fn field(name: &str, kind: &str, value: &str) -> EventField {
@@ -152,7 +168,7 @@ fn event(order: &A64, name: &str, topics: Vec<String>, fields: Vec<EventField>) 
         src_account: hex::encode(&order[32..]),
         tx_hash: "aa".repeat(32),
         lt: "7".into(),
-        time: 1_000,
+        time: synthetic::NOW,
         seq: 1,
         kind: "EXTERNAL".into(),
         // The class the order contract emits: BLAKE3 of the name for order_created (§2),
@@ -165,59 +181,137 @@ fn event(order: &A64, name: &str, topics: Vec<String>, fields: Vec<EventField>) 
         event_name: name.into(),
         topics,
         fields,
+        parts: Vec::new(),
     }
 }
 
-/// An `AvmDeployBody` of committed code (acki-nacki bce992d7 `specs/avm-vm/avm-contracts.md`).
-fn deploy_body(order: &Prepared) -> Vec<u8> {
-    let r = release();
-    let mut b = b"ACDP".to_vec();
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b.extend_from_slice(&0u16.to_le_bytes());
-    for f in [
-        &r.order_selected_code_id,
-        &r.order_package,
-        &r.order_code_hash,
-        &r.order_descriptor_hash,
-        &public(CUSTOMER),
-        &order.init_hash,
-        &[0; 32],
-        &[0; 32],
-    ] {
-        b.extend_from_slice(f);
+/// The events of the transaction that creates `order`: its deploy and its `tee.sandbox.order_created`.
+fn created(order: &Prepared) -> Vec<Event> {
+    let init = &order.init_bytes;
+    let order = order.verified();
+    let (_, events) = fx::sandbox_order(&release(), &order.terms, &order.nonce, 0x55);
+    let mut rows = events.to_vec();
+    for e in &mut rows {
+        e.src_dapp_id = hex::encode(&order.order[..32]);
+        e.src_account = hex::encode(&order.order[32..]);
+        e.topics[0] = hex::encode(order.order);
+        for f in &mut e.fields {
+            if f.name == "init_data_hash" {
+                f.value = Some(hex::encode(order.init_hash));
+            }
+        }
     }
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b.extend_from_slice(&(order.salt.len() as u16).to_le_bytes());
-    b.extend_from_slice(&(order.init_bytes.len() as u32).to_le_bytes());
-    b.extend_from_slice(&[0; 16]);
-    assert_eq!(b.len(), 288);
-    b.extend_from_slice(&order.salt);
-    b.extend_from_slice(&order.init_bytes);
-    b
-}
-
-fn created(order: &Prepared) -> (Event, Inbound) {
-    let a = order.address;
-    let event = event(
-        &a,
-        tee_seller::sandbox::ORDER_CREATED,
-        vec![hex::encode(a), hex::encode(release().order_package)],
+    rows[1].parts.clear();
+    fx::numbered(&mut rows[1], "tee.sandbox.order_init", init, &[]);
+    rows.push(event(
+        &order.order,
+        tee_seller::sandbox::ORDER_FUNDED,
+        vec![hex::encode(order.order)],
         vec![
+            field(
+                "payer",
+                "address",
+                &format!(
+                    "{}:{}",
+                    hex::encode(&order.payer[..32]),
+                    hex::encode(&order.payer[32..])
+                ),
+            ),
             field("rent", "u128", &order.rent.to_string()),
-            field("terms_sha256", "data", &hex::encode(order.terms_sha256)),
+        ],
+    ));
+    let mut authority = event(
+        &order.payer,
+        tee_market_api::wallet_account::OPERATIONAL_KEY_EVENT,
+        vec![hex::encode(order.payer)],
+        vec![
+            field(
+                "deployment_nonce",
+                "data",
+                &hex::encode(order.funding_wallet.deployment_nonce),
+            ),
+            field("generation", "u64", "1"),
+            field("migrate_boosts", "u64", "0"),
+            field("operational_key", "data", &hex::encode(public(WALLET))),
+            field(
+                "owner",
+                "address",
+                &format!("{}:{}", "99".repeat(32), "99".repeat(32)),
+            ),
+            field("version", "u64", "1"),
+            field(
+                "wallet_id",
+                "data",
+                &hex::encode(order.funding_wallet.wallet_id),
+            ),
         ],
     );
-    let inbound = Inbound {
-        hash: [0xaa; 32],
-        source: None,
-        destination: split(&a),
-        signer: Some(public(CUSTOMER)),
-        method_id: 0,
-        deploy: true,
-        body: deploy_body(order),
-        event_index: 1,
-    };
-    (event, inbound)
+    authority.kind = "EXTERNAL".into();
+    rows.push(authority);
+    let mut events = rows;
+    events.iter_mut().for_each(|e| e.time = synthetic::NOW);
+    events
+}
+
+/// The `avm.account.init` of the K1 wallet `account` of stable ID `key`, the event 4 of the transaction
+/// `[0xc1; 32]` in the block `[block; 32]`.
+fn install(order: &Prepared, wallet: &A64, key: &[u8; 32]) -> Event {
+    let payer = order.payer;
+    let id = tee_seller::daughter_chain::session_wallet_id(&payer, &order.address);
+    let mut e = event(
+        wallet,
+        tee_market_api::wallet_account::OPERATIONAL_KEY_EVENT,
+        vec![hex::encode(wallet)],
+        vec![
+            field(
+                "deployment_nonce",
+                "data",
+                &hex::encode(&order.address[..32]),
+            ),
+            field("generation", "u64", "1"),
+            field("migrate_boosts", "u64", "0"),
+            field("operational_key", "data", &hex::encode(key)),
+            field(
+                "owner",
+                "address",
+                &format!(
+                    "{}:{}",
+                    hex::encode(&payer[..32]),
+                    hex::encode(&payer[32..])
+                ),
+            ),
+            field("version", "u64", "1"),
+            field("wallet_id", "data", &hex::encode(id)),
+        ],
+    );
+    e.kind = "INTERNAL".into();
+    e.seq = 5;
+    e
+}
+fn wallet_init(account: &A64, key: &[u8; 32], block: u8) -> Event {
+    let salt = field("salt", "data", &hex::encode(key));
+    let r = release();
+    let shared = sbc3::shared(&r.network, &r.market_package_vector).unwrap();
+    let package = field("package", "data", &hex::encode(shared.ids.packages.wallet));
+    let selected = field("selected_code", "data", &"05".repeat(32));
+    let hash = field(
+        "init_data_hash",
+        "data",
+        &hex::encode(sandbox_records::crypto::blake3(
+            &tee_market_api::k1::shared_init(&shared),
+        )),
+    );
+    Event {
+        block_id: hex::encode([block; 32]),
+        tx_hash: hex::encode([0xc1; 32]),
+        seq: 4,
+        ..event(
+            account,
+            crate::lifecycle::ACCOUNT_INIT,
+            vec![],
+            vec![salt, package, selected, hash],
+        )
+    }
 }
 
 fn registration() -> Registration {
@@ -229,15 +323,34 @@ fn registration() -> Registration {
 }
 
 fn origin() -> Origin {
-    Origin::parse("https://203.0.113.7:8700").unwrap()
+    Origin::parse("https://203.0.113.7:23456").unwrap()
+}
+
+/// The address box of `at` in a Session of `lease` for the access key: one box for one address, as
+/// every world of a test is the same delivery.
+fn sealed(lease: &A64, at: Origin) -> [u8; address::LEN] {
+    static BOXES: Mutex<BTreeMap<(A64, String), [u8; address::LEN]>> = Mutex::new(BTreeMap::new());
+    let mut boxes = BOXES.lock().unwrap();
+    *boxes.entry((*lease, at.text())).or_insert_with(|| {
+        let to = SocketAddr::new(at.0, at.1);
+        address::seal(&public(ACCESS), address::SESSION, lease, to).unwrap()
+    })
 }
 
 #[path = "../../../tests/sandbox/synthetic_daughter.rs"]
 mod synthetic;
 
 use tee_seller::method_id;
+use tee_seller::sandbox::Closed as SandboxClosed;
 #[path = "../../../tests/sandbox/daughter_chain_events.rs"]
 mod fx;
+
+mod answers;
+mod disclosure;
+mod interrupted_create;
+mod long_lease;
+mod reconnect;
+mod withheld;
 
 const MINER: [u8; 32] = [0x33; 32];
 
@@ -284,7 +397,7 @@ fn k3() -> A64 {
 
 /// The proved K3 facts that authorize RELEASE_ID: its admission with the manifest digest and the
 /// effective V2 CSP entry of its designated VLEK miner release.
-fn k3_facts() -> Vec<fx::Proved> {
+fn k3_facts() -> Vec<Event> {
     let mut e = vec![fx::daughter_admitted(
         &k3(),
         &RELEASE_ID,
@@ -292,7 +405,7 @@ fn k3_facts() -> Vec<fx::Proved> {
         "snp",
         Some(MINER),
     )];
-    e.extend(fx::miner_release(&k3(), &MINER, &[synthetic::CSP_ID]));
+    e.push(fx::miner_release(&k3(), &MINER, &[synthetic::CSP_ID]));
     e
 }
 
@@ -302,7 +415,7 @@ fn snp_verifier() -> A64 {
     tee_seller::daughter_chain::verifier(&release(), "snp").unwrap()
 }
 
-fn initial_selection() -> fx::Proved {
+fn initial_selection() -> Event {
     fx::account_init(&snp_verifier(), &[0x5d; 32], &pinned_wasm().1)
 }
 
@@ -324,7 +437,7 @@ fn policy_wasm(
 
 /// Extensions X12: the parent's historical appraisal view of the proved selection and K3 facts.
 fn view() -> AppraisalView {
-    let at = |(e, i): &fx::Proved| tee_seller::daughter_chain::checkpoint(e, i).unwrap();
+    let at = |e: &Event| tee_seller::daughter_chain::checkpoint(e).unwrap();
     let mut admissions: Vec<Checkpoint> = k3_facts().iter().map(at).collect();
     admissions.sort_by_key(|c| (c.block_id, c.transaction_id, c.event_index));
     admissions.dedup();
@@ -335,7 +448,7 @@ fn view() -> AppraisalView {
             selection: at(&initial_selection()),
             selected_code_id: [0x5d; 32],
             code_hash: pinned_wasm().1,
-            policy_sha256: [0x5f; 32],
+            policy_sha256: tee_miner_verifier::policy_hash(&synthetic::trust()).unwrap(),
         }],
         admissions,
     }
@@ -399,6 +512,22 @@ fn opening_on<T: Record + Clone>(
     }
 }
 
+/// The opening of a report of the chain of `synthetic-kds-crl`, with its revocation list `crl`.
+fn listed<T: Record + Clone>(
+    record: &T,
+    stage: u8,
+    challenge: [u8; 32],
+    crl: &[u8],
+) -> AttestationOpening<T> {
+    let data = sbc3::report_data(stage, &challenge, &record.sha256());
+    AttestationOpening {
+        record: record.clone(),
+        challenge,
+        evidence: synthetic::listed_attestation(&data),
+        collateral: vec![synthetic::listed_collateral(crl)],
+    }
+}
+
 fn boot(spki: [u8; 32]) -> Boot {
     Boot {
         network: release().network,
@@ -411,6 +540,7 @@ fn boot(spki: [u8; 32]) -> Boot {
         profile: profile(),
         tls_spki_sha256: spki,
         endpoint: origin(),
+        nonce: [0x2b; 32],
         key: BootKey::AssignmentPubkey(public(DIRECT)),
     }
 }
@@ -422,6 +552,12 @@ struct World {
     evidence: DeliveryEvidence,
     delivery: Delivery,
     certificate: [u8; sbc3::CERT_LEN],
+    /// The replacements that the daughter presents.
+    rekeys: Vec<RekeyOpening>,
+    /// The chain time of the delivery.
+    starts_at: u64,
+    /// The revocation list of a daughter on the chain of [`listed`], in its live openings.
+    live_list: Option<&'static [u8]>,
 }
 
 fn world() -> World {
@@ -445,7 +581,7 @@ fn world_of(
         terms_sha256: order.terms_sha256,
         challenge: [0x51; 32],
         seller_wallet: seller_wallet(),
-        parent_addresses: Vec::new(),
+        parent_addresses_sha256: sandbox_records::parent_addresses_sha256(&[], &[0; 32]),
     };
     let manifest = Session {
         network: release().network,
@@ -461,7 +597,7 @@ fn world_of(
         artifacts: artifacts(),
         accounting_pubkey: public(ACCOUNTING),
         tls_spki_sha256: SPKI,
-        endpoint: origin(),
+        endpoint: sealed(&order.address, origin()),
         inference: None,
     };
     let h = assignment.sha256();
@@ -486,6 +622,9 @@ fn world_of(
         evidence,
         delivery,
         certificate: [0; sbc3::CERT_LEN],
+        rekeys: vec![],
+        starts_at: synthetic::NOW,
+        live_list: None,
     };
     w.sign();
     w
@@ -499,7 +638,7 @@ impl World {
             scope: sbc3::scope(&r.network, &self.order.address, &seller_wallet()),
             issued_at: 1_000,
             digest: self.delivery.sha256(),
-            aux: public(SELLER),
+            aux: SELLER_ID,
         };
         let signature = key(PARENT).sign(&sha256(&preimage.to_bytes())).to_bytes();
         self.certificate = Certificate {
@@ -520,82 +659,51 @@ impl World {
         c
     }
 
-    fn delivered(&self) -> (Event, Inbound) {
-        let a = self.order.address;
-        let w = seller_wallet();
-        let event = event(
-            &a,
-            tee_seller::sandbox::LEASE_DELIVERED,
-            vec![hex::encode(a)],
-            vec![
-                field("data_sha256", "data", &hex::encode(sha256(&self.opening()))),
-                field("ends_at", "u64", &ENDS_AT.to_string()),
-                field("rent", "u128", &self.order.rent.to_string()),
-                field(
-                    "seller_wallet",
-                    "address",
-                    &format!("{}:{}", hex::encode(&w[..32]), hex::encode(&w[32..])),
-                ),
-                field("starts_at", "u64", "2000"),
-            ],
-        );
-        let mut content = self.carrier().to_vec();
+    fn delivered(&self) -> Event {
         let opening = self.opening();
-        content.extend_from_slice(&(opening.len() as u32).to_le_bytes());
-        content.extend_from_slice(&opening);
-        let mut body = (content.len() as u32).to_le_bytes().to_vec();
-        body.extend_from_slice(&content);
-        let inbound = Inbound {
-            hash: [0xbb; 32],
-            source: Some(split(&w)),
-            destination: split(&a),
-            signer: None,
-            method_id: tee_seller::method_id("stream.invoice"),
-            deploy: false,
-            body,
-            event_index: 0,
+        let carrier = sbc3::Carrier {
+            registration: registration(),
+            certificate: self.certificate,
+            delivery: Some(&opening),
         };
-        (event, inbound)
+        let (order, rent) = (&self.order.address, self.order.rent);
+        let lease = (self.starts_at, ENDS_AT);
+        let mut event = fx::sandbox_delivered(order, &seller_wallet(), &carrier, lease, rent, 0x44);
+        event.time = synthetic::NOW;
+        event
     }
 
-    fn closed(&self, delivered: bool) -> (Event, Inbound) {
-        let a = self.order.address;
-        let event = event(
-            &a,
-            tee_seller::sandbox::LEASE_CLOSED,
-            vec![hex::encode(a)],
-            vec![
-                field("closed_at", "u64", "3000"),
-                field("delivered", "u64", &u64::from(delivered).to_string()),
-                field("refund", "u128", "0"),
-            ],
-        );
-        let inbound = Inbound {
-            hash: [0xcc; 32],
-            source: Some(split(
-                &sbc3::wallet(
-                    &[1; 32],
-                    &[2; sandbox_records::sbc3::VECTOR_LEN],
-                    &public(CUSTOMER),
-                )
-                .unwrap(),
-            )),
-            destination: split(&a),
-            signer: None,
-            method_id: tee_seller::method_id("sandbox.close"),
-            deploy: false,
-            // G12: the ABI bytes carrier of the canonical body `{}`.
-            body: vec![2, 0, 0, 0, b'{', b'}'],
-            event_index: 0,
-        };
-        (event, inbound)
+    /// The bill of a close ten seconds after the delivery, or of a pending order.
+    fn bill(&self, delivered: bool) -> Closed {
+        let rent = self.order.rent;
+        if !delivered {
+            return Closed {
+                closed_at: 3000,
+                rent_refund: rent,
+                refund: rent,
+                ..Closed::default()
+            };
+        }
+        Closed {
+            delivered,
+            closed_at: self.starts_at + 10,
+            starts_at: self.starts_at,
+            ends_at: ENDS_AT,
+            paid: 50,
+            rent_refund: rent - 50,
+            refund: rent - 43,
+        }
+    }
+
+    fn closed(&self, delivered: bool) -> Event {
+        fx::sandbox_closed(&self.order.address, &self.bill(delivered), 0x45)
     }
 
     /// M G11: the customer wallet's `tee.call.failed` of its `sandbox.close` to the order.
-    fn close_failed(&self, status: u64, nonce: u64) -> (Event, Inbound) {
+    fn close_failed(&self, status: u64, nonce: u64) -> Event {
         let wallet = customer_wallet();
         let a = self.order.address;
-        let event = event(
+        event(
             &wallet,
             tee_seller::sandbox::CALL_FAILED,
             vec![hex::encode(wallet)],
@@ -608,24 +716,50 @@ impl World {
                     &format!("{}:{}", hex::encode(&a[..32]), hex::encode(&a[32..])),
                 ),
             ],
-        );
-        let inbound = Inbound {
-            hash: [0xcd; 32],
-            source: Some(split(&a)),
-            destination: split(&wallet),
-            signer: None,
-            method_id: tee_seller::method_id("sandbox.close"),
-            deploy: false,
-            body: vec![0; 4],
-            event_index: 0,
-        };
-        (event, inbound)
+        )
     }
 
     fn selected(&self) -> crate::lifecycle::VerifiedDelivery {
-        let (event, inbound) = self.delivered();
+        let event = self.delivered();
         let delivered = tee_seller::sandbox::lease_delivered(&event, &self.order.address).unwrap();
-        verified_delivery(&release(), &self.order, &delivered, &inbound).unwrap()
+        verified_delivery(&release(), &self.order, &delivered, &event).unwrap()
+    }
+
+    /// X12: the order's acceptance of `opening` through the selected seller's `sandbox.rekey`.
+    fn rekeyed(&self, opening: &RekeyOpening) -> Event {
+        let a = self.order.address;
+        let (record, session) = (&opening.record, &opening.evidence.session.record);
+        let mut event = event(
+            &a,
+            tee_seller::sandbox::REKEY,
+            vec![hex::encode(a)],
+            vec![
+                field("binding_sha256", "data", &hex::encode(record.sha256())),
+                field("boot_sha256", "data", &hex::encode(record.boot_sha256)),
+                field(
+                    "evidence_sha256",
+                    "data",
+                    &hex::encode(record.evidence_sha256),
+                ),
+                field("generation", "u64", &record.generation.to_string()),
+                field("session_sha256", "data", &hex::encode(session.sha256())),
+                field("signature", "data", &hex::encode(opening.signature)),
+            ],
+        );
+        fx::numbered(
+            &mut event,
+            "tee.sandbox.session",
+            &session.to_canonical(),
+            &[],
+        );
+        event
+    }
+
+    /// The Session of the binding that the daughter presents as its current one.
+    fn session(&self) -> &Session {
+        self.rekeys
+            .last()
+            .map_or(&self.delivery.manifest, |r| &r.evidence.session.record)
     }
 }
 
@@ -635,8 +769,8 @@ impl World {
 fn the_order_is_built_and_derived_before_funding() {
     let order = prepared();
     let r = release();
-    assert_eq!(order.init.network, r.network);
-    assert_eq!(order.init.terms.customer_pubkey, public(CUSTOMER));
+    assert_eq!(order.init.order.network, r.network);
+    assert_eq!(order.init.order.terms.customer_pubkey, public(CUSTOMER));
     assert_eq!(
         order.init_hash,
         sandbox_records::crypto::blake3(&order.init_bytes)
@@ -652,7 +786,8 @@ fn the_order_is_built_and_derived_before_funding() {
     );
     assert_eq!(&order.salt[..13], b"sandbox.order");
     assert_eq!(order.rent, 300);
-    assert_eq!(order.principal, 300 + 7);
+    let fees = tee_seller::sandbox::order_fees();
+    assert_eq!(order.principal, 2_000_000_000 + 300 + fees + 60 * 979);
 }
 
 /// GOSH Sandbox §4 "Customer BYOP", Interfaces §2 Terms: the customer's BYOP selection is
@@ -661,7 +796,7 @@ fn the_order_is_built_and_derived_before_funding() {
 #[test]
 fn byop_is_bound_by_terms_and_excludes_inference() {
     let base = prepared();
-    assert!(!base.init.terms.byop);
+    assert!(!base.init.order.terms.byop);
     let byop = prepare(
         &release(),
         &Request {
@@ -673,11 +808,11 @@ fn byop_is_bound_by_terms_and_excludes_inference() {
         },
     )
     .unwrap();
-    assert!(byop.init.terms.byop);
+    assert!(byop.init.order.terms.byop);
     assert!(String::from_utf8(byop.init_bytes.clone())
         .unwrap()
         .contains(r#""byop":true"#));
-    assert_eq!(byop.terms_sha256, byop.init.terms.sha256());
+    assert_eq!(byop.terms_sha256, byop.init.order.terms.sha256());
     assert_ne!(byop.terms_sha256, base.terms_sha256);
     assert_ne!(byop.address, base.address);
     assert_eq!((byop.rent, byop.principal), (base.rent, base.principal));
@@ -697,7 +832,7 @@ fn byop_is_bound_by_terms_and_excludes_inference() {
 #[test]
 fn the_order_binds_the_one_selected_seller() {
     let p = prepare(&release(), &request()).unwrap();
-    assert_eq!(p.init.terms.seller_wallet, seller_wallet());
+    assert_eq!(p.init.order.terms.seller_wallet, seller_wallet());
     assert_eq!(p.rent, 60 * 5);
     let other = prepare(
         &release(),
@@ -726,7 +861,7 @@ fn invalid_requests_are_refused_before_funding_and_covered_is_committed() {
     let mut covered = inference_request();
     covered.features.covered_referral = true;
     let p = prepare(&release(), &covered).unwrap();
-    assert!(p.init.terms.referral_policy.covered);
+    assert!(p.init.order.terms.referral_policy.covered);
     assert!(String::from_utf8(p.init_bytes.clone())
         .unwrap()
         .contains(r#""referral_policy":{"covered":true}"#));
@@ -746,12 +881,12 @@ fn invalid_requests_are_refused_before_funding_and_covered_is_committed() {
     };
     assert_eq!(prepare(&release(), &covered), Err(Error::Invalid));
     let zero = Request {
-        minutes: 0,
+        seconds: 0,
         ..request()
     };
     assert_eq!(prepare(&release(), &zero), Err(Error::Invalid));
     let overflow = Request {
-        price_per_minute: u128::MAX,
+        price_per_second: u128::MAX,
         ..request()
     };
     assert_eq!(prepare(&release(), &overflow), Err(Error::Invalid));
@@ -772,7 +907,7 @@ fn invalid_requests_are_refused_before_funding_and_covered_is_committed() {
 #[test]
 fn the_delivery_is_read_from_the_linked_finalized_transaction() {
     let w = world();
-    let events = [created(&w.order), w.delivered()];
+    let events = [created(&w.order), vec![w.delivered()]].concat();
     let Lifecycle::Active(selected) = observe(&release(), &w.order, &events).unwrap() else {
         panic!("not active");
     };
@@ -785,13 +920,13 @@ fn the_delivery_is_read_from_the_linked_finalized_transaction() {
         Lifecycle::Absent
     );
     assert_eq!(
-        observe(&release(), &w.order, &[created(&w.order)]).unwrap(),
+        observe(&release(), &w.order, &created(&w.order)).unwrap(),
         Lifecycle::Pending
     );
     let closed = observe(
         &release(),
         &w.order,
-        &[created(&w.order), w.delivered(), w.closed(true)],
+        &[created(&w.order), vec![w.delivered(), w.closed(true)]].concat(),
     );
     assert!(matches!(
         closed,
@@ -807,33 +942,23 @@ fn the_daughter_reads_the_order_at_its_lease_from_the_first_proven_event() {
     let w = world();
     let lease = w.order.address;
     assert_eq!(observe_lease(&release(), &lease, &[]).unwrap(), None);
-    let (order, state) = observe_lease(&release(), &lease, &[created(&w.order)])
+    let (order, state) = observe_lease(&release(), &lease, &created(&w.order))
         .unwrap()
         .unwrap();
     assert_eq!((order, state), (w.order.verified(), Lifecycle::Pending));
-    // The VM's `avm.account.init` of the deploy is the order's first event (seq 0), the created
-    // event its second (§2; AVM effect materializer: the mandatory init event is seq 0).
-    let (created_event, deploy) = created(&w.order);
-    let mut init = event(&lease, "avm.account.init", vec![], vec![]);
-    init.kind = "INTERNAL".into();
-    init.seq = 0;
-    let events = [
-        (init.clone(), deploy.clone()),
-        (created_event.clone(), deploy.clone()),
-        w.delivered(),
-    ];
+    // The VM's `avm.account.init` of the deploy is the order's first event, the created event its
+    // second (§2).
+    let init = created(&w.order).swap_remove(0);
+    let events = [created(&w.order), vec![w.delivered()]].concat();
     let Some((_, Lifecycle::Active(selected))) =
         observe_lease(&release(), &lease, &events).unwrap()
     else {
         panic!("not active");
     };
     assert_eq!(selected.delivery, w.delivery);
-    assert_eq!(
-        observe_lease(&release(), &lease, &[(init, deploy)]).unwrap(),
-        None
-    );
+    assert_eq!(observe_lease(&release(), &lease, &[init]).unwrap(), None);
     // Another order's created event, or no created event before the delivery.
-    assert!(observe_lease(&release(), &[0x52; 64], &[created(&w.order)]).is_err());
+    assert!(observe_lease(&release(), &[0x52; 64], &created(&w.order)).is_err());
     assert_eq!(
         observe_lease(&release(), &lease, &[w.delivered()]).unwrap(),
         None
@@ -843,9 +968,12 @@ fn the_daughter_reads_the_order_at_its_lease_from_the_first_proven_event() {
 #[test]
 fn an_arbitrary_event_or_altered_delivery_is_refused() {
     let w = world();
-    let refused = |delivered: (Event, Inbound)| {
-        observe(&release(), &w.order, &[created(&w.order), delivered]).is_err()
+    let refused = |delivered: Event| {
+        let events = [created(&w.order), vec![delivered]].concat();
+        observe(&release(), &w.order, &events).is_err()
     };
+    const CARRIER: &str = "tee.sandbox.delivery_carrier";
+    const DELIVERY: &str = "tee.sandbox.delivery";
     // Delivered before created, or a created event of another order.
     assert!(observe(&release(), &w.order, &[w.delivered()]).is_err());
     let other = prepare(
@@ -856,31 +984,40 @@ fn an_arbitrary_event_or_altered_delivery_is_refused() {
         },
     )
     .unwrap();
-    assert!(observe(&release(), &w.order, &[created(&other)]).is_err());
-    // The linked transaction is not the selected seller's stream.invoice to this order.
-    let (e, mut i) = w.delivered();
-    i.source = Some(([0x52; 32], [0x52; 32]));
-    assert!(refused((e, i)));
-    let (e, mut i) = w.delivered();
-    i.method_id = tee_seller::method_id("sandbox.close");
-    assert!(refused((e, i)));
-    // The trailer is truncated or the length disagrees.
-    let (e, mut i) = w.delivered();
-    i.body.pop();
-    assert!(refused((e, i)));
+    assert!(observe(&release(), &w.order, &created(&other)).is_err());
+    // A part of the carrier or of the Delivery is missing.
+    for name in [CARRIER, DELIVERY] {
+        let mut e = w.delivered();
+        let at = e.parts.iter().position(|part| part.event_name == name);
+        e.parts.remove(at.unwrap());
+        assert!(refused(e), "{name}");
+    }
+    // The carrier or the Delivery is truncated.
+    let carrier = hex::encode(w.carrier());
+    let cut = fx::with_field(&w.delivered(), "carrier", &carrier[2..]);
+    assert!(refused(cut));
+    let opening = w.opening();
+    let delivery_of = |opening: &[u8]| {
+        let mut e = w.delivered();
+        e.parts.retain(|part| part.event_name != DELIVERY);
+        fx::numbered(&mut e, DELIVERY, opening, &[]);
+        e
+    };
+    assert!(!refused(delivery_of(&opening)));
+    assert!(refused(delivery_of(&opening[..opening.len() - 1])));
     // An altered Delivery byte breaks the digest.
-    let (e, mut i) = w.delivered();
-    let last = i.body.len() - 3;
-    i.body[last] ^= 1;
-    assert!(refused((e, i)));
+    let mut altered = opening.clone();
+    *altered.iter_mut().nth_back(2).unwrap() ^= 1;
+    assert!(refused(delivery_of(&altered)));
     // A certificate not signed by the stamped parent.
-    let (e, mut i) = w.delivered();
-    i.body[4 + 121 + 140] ^= 1;
-    assert!(refused((e, i)));
+    let mut altered = w.carrier();
+    altered[121 + 140] ^= 1;
+    let altered = hex::encode(altered);
+    assert!(refused(fx::with_field(&w.delivered(), "carrier", &altered)));
     // A digest other than the event's.
-    let (mut e, i) = w.delivered();
+    let mut e = w.delivered();
     e.fields[0].value = Some("0d".repeat(32));
-    assert!(refused((e, i)));
+    assert!(refused(e));
     // An aux key whose wallet is not the delivering seller's.
     let mut other = w.clone();
     let mut preimage = Certificate::parse(&other.certificate).unwrap().preimage;
@@ -897,16 +1034,16 @@ fn an_arbitrary_event_or_altered_delivery_is_refused() {
     other.sign();
     assert!(refused(other.delivered()));
     // A rent other than the committed one.
-    let (mut e, i) = w.delivered();
+    let mut e = w.delivered();
     e.fields[2].value = Some("1".into());
-    assert!(refused((e, i)));
+    assert!(refused(e));
     // A complete delivery whose seller is not the one the order's Terms select.
-    let (e, i) = w.delivered();
+    let e = w.delivered();
     let delivered = tee_seller::sandbox::lease_delivered(&e, &w.order.address).unwrap();
     let mut order = w.order.verified();
     order.terms.seller_wallet = [0x52; 64];
     assert_eq!(
-        verified_delivery_of(&release(), &order, &delivered, &i),
+        verified_delivery_of(&release(), &order, &delivered, &e),
         Err(Error::Unverified("delivery opening"))
     );
 }
@@ -960,11 +1097,6 @@ fn rekey_of(
     session: AttestationOpening<Session>,
     recheck: Option<Checkpoint>,
 ) -> RekeyOpening {
-    let view = AppraisalView {
-        decision_block: [0x63; 32],
-        policies: vec![],
-        admissions: vec![],
-    };
     let authorization = RekeyAuthorization {
         network: release().network,
         lease: w.order.address,
@@ -976,8 +1108,8 @@ fn rekey_of(
         session_challenge: session.challenge,
         boot_sha256: boot.record.sha256(),
         session_sha256: session.record.sha256(),
-        boot_view: view.clone(),
-        session_view: view,
+        boot_view: view(),
+        session_view: view(),
         recheck,
     };
     let evidence = RekeyEvidence {
@@ -1004,10 +1136,25 @@ fn rekey_of(
 }
 
 fn rekey(w: &World, generation: u64, previous: [u8; 32], spki: [u8; 32]) -> RekeyOpening {
-    let boot = boot(spki);
+    rekey_at(w, generation, previous, spki, origin())
+}
+
+/// [`rekey`] of a daughter that is now at `endpoint`.
+fn rekey_at(
+    w: &World,
+    generation: u64,
+    previous: [u8; 32],
+    spki: [u8; 32],
+    endpoint: Origin,
+) -> RekeyOpening {
+    let boot = Boot {
+        endpoint,
+        ..boot(spki)
+    };
     let session = Session {
         boot_sha256: boot.sha256(),
         tls_spki_sha256: spki,
+        endpoint: sealed(&w.order.address, endpoint),
         ..w.delivery.manifest.clone()
     };
     rekey_of(
@@ -1026,22 +1173,23 @@ fn the_replacement_lineage_names_the_current_binding() {
     let selected = w.selected();
     let first = rekey(&w, 1, w.delivery.sha256(), [0x71; 32]);
     let second = rekey(&w, 2, first.record.sha256(), [0x72; 32]);
+    let a = platform();
     let current = session::current_binding(
         &selected,
         &w.evidence,
         &[first.clone(), second.clone()],
-        &platform(),
+        &[&a, &a],
         None,
     )
     .unwrap();
     assert_eq!(current.tls_spki_sha256, [0x72; 32]);
     assert_eq!(
-        session::current_binding(&selected, &w.evidence, &[], &platform(), None).unwrap(),
+        session::current_binding(&selected, &w.evidence, &[], &[], None).unwrap(),
         w.delivery.manifest
     );
     // Skipped generation, wrong predecessor, wrong signer, a changed bound field.
     let check = |chain: &[RekeyOpening]| {
-        session::current_binding(&selected, &w.evidence, chain, &platform(), None)
+        session::current_binding(&selected, &w.evidence, chain, &[&a], None)
     };
     assert!(check(std::slice::from_ref(&second)).is_err());
     assert!(check(&[rekey(&w, 1, [0; 32], [0x71; 32])]).is_err());
@@ -1076,13 +1224,14 @@ fn module_delivery() -> fx::ModuleDelivery {
     let r = release();
     let (network, vector) = (&r.network, &r.market_package_vector);
     fx::ModuleDelivery {
+        release: r,
+        ordering_wallet_id: SELLER_ID,
         operator: OPERATOR,
-        module_wallet: sbc3::wallet(network, vector, &public(0x92)).unwrap(),
         code_store: k3(),
         nitro: tee_seller::daughter_chain::verifier(&r, "nitro").unwrap(),
         order_contract: sbc3::operator_order(network, vector, &OPERATOR).unwrap(),
         ordering: key(ORDERING),
-        ordering_wallet: sbc3::wallet(network, vector, &public(ORDERING)).unwrap(),
+        ordering_wallet: sbc3::wallet(network, vector, &SELLER_ID).unwrap(),
         module: key(0x92),
         order: 7,
         provider: 2,
@@ -1090,9 +1239,10 @@ fn module_delivery() -> fx::ModuleDelivery {
         module_release_id: [0x22; 32],
         generation: 3,
         lease: prepared().address,
-        seller_pubkey: public(SELLER),
+        seller_wallet_id: SELLER_ID,
         machine_id_sha256: [0x94; 32],
         hw_identity: synthetic::hw_identity(),
+        nitro_epoch: 0,
         deployed_at: 1_000,
     }
 }
@@ -1134,9 +1284,9 @@ fn module_platform() -> session::DaughterAppraiser {
 
 /// The proved R7, K3 and V12 events of the module delivery of `boot`.
 struct ModuleFacts {
-    r7: Vec<fx::Proved>,
-    k3: Vec<fx::Proved>,
-    nitro: Vec<fx::Proved>,
+    r7: Vec<Event>,
+    k3: Vec<Event>,
+    nitro: Vec<Event>,
 }
 
 impl ModuleFacts {
@@ -1234,7 +1384,7 @@ fn a_module_replacement_needs_the_recheck_of_the_original_delivery() {
     let new_boot = module_boot(&d, [0x71; 32]);
     let answer = d.tda2(1, original, new_boot.sha256());
     facts.nitro.push(d.rechecked(&answer, 14));
-    let at = tee_seller::daughter_chain::checkpoint(&facts.nitro[1].0, &facts.nitro[1].1).unwrap();
+    let at = tee_seller::daughter_chain::checkpoint(&facts.nitro[1]).unwrap();
     let rekey_with = |recheck| {
         let session = Session {
             boot_sha256: new_boot.sha256(),
@@ -1257,17 +1407,16 @@ fn a_module_replacement_needs_the_recheck_of_the_original_delivery() {
         &selected,
         &w.evidence,
         &[rekey_with(Some(at))],
-        &a,
+        &[&a],
         Some(&m),
     )
     .unwrap();
     assert_eq!(current.tls_spki_sha256, [0x71; 32]);
     // No recheck, or a locator that names no proved recheck of this Boot.
     let check =
-        |o: RekeyOpening| session::current_binding(&selected, &w.evidence, &[o], &a, Some(&m));
+        |o: RekeyOpening| session::current_binding(&selected, &w.evidence, &[o], &[&a], Some(&m));
     assert!(check(rekey_with(None)).is_err());
-    let elsewhere =
-        tee_seller::daughter_chain::checkpoint(&facts.nitro[0].0, &facts.nitro[0].1).unwrap();
+    let elsewhere = tee_seller::daughter_chain::checkpoint(&facts.nitro[0]).unwrap();
     assert!(check(rekey_with(Some(elsewhere))).is_err());
     // A recheck on the direct route.
     let dw = world();
@@ -1275,21 +1424,28 @@ fn a_module_replacement_needs_the_recheck_of_the_original_delivery() {
     let e = plain.evidence;
     let direct = rekey_of(&dw, 1, dw.delivery.sha256(), e.boot, e.session, Some(at));
     let chain = [direct];
-    assert!(
-        session::current_binding(&dw.selected(), &dw.evidence, &chain, &platform(), None).is_err()
-    );
+    let a = platform();
+    let current = session::current_binding(&dw.selected(), &dw.evidence, &chain, &[&a], None);
+    assert!(current.is_err());
 }
 
 // ---- The full client flow against doubles ----
 
 #[derive(Default)]
 struct ChainState {
-    visible: Vec<(Event, Inbound)>,
+    overtaken: bool,
+    visible: Vec<Event>,
+    installs: Vec<tee_seller::WalletCall>,
     funds: Vec<(A64, u128)>,
     deploys: usize,
     closes: usize,
     /// The outcomes of the next deploys; `Accepted` when none is queued.
     deploy_outcomes: Vec<Submission>,
+    /// The nonce of the next recorded transfer; the program ends before the transfer goes out; the
+    /// transfers that are over.
+    nonce: u64,
+    dies: bool,
+    settled: Vec<u64>,
     /// The SHELL balance of each address and whether its account is initialized.
     balance: BTreeMap<A64, u128>,
     initialized: bool,
@@ -1300,6 +1456,8 @@ struct ChainState {
     delivery_at_read: Option<usize>,
     /// The `after` of each proved read, by account.
     proved_after: Vec<(A64, Option<String>)>,
+    /// The K3 row that no Block Manager which answers has now.
+    k3_lacks: Option<usize>,
     /// The public key of the customer wallet key; `CUSTOMER`'s when unset.
     wallet: Option<[u8; 32]>,
     /// The status with which the order refuses the customer's close, if it does.
@@ -1307,7 +1465,7 @@ struct ChainState {
     /// M G11: the refusal names the close's W1 ingress nonce, not its method.
     refusal_nonce: bool,
     /// The customer wallet's `tee.call.failed` rows.
-    failures: Vec<(Event, Inbound)>,
+    failures: Vec<Event>,
     /// The queuing node's answer that the funding or the close was not consumed, once it gives
     /// one.
     not_consumed: Option<String>,
@@ -1318,15 +1476,38 @@ struct ChainState {
     /// The order and account reads that fail after each funding, deploy or close.
     fail_after_send: usize,
     failing_reads: usize,
+    /// The balance below which the order refuses its close, and whether the wallet cannot pay.
+    close_needs: u128,
+    poor: bool,
+    /// The requests so far, and those of them that get no answer: a top-up then never runs.
+    asked: usize,
+    lost: std::ops::Range<usize>,
+
+    /// The K3 contract for which the link is configured; that of the release when unset.
+    code_store: Option<A64>,
+    /// The hashes of the order's code and descriptor files; those of the release when unset.
+    order_code: Option<([u8; 32], [u8; 32])>,
     /// The time of the newest block, seconds; the synthetic evidence's time when unset.
     block_time: Option<u64>,
+    /// The refusals of the next rent payments.
+    rent_failures: Vec<Event>,
     /// Proved K3 facts and SNP verifier events beyond the admission and the selection.
-    k3_more: Vec<(Event, Inbound)>,
-    verifier_more: Vec<(Event, Inbound)>,
+    k3_more: Vec<Event>,
+    verifier_more: Vec<Event>,
     /// The module route's K3 facts in place of the direct route's, and the events of its other
     /// contracts.
-    module_k3: Option<Vec<(Event, Inbound)>>,
-    module_more: Vec<(A64, Vec<(Event, Inbound)>)>,
+    module_k3: Option<Vec<Event>>,
+    module_more: Vec<(A64, Vec<Event>)>,
+}
+
+impl ChainState {
+    fn unanswered(&mut self) -> crate::Result<()> {
+        self.asked += 1;
+        if self.lost.contains(&self.asked) {
+            return Err(Error::Transport("no answer".into()));
+        }
+        Ok(())
+    }
 }
 
 struct FakeChain {
@@ -1337,6 +1518,18 @@ struct FakeChain {
 
 #[async_trait]
 impl Chain for Arc<FakeChain> {
+    fn code_store(&self) -> A64 {
+        self.state.lock().unwrap().code_store.unwrap_or(k3())
+    }
+    fn order_code(&self) -> crate::Result<([u8; 32], [u8; 32])> {
+        let r = release();
+        let code = self.state.lock().unwrap().order_code;
+        Ok(code.unwrap_or((r.order_code_hash, r.order_descriptor_hash)))
+    }
+    fn order_fees(&self) -> u128 {
+        tee_seller::sandbox::order_fees()
+    }
+
     async fn fund(&self, to: &A64, value: u128) -> (Submission, Option<(String, String)>) {
         let mut s = self.state.lock().unwrap();
         s.funds.push((*to, value));
@@ -1347,6 +1540,46 @@ impl Chain for Arc<FakeChain> {
         let queued = (self.fund == Submission::Unknown).then(|| ("node".into(), "hash".into()));
         (self.fund, queued)
     }
+    async fn install_recorded(
+        &self,
+        call: tee_seller::WalletCall,
+        record: &mut (dyn FnMut(u64) -> std::result::Result<(), String> + Send),
+    ) -> Submission {
+        record(self.state.lock().unwrap().nonce).unwrap();
+        self.state.lock().unwrap().installs.push(call);
+        Submission::Unknown
+    }
+    async fn fund_recorded(
+        &self,
+        to: &A64,
+        value: u128,
+        record: &mut (dyn FnMut(u64) -> std::result::Result<(), String> + Send),
+    ) -> Submission {
+        let (nonce, dies) = {
+            let s = self.state.lock().unwrap();
+            (s.nonce, s.dies)
+        };
+        record(nonce).unwrap();
+        if self.state.lock().unwrap().unanswered().is_err() {
+            self.state.lock().unwrap().settled.push(nonce);
+            return Submission::Unknown;
+        }
+        if dies {
+            return Submission::Unknown;
+        }
+        self.fund(to, value).await.0
+    }
+    async fn never_ran(&self, _: &A64) -> bool {
+        self.state.lock().unwrap().overtaken
+    }
+    async fn settled(&self, _to: &A64, nonce: u64) -> bool {
+        let mut s = self.state.lock().unwrap();
+        s.unanswered().is_ok() && s.settled.contains(&nonce)
+    }
+    async fn can_open(&self, _principal: u128) -> bool {
+        !self.state.lock().unwrap().poor
+    }
+
     async fn message_status(&self, node: &str, message_hash: &str) -> Option<String> {
         assert_eq!((node, message_hash), ("node", "hash"));
         self.state.lock().unwrap().not_consumed.clone()
@@ -1362,11 +1595,24 @@ impl Chain for Arc<FakeChain> {
             return (Submission::Refused, None);
         }
         s.initialized = true;
-        s.visible.push(created(order));
+        s.visible.extend(created(order).into_iter().take(2));
+        (Submission::Accepted, None)
+    }
+    async fn pay_rent(
+        &self,
+        order: &Prepared,
+    ) -> (Submission, Option<u64>, Option<(String, String)>) {
+        let mut s = self.state.lock().unwrap();
+        assert_eq!(order.payer, customer_wallet());
+        if let Some(failed) = s.rent_failures.pop() {
+            s.failures.push(failed);
+            return (Submission::Accepted, Some(0), None);
+        }
+        s.visible.push(created(order)[2].clone());
         if s.delivery_at_read.is_none() {
             s.visible.push(self.world.delivered());
         }
-        (Submission::Accepted, None)
+        (Submission::Accepted, Some(0), None)
     }
     async fn close(&self, _order: &A64) -> (Submission, Option<u64>, Option<(String, String)>) {
         let mut s = self.state.lock().unwrap();
@@ -1381,7 +1627,11 @@ impl Chain for Arc<FakeChain> {
             );
         }
         // The wallet consumes the external; the order's refusal comes back as G11.
-        match (s.close_refusal, s.refusal_nonce) {
+        let short = s.balance.get(_order).copied().unwrap_or(0) < s.close_needs;
+        let refusal = s.close_refusal.or(short.then_some(1007));
+        let delivered = "tee.sandbox.lease_delivered";
+        let delivered = s.visible.iter().any(|e| e.event_name == delivered);
+        match (refusal, s.refusal_nonce) {
             (Some(status), false) => s.failures.push(self.world.close_failed(status, nonce)),
             (Some(status), true) => {
                 // Another call's refusal first: it is not this close's outcome.
@@ -1389,7 +1639,7 @@ impl Chain for Arc<FakeChain> {
                     .push(self.world.close_failed(status + 1, nonce + 100));
                 s.failures.push(self.world.close_failed(status, nonce));
             }
-            (None, _) => s.visible.push(self.world.closed(true)),
+            (None, _) => s.visible.push(self.world.closed(delivered)),
         }
         (Submission::Accepted, Some(nonce), None)
     }
@@ -1397,8 +1647,9 @@ impl Chain for Arc<FakeChain> {
         &self,
         _order: &A64,
         after: Option<String>,
-    ) -> crate::Result<(Vec<(Event, Inbound)>, Option<String>)> {
+    ) -> crate::Result<(Vec<Event>, Option<String>)> {
         let mut s = self.state.lock().unwrap();
+        s.unanswered()?;
         if s.failing_reads > 0 {
             s.failing_reads -= 1;
             return Err(Error::Transport("unreachable".into()));
@@ -1413,17 +1664,17 @@ impl Chain for Arc<FakeChain> {
             Some(s.visible.len().to_string()),
         ))
     }
-    async fn proved(
+    async fn account_events(
         &self,
         account: &A64,
         name: Option<&str>,
         after: Option<String>,
-    ) -> crate::Result<(Vec<(Event, Inbound)>, Option<String>)> {
-        self.state
-            .lock()
-            .unwrap()
-            .proved_after
-            .push((*account, after.clone()));
+    ) -> crate::Result<(Vec<Event>, Option<String>)> {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.unanswered()?;
+            s.proved_after.push((*account, after.clone()));
+        }
         // A network read: other tasks of the client run meanwhile.
         tokio::task::yield_now().await;
         let all = if *account == k3() {
@@ -1445,14 +1696,21 @@ impl Chain for Arc<FakeChain> {
         // A read names the events of one name, as on a network.
         let all: Vec<_> = all
             .into_iter()
-            .filter(|(e, _)| name.is_none_or(|n| e.event_name == n))
+            .filter(|e| name.is_none_or(|n| e.event_name == n))
             .collect();
         let from: usize = after.map_or(0, |a| a.parse().unwrap());
+        let lacks = self.state.lock().unwrap().k3_lacks;
+        if let Some(at) = lacks.filter(|_| *account == k3()) {
+            let there = (from..all.len()).filter(|row| *row != at);
+            let rows = there.map(|row| all[row].clone()).collect();
+            return Ok((rows, Some(at.to_string())));
+        }
         Ok((all[from..].to_vec(), Some(all.len().to_string())))
     }
     async fn account(&self, address: &A64) -> crate::Result<crate::sandbox::Account> {
         use crate::sandbox::Account;
         let mut s = self.state.lock().unwrap();
+        s.unanswered()?;
         if s.failing_reads > 0 {
             s.failing_reads -= 1;
             return Err(Error::Transport("unreachable".into()));
@@ -1464,15 +1722,15 @@ impl Chain for Arc<FakeChain> {
         })
     }
     async fn newest_block_time(&self) -> crate::Result<u64> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .block_time
-            .unwrap_or(synthetic::NOW))
+        let mut s = self.state.lock().unwrap();
+        s.unanswered()?;
+        Ok(s.block_time.unwrap_or(synthetic::NOW))
     }
     fn block_production(&self) -> std::time::Duration {
         self.state.lock().unwrap().period
+    }
+    fn payer_address(&self) -> A64 {
+        customer_wallet()
     }
     fn wallet_pubkey(&self) -> crate::Result<[u8; 32]> {
         Ok(self
@@ -1501,12 +1759,18 @@ struct Seen {
     requests: Vec<Sent>,
     access_challenge: Option<[u8; 32]>,
     live: Option<AttestationOpening<Session>>,
+    /// The next body of the original evidence is cut in transit.
+    cut_evidence: bool,
+    /// The recovery capsule of an inference order, given with the token.
+    capsule: Option<[u8; sbc3::CAPSULE_LEN]>,
 }
 
 /// The daughter supervisor double, holding the original evidence and the daughter's live key.
 struct Supervisor {
     world: World,
     spki: [u8; 32],
+    /// The access token this connection gives.
+    token: [u8; 32],
     seen: Arc<Mutex<Seen>>,
     /// The envd answers by path: (status, body), or `None` to cut the connection.
     envd: Answers,
@@ -1528,12 +1792,13 @@ impl Supervisor {
                 let mut r = Reader::new(body).unwrap();
                 let mut o = r.obj().unwrap();
                 let challenge: [u8; 32] = o.key("challenge").unwrap().hex().unwrap();
-                let live = opening_on(
-                    &self.world.delivery.manifest,
-                    sbc3::STAGE_SESSION,
-                    challenge,
-                    self.world.evidence.module.is_some(),
-                );
+                let session = self.world.session();
+                let vcek = self.world.evidence.module.is_some();
+                let stage = sbc3::STAGE_SESSION;
+                let live = match self.world.live_list {
+                    Some(crl) => listed(session, stage, challenge, crl),
+                    None => opening_on(session, stage, challenge, vcek),
+                };
                 seen.live = Some(live.clone());
                 Some((
                     200,
@@ -1553,37 +1818,41 @@ impl Supervisor {
                         network: release().network,
                         lease: scope.lease,
                         request_sha256: scope.sha256(),
-                        tls_spki_sha256: SPKI,
+                        tls_spki_sha256: self.world.session().tls_spki_sha256,
                         challenge: [0x99; 32],
                     };
                     seen.access_challenge = Some(access.challenge);
                     let live = seen.live.clone().unwrap();
                     let w = &self.world;
+                    let current = w.rekeys.last();
                     return Some((
                         200,
                         json_object(|o| {
                             access.encode(o.key("access"));
                             canon::hex(o.key("certificate"), &w.carrier());
-                            canon::hex(o.key("current_binding_sha256"), &w.delivery.sha256());
-                            canon::dec(o.key("current_generation"), 0u64);
+                            canon::hex(
+                                o.key("current_binding_sha256"),
+                                &current.map_or_else(|| w.delivery.sha256(), |r| r.record.sha256()),
+                            );
+                            canon::dec(o.key("current_generation"), w.rekeys.len() as u64);
                             w.delivery.encode(o.key("delivery"));
                             canon::hex(o.key("evidence_sha256"), &w.evidence.sha256());
                             canon::hex(o.key("live_sha256"), &live.sha256());
                         }),
                     ));
                 }
-                // Extensions X12.1: the read of the original evidence.
-                if body
-                    == session::read_request(
-                        &Scope {
-                            lease: self.world.order.address,
-                            delivery_sha256: self.world.delivery.sha256(),
-                        },
-                        "delivery",
-                        0,
-                    )
-                {
+                // Extensions X12.1: the reads of the original evidence and of each replacement.
+                let scope = Scope {
+                    lease: self.world.order.address,
+                    delivery_sha256: self.world.delivery.sha256(),
+                };
+                if body == session::read_request(&scope, "delivery", 0) {
                     return Some((200, self.world.evidence.to_canonical()));
+                }
+                for (generation, rekey) in (1..).zip(&self.world.rekeys) {
+                    if body == session::read_request(&scope, "rekey", generation) {
+                        return Some((200, rekey.to_canonical()));
+                    }
                 }
                 let mut r = Reader::new(body).unwrap();
                 let mut o = r.obj().unwrap();
@@ -1600,7 +1869,12 @@ impl Supervisor {
                 }
                 Some((
                     200,
-                    json_object(|o| canon::hex(o.key("access_token"), &[0x7a; 32])),
+                    json_object(|o| {
+                        canon::hex(o.key("access_token"), &self.token);
+                        if let Some(capsule) = &seen.capsule {
+                            canon::hex(o.key("recovery_capsule"), capsule);
+                        }
+                    }),
                 ))
             }
             other => self
@@ -1633,6 +1907,13 @@ impl Exchange for Supervisor {
         ));
         match self.answer(path, &body) {
             Some((status, answer)) => {
+                let mut seen = self.seen.lock().unwrap();
+                if seen.cut_evidence && answer == self.world.evidence.to_canonical() {
+                    seen.cut_evidence = false;
+                    sink(&answer[..answer.len() / 2]);
+                    return Err(Error::Transport("cut".into()));
+                }
+                drop(seen);
                 // Stream in small pieces, as a real connection may.
                 for chunk in answer.chunks(3) {
                     sink(chunk);
@@ -1654,11 +1935,16 @@ struct Opens {
 
 #[async_trait]
 impl Connector for Opens {
-    async fn open(&self, origin: &Origin) -> crate::Result<Box<dyn Exchange>> {
-        self.origins.lock().unwrap().push(*origin);
+    async fn open(&self, origin: &Origin, _: &SigningKey) -> crate::Result<Box<dyn Exchange>> {
+        let connection = {
+            let mut origins = self.origins.lock().unwrap();
+            origins.push(*origin);
+            origins.len() as u8
+        };
         Ok(Box::new(Supervisor {
             world: self.world.clone(),
             spki: *self.spki.lock().unwrap(),
+            token: [0x79 + connection; 32],
             seen: self.seen.clone(),
             envd: self.envd.clone(),
         }))
@@ -1708,6 +1994,40 @@ fn client_of(w: World, fund: Submission, envd: Answers) -> Doubles {
         manifests: vec![manifest()],
         proved: Default::default(),
     };
+    (client, chain, seen, opens)
+}
+
+/// The client of `w` on the module route: the proved rows of `facts`, an SNP verifier with the
+/// VCEK policy `snp` and a Nitro verifier whose policy has this time of effect and criticality.
+fn module_client(
+    w: World,
+    d: &fx::ModuleDelivery,
+    facts: &ModuleFacts,
+    snp: tee_miner_verifier::VerificationPolicy,
+    (effective_at, critical): (u64, bool),
+) -> Doubles {
+    let (mut client, chain, seen, opens) = client_of(w, Submission::Accepted, envd_answers());
+    let (snp, snp_hash) = policy_wasm(snp, 0, false);
+    let (nitro, nitro_hash) = fx::policy_wasm("nitro:*:*", effective_at, critical);
+    client.nitro_verifier_wasms = vec![nitro];
+    let trust = session::Trust {
+        critical_at: 0,
+        verifier_wasm: snp,
+    };
+    client.trust = BTreeMap::from([("snp".to_owned(), trust)]);
+    let manifest = manifest_with(None);
+    client.manifests = vec![manifest.clone()];
+    {
+        let mut s = chain.state.lock().unwrap();
+        let mut k3_rows = k3_facts();
+        k3_rows[0] = fx::daughter_admitted(&k3(), &RELEASE_ID, &sha256(&manifest), "snp", None);
+        k3_rows.extend(facts.k3.clone());
+        s.module_k3 = Some(k3_rows);
+        s.verifier_more = vec![fx::code_selected(&snp_verifier(), &[0x6d; 32], &snp_hash)];
+        let mut nitro_rows = vec![fx::account_init(&d.nitro, &[0x5d; 32], &nitro_hash)];
+        nitro_rows.extend(facts.nitro.clone());
+        s.module_more = vec![(d.order_contract, facts.r7.clone()), (d.nitro, nitro_rows)];
+    }
     (client, chain, seen, opens)
 }
 
@@ -1799,13 +2119,195 @@ async fn an_operation_names_its_workload_user_through_envds_own_selection() {
     assert!(user(&requests[n - 1]).is_empty());
 }
 
+/// GOSH Sandbox §2, Interfaces §4: the order that the customer funds holds exactly the network and
+/// the complete constructor of the release; another vector or network is another order address.
+#[test]
+fn the_order_holds_the_exact_network_and_vector_of_the_release() {
+    let mut ours = release();
+    ours.market_package_vector = core::array::from_fn(|i| i as u8).into();
+    let order = prepare(&ours, &request()).unwrap();
+    let vector: Vec<u8> = (0..352u16).map(|i| i as u8).collect();
+    assert_eq!(order.init.order.market_package_vector[..], vector[..]);
+    assert_eq!(order.init.order.network, [1; 32]);
+    let mut other = ours;
+    other.market_package_vector = changed_package(&other, 351);
+    assert_ne!(prepare(&other, &request()).unwrap().address, order.address);
+    let mut other = ours;
+    other.network[31] ^= 1;
+    assert_ne!(prepare(&other, &request()).unwrap().address, order.address);
+}
+
+#[tokio::test]
+async fn pending_rental_payment_survives_restart() {
+    let dir = std::env::temp_dir().join(format!("rental-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (mut client, chain, _, _) = client(Submission::Accepted, envd_answers());
+    let order = prepared();
+    {
+        let mut state = chain.state.lock().unwrap();
+        state.initialized = true;
+        state.balance.insert(order.address, 7);
+    }
+    for _ in 0..2 {
+        client.proved = crate::sandbox::ProvedEvents::with_funding_dir(dir.clone());
+        client.restore_order(&order).await.unwrap();
+        chain.state.lock().unwrap().balance.insert(order.address, 7);
+    }
+    let due = 2_000_000_000 + HELD;
+    let funds = || chain.state.lock().unwrap().funds.clone();
+    let set = |balance| {
+        let mut state = chain.state.lock().unwrap();
+        state.balance.insert(order.address, balance);
+    };
+    assert_eq!(funds(), [(order.address, due - 7)]);
+    // It arrived, and the storage took it again while no client ran. The
+    // native transfer has now settled, as a restarted client must check.
+    chain.state.lock().unwrap().settled.push(0);
+    set(1_000_000_000 + HELD - 1);
+    assert_eq!(client.restore_order(&order).await, Ok(true));
+    assert_eq!(funds()[1..], [(order.address, 1_000_000_001)]);
+    set(1_000_000_000 + HELD);
+    assert_eq!(client.restore_order(&order).await, Ok(false));
+    assert_eq!(funds().len(), 2);
+    std::fs::remove_dir(dir).unwrap();
+}
+
+/// G8, P19: a program that ended between its mark and its payment finds out what became of the
+/// payment and goes on, without paying twice.
+#[tokio::test]
+async fn an_interrupted_rental_payment_is_found_and_made() {
+    let dir = std::env::temp_dir().join(format!("rental-cut-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (mut client, chain, _, _) = client(Submission::Accepted, envd_answers());
+    let order = prepared();
+    let marker = dir.join(format!("{}.funding", hex::encode(order.address)));
+    let paid = || chain.state.lock().unwrap().funds.len();
+    {
+        let mut state = chain.state.lock().unwrap();
+        state.initialized = true;
+        state.balance.insert(order.address, 7);
+        (state.nonce, state.dies) = (77, true);
+    }
+    client.proved = crate::sandbox::ProvedEvents::with_funding_dir(dir.clone());
+    client.restore_order(&order).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "77");
+    (
+        chain.state.lock().unwrap().nonce,
+        chain.state.lock().unwrap().dies,
+    ) = (78, false);
+    // The program starts again. Its transfer may still run.
+    client.proved = crate::sandbox::ProvedEvents::with_funding_dir(dir.clone());
+    client.restore_order(&order).await.unwrap();
+    assert_eq!(paid(), 0);
+    // It is over and brought nothing.
+    chain.state.lock().unwrap().settled.push(77);
+    client.restore_order(&order).await.unwrap();
+    client.restore_order(&order).await.unwrap();
+    assert_eq!(paid(), 1);
+    assert!(!marker.exists());
+    // An executed payment that was used up before the next look does not hold up another one.
+    chain.state.lock().unwrap().balance.insert(order.address, 7);
+    client.restore_order(&order).await.unwrap();
+    chain.state.lock().unwrap().balance.insert(order.address, 9);
+    client.proved = crate::sandbox::ProvedEvents::with_funding_dir(dir.clone());
+    client.restore_order(&order).await.unwrap();
+    assert_eq!(paid(), 2);
+    chain.state.lock().unwrap().settled.push(78);
+    client.restore_order(&order).await.unwrap();
+    assert_eq!(paid(), 3);
+    client.restore_order(&order).await.unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+/// What the order of `prepared` holds for its close: the rent and the funding of two payments.
+const HELD: u128 = 300 + 2 * tee_market_api::PAYOUT_FEE;
+
+/// A delivered order (`active`) or a pending one with `balance`.
+async fn short_order(active: bool, balance: u128) -> (Client<Arc<FakeChain>>, Arc<FakeChain>) {
+    let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+    let order = prepared();
+    if active {
+        client.create(&request(), &key(ACCESS)).await.unwrap();
+    }
+    let mut s = chain.state.lock().unwrap();
+    if !active {
+        s.initialized = true;
+        s.visible.extend(created(&order));
+    }
+    s.period = std::time::Duration::from_secs(1);
+    s.funds.clear();
+    s.balance.insert(order.address, balance);
+    s.close_needs = HELD;
+    drop(s);
+    (client, chain)
+}
+
+/// §5: an order that cannot pay its close is topped up by the customer and closed then; the
+/// refused close took nothing from it.
+#[tokio::test(start_paused = true)]
+async fn an_underfunded_close_is_topped_up_and_sent_again() {
+    for (active, closes) in [(true, 1), (false, 2)] {
+        let (client, chain) = short_order(active, 300).await;
+        let closed = client.kill(&prepared()).await.unwrap();
+        assert_eq!(closed.delivered, active);
+        let s = chain.state.lock().unwrap();
+        let missing = 2_000_000_000 + HELD - 300;
+        assert_eq!(s.funds, [(prepared().address, missing)], "{active}");
+        assert_eq!(s.closes, closes, "{active}");
+    }
+}
+
+/// A wallet that cannot pay the top-up sends nothing; its order stays readable and is closed once
+/// the wallet can pay.
+#[tokio::test(start_paused = true)]
+async fn an_empty_wallet_ends_neither_the_order_nor_its_reading() {
+    let (client, chain) = short_order(true, 300).await;
+    chain.state.lock().unwrap().poor = true;
+    let order = prepared();
+    assert_eq!(client.get_info(&order).await.unwrap().state, "active");
+    let refused = client.kill(&order).await;
+    assert_eq!(refused, Err(Error::Failed(1007)));
+    assert!(chain.state.lock().unwrap().funds.is_empty());
+    chain.state.lock().unwrap().poor = false;
+    assert!(client.kill(&order).await.is_ok());
+    assert_eq!(chain.state.lock().unwrap().funds.len(), 1);
+}
+
+/// No request is guaranteed: with each single request of a close unanswered, and with a long
+/// outage, the order is topped up once and closed once.
+#[tokio::test(start_paused = true)]
+async fn a_close_survives_each_unanswered_request_and_an_outage() {
+    for active in [true, false] {
+        let mut k = 0;
+        loop {
+            let (client, chain) = short_order(active, 300).await;
+            {
+                let mut s = chain.state.lock().unwrap();
+                s.asked = 0;
+                s.lost = if k == 0 { 1..200 } else { k..k + 1 };
+            }
+            let closed = rent_on_network::close(&client, &prepared()).await;
+            assert_eq!(closed.unwrap().delivered, active, "{active} {k}");
+            let s = chain.state.lock().unwrap();
+            let paid = s.balance[&prepared().address];
+            assert_eq!(paid, 2_000_000_000 + HELD, "{active} {k}");
+            assert_eq!(s.closes, if active { 1 } else { 2 }, "{active} {k}");
+            if k > s.asked {
+                break;
+            }
+            k += 1;
+        }
+        assert!(k > 5, "{active}");
+    }
+}
+
 #[tokio::test]
 async fn create_funds_once_verifies_the_delivery_and_obtains_the_token() {
     let (client, chain, seen, opens) = client(Submission::Accepted, envd_answers());
     let mut sandbox = client.create(&request(), &key(ACCESS)).await.unwrap();
     {
         let s = chain.state.lock().unwrap();
-        assert_eq!(s.funds, vec![(prepared().address, 307)]);
+        assert_eq!(s.funds, vec![(prepared().address, prepared().reserve())]);
         assert_eq!(s.deploys, 1);
     }
     assert_eq!(*opens.origins.lock().unwrap(), vec![origin()]);
@@ -1935,6 +2437,22 @@ async fn an_unknown_funding_that_was_not_consumed_is_refused() {
     assert_eq!((s.funds.len(), s.deploys), (1, 0));
 }
 
+#[tokio::test(start_paused = true)]
+async fn overtaken_funding_is_released_before_expiry() {
+    let (client, chain, _, _) = client(Submission::Unknown, envd_answers());
+    chain.state.lock().unwrap().overtaken = true;
+    chain.state.lock().unwrap().period = std::time::Duration::from_secs(2);
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        client.create(&request(), &key(ACCESS)).await.err(),
+        Some(Error::Transport(
+            "the network did not take the message".into()
+        ))
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(tee_seller::expire_at(0)));
+    assert_eq!(chain.state.lock().unwrap().funds.len(), 1);
+}
+
 /// §2: a retry after a refused deploy reconciles the actual balance and account state and
 /// deploys the same validated body at the funded address without a second rental principal.
 #[tokio::test]
@@ -1996,6 +2514,60 @@ async fn a_release_retired_at_chain_time_is_refused() {
     );
 }
 
+/// M U4, K3: from the `retire_at` of the miner release of this program on, at the chain time of the
+/// reading, nothing is paid for a new order, and the program says why, also when no daughter release is
+/// left. Before that time and for another release it creates the sandbox.
+#[tokio::test]
+async fn a_program_of_a_retired_release_pays_for_no_order() {
+    let own: [u8; 32] = hex::decode(RELEASE).unwrap().try_into().unwrap();
+    let (now, daughter) = (synthetic::NOW, |at| {
+        fx::daughter_retiring(&k3(), &RELEASE_ID, at)
+    });
+    let retiring = |release: &[u8; 32], at| fx::miner_retiring(&k3(), release, at);
+    for (case, rows, paid) in [
+        ("in the past", vec![retiring(&own, now - 1)], 0),
+        ("now", vec![retiring(&own, now)], 0),
+        (
+            "with the daughter",
+            vec![retiring(&own, now), daughter(now)],
+            0,
+        ),
+        (
+            "earlier than announced",
+            vec![retiring(&own, now + 9), retiring(&own, now)],
+            0,
+        ),
+        ("in the future", vec![retiring(&own, now + 1)], 1),
+        ("another release", vec![retiring(&[0x34; 32], now - 1)], 1),
+    ] {
+        let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+        chain.state.lock().unwrap().k3_more = rows;
+        let refused = client.create(&request(), &key(ACCESS)).await.err();
+        assert_eq!(refused, (paid == 0).then_some(OUTDATED), "{case}");
+        let s = chain.state.lock().unwrap();
+        assert_eq!((s.funds.len(), s.deploys), (paid, paid), "{case}");
+    }
+}
+
+/// M U4, U3: an order that is already paid for goes on after the retirement: its deploy, the only way to
+/// its money, its sandbox and its close.
+#[tokio::test]
+async fn a_program_of_a_retired_release_goes_on_with_a_paid_order() {
+    let own: [u8; 32] = hex::decode(RELEASE).unwrap().try_into().unwrap();
+    let order = prepare(&release(), &request()).unwrap();
+    let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+    {
+        let mut s = chain.state.lock().unwrap();
+        s.k3_more = vec![fx::miner_retiring(&k3(), &own, synthetic::NOW)];
+        s.balance.insert(order.address, order.reserve());
+    }
+    assert!(client.create(&request(), &key(ACCESS)).await.is_ok());
+    assert!(client.connect(&order, &key(ACCESS)).await.is_ok());
+    assert!(client.kill(&order).await.is_ok());
+    let s = chain.state.lock().unwrap();
+    assert_eq!((s.funds.len(), s.deploys, s.closes), (0, 1, 1));
+}
+
 /// Security Protocol S3: a critical change of the platform policy effective at the chain time
 /// of the reading, while local time is earlier: the appraiser refuses before any secret. The
 /// change is the policy of the current selection, opened with the client's pinned executable.
@@ -2029,34 +2601,18 @@ async fn a_module_delivery_is_accepted_only_in_the_current_nitro_epoch() {
         (0, (0, false), false, Some("Nitro epoch opening")),
     ];
     for (nitro_epoch, (effective_at, critical), opens, refused) in cases {
-        let d = module_delivery();
+        let d = fx::ModuleDelivery {
+            nitro_epoch,
+            ..module_delivery()
+        };
         let (boot, r) = (module_boot(&d, SPKI), release());
-        let mut facts = ModuleFacts::of(&d, &boot);
-        // The `nitro_epoch` of the module's W4 registration stamp.
-        facts.nitro[0].1.body[64..72].copy_from_slice(&u64::to_le_bytes(nitro_epoch));
+        let facts = ModuleFacts::of(&d, &boot);
         let m = facts.module(&r, &boot).unwrap();
         let w = world_of(boot.clone(), &d.ordering, Some(located(&m)));
-        let (mut client, chain, _, _) = client_of(w, Submission::Accepted, envd_answers());
-        let (snp, snp_hash) = policy_wasm(synthetic::vcek_trust(), 0, false);
-        let (nitro, nitro_hash) = fx::policy_wasm("nitro:*:*", effective_at, critical);
-        client.nitro_verifier_wasms = vec![if opens { nitro } else { snp.clone() }];
-        let trust = session::Trust {
-            critical_at: 0,
-            verifier_wasm: snp,
-        };
-        client.trust = BTreeMap::from([("snp".to_owned(), trust)]);
-        let manifest = manifest_with(None);
-        client.manifests = vec![manifest.clone()];
-        {
-            let mut s = chain.state.lock().unwrap();
-            let mut k3_rows = k3_facts();
-            k3_rows[0] = fx::daughter_admitted(&k3(), &RELEASE_ID, &sha256(&manifest), "snp", None);
-            k3_rows.extend(facts.k3.clone());
-            s.module_k3 = Some(k3_rows);
-            s.verifier_more = vec![fx::code_selected(&snp_verifier(), &[0x6d; 32], &snp_hash)];
-            let mut nitro_rows = vec![fx::account_init(&d.nitro, &[0x5d; 32], &nitro_hash)];
-            nitro_rows.extend(facts.nitro.clone());
-            s.module_more = vec![(d.order_contract, facts.r7.clone()), (d.nitro, nitro_rows)];
+        let nitro = (effective_at, critical);
+        let (mut client, ..) = module_client(w, &d, &facts, synthetic::vcek_trust(), nitro);
+        if !opens {
+            client.nitro_verifier_wasms = vec![client.trust["snp"].verifier_wasm.clone()];
         }
         assert_eq!(
             client.create(&request(), &key(ACCESS)).await.err(),
@@ -2076,7 +2632,7 @@ async fn a_partly_funded_or_initialized_address_is_not_funded() {
         {
             let mut s = chain.state.lock().unwrap();
             if partial {
-                s.balance.insert(order.address, order.principal - 1);
+                s.balance.insert(order.address, order.reserve() - 1);
             } else {
                 s.initialized = true;
             }
@@ -2090,8 +2646,8 @@ async fn a_partly_funded_or_initialized_address_is_not_funded() {
     }
 }
 
-/// M 3.1: the order is read once per block production time while the client waits for the
-/// delivery, not back to back.
+/// M 3.1: the paid order is read once per block production time while the client waits for the
+/// delivery, not back to back and not every 5 s.
 #[tokio::test(start_paused = true)]
 async fn the_order_is_read_once_per_block_production_time() {
     let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
@@ -2104,9 +2660,9 @@ async fn the_order_is_read_once_per_block_production_time() {
     let start = tokio::time::Instant::now();
     assert!(client.create(&request(), &key(ACCESS)).await.is_ok());
     // One read before funding, three until the delivery and one by `connect`; the client waits
-    // a block production time between the reads of one wait.
+    // a block production time between the reads of one wait, and one for the funding.
     assert_eq!(chain.state.lock().unwrap().reads, 5);
-    assert!(start.elapsed() >= 2 * period);
+    assert!((2 * period..=3 * period).contains(&start.elapsed()));
 }
 
 /// S3: a later connect rereads the full authority scope, not just rows after a cursor.
@@ -2126,7 +2682,7 @@ async fn a_reconnect_rereads_each_authority_scope() {
         .filter(|(account, _)| *account == k3)
         .map(|(_, after)| after.clone())
         .collect();
-    assert_eq!(afters, [None, None]);
+    assert_eq!(afters, [None, None, None]);
 }
 
 /// §2 and AVM SDK `statuses-and-errors.md`: only `consumed` is accepted; a message the node
@@ -2163,6 +2719,135 @@ async fn an_invalid_request_never_funds() {
         Some(Error::Invalid)
     );
     assert!(chain.state.lock().unwrap().funds.is_empty());
+}
+
+/// GOSH Sandbox §2, "the complete native deploy-body/event size bounds": the network takes at most
+/// 65,536 bytes of a deploy of committed code. An order with a longer one is refused before its
+/// address is funded, since nothing could ever run there.
+#[tokio::test]
+async fn an_order_that_the_network_cannot_take_funds_nothing() {
+    // An `AvmDeployBody` of committed code: its header, the salt and the Init.
+    let deploy_body = |order: &Prepared| 288 + order.salt.len() + order.init_bytes.len();
+    let least = deploy_body(&prepare(&release(), &inference_request()).unwrap());
+    for (body, sent) in [(65_536, 1), (65_537, 0), (200_000, 0)] {
+        // A model name adds its bytes, its quotes and its comma.
+        let more = body - least;
+        let mut request = inference_request();
+        let models = &mut request.inference.as_mut().unwrap().inference_policy.models;
+        models.extend((1..more / 100).map(|n| format!("m{n:0>96}")));
+        models.extend(["y".repeat(80), "z".repeat(more % 100 + 14)]);
+        if let Ok(order) = prepare(&release(), &request) {
+            assert_eq!(deploy_body(&order), body);
+        }
+        let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+        let created = client.create(&request, &key(ACCESS)).await;
+        let state = chain.state.lock().unwrap();
+        assert_eq!((state.funds.len(), state.deploys), (sent, sent), "{body}");
+        assert_eq!(created.err() == Some(Error::Invalid), sent == 0, "{body}");
+    }
+}
+
+/// GOSH Sandbox §2 "checked rent/fees": native fees below what the order's Init and delivery take
+/// are refused before the address is funded.
+#[tokio::test]
+async fn an_order_whose_fees_do_not_cover_it_funds_nothing() {
+    let fees = tee_seller::sandbox::order_fees();
+    for (native_fees, sent) in [(0, 0), (fees - 1, 0), (fees, 1)] {
+        let request = Request {
+            native_fees,
+            ..request()
+        };
+        let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+        let created = client.create(&request, &key(ACCESS)).await;
+        assert_eq!(created.is_ok(), sent == 1, "{native_fees}");
+        let state = chain.state.lock().unwrap();
+        assert_eq!(
+            (state.funds.len(), state.deploys),
+            (sent, sent),
+            "{native_fees}"
+        );
+    }
+}
+
+/// §2, Interfaces §3 "Unknown approval or mismatched bytes withhold spending": nothing is paid
+/// unless the release is of the network and the packages of the client's link, the files of the
+/// order's code are those of the release, the ids of that code follow from its hashes, and K3
+/// admits a current daughter release that opens the release.
+#[tokio::test]
+async fn an_order_under_an_unapproved_release_funds_nothing() {
+    type Change = fn(&mut Client<Arc<FakeChain>>, &mut ChainState);
+    let release = Error::Unverified("daughter release");
+    let market = Error::Unverified("network release");
+    let cases: [(Change, Option<Error>); 10] = [
+        (|_, _| {}, None),
+        // The link, whose wallet pays, or the release is of another network or package vector.
+        (
+            |_, s| {
+                let mut old = self::release();
+                old.market_package_vector = changed_package(&old, 0);
+                s.code_store = tee_seller::daughter_chain::code_store(&old);
+            },
+            Some(market.clone()),
+        ),
+        (|c, _| c.release.network[0] ^= 1, Some(market.clone())),
+        (
+            |c, _| c.release.market_package_vector = changed_package(&c.release, 0),
+            Some(market),
+        ),
+        // K3 admits another manifest, no manifest is known, or its release is retired.
+        (
+            |c, _| c.manifests = vec![manifest_with(None)],
+            Some(release.clone()),
+        ),
+        (|c, _| c.manifests.clear(), Some(release.clone())),
+        (
+            |_, s| {
+                s.block_time = Some(LATE);
+                s.k3_more = vec![fx::daughter_retiring(&k3(), &RELEASE_ID, LATE_CUTOFF)];
+            },
+            Some(release),
+        ),
+        (
+            |c, _| c.release.order_selected_code_id = [5; 32],
+            Some(Error::Unverified("order code")),
+        ),
+        // The code or the descriptor of another build.
+        (
+            |_, s| s.order_code = Some(([0x16; 32], [7; 32])),
+            Some(Error::Unverified("order code")),
+        ),
+        (
+            |_, s| s.order_code = Some(([6; 32], [0x17; 32])),
+            Some(Error::Unverified("order code")),
+        ),
+    ];
+    for (n, (change, refusal)) in cases.into_iter().enumerate() {
+        let (mut client, chain, _, _) = client(Submission::Accepted, envd_answers());
+        change(&mut client, &mut chain.state.lock().unwrap());
+        let paid = usize::from(refusal.is_none());
+        let created = client.create(&request(), &key(ACCESS)).await;
+        assert_eq!(created.err(), refusal, "{n}");
+        assert_eq!(chain.state.lock().unwrap().funds.len(), paid, "{n}");
+    }
+}
+
+/// §2: the code hashes that `Network` compares are those of its two files.
+#[test]
+fn the_order_code_is_read_from_its_files() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = crate::sandbox::OrderArtifacts {
+        wasm: dir.join("Cargo.toml"),
+        acab: dir.join("absent"),
+        descriptor: dir.join("src/lib.rs"),
+    };
+    let hash = sandbox_records::crypto::blake3;
+    let expected = (
+        hash(include_bytes!("../Cargo.toml")),
+        hash(include_bytes!("lib.rs")),
+    );
+    assert_eq!(crate::sandbox::order_code(&files), Ok(expected));
+    files.descriptor = files.acab.clone();
+    assert_eq!(crate::sandbox::order_code(&files), Err(Error::Invalid));
 }
 
 #[tokio::test]
@@ -2224,6 +2909,180 @@ async fn a_foreign_connection_key_gets_no_access() {
     );
 }
 
+/// Extensions X12.1, Security Protocol S4: the answer itself says how many replacements there are,
+/// so the reads end at one that the delivered daughter did not sign for the asked generation.
+#[tokio::test]
+async fn the_reads_end_at_a_replacement_that_the_daughter_did_not_sign() {
+    struct Daughter {
+        evidence: Vec<u8>,
+        rekey: Vec<u8>,
+        reads: usize,
+    }
+    #[async_trait]
+    impl Exchange for Daughter {
+        fn spki_sha256(&self) -> [u8; 32] {
+            SPKI
+        }
+        async fn request(
+            &mut self,
+            _: http::Method,
+            _: &str,
+            _: &[(&'static str, String)],
+            body: Vec<u8>,
+            sink: &mut (dyn for<'b> FnMut(&'b [u8]) + Send),
+        ) -> crate::Result<u16> {
+            let rekey = String::from_utf8(body).unwrap().contains("rekey");
+            self.reads += usize::from(rekey);
+            sink(if rekey { &self.rekey } else { &self.evidence });
+            Ok(200)
+        }
+    }
+    let w = world();
+    let live = opening(&w.delivery.manifest, sbc3::STAGE_SESSION, [0x44; 32]);
+    let scope = Scope {
+        lease: w.order.address,
+        delivery_sha256: w.delivery.sha256(),
+    };
+    let offer = session::Offer {
+        delivery: w.opening(),
+        certificate: w.carrier(),
+        evidence_sha256: w.evidence.sha256(),
+        live_sha256: live.sha256(),
+        current_generation: 5,
+        current_binding_sha256: w.delivery.sha256(),
+        access: Access {
+            network: release().network,
+            lease: scope.lease,
+            request_sha256: scope.sha256(),
+            tls_spki_sha256: SPKI,
+            challenge: [0x99; 32],
+        },
+    };
+    let signed = rekey(&w, 1, w.delivery.sha256(), [0x71; 32]);
+    let mut foreign = signed.clone();
+    foreign.signature = key(DIRECT).sign(&foreign.record.sha256()).to_bytes();
+    for (rekey, reads) in [(signed, 2), (foreign, 1)] {
+        let mut daughter = Daughter {
+            evidence: w.evidence.to_canonical(),
+            rekey: rekey.to_canonical(),
+            reads: 0,
+        };
+        let read =
+            session::read_openings(&mut daughter, &w.selected(), &scope, &offer, &live).await;
+        assert_eq!((read.is_err(), daughter.reads), (true, reads));
+    }
+}
+
+/// Interfaces §4.3: another key opens no address, and a box that opens to another address than the
+/// binding's Boot gives no session.
+#[tokio::test]
+async fn an_address_box_of_another_key_or_address_gives_no_session() {
+    let mut w = world();
+    let spki = [0x71; 32];
+    let boot = Boot {
+        endpoint: Origin::parse("https://203.0.113.9:1024").unwrap(),
+        ..boot(spki)
+    };
+    let session = Session {
+        boot_sha256: boot.sha256(),
+        tls_spki_sha256: spki,
+        ..w.delivery.manifest.clone()
+    };
+    let moved = rekey_of(
+        &w,
+        1,
+        w.delivery.sha256(),
+        opening(&boot, sbc3::STAGE_BOOT, [0x61; 32]),
+        opening(&session, sbc3::STAGE_SESSION, [0x62; 32]),
+        None,
+    );
+    w.rekeys = vec![moved];
+    let order = w.order.clone();
+    let (client, chain, seen, opens) = client_of(w.clone(), Submission::Accepted, envd_answers());
+    *opens.spki.lock().unwrap() = w.session().tls_spki_sha256;
+    chain.state.lock().unwrap().visible = [
+        created(&order),
+        vec![w.delivered(), w.rekeyed(&w.rekeys[0])],
+    ]
+    .concat();
+    let refused = Some(Error::Unverified("sandbox address"));
+    assert_eq!(client.connect(&order, &key(0x7e)).await.err(), refused);
+    assert!(opens.origins.lock().unwrap().is_empty());
+    assert_eq!(client.connect(&order, &key(ACCESS)).await.err(), refused);
+    assert_eq!(*opens.origins.lock().unwrap(), [origin()]);
+    let signed = seen.lock().unwrap().requests.iter().any(|r| {
+        r.1 == "/v1/sandbox/session" && String::from_utf8_lossy(&r.3).contains("\"signature\"")
+    });
+    assert!(!signed);
+}
+
+/// Extensions X12, Interfaces §4.3: the order's own events name every replacement and the current
+/// address. The client opens that address and signs Access only when the daughter presents
+/// exactly the bindings that the order accepted, not an earlier, a later or another one.
+#[tokio::test]
+async fn the_order_names_the_current_binding_and_its_address() {
+    let mut w = world();
+    let moved = Origin::parse("https://203.0.113.9:1024").unwrap();
+    let first = rekey(&w, 1, w.delivery.sha256(), [0x71; 32]);
+    let second = rekey_at(&w, 2, first.record.sha256(), [0x72; 32], moved);
+    let other = rekey(&w, 1, w.delivery.sha256(), [0x73; 32]);
+    let order = w.order.clone();
+    // The replacements that the order accepted, those that the daughter presents, its address.
+    let cases = [
+        (vec![&first, &second], vec![&first, &second], moved),
+        (vec![&first, &second], vec![&first], moved),
+        (vec![&first, &second], vec![], moved),
+        (vec![&first], vec![], origin()),
+        (vec![&first], vec![&other], origin()),
+        (vec![&first], vec![&first, &second], origin()),
+        (vec![], vec![&first], origin()),
+    ];
+    for (i, (accepted, presented, address)) in cases.into_iter().enumerate() {
+        w.rekeys = presented.into_iter().cloned().collect();
+        let (client, chain, seen, opens) =
+            client_of(w.clone(), Submission::Accepted, envd_answers());
+        *opens.spki.lock().unwrap() = w.session().tls_spki_sha256;
+        let mut events = [created(&order), vec![w.delivered()]].concat();
+        events.extend(accepted.into_iter().map(|r| w.rekeyed(r)));
+        chain.state.lock().unwrap().visible = events;
+        let info = client.get_info(&order).await.unwrap();
+        assert_eq!(info.endpoint, Some(sealed(&order.address, address)), "{i}");
+        let sandbox = client.connect(&order, &key(ACCESS)).await;
+        assert_eq!(*opens.origins.lock().unwrap(), [address], "{i}");
+        let refused = (i > 0).then_some(Error::Unverified("current binding"));
+        assert_eq!(sandbox.err(), refused, "{i}");
+        let signed = seen.lock().unwrap().requests.iter().any(|r| {
+            r.1 == "/v1/sandbox/session" && String::from_utf8_lossy(&r.3).contains("\"signature\"")
+        });
+        assert_eq!(signed, i == 0, "{i}");
+    }
+}
+
+/// Extensions X12: the address of a replacement is taken only from the Session that its event
+/// commits, in the parts of that event; nothing is opened else.
+#[tokio::test]
+async fn a_replacement_whose_event_does_not_hold_its_session_is_refused() {
+    let w = world();
+    let first = rekey(&w, 1, w.delivery.sha256(), [0x71; 32]);
+    let moved = Origin::parse("https://203.0.113.9:8700").unwrap();
+    let another = rekey_at(&w, 1, w.delivery.sha256(), [0x71; 32], moved);
+    let mut foreign = w.rekeyed(&first);
+    foreign.parts = w.rekeyed(&another).parts;
+    let mut absent = w.rekeyed(&first);
+    absent.parts.clear();
+    let mut cut = w.rekeyed(&first);
+    cut.parts.pop();
+    for replaced in [foreign, absent, cut] {
+        let (client, chain, _, opens) = client_of(w.clone(), Submission::Accepted, envd_answers());
+        chain.state.lock().unwrap().visible =
+            [created(&w.order), vec![w.delivered(), replaced]].concat();
+        let refused = Some(Error::Unverified("rekey event"));
+        assert_eq!(client.get_info(&w.order).await.err(), refused);
+        assert_eq!(client.connect(&w.order, &key(ACCESS)).await.err(), refused);
+        assert!(opens.origins.lock().unwrap().is_empty());
+    }
+}
+
 #[test]
 fn the_live_session_must_be_the_attested_key_of_this_connection() {
     let w = world();
@@ -2265,14 +3124,19 @@ async fn kill_closes_once_and_reports_the_proven_outcome() {
     let info = client.get_info(&order).await.unwrap();
     assert_eq!(info.state, "active");
     assert_eq!(info.seller_wallet, Some(seller_wallet()));
-    assert_eq!(info.endpoint, Some(origin()));
+    assert_eq!(info.endpoint, Some(sealed(&order.address, origin())));
     let closed = client.kill(&order).await.unwrap();
+    // The bill of an early close is that of the close event alone.
     assert_eq!(
         closed,
         Closed {
             delivered: true,
-            closed_at: 3000,
-            refund: 0
+            closed_at: synthetic::NOW + 10,
+            starts_at: synthetic::NOW,
+            ends_at: ENDS_AT,
+            paid: 50,
+            rent_refund: 250,
+            refund: 257,
         }
     );
     assert_eq!(client.kill(&order).await.unwrap(), closed);
@@ -2284,9 +3148,257 @@ async fn kill_closes_once_and_reports_the_proven_outcome() {
     ));
 }
 
+/// The buyer waits for the seller's module: its answers are failures.
+fn undelivered(answers: std::ops::RangeInclusive<u64>, reason: &str) -> Vec<(A64, Vec<Event>)> {
+    let d = module_delivery();
+    let order = prepared();
+    // The seller program's own order for the customer's lease.
+    let purchase = tee_seller::sandbox::Purchase {
+        operator: d.operator,
+        order: d.order,
+        provider: d.provider,
+        provider_name: "vpsbg".into(),
+        hosting_profile_sha256: [0x9d; 32],
+        tenant_sha256: [0x9e; 32],
+        release_id: d.release_id,
+        module_release_id: d.module_release_id,
+        module_generation: d.generation,
+        price: 10,
+    };
+    let ordering = SELLER_ID;
+    let (_, call) = tee_seller::sandbox::daughter_order(
+        &release(),
+        &order.verified(),
+        &purchase,
+        &key(SELLER),
+        &SELLER_ID,
+        1,
+        &ordering,
+    )
+    .unwrap();
+    let oc = d.order_contract;
+    let daughter = fx::daughter_ordered(
+        &public(SELLER),
+        &oc,
+        &d.ordering_wallet,
+        d.order,
+        &call.body,
+        10,
+    );
+    let mut paid = fx::event(
+        &oc,
+        "deploy.order",
+        &[
+            fx::data("name", b"vpsbg"),
+            fx::num("order", d.order),
+            ("price".to_owned(), "u128", "10".to_owned()),
+            fx::num("provider", d.provider.into()),
+            fx::data("release_id", &d.release_id),
+            fx::data("wallet", &d.ordering_wallet),
+        ],
+        10,
+    );
+    (paid.block_id, paid.tx_hash) = (daughter.block_id.clone(), daughter.tx_hash.clone());
+    let failed = answers.map(|attempt| {
+        let mut code = if attempt == 5 {
+            reason.as_bytes().to_vec()
+        } else {
+            b"bad_secret".to_vec()
+        };
+        code.resize(32, 0);
+        let fields = [
+            fx::data("answer_sha256", &[attempt as u8; 32]),
+            fx::num("attempt", attempt),
+            fx::data("code", &code),
+            fx::data("failed_ids", &[0; 4]),
+            fx::data("image_id_sha256", &[0; 32]),
+            fx::num("kind", 1),
+            fx::data("machine_id_sha256", &[0; 32]),
+            fx::data("operator", &d.operator),
+            fx::num("order", d.order),
+            fx::num("step", 4),
+            fx::data("wallet", &d.ordering_wallet),
+        ];
+        let mut event = fx::event(&d.nitro, "deploy.result", &fields, 20 + attempt as u8);
+        event.time = synthetic::NOW + attempt;
+        event
+    });
+    let failed = failed.collect();
+    vec![(oc, vec![paid, daughter]), (d.nitro, failed)]
+}
+
+/// M D4: once the module's attempt fails permanently, `create` closes the order from the customer's
+/// wallet and returns the reason and the refund; four curable failures, or those of another order, end
+/// nothing.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_is_not_delivered_is_closed_with_its_reason_and_refund() {
+    for reason in [
+        "provider_rejected_402",
+        "repeat_provider_refused_409",
+        "repeat_policy_rejected",
+        "order_time_exceeded",
+    ] {
+        check_refund(reason).await;
+    }
+}
+
+async fn check_refund(expected: &'static str) {
+    let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+    {
+        let mut s = chain.state.lock().unwrap();
+        s.period = std::time::Duration::from_secs(2);
+        s.delivery_at_read = Some(usize::MAX);
+        s.module_more = undelivered(1..=4, expected);
+    }
+    let later = chain.clone();
+    let fifth = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(4_000)).await;
+        assert_eq!(
+            later.state.lock().unwrap().closes,
+            0,
+            "closed after four curable failures"
+        );
+        later.state.lock().unwrap().module_more = undelivered(1..=5, expected);
+    });
+    let created = client.create(&request(), &key(ACCESS)).await;
+    fifth.await.unwrap();
+    let Err(Error::Undelivered { reason, refund }) = created else {
+        panic!("the order is still waited for");
+    };
+    assert_eq!((reason.as_str(), refund), (expected, prepared().rent));
+    assert_eq!(chain.state.lock().unwrap().closes, 1);
+    // A closed order waits for nothing.
+    assert_eq!(client.undelivered(&prepared()).await, Ok(None));
+}
+
+/// M D4: a program that restarted reads the reason of the waiting order again.
+#[tokio::test]
+async fn an_undelivered_order_names_its_reason_after_a_restart() {
+    let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+    let order = prepared();
+    {
+        let mut s = chain.state.lock().unwrap();
+        s.visible = created(&order);
+        s.module_more = undelivered(1..=5, "provider_rejected_402");
+    }
+    let reason = client.undelivered(&order).await;
+    assert_eq!(reason, Ok(Some("provider_rejected_402".into())));
+    // A failure of a later delivered order is none.
+    let delivered = chain.world.delivered();
+    chain.state.lock().unwrap().visible.push(delivered);
+    assert_eq!(client.undelivered(&order).await, Ok(None));
+}
+
+/// `rent_on_network::open`; a wait without an end fails the test.
+async fn opened(client: &Client<Arc<FakeChain>>) -> crate::Result<crate::sandbox::Sandbox> {
+    let (request, access) = (request(), key(ACCESS));
+    let open = rent_on_network::open(client, &request, &access);
+    let day = std::time::Duration::from_secs(86_400);
+    let opened = tokio::time::timeout(day, open).await;
+    opened.expect("the order is still waited for")
+}
+
+/// M D4: no miner and no module ever answers the paid order. Its client closes it itself once the
+/// chain time since the payment exceeds the ordered time, not at the ordered time and not by the
+/// local clock, for a new order and for one that an earlier run left.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_nobody_answers_is_closed_after_its_ordered_time() {
+    let end = synthetic::NOW + request().seconds;
+    for left in [false, true] {
+        let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+        {
+            let mut s = chain.state.lock().unwrap();
+            s.period = std::time::Duration::from_secs(2);
+            s.delivery_at_read = Some(usize::MAX);
+            s.block_time = Some(end);
+            if left {
+                s.visible = created(&prepared());
+                s.initialized = true;
+            }
+        }
+        let later = chain.clone();
+        let passed = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4_000)).await;
+            let mut s = later.state.lock().unwrap();
+            assert_eq!(s.closes, 0, "closed at the ordered time");
+            s.block_time = Some(end + 1);
+        });
+        let Err(error) = opened(&client).await else {
+            panic!("no sandbox was delivered");
+        };
+        passed.await.unwrap();
+        let refund = prepared().rent;
+        let reason = "order_time_exceeded".into();
+        assert_eq!(error, Error::Undelivered { reason, refund }, "{left}");
+        assert_eq!(chain.state.lock().unwrap().closes, 1, "{left}");
+        // The next start finds the closed order and closes nothing.
+        assert!(matches!(opened(&client).await, Err(Error::State(_))));
+        assert_eq!(chain.state.lock().unwrap().closes, 1, "{left}");
+    }
+}
+
+/// M D4: with each single request of the wait and of its close unanswered, and with a long outage,
+/// the order of an earlier run is closed once and refunded.
+#[tokio::test(start_paused = true)]
+async fn the_close_after_the_ordered_time_survives_each_unanswered_request() {
+    let mut k = 0;
+    loop {
+        let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+        {
+            let mut s = chain.state.lock().unwrap();
+            s.visible = created(&prepared());
+            s.period = std::time::Duration::from_secs(2);
+            s.block_time = Some(synthetic::NOW + request().seconds + 1);
+            s.lost = if k == 0 { 1..200 } else { k..k + 1 };
+        }
+        let error = opened(&client).await.err();
+        let refund = prepared().rent;
+        let reason = "order_time_exceeded".into();
+        assert_eq!(error, Some(Error::Undelivered { reason, refund }), "{k}");
+        let s = chain.state.lock().unwrap();
+        assert_eq!(s.closes, 1, "{k}");
+        if k > s.asked {
+            break;
+        }
+        k += 1;
+    }
+    assert!(k > 5);
+}
+
+/// GOSH Sandbox §5: the first of the delivery and the close wins at the order. A delivery that the
+/// client sees before its close goes out keeps the order open, whatever the reason to close was.
+#[tokio::test(start_paused = true)]
+async fn a_delivery_before_the_close_of_a_waiting_order_is_used() {
+    let end = synthetic::NOW + request().seconds;
+    for reason in ["order_time_exceeded", "provider_rejected_402"] {
+        // The read of the close is the third one of a kept order and the fourth one of a new one.
+        for (left, read) in [(true, 3), (false, 4)] {
+            let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+            {
+                let mut s = chain.state.lock().unwrap();
+                s.period = std::time::Duration::from_secs(2);
+                s.delivery_at_read = Some(read);
+                if reason == "order_time_exceeded" {
+                    s.block_time = Some(end + 1);
+                } else {
+                    s.module_more = undelivered(1..=5, reason);
+                }
+                if left {
+                    s.visible = created(&prepared());
+                    s.initialized = true;
+                }
+            }
+            let sandbox = opened(&client).await;
+            assert!(sandbox.is_ok(), "{reason} {left}: {:?}", sandbox.err());
+            assert_eq!(chain.state.lock().unwrap().closes, 0, "{reason} {left}");
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[path = "../examples/rent_on_network.rs"]
 mod rent_on_network;
+mod results;
 
 /// §2: the customer example orders once, whatever step of the order an earlier run reached, runs
 /// its command on the verified connection and closes the lease with its proved refund.
@@ -2343,13 +3455,13 @@ async fn the_customer_example_continues_one_order_and_closes_it() {
 fn the_customer_example_keeps_its_order_before_funding() {
     let name = format!("rent-on-network-{}.json", std::process::id());
     let file = std::env::temp_dir().join(name);
-    let prepare_with = |minutes: u64| {
+    let prepare_with = |seconds: u64| {
         move |saved: &rent_on_network::Saved| {
             let access_key = SigningKey::from_bytes(&saved.access_key);
             let request = Request {
                 nonce: saved.nonce,
                 access_key: access_key.verifying_key().to_bytes(),
-                minutes,
+                seconds,
                 ..request()
             };
             prepare(&release(), &request).map_err(|error| error.to_string())
@@ -2370,7 +3482,7 @@ fn the_customer_example_keeps_its_order_before_funding() {
 /// §2: the principal goes only to the address of the key that signs the deploy: a request whose
 /// customer key is not the wallet key's is refused before anything is funded or deployed.
 #[tokio::test]
-async fn a_customer_key_other_than_the_wallet_key_funds_nothing() {
+async fn a_customer_key_other_than_the_deploy_key_funds_nothing() {
     let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
     chain.state.lock().unwrap().wallet = Some(public(7));
     assert_eq!(
@@ -2484,8 +3596,7 @@ async fn an_unknown_deploy_waits_for_the_orders_native_lifecycle_without_repetit
         tokio::time::sleep(10 * period).await;
         let mut s = landed.state.lock().unwrap();
         s.initialized = true;
-        s.visible.push(created(&order));
-        s.visible.push(landed.world.delivered());
+        s.visible.extend(created(&order).into_iter().take(2));
         (s.funds.len(), s.deploys)
     });
     assert!(client.create(&request(), &key(ACCESS)).await.is_ok());
@@ -2559,10 +3670,40 @@ async fn failed_reads_after_a_close_decide_nothing() {
 async fn concurrent_fact_reads_hold_each_row_once() {
     let (client, _, _, _) = client(Submission::Accepted, envd_answers());
     let k3 = k3();
-    let (a, b) = tokio::join!(client.proved(&k3, None), client.proved(&k3, None));
+    let (a, b) = tokio::join!(
+        client.account_events(&k3, None),
+        client.account_events(&k3, None)
+    );
     let n = k3_facts().len();
     assert_eq!((a.unwrap().len(), b.unwrap().len()), (n, n));
-    assert_eq!(client.proved(&k3, None).await.unwrap().len(), n);
+    assert_eq!(client.account_events(&k3, None).await.unwrap().len(), n);
+}
+
+/// M 3.1: while a part of a history is missing, each read brings the rows after it again; they
+/// count once, and the missing one comes later in its place.
+#[tokio::test]
+async fn a_missing_fact_comes_later_once_and_in_its_place() {
+    let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
+    let k3 = k3();
+    let mut more = k3_facts();
+    for (at, event) in more.iter_mut().enumerate() {
+        event.lt = (1_000 + at).to_string();
+    }
+    let whole = [k3_facts(), more.clone()].concat();
+    let mut there = whole.clone();
+    there.remove(1);
+    {
+        let mut s = chain.state.lock().unwrap();
+        s.k3_more = more;
+        s.k3_lacks = Some(1);
+    }
+    for _ in 0..3 {
+        assert_eq!(client.account_events(&k3, None).await.unwrap(), there);
+    }
+    chain.state.lock().unwrap().k3_lacks = None;
+    for _ in 0..2 {
+        assert_eq!(client.account_events(&k3, None).await.unwrap(), whole);
+    }
 }
 
 /// GOSH Sandbox §2, §5: a native inference order carries the customer's recovery key and policy in
@@ -2571,8 +3712,8 @@ async fn concurrent_fact_reads_hold_each_row_once() {
 fn an_inference_request_commits_its_recovery_key_and_policy() {
     let r = inference_request();
     let p = prepare(&release(), &r).unwrap();
-    assert_eq!(p.init.terms.inference, r.inference);
-    assert!(!p.init.terms.referral_policy.covered);
+    assert_eq!(p.init.order.terms.inference, r.inference);
+    assert!(!p.init.order.terms.referral_policy.covered);
     assert_ne!(p.address, prepared().address);
     assert_eq!(p.rent, prepared().rent);
 }
@@ -2580,7 +3721,11 @@ fn an_inference_request_commits_its_recovery_key_and_policy() {
 fn inference_session(seed: &[u8; 32], capsule: &[u8; sbc3::CAPSULE_LEN]) -> Session {
     let mut m = prepared_session();
     m.inference = Some(SessionInference {
-        buyer_wallet_pubkey: SigningKey::from_bytes(seed).verifying_key().to_bytes(),
+        buyer_wallet: sandbox_records::BuyerWalletIdentity::Stable {
+            wallet_id: [0x74; 32],
+            operational_key: SigningKey::from_bytes(seed).verifying_key().to_bytes(),
+            generation: 1,
+        },
         recovery_capsule_sha256: sha256(capsule),
         inference_policy_sha256: [8; 32],
     });
@@ -2607,7 +3752,7 @@ fn prepared_session() -> Session {
         },
         accounting_pubkey: public(ACCOUNTING),
         tls_spki_sha256: SPKI,
-        endpoint: Origin::parse("https://192.0.2.1:8700").unwrap(),
+        endpoint: [8; address::LEN],
         inference: None,
     }
 }
@@ -2635,7 +3780,7 @@ fn the_recovery_capsule_opens_only_for_its_order_and_session() {
     let r = release();
     assert_eq!(
         recovered.wallet,
-        sbc3::wallet(&r.network, &r.market_package_vector, &pubkey).unwrap()
+        sbc3::wallet(&r.network, &r.market_package_vector, &[0x74; 32]).unwrap()
     );
     let refused = |s: &Session, secret: &[u8; 32], c: &[u8; 80]| {
         capsule::recover(&release(), s, secret, c).err()
@@ -2659,7 +3804,12 @@ fn the_recovery_capsule_opens_only_for_its_order_and_session() {
     let other = capsule::seal(&recovery_key(), &m.network, &m.lease, &seed).unwrap();
     assert_eq!(refused(&session, &RECOVERY_SECRET, &other), unverified);
     let mut wrong_key = inference_session(&seed, &capsule);
-    wrong_key.inference.as_mut().unwrap().buyer_wallet_pubkey = public(9);
+    wrong_key.inference.as_mut().unwrap().buyer_wallet =
+        sandbox_records::BuyerWalletIdentity::Stable {
+            wallet_id: [4; 32],
+            operational_key: public(9),
+            generation: 1,
+        };
     assert_eq!(refused(&wrong_key, &RECOVERY_SECRET, &capsule), unverified);
     assert_eq!(
         refused(&prepared_session(), &RECOVERY_SECRET, &capsule),
@@ -2689,65 +3839,79 @@ fn the_token_response_carries_the_capsule_exactly_on_inference() {
     assert!(session::token(both.as_bytes(), false).is_err());
 }
 
-/// Interfaces §4.3 buyer_wallet_init: only the VM's account Init of the exact canonical K1 wallet
-/// of the Session buyer key, from its external deploy signed with that key.
+/// W1, S8.2. The historical Delivery stays readable across owner rotations.
+/// Only the newest operational slot can authorize the next payment.
 #[test]
-fn the_buyer_wallet_init_is_the_external_deploy_of_the_session_key() {
-    use crate::lifecycle::{buyer_wallet_init, ACCOUNT_INIT};
+fn a_rotation_and_clear_preserve_the_inference_address_and_committed_identity() {
+    use sandbox_records::BuyerWalletIdentity;
+    use tee_seller::daughter_chain::{prepared_buyer, session_wallet_id, wallet_authority};
+    let order = prepared();
     let r = release();
-    let buyer = public(0x71);
-    let wallet = sbc3::wallet(&r.network, &r.market_package_vector, &buyer).unwrap();
-    let mut init = event(&wallet, ACCOUNT_INIT, vec![], vec![]);
-    init.block_id = hex::encode([0xb1; 32]);
-    init.tx_hash = hex::encode([0xc1; 32]);
-    let inbound = Inbound {
-        hash: [0; 32],
-        source: None,
-        destination: (
-            wallet[..32].try_into().unwrap(),
-            wallet[32..].try_into().unwrap(),
-        ),
-        signer: Some(buyer),
-        method_id: 0,
-        deploy: true,
-        body: Vec::new(),
-        event_index: 4,
+    let id = session_wallet_id(&order.payer, &order.address);
+    let account = r.seller_wallet(&id).unwrap();
+    let key = public(0x71);
+    let identity = BuyerWalletIdentity::Stable {
+        wallet_id: id,
+        operational_key: key,
+        generation: 1,
     };
+    let mut history = vec![
+        wallet_init(&account, &id, 0xb1),
+        install(&order, &account, &key),
+    ];
+    let checkpoint = prepared_buyer(&r, &order.payer, &order.address, identity, &history).unwrap();
+    for (generation, current) in [(2, public(0x72)), (3, [0; 32]), (4, key)] {
+        let row = fx::with_field(
+            &install(&order, &account, &current),
+            "generation",
+            &generation.to_string(),
+        );
+        history.push(row);
+        assert_eq!(
+            wallet_authority(&r, &account, &history),
+            Some((id, current, generation))
+        );
+        assert_eq!(
+            prepared_buyer(&r, &order.payer, &order.address, identity, &history),
+            Some(checkpoint)
+        );
+    }
+    assert!(prepared_buyer(&r, &[9; 64], &order.address, identity, &history).is_none());
+}
+
+/// Interfaces §4.3 buyer_wallet_init: only the VM's account Init of the exact canonical K1 wallet
+/// of the committed stable Session ID. The deploy signer can be any sender.
+#[test]
+fn the_buyer_wallet_init_pins_the_wallet_id_and_release() {
+    use crate::lifecycle::buyer_wallet_init;
+    let r = release();
+    let buyer = [0x71; 32];
+    let wallet = sbc3::wallet(&r.network, &r.market_package_vector, &buyer).unwrap();
+    let init = wallet_init(&wallet, &buyer, 0xb1);
     let expected = Some(Checkpoint {
         block_id: [0xb1; 32],
         transaction_id: [0xc1; 32],
         event_index: 4,
     });
     assert_eq!(
-        buyer_wallet_init(&r, &buyer, &[(init.clone(), inbound.clone())]),
+        buyer_wallet_init(&r, &buyer, std::slice::from_ref(&init)),
         expected
-    );
-    for bad in [
-        Inbound {
-            signer: Some(public(0x72)),
-            ..inbound.clone()
-        },
-        Inbound {
-            deploy: false,
-            ..inbound.clone()
-        },
-        Inbound {
-            source: Some(([1; 32], [2; 32])),
-            ..inbound.clone()
-        },
-    ] {
-        assert_eq!(buyer_wallet_init(&r, &buyer, &[(init.clone(), bad)]), None);
-    }
-    let other = event(&[3; 64], ACCOUNT_INIT, vec![], vec![]);
-    assert_eq!(
-        buyer_wallet_init(&r, &buyer, &[(other, inbound.clone())]),
-        None
     );
     let named = Event {
         event_name: "tee.other".into(),
+        ..init.clone()
+    };
+    let unsalted = Event {
+        fields: vec![],
         ..init
     };
-    assert_eq!(buyer_wallet_init(&r, &buyer, &[(named, inbound)]), None);
+    let (salted, foreign) = (
+        wallet_init(&wallet, &public(0x72), 0xb1),
+        wallet_init(&[3; 64], &buyer, 0xb1),
+    );
+    for bad in [salted, unsalted, foreign, named] {
+        assert_eq!(buyer_wallet_init(&r, &buyer, &[bad]), None);
+    }
 }
 
 /// Security Protocol S3, M K4 (approved D2): the client opens the current selection of the
@@ -2766,6 +3930,72 @@ async fn an_unopenable_current_selection_refuses_the_connection() {
     );
 }
 
+/// Extensions X12: each historical appraisal view names the policy that the parent applied, one of
+/// the selected code: another policy_sha256 refuses the connection.
+#[tokio::test]
+async fn an_appraisal_view_of_another_policy_is_refused() {
+    let applied = view().policies[0].policy_sha256;
+    for (boot, session) in [(applied, applied), ([9; 32], applied), (applied, [9; 32])] {
+        let mut w = world();
+        w.evidence.boot_view.policies[0].policy_sha256 = boot;
+        w.evidence.session_view.policies[0].policy_sha256 = session;
+        w.delivery.evidence_sha256 = w.evidence.sha256();
+        w.sign();
+        let (client, _, _, _) = client_of(w, Submission::Accepted, envd_answers());
+        let created = client.create(&request(), &key(ACCESS)).await;
+        let refused = [boot, session] != [applied; 2];
+        assert_eq!(
+            created.err(),
+            refused.then_some(Error::Unverified("appraisal view"))
+        );
+    }
+}
+
+/// Extensions X12: the views of a replacement are held to the same rule as those of the delivery:
+/// each names the proved selection and a policy of its code, never an empty list.
+#[tokio::test]
+async fn a_replacement_view_without_the_applied_policy_is_refused() {
+    let none = AppraisalView {
+        policies: vec![],
+        ..view()
+    };
+    let mut other = view();
+    other.policies[0].policy_sha256 = [9; 32];
+    let cases = [
+        (view(), view(), false),
+        (none.clone(), view(), true),
+        (view(), none, true),
+        (other.clone(), view(), true),
+        (view(), other, true),
+    ];
+    for (boot_view, session_view, refused) in cases {
+        let mut w = world();
+        let mut replacement = rekey(&w, 1, w.delivery.sha256(), [0x71; 32]);
+        let e = &mut replacement.evidence;
+        e.authorization.boot_view = boot_view;
+        e.authorization.session_view = session_view;
+        e.parent_signature = key(PARENT).sign(&e.authorization.sha256()).to_bytes();
+        replacement.record.evidence_sha256 = e.sha256();
+        replacement.signature = key(ACCOUNTING)
+            .sign(&replacement.record.sha256())
+            .to_bytes();
+        let events = [
+            created(&w.order),
+            vec![w.delivered(), w.rekeyed(&replacement)],
+        ]
+        .concat();
+        w.rekeys = vec![replacement];
+        let order = w.order.clone();
+        let (client, chain, _, opens) = client_of(w, Submission::Accepted, envd_answers());
+        *opens.spki.lock().unwrap() = [0x71; 32];
+        chain.state.lock().unwrap().visible = events;
+        assert_eq!(
+            client.connect(&order, &key(ACCESS)).await.err(),
+            refused.then_some(Error::Unverified("appraisal view"))
+        );
+    }
+}
+
 /// S3: a late archived verifier row can precede the last cursor; a subsequent
 /// read that omits an already proved row fails closed, without forgetting it.
 #[tokio::test]
@@ -2773,9 +4003,9 @@ async fn authority_read_recovers_late_rows_and_refuses_regression() {
     let (client, chain, _, _) = client(Submission::Accepted, envd_answers());
     let verifier = snp_verifier();
     let mut later = fx::code_selected(&verifier, &[0x61; 32], &[0x62; 32]);
-    later.0.lt = "100".into();
+    later.lt = "100".into();
     let mut earlier = fx::code_selected(&verifier, &[0x63; 32], &[0x64; 32]);
-    earlier.0.lt = "99".into();
+    earlier.lt = "99".into();
     chain.state.lock().unwrap().verifier_more = vec![later.clone()];
     assert_eq!(
         client.proved_current(&verifier, None).await.unwrap(),
@@ -2812,3 +4042,12 @@ async fn a_closed_order_cannot_regress_to_active() {
         Some(Error::Unverified("incomplete authority view"))
     );
 }
+
+mod first_transfer;
+mod inference_return;
+mod named_sources;
+mod order_and_upload;
+mod replacement;
+
+/// No answer of the network or of the sandbox.
+mod silence;

@@ -8,11 +8,11 @@ use sandbox_records::Record as _;
 use sha2::{Digest, Sha256};
 
 const FIXTURES: &str = "../tee-confidential-verify/tests/fixtures/tinfoil-router-v3/";
-const ENDPOINT: &str = "https://inference.tinfoil.sh/v1";
-const MODEL: &str = "gpt-oss-120b";
+pub(super) const ENDPOINT: &str = "https://inference.tinfoil.sh/v1";
+pub(super) const MODEL: &str = "gpt-oss-120b";
 /// The recorded challenge and capture time of the genuine fixture.
 const NONCE: &str = "3391921916b7d120235c4e80c9be294eef9acbf0a6c9141be5e815f48194862c";
-const CAPTURED_AT: u64 = 1_797_883_081;
+pub(super) const CAPTURED_AT: u64 = 1_797_883_081;
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -25,7 +25,7 @@ fn challenge() -> [u8; 32] {
     hex::decode(NONCE).unwrap().try_into().unwrap()
 }
 
-fn evidence() -> Vec<u8> {
+pub(super) fn evidence() -> Vec<u8> {
     tee_confidential_verify::encode_tinfoil_capture(
         &challenge(),
         &fixture("leaf.der"),
@@ -50,19 +50,31 @@ fn session() -> [u8; 32] {
     Sha256::digest(descriptor).into()
 }
 
+/// X6, X6.1: the release certifies the domain. The profile of a model is the
+/// domain's with the model filled in, also for a model that no text of this
+/// release names, and every other endpoint has none.
 #[test]
-fn the_release_admits_exactly_the_tinfoil_router_route() {
-    let profile = tee_confidential_verify::release_profile(ENDPOINT, MODEL).unwrap();
-    assert_eq!(
-        profile.profile.plugin_release_id,
-        tee_confidential_verify::TINFOIL_PLUGIN_RELEASE_ID
-    );
-    assert!(profile.openings.matches(&profile.profile));
-    assert!(profile.receipt.is_none());
-    assert!(tee_confidential_verify::release_profile(ENDPOINT, "llama3-3-70b").is_none());
-    assert!(
-        tee_confidential_verify::release_profile("https://inference.tinfoil.sh", MODEL).is_none()
-    );
+fn the_release_admits_the_tinfoil_router_for_every_model() {
+    use tee_confidential_verify::{release_plugin, release_profile, TINFOIL_PLUGIN_RELEASE_ID};
+
+    assert_eq!(release_plugin(ENDPOINT), Some(TINFOIL_PLUGIN_RELEASE_ID));
+    let known = release_profile(ENDPOINT, MODEL).unwrap();
+    assert_eq!(known.profile.plugin_release_id, TINFOIL_PLUGIN_RELEASE_ID);
+    assert!(known.receipt.is_none());
+    let new = release_profile(ENDPOINT, "a-model-of-tomorrow").unwrap();
+    assert!(new.openings.matches(&new.profile));
+    assert_ne!(new.profile.sha256(), known.profile.sha256());
+    let mut renamed = new.profile.clone();
+    renamed.model = MODEL.to_owned();
+    assert_eq!(renamed, known.profile);
+    for other in [
+        "https://inference.tinfoil.sh",
+        "https://inference.tinfoil.sh/v1/",
+        "https://inference-gateway.tinfoil.sh/v1",
+    ] {
+        assert!(release_profile(other, MODEL).is_none());
+        assert_eq!(release_plugin(other), None);
+    }
 }
 
 /// The listing appraisal of the buyer and seller verifies the original evidence.
@@ -73,7 +85,11 @@ fn listing_binding_verifies_the_genuine_capture() {
         .appraise(at(CAPTURED_AT), &evidence(), EvidenceBinding::Listing)
         .unwrap();
     assert_eq!(verified.session_sha256, session());
-    assert_eq!(verified.upstream_key.len(), 32);
+    // X6: the upstream live key is the TLS key of the pinned connection.
+    let der = fixture("leaf.der");
+    let (_, leaf) = x509_parser::parse_x509_certificate(&der).unwrap();
+    let spki = Sha256::digest(leaf.public_key().raw);
+    assert_eq!(verified.upstream_key, spki.to_vec());
 }
 
 /// The buyer's qualification appraisal checks its own challenge and the
@@ -103,14 +119,14 @@ fn qualification_binding_checks_challenge_and_session() {
     };
     let challenge = challenge();
     assert!(answer(session(), challenge)
-        .appraise(profile, at(CAPTURED_AT), &challenge)
+        .appraise(&profile, at(CAPTURED_AT), &challenge)
         .is_ok());
     assert_eq!(
-        answer([5; 32], challenge).appraise(profile, at(CAPTURED_AT), &challenge),
+        answer([5; 32], challenge).appraise(&profile, at(CAPTURED_AT), &challenge),
         Err(AppraisalError::Session)
     );
     assert_eq!(
-        answer(session(), [3; 32]).appraise(profile, at(CAPTURED_AT), &[3; 32]),
+        answer(session(), [3; 32]).appraise(&profile, at(CAPTURED_AT), &[3; 32]),
         Err(AppraisalError::Challenge)
     );
 }

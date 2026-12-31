@@ -143,36 +143,41 @@ name = "deploy.daughter.ordered"
 
 [[abi.events.fields]]
 id = 1
+type_id = 6
+name = "lease"
+
+[[abi.events.fields]]
+id = 2
 type_id = 3
 name = "module_generation"
 
 [[abi.events.fields]]
-id = 2
+id = 3
 type_id = 5
 name = "module_release_id"
 
 [[abi.events.fields]]
-id = 3
+id = 4
 type_id = 3
 name = "order"
 
 [[abi.events.fields]]
-id = 4
+id = 5
 type_id = 3
 name = "provider"
 
 [[abi.events.fields]]
-id = 5
+id = 6
 type_id = 5
 name = "release_id"
 
 [[abi.events.fields]]
-id = 6
+id = 7
 type_id = 5
 name = "service"
 
 [[abi.events.fields]]
-id = 7
+id = 8
 type_id = 5
 name = "wallet"
 
@@ -186,8 +191,33 @@ name = "delivery_answer_sha256"
 
 [[abi.events.fields]]
 id = 2
+type_id = 5
+name = "image_id_sha256"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "machine_id_sha256"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "module_generation"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "module_release_id"
+
+[[abi.events.fields]]
+id = 6
 type_id = 3
 name = "order"
+
+[[abi.events.fields]]
+id = 7
+type_id = 5
+name = "submitting_release_id"
 
 [[abi.events]]
 name = "deploy.daughter.released"
@@ -285,10 +315,20 @@ name = "answer_sha256"
 [[abi.events.fields]]
 id = 2
 type_id = 3
-name = "order"
+name = "module_generation"
 
 [[abi.events.fields]]
 id = 3
+type_id = 5
+name = "module_release_id"
+
+[[abi.events.fields]]
+id = 4
+type_id = 3
+name = "order"
+
+[[abi.events.fields]]
+id = 5
 type_id = 3
 name = "outcome"
 
@@ -307,6 +347,133 @@ name = "miner.order.hosting_v2"
 id = 1
 type_id = 5
 name = "hosting_sha256"
+
+[[abi.events]]
+name = "deploy.daughter.terms"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "authorization"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "hosting_profile_sha256"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "lease_init_hash"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "lease_nonce"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "lease_owner"
+
+[[abi.events.fields]]
+id = 6
+type_id = 5
+name = "ordering_pubkey"
+
+[[abi.events.fields]]
+id = 7
+type_id = 5
+name = "seller_pubkey"
+
+[[abi.events.fields]]
+id = 8
+type_id = 5
+name = "tenant_sha256"
+
+[[abi.events]]
+name = "deploy.daughter.terms_v2"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "authorization"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "hosting_profile_sha256"
+
+[[abi.events.fields]]
+id = 3
+type_id = 5
+name = "lease_init_hash"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "lease_nonce"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "lease_owner"
+
+[[abi.events.fields]]
+id = 6
+type_id = 3
+name = "order"
+
+[[abi.events.fields]]
+id = 7
+type_id = 5
+name = "tenant_sha256"
+
+[[abi.events]]
+name = "deploy.daughter.authority_v2"
+
+[[abi.events.fields]]
+id = 1
+type_id = 3
+name = "order"
+
+[[abi.events.fields]]
+id = 2
+type_id = 5
+name = "ordering_wallet_id"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "seller_generation"
+
+[[abi.events.fields]]
+id = 4
+type_id = 5
+name = "seller_operational_key"
+
+[[abi.events.fields]]
+id = 5
+type_id = 5
+name = "seller_wallet_id"
+
+[[abi.events]]
+name = "miner.order.hosting_list"
+
+[[abi.events.fields]]
+id = 1
+type_id = 5
+name = "data"
+
+[[abi.events.fields]]
+id = 2
+type_id = 3
+name = "part"
+
+[[abi.events.fields]]
+id = 3
+type_id = 3
+name = "parts"
 
 [[abi.events]]
 name = "tee.code.locked"
@@ -384,11 +551,11 @@ status_code = 1803
 name = "unknown_provider"
 message = "hosting provider is unknown"
 
-# SDK 0.6.6 keeps the ACMI input and encoded patch output in the ABI arena.
-# Each can carry the entire 256 KiB state. The input can also carry a 64 KiB
-# body. Use the market contracts' deployment settings pending measurement
-# of this larger corpus.
+# Normal indexed stored state is up to 1 MiB. The native runtime chooses
+# DataPatchList for large existing accounts, retaining the independent 256 KiB
+# aggregate patch budget. The arena must fit ACMI input plus bounded output;
+# large forced FullReplace/schema migration is limited by the native output cap.
 [build]
 stack_bytes = 1048576
-arena_bytes = 1048576
+arena_bytes = 2097152
 max_memory_bytes = 8388608

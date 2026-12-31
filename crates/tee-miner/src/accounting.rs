@@ -22,10 +22,12 @@ pub(crate) struct Receipt {
     pub http_status: Option<u16>,
     pub stream: bool,
     pub complete: bool,
-    pub stalled: bool,
+    pub ended_by_seller: bool,
     pub certified: bool,
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
+    pub write_short_tokens: Option<u64>,
+    pub write_long_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub usage: Option<Box<RawValue>>,
     pub provenance: Option<Box<RawValue>>,
@@ -62,6 +64,13 @@ pub(crate) struct Record {
     /// X6, X6.2: a protected request's complete receipt package, set before
     /// its envelope is published; `None` inside is incomplete evidence.
     pub protected: Option<ProtectedPackage>,
+    /// The request's `context`, by which its seller program ends it.
+    pub context: [u8; 32],
+    /// Set to end the running request (section 10.6, step 11); a record that
+    /// is removed ends it too.
+    pub end: tokio::sync::watch::Sender<bool>,
+    /// The provider's response head has come.
+    pub answered: bool,
 }
 
 /// X6.2: the package kept with its receipt until the seller's DELETE.
@@ -144,10 +153,12 @@ mod tests {
             http_status: Some(200),
             stream: false,
             complete: true,
-            stalled: false,
+            ended_by_seller: false,
             certified: false,
             input_tokens: None,
             cached_tokens: None,
+            write_short_tokens: None,
+            write_long_tokens: None,
             output_tokens: None,
             usage: Some(
                 RawValue::from_string(format!(r#"{{"x":"{}"}}"#, "a".repeat(usage))).unwrap(),
@@ -190,6 +201,9 @@ mod tests {
                     result,
                     bytes: 0,
                     protected: None,
+                    context: [3; 32],
+                    end: tokio::sync::watch::channel(false).0,
+                    answered: false,
                 },
             );
             records.published(&receipt.request_id, &envelope);

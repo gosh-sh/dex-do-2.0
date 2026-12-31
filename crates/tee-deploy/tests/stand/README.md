@@ -24,13 +24,10 @@ times, after checking that a 65,537-byte request is refused. Each forwards its
 whole hex-decoded payload.
 
 The relay originates internal messages for hosting configuration, release
-admission and paid orders. It is a test double, not a standard wallet. The module
-reads genuine stand events, runs the existing local dummy console through one
-upload failure and one successful retry, and sends its signed TDA1 answers to
-the receiver through the documented stand call transport. The host independently
-checks exact canonical answer bytes, Ed25519 signatures and bound fields. No
-real provider is contacted. This historical scenario retains its receiver-only
-event behavior and does not qualify Nitro or V12.
+admission and paid orders. It is a test double, not a standard wallet. Neither the
+ordering wallet nor the module's has an installed key in this scenario, so the module
+buys nothing from the local dummy console and sends no answer; the paid order stays open.
+No real provider is contacted.
 
 The second scenario, `verifier_flow::real_nitro_v12_paid_order_module_answer_reaches_ordering_wallet`,
 uses the actual Nitro contract built with `nitro,test-policy`. The projection
@@ -44,10 +41,16 @@ and result. Synthetic trust is test-only and cannot qualify real Nitro hardware.
 The test obtains a real challenge, registers a synthetically signed Nitro
 module through the verifier core, pays an order, runs the real deployment module
 against the local dummy console, and relays its signed answers through the
-module's K1 wallet address to real V12. It checks a failed attempt, successful
+canonical address of the module's Wallet to real V12. It checks a failed attempt, successful
 retry, exact ordering-wallet delivery, rejection paths, bounded verifier events
-and summary acknowledgment. The code-store, GOSH and wallets remain doubles;
-standard-wallet behavior and network transport require separate qualification.
+and summary acknowledgment. The code-store, GOSH and wallets remain doubles.
+
+The market's Wallet contract does not run in this stand. Its double stands at the canonical
+address of the module's Wallet (K1), emits the key event that the owner's
+`wallet.set_operational_key` makes a Wallet emit (W1), and has the verifier contract read it
+with the module's `tee.verify` and `tee.deploy_answer_v2`. The real Wallet does this in
+`contracts/test_market_stand.py` and, with the module's program, in `tests/e2e/market_run.py`.
+Network transport requires separate qualification.
 The runner computes the actual relay and Nitro package ids from the built WASM.
 The runner leaves the deferred TDX slot empty in the K1 list. The owner deferred
 TDX on 2026-12-10; `.github/tee-verifier-capture.py` sets the platform scope for
@@ -55,32 +58,25 @@ measurement, replay and the memory gate.
 
 The third scenario, `verifier_flow::an_operators_module_answers_its_order`,
 uses the actual order and Nitro contracts without the module's program. An operator's wallet double in
-its own DApp manages the order contract that the GOSH double deployed for it and registers a module, whose
-`verified` the Nitro contract sends to the wallet of the module's key. An answer signed by that key about an
+its own DApp manages the order contract that the GOSH double deployed for it. The Wallet double of its module
+registers the module, and the Nitro contract sends `verified` there. An answer signed by that key about an
 order of the contract reaches the ordering wallet double. Every message between DApps carries the
 reserve its sender sets and pays (M G6). When TDX is active, the same scenario also checks TDX
 `verify` with the hardware of the answer and retirement-bound expiry and renewal refusal (M V2, V6).
 
-Over the first 72 bytes of a relayed `deploy_answer` the wallet double writes the registration of its last
-`verified` with evidence `module` from the verifier contract it relays to, and refuses the relay with
+Over the first 112 bytes of a relayed `deploy_answer_v2` the wallet double writes the registration of its last
+`verified` with evidence `module` from the verifier contract it relays to, with its wallet id and key generation, and refuses the relay with
 `not_active` when it has none (M W4).
 
-The runner pins SDK 0.7.2 at `5f7d218ca7d947fb60c00ca772c006674ea427f7`, runtime
-`8fd9a745b2cd7c3b817c2f16842c915bcbd259c9`, release tag
-`avm-dev-8fd9a745b2cd-sdk-5f7d218ca7d9`, and the bundle SHA-256
-`d1d4f8ed58d0a28bf16bcf6d952852d3356add70738ba40155f85b8847e07d17`.
-The verifier contracts use the same release. SDK 0.7.2 gives
+The runner takes the SDK bundle and runtime pinned in `contracts/avm-sdk.json`.
+The verifier contracts use the same release. The SDK gives
 code-carrying deploys their separate 3,276,800-byte input cap and requires
 funding for each external deploy's complete pre-execution charge.
 
-In the historical scenario the receiver emits compact failure and success `deploy.result` events. Their
-eleven fields occupy 426 bytes plus 4 per deletion failure, including field
-names, event name and the 64-byte address topic, below the 500-byte aggregate event budget. The full signed
-TDA1 answers, including the success DeployCert and raw resource IDs, remain in
-receiver state. The test checks failure-driven retry and success-driven
-completion. The fixture must never be installed as a verifier or wallet.
+As the target of an answer the receiver emits compact failure and success `deploy.result` events and
+keeps the signed answers in its state. The fixture must never be installed as a verifier or wallet.
 
-SDK 0.7.2 admits external calls only under the destination's stored owner key.
+The SDK admits external calls only under the destination's stored owner key.
 The historical empty-init receiver keeps the deployment owner's key. Relays
 with nonempty K1 constructors use the external deployer's signing key for
 test-only ingress and preserve it in every replacement state. The helper uses
@@ -109,16 +105,6 @@ It separately derives accrued order-account rent from the canonical account
 bytes, retained payment time and active stand price, then checks that no refused
 principal remains at the order contract and all 99 SHELL return to the wallet
 minus actual fees. The order's raw state, counter and events remain unchanged.
-
-After that paid scenario, two additional signed answers exercise 255-byte raw
-machine and image IDs and sixteen deletion failures, each with a 255-byte ID,
-for both success and failure. The receiver retains their complete signed bytes.
-The test decodes the actual stand EventLog frames, requires the exact
-eleven-field summary shape with no raw answer or signature fields, checks the
-digests and `failed_ids`, and measures the aggregate payload bytes of the four
-result events: 426 for the two paid summaries, which name no deletion failure, and
-490 for the two maximum answers. These extra
-fixtures do not create module attempts.
 
 For `tee.verified`, `deploy.order.success` and `deploy.order.failure` the receiver
 only appends the complete JSON body plus `_method` and the actual internal
@@ -205,10 +191,8 @@ diagnostics. `result.json` binds
 the source files, SDK tools, actual package ids, synthetic policy and all
 WASM/ABI/descriptor and memory-profile artifacts to the run. Each scenario's
 state, command receipts and proof files are kept in its own scenario directory.
-`stand-e2e-receipts.json` contains the exact received answer calls;
-`stand-e2e-maximum-receipts.json` retains the two maximum-size answer fixtures;
 `stand-e2e-proof.json` contains hosting state/event snapshots, refund balances
-and fees, and the actual failure and success event payload sizes. Every output
+and fees. Every output
 belongs to the supplied scratch directory.
 
 The documented stand `events` command returns hex-encoded Cap'n Proto EventLog

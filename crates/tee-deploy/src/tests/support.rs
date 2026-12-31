@@ -36,6 +36,22 @@ pub(super) const MACHINE_ID: &str = "123";
 // A synthetic public label; every test transport still connects to loopback.
 pub(super) const MACHINE_ADDRESS: &str = "8.8.8.8";
 
+/// `MACHINE_ADDRESS` with a port.
+pub(super) fn machine_at(port: u16) -> SocketAddr {
+    SocketAddr::new(MACHINE_ADDRESS.parse().unwrap(), port)
+}
+
+/// The key of every ordering wallet of the test chains.
+pub(super) fn ordering_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x39; 32])
+}
+
+/// The address that an answer to `wallet` names to the wallet's key.
+pub(super) fn opened(wallet: &[u8; 64], sealed: &[u8]) -> Option<SocketAddr> {
+    use tee_seller::address;
+    address::open(&ordering_key(), address::ANSWER, wallet, sealed)
+}
+
 pub(super) fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -68,7 +84,7 @@ pub(super) fn chain_inputs() -> ChainInputs {
     ChainInputs {
         nitro_verifier: [0x29; 64],
         code_store: std::array::from_fn(|i| if i < 32 { 0x49 } else { 0x4b }),
-        package_ids: PackageIds::Legacy(std::array::from_fn(|i| 1 + (i / 32) as u8)),
+        package_ids: PackageIds::fresh(std::array::from_fn(|i| 1 + (i / 32) as u8)),
     }
 }
 
@@ -270,11 +286,13 @@ impl Peer {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let state = requests.clone();
         let handler: Arc<Handler> = Arc::new(handler);
+        let listings = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let state = state.clone();
                 let handler = handler.clone();
-                tokio::spawn(serve(stream, state, handler));
+                let listings = listings.clone();
+                tokio::spawn(serve(stream, state, handler, listings));
             }
         });
         Self {
@@ -319,15 +337,17 @@ impl Peer {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let state = requests.clone();
         let handler: Arc<Handler> = Arc::new(handler);
+        let listings = Arc::new(AtomicUsize::new(0));
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let state = state.clone();
                 let handler = handler.clone();
+                let listings = listings.clone();
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
                     if let Ok(stream) = acceptor.accept(stream).await {
-                        serve(stream, state, handler).await;
+                        serve(stream, state, handler, listings).await;
                     }
                 });
             }
@@ -365,8 +385,13 @@ impl Peer {
     }
 }
 
-async fn serve<S>(mut stream: S, requests: Arc<Mutex<Vec<Observed>>>, handler: Arc<Handler>)
-where
+/// `listings`: the listings of the servers and images that an activation still has to read.
+async fn serve<S>(
+    mut stream: S,
+    requests: Arc<Mutex<Vec<Observed>>>,
+    handler: Arc<Handler>,
+    listings: Arc<AtomicUsize>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut raw = Vec::new();
@@ -403,10 +428,18 @@ where
         headers,
         body: raw[end..end + length].to_vec(),
     };
-    // The console plugin's activation reads its account (canon change C5.11); a test's handler
-    // and records see only the requests that the test is about.
+    // The console plugin's activation reads its account and then both listings (canon change
+    // C5.11); a test's handler and records see only the requests that the test is about.
+    let one_less = |left: usize| left.checked_sub(1);
     let reply = if request.target == "/v1/user" {
+        listings.fetch_add(2, Ordering::SeqCst);
         Reply::json(200, json!({"id":4711}))
+    } else if request.target.contains("?per_page=")
+        && listings
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+            .is_ok()
+    {
+        Reply::json(200, json!([]))
     } else {
         requests.lock().unwrap().push(request.clone());
         handler(&request)
@@ -482,4 +515,39 @@ pub(super) fn unused_session() -> tee_miner_provider_api::Session {
         key_id: None,
         state: Box::new(()),
     }
+}
+
+/// The stand's current module registration and installed generation.
+pub(crate) fn installed_module() -> tee_market_api::wallet_account::WalletAuthorityProof {
+    tee_market_api::wallet_account::WalletAuthorityProof {
+        wallet_id: chain_inputs().module_id(),
+        owner: tee_market_api::k1::multisig(&chain_inputs().shared()),
+        deployment_nonce: [0; 32],
+        migrate_boosts: false,
+        operational_key: [1; 32],
+        generation: 1,
+    }
+}
+
+/// W6: pending business state in the current public native Wallet format.
+pub(crate) fn wallet_state(state: &tee_market_api::WalletState) -> Vec<u8> {
+    use tee_market_api::{
+        wallet_account::{MultisigAuthority, WalletAccount},
+        Encode,
+    };
+    let auth = installed_module();
+    let mut state = state.clone();
+    state.key = auth.wallet_id;
+    WalletAccount::MultisigWallet(
+        Box::new(state),
+        MultisigAuthority {
+            owner: auth.owner,
+            deployment_nonce: auth.deployment_nonce,
+            operational_key: auth.operational_key,
+            registration_current: false,
+            key_generation: auth.generation,
+            module_current: false,
+        },
+    )
+    .to_bytes()
 }

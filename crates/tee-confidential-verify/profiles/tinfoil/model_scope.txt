@@ -1,1 +1,1 @@
-gpt-oss-120b via project tinfoil-inference/gpt-oss-120b
+the exact API model of the profile, for every model that the router's view lists under a model project; an entry without a project is a service of the router and no model

@@ -4,6 +4,7 @@
 //! action.
 
 use super::*;
+use crate::avm_events::EventField;
 use crate::daughter::Daughter;
 use crate::daughter_chain::Lineage;
 use ed25519_dalek::SigningKey;
@@ -14,7 +15,8 @@ use sandbox_records::{
     ServiceBinding, Source, Terms,
 };
 use std::sync::{Arc, Mutex};
-use tee_event_proof::EventField;
+
+mod sandbox_orders_tests;
 
 /// S8.4: a configured storage funding other than the image's usual one.
 const STORAGE: sandbox::StorageFunding = sandbox::StorageFunding {
@@ -26,6 +28,10 @@ const OTHER_WALLET: A64 = [0x52; 64];
 const RELEASE_ID: [u8; 32] = [0x71; 32];
 const CSP: &[u8] = b"csp";
 const SPKI: [u8; 32] = [13; 32];
+/// The seeds of the seller, of its ordering wallet, the original allocation key, and of the miner.
+const SELLER: u8 = 0x61;
+const ORDERING: u8 = 0x41;
+const MINER: u8 = 0x7d;
 
 fn key(seed: u8) -> [u8; 32] {
     SigningKey::from_bytes(&[seed; 32])
@@ -36,10 +42,10 @@ fn key(seed: u8) -> [u8; 32] {
 fn release() -> NetworkRelease {
     NetworkRelease {
         network: [1; 32],
-        market_package_vector: [2; sandbox_records::sbc3::VECTOR_LEN],
+        market_package_vector: [2; sandbox_records::sbc3::VECTOR_LEN].into(),
         service_package: [3; 32],
         order_package: [4; 32],
-        sponsor: [0; 64],
+
         order_selected_code_id: [5; 32],
         order_code_hash: [6; 32],
         order_descriptor_hash: [7; 32],
@@ -76,7 +82,6 @@ fn inputs() -> Inputs {
             service_binding: ServiceBinding {
                 service_package: [3; 32],
                 order_package: [4; 32],
-                sponsor: [0; 64],
             },
             source: Source {
                 snapshot_hash: [5; 32],
@@ -98,9 +103,10 @@ fn inputs() -> Inputs {
             }],
         },
         seller_wallet: SELLER_WALLET,
-        seller_pubkey: key(0x61),
+        seller_wallet_id: key(SELLER),
+        seller_operational_key: key(SELLER),
         parent_addresses: Vec::new(),
-        wallet_init_funding: 1_010 + tee_market_api::WALLET_BOOSTS_FUNDING,
+        wallet_init_funding: 1_010 + crate::ACCOUNT_START + tee_market_api::WALLET_BOOSTS_FUNDING,
         storage: STORAGE,
     }
 }
@@ -109,7 +115,7 @@ fn config(enabled: bool, slots: u64) -> SandboxConfigure {
     SandboxConfigure {
         enabled,
         profile: profile(),
-        min_price_per_minute: 5,
+        min_price_per_second: 5,
         slots,
     }
 }
@@ -118,8 +124,8 @@ fn order(seed: u8) -> VerifiedOrder {
     let terms = Terms {
         customer_pubkey: key(1),
         profile: profile(),
-        minutes: 60,
-        price_per_minute: 5,
+        seconds: 60,
+        price_per_second: 5,
         access_key: key(2),
         byop: false,
         seller_wallet: SELLER_WALLET,
@@ -127,6 +133,11 @@ fn order(seed: u8) -> VerifiedOrder {
         referral_policy: ReferralPolicy { covered: false },
     };
     VerifiedOrder {
+        funding_wallet: crate::sandbox::tests::test_funder(),
+        payer: inputs()
+            .release
+            .seller_wallet(&crate::sandbox::tests::test_funder().wallet_id)
+            .unwrap(),
         order: [seed; 64],
         rent: terms.rent().unwrap(),
         terms_sha256: terms.sha256(),
@@ -159,7 +170,7 @@ fn inference_order(seed: u8) -> VerifiedOrder {
 
 /// The inference wallet key of the daughter of `order`, `key(0x62)` for the order 0x45.
 fn wallet_key(order: &A64) -> [u8; 32] {
-    key(order[0] + 0x1d)
+    crate::daughter_chain::session_wallet_id(&self::order(order[0]).payer, order)
 }
 
 fn origin(seed: u8) -> Origin {
@@ -204,6 +215,7 @@ fn order_event(order: &A64, name: &str, fields: Vec<EventField>) -> Event {
         event_name: name.into(),
         topics: vec![hex::encode(order)],
         fields,
+        parts: Vec::new(),
     }
 }
 
@@ -250,7 +262,11 @@ fn closed(order: &A64) -> Event {
         vec![
             field("closed_at", "u64", "200"),
             field("delivered", "u64", "0"),
+            field("ends_at", "u64", "0"),
+            field("paid", "u128", "0"),
             field("refund", "u128", "300"),
+            field("rent_refund", "u128", "300"),
+            field("starts_at", "u64", "0"),
         ],
     )
 }
@@ -258,15 +274,25 @@ fn closed(order: &A64) -> Event {
 /// The chain, the wallet and the measured signer.
 #[derive(Default)]
 struct MarketState {
+    protected: Option<serde_json::Value>,
+    store_failed: bool,
     orders: Vec<VerifiedOrder>,
     events: BTreeMap<A64, Vec<Event>>,
     sent: Vec<WalletCall>,
     /// Outcomes of the next sends by method; `Accepted` when none is queued.
     outcomes: BTreeMap<String, Vec<Outcome>>,
     signed: Vec<String>,
+    /// The Assignment the measured signer retains for each order: its Boot and challenge
+    /// (Security Protocol S4).
+    retained: BTreeMap<A64, ([u8; 32], [u8; 32])>,
+    /// The Decision of each signature.
+    decisions: Vec<Decision>,
+    /// What each LEASE_DELIVERED request named.
+    delivered: Vec<(Delivery, DeliveryEvidence, Decision)>,
     now: u64,
     /// A refusal of the measured signer, `assignment` or `delivered`, or `garbled` assignment
-    /// signature or `unbound` certificate answer; and order reads that fail.
+    /// signature or `unbound` certificate answer, or `lost`, an assignment signature whose answer
+    /// does not arrive; and order reads that fail.
     sign_fault: Option<&'static str>,
     reads_fail: bool,
     /// The seller wallet's `tee.call.failed` rows (M G11).
@@ -274,11 +300,17 @@ struct MarketState {
     /// The proved `configured` rows of the seller's service and of others (GOSH Sandbox §1).
     configured: Vec<Event>,
     configuration_unavailable: bool,
+    /// The reads and the sends so far, and those of them that stay without an answer.
+    requests: usize,
+    unanswered: std::ops::Range<usize>,
+    /// The nonces of the sends without an answer.
+    unknown: Vec<u64>,
     /// The sends the accepting node reports definitively unconsumed.
     unconsumed: Vec<u64>,
     /// The nonces of the seller wallet's `tee.wallet.sent`; the failing read of them.
     executed: Vec<u64>,
     executed_unknown: bool,
+    funded_accounts: Vec<A64>,
     /// How far the guest clock `now` is ahead of the chain, whose time can be unknown.
     clock_ahead: u64,
     chain_unknown: bool,
@@ -294,6 +326,8 @@ struct MarketState {
     period: std::time::Duration,
     reads_at: Vec<tokio::time::Instant>,
     slow: Option<std::time::Duration>,
+    /// How many of the next discovery reads fail.
+    discovery_fails: usize,
     /// The proved Init of the inference wallet of each key (Interfaces §4.3).
     wallet_inits: BTreeMap<[u8; 32], Checkpoint>,
     /// The proved module recheck: its checkpoint and hardware, and the Boot it rechecked.
@@ -304,20 +338,36 @@ struct MarketState {
     rent: Option<Result<Option<Rent>, String>>,
     /// §2: the current SHELL balance of the orders, ample unless set; `rent` states their storage.
     balance: Option<Result<u128, String>>,
+    /// The orders without money, and the wallet of another seller than `SELLER_WALLET`.
+    poor: Vec<A64>,
+    seller: Option<A64>,
     /// S4: the time of the seller's current registration, and an order event that the chain
     /// commits before its next read.
     registered_at: u64,
     /// How many of the next reads of the registration fail.
     registration_fails: usize,
     before_registration: Option<Event>,
+    /// W4: the expiry of the seller wallet's current registration, `None` inside without one; far in
+    /// the future unless set.
+    registered_until: Option<Option<u64>>,
+}
+
+impl MarketState {
+    fn unanswered(&mut self) -> bool {
+        self.requests += 1;
+        self.unanswered.contains(&(self.requests - 1))
+    }
 }
 
 #[derive(Clone, Default)]
-struct FakeMarket(Arc<Mutex<MarketState>>);
+struct FakeMarket(Arc<Mutex<MarketState>>, Arc<Assignments>);
 
 impl FakeMarket {
     fn state(&self) -> std::sync::MutexGuard<'_, MarketState> {
         self.0.lock().unwrap()
+    }
+    fn seller(&self) -> A64 {
+        self.state().seller.unwrap_or(SELLER_WALLET)
     }
     fn event(&self, event: Event) {
         let order = order_of(&event);
@@ -331,9 +381,9 @@ impl FakeMarket {
             vec![
                 field("enabled", "u64", if config.enabled { "1" } else { "0" }),
                 field(
-                    "min_price_per_minute",
+                    "min_price_per_second",
                     "u128",
-                    &config.min_price_per_minute.to_string(),
+                    &config.min_price_per_second.to_string(),
                 ),
                 field(
                     "profile",
@@ -422,6 +472,18 @@ fn order_of(event: &Event) -> A64 {
 
 #[async_trait]
 impl Market for FakeMarket {
+    fn assignments(&self) -> &Assignments {
+        &self.1
+    }
+    async fn save_assignments(&self) -> bool {
+        let mut state = self.state();
+        if state.store_failed {
+            return false;
+        }
+        state.protected = self.1.snapshot();
+        true
+    }
+
     async fn orders(
         &self,
         after: Option<String>,
@@ -434,7 +496,14 @@ impl Market for FakeMarket {
         if let Some(slow) = slow {
             tokio::time::sleep(slow).await;
         }
-        let state = self.state();
+        let mut state = self.state();
+        if state.discovery_fails > 0 {
+            state.discovery_fails -= 1;
+            return Err("unavailable".into());
+        }
+        if state.unanswered() {
+            return Err("unavailable".into());
+        }
         let from: usize = after.as_deref().map_or(0, |a| a.parse().unwrap());
         let orders = state.orders[from..].to_vec();
         Ok((orders, Some(state.orders.len().to_string())))
@@ -444,8 +513,8 @@ impl Market for FakeMarket {
         order: &A64,
         after: Option<String>,
     ) -> Result<(Vec<Event>, Option<String>), String> {
-        let state = self.state();
-        if state.reads_fail {
+        let mut state = self.state();
+        if state.unanswered() || state.reads_fail {
             return Err("unavailable".into());
         }
         // The order's own `order_created` comes first, the decision checkpoint of its signing.
@@ -460,8 +529,11 @@ impl Market for FakeMarket {
         wallet: &A64,
         after: Option<String>,
     ) -> Result<(Vec<Event>, Option<String>), String> {
-        assert_eq!(*wallet, SELLER_WALLET);
-        let state = self.state();
+        assert_eq!(*wallet, self.seller());
+        let mut state = self.state();
+        if state.unanswered() {
+            return Err("unavailable".into());
+        }
         let from: usize = after.as_deref().map_or(0, |a| a.parse().unwrap());
         let all = &state.failures;
         Ok((all[from..].to_vec(), Some(all.len().to_string())))
@@ -471,8 +543,8 @@ impl Market for FakeMarket {
         service: &A64,
         after: Option<String>,
     ) -> Result<(Vec<Event>, Option<String>), String> {
-        let state = self.state();
-        if state.configuration_unavailable {
+        let mut state = self.state();
+        if state.unanswered() || state.configuration_unavailable {
             return Err("unavailable".into());
         }
         let from: usize = after.as_deref().map_or(0, |a| a.parse().unwrap());
@@ -486,15 +558,26 @@ impl Market for FakeMarket {
     async fn send(&self, call: WalletCall) -> Submission {
         let (outcome, nonce) = {
             let mut state = self.state();
+            let usual = match state.unanswered() {
+                true => Outcome::Unknown,
+                false => Outcome::Accepted,
+            };
             let outcome = state
                 .outcomes
                 .get_mut(&call.method)
                 .filter(|queue| !queue.is_empty())
-                .map_or(Outcome::Accepted, |queue| queue.remove(0));
+                .map_or(usual, |queue| queue.remove(0));
             let chain = state.now.saturating_sub(state.clock_ahead);
             state.sent_at.push(chain);
+            if outcome == Outcome::Accepted && call.method == "receive" {
+                state.funded_accounts.push(call.to);
+            }
             state.sent.push(call.clone());
-            (outcome, state.sent.len() as u64)
+            let nonce = state.sent.len() as u64;
+            if outcome == Outcome::Unknown {
+                state.unknown.push(nonce);
+            }
+            (outcome, nonce)
         };
         if call.method == "sandbox.release_daughter"
             && outcome == Outcome::Accepted
@@ -522,19 +605,28 @@ impl Market for FakeMarket {
             .unconsumed
             .contains(&message_hash.parse().unwrap())
     }
+    async fn funded_before(&self, wallet: &A64, to: &A64, since: u64) -> Result<bool, String> {
+        assert_eq!(*wallet, self.seller());
+        let state = self.state();
+        if state.executed_unknown {
+            return Err("unavailable".into());
+        }
+        assert_eq!(since, EVENT_TIME);
+        Ok(state.funded_accounts.contains(to))
+    }
     async fn executed(
         &self,
         wallet: &A64,
         (nonce, _): (u64, &A64),
         from: u64,
     ) -> Result<Option<bool>, String> {
-        assert_eq!(*wallet, SELLER_WALLET);
+        assert_eq!(*wallet, self.seller());
         let mut state = self.state();
         let covered = state.now - from;
         state.covered.push(covered);
         let begins = from as i64 - state.sent_at[nonce as usize - 1] as i64;
         state.begins.push(begins);
-        if state.executed_unknown {
+        if state.unanswered() || state.executed_unknown {
             return Err("unavailable".into());
         }
         let executed = &state.executed;
@@ -558,7 +650,10 @@ impl Market for FakeMarket {
         (boot == *boot_sha256).then_some((at, hw))
     }
     async fn rent(&self, _account: &A64) -> Result<Option<Rent>, String> {
-        let state = self.state();
+        let mut state = self.state();
+        if state.unanswered() {
+            return Err("unavailable".into());
+        }
         let paid = Rent {
             last_paid: state.now.max(1) as u32,
             ..Rent::default()
@@ -567,11 +662,20 @@ impl Market for FakeMarket {
     }
     async fn funds(&self, order: &A64) -> Result<Option<(u128, Rent)>, String> {
         let rent = self.rent(order).await?;
-        let balance = self.state().balance.clone().unwrap_or(Ok(u128::MAX))?;
+        let balance = {
+            let state = self.state();
+            match state.poor.contains(order) {
+                true => 0,
+                false => state.balance.clone().unwrap_or(Ok(u128::MAX))?,
+            }
+        };
         Ok(rent.map(|rent| (balance, rent)))
     }
     async fn registration(&self, wallet: &A64) -> Option<Registered> {
-        assert_eq!(*wallet, SELLER_WALLET);
+        assert_eq!(*wallet, self.seller());
+        if self.state().unanswered() {
+            return None;
+        }
         if self.state().registration_fails > 0 {
             self.state().registration_fails -= 1;
             return None;
@@ -583,12 +687,13 @@ impl Market for FakeMarket {
         let at = self.state().registered_at;
         let mut registration = [0; sbc3::REGISTRATION_LEN];
         registration[97..105].copy_from_slice(&at.to_le_bytes());
-        registration[105..].copy_from_slice(&u64::MAX.to_le_bytes());
+        let expires_at = self.state().registered_until.unwrap_or(Some(u64::MAX))?;
+        registration[105..].copy_from_slice(&expires_at.to_le_bytes());
         Some((registration, ([0x77; 32], at)))
     }
     async fn newest_block_time(&self) -> Result<u64, String> {
-        let state = self.state();
-        if state.chain_unknown {
+        let mut state = self.state();
+        if state.unanswered() || state.chain_unknown {
             return Err("unavailable".into());
         }
         Ok(state.now.saturating_sub(state.clock_ahead))
@@ -629,29 +734,40 @@ impl Market for FakeMarket {
             let mut delivery = Delivery::decode(d.key("delivery").unwrap()).unwrap();
             let evidence = DeliveryEvidence::decode(d.key("evidence").unwrap()).unwrap();
             let _: [u8; 32] = d.key("lease_nonce").unwrap().hex().unwrap();
-            OrderInit::decode(d.key("order_init").unwrap()).unwrap();
+            sandbox_records::OrderInitV2::decode(d.key("order_init").unwrap()).unwrap();
             d.end().unwrap();
+            if !self.state().retained.contains_key(&delivery.manifest.lease) {
+                return None;
+            }
             // S4: the core signs no decision before its registration, nor for another view.
             assert_eq!(evidence.session_view.decision_block, decision.block_id);
             let registration = sbc3::Registration(decision.registration);
             if registration.issued_at() > decision.checkpoint_time {
                 return None;
             }
+            let named = (delivery.clone(), evidence, decision);
+            self.state().delivered.push(named);
             if fault == Some("unbound") {
                 delivery.attestation_challenge = [0; 32];
             }
             let order: A64 = o.key("destination").unwrap().hex().unwrap();
             self.state().signed.push("LEASE_DELIVERED".into());
+            self.state().decisions.push(decision);
+            use ed25519_dalek::Signer;
             let inputs = inputs();
+            let preimage = Preimage {
+                kind: sbc3::LEASE_DELIVERED,
+                scope: sbc3::scope(&inputs.release.network, &order, &self.seller()),
+                issued_at: decision.checkpoint_time,
+                digest: delivery.sha256(),
+                aux: inputs.seller_wallet_id,
+            };
+            let digest = sandbox_records::crypto::sha256(&preimage.to_bytes());
             let certificate = Certificate {
-                preimage: Preimage {
-                    kind: sbc3::LEASE_DELIVERED,
-                    scope: sbc3::scope(&inputs.release.network, &order, &SELLER_WALLET),
-                    issued_at: decision.checkpoint_time,
-                    digest: delivery.sha256(),
-                    aux: inputs.seller_pubkey,
-                },
-                signature: [0x5a; 64],
+                preimage,
+                signature: SigningKey::from_bytes(&[MINER; 32])
+                    .sign(&digest)
+                    .to_bytes(),
             };
             return Some(
                 format!(
@@ -666,8 +782,42 @@ impl Market for FakeMarket {
             Some("garbled") => return Some(br#"{"signature":"77"}"#.to_vec()),
             _ => {}
         }
+        // Security Protocol S4: {assignment_pubkey,assignment_signature,boot,challenge,decision,
+        // lease_nonce,order_init,parent_addresses,salt}; one Assignment of an order.
+        let _: [u8; 32] = d.key("assignment_pubkey").unwrap().hex().unwrap();
+        let _: [u8; 64] = d.key("assignment_signature").unwrap().hex().unwrap();
+        let boot = Boot::decode(d.key("boot").unwrap()).unwrap();
+        let challenge: [u8; 32] = d.key("challenge").unwrap().hex().unwrap();
+        let decision = Decision::decode(d.key("decision").unwrap()).unwrap();
+        let _: [u8; 32] = d.key("lease_nonce").unwrap().hex().unwrap();
+        let order_init =
+            sandbox_records::OrderInitV2::decode(d.key("order_init").unwrap()).unwrap();
+        d.key("parent_addresses")
+            .unwrap()
+            .array(Reader::string)
+            .unwrap();
+        let _: [u8; 32] = d.key("salt").unwrap().hex().unwrap();
+        d.end().unwrap();
+        assert_eq!(decision.terms_sha256, order_init.order.terms.sha256());
+        // S4: at the order's creation, or at the registration when that is later.
+        let registered_at = sbc3::Registration(decision.registration).issued_at();
+        assert_eq!(decision.checkpoint_time, registered_at.max(EVENT_TIME));
+        let order: A64 = o.key("destination").unwrap().hex().unwrap();
+        let signed = (boot.sha256(), challenge);
+        if *self.state().retained.entry(order).or_insert(signed) != signed {
+            return None;
+        }
         self.state().signed.push("ASSIGNMENT".into());
-        Some(format!("{{\"signature\":\"{}\"}}", "77".repeat(64)).into_bytes())
+        self.state().decisions.push(decision);
+        if fault == Some("lost") {
+            return None;
+        }
+        let byte = if fault == Some("different_assignment") {
+            "78"
+        } else {
+            "77"
+        };
+        Some(format!("{{\"signature\":\"{}\"}}", byte.repeat(64)).into_bytes())
     }
     fn now_s(&self) -> u64 {
         self.state().now
@@ -687,29 +837,46 @@ struct HostingState {
     earlier: Vec<[u8; 32]>,
     /// Whether the daughter release of the attempts retired.
     retired: bool,
+    /// The reason of the incurable failure.
+    failed: Option<String>,
     /// The resource a provisioning attempt creates, if any.
     creates: Option<Placed>,
     outcomes: Vec<Outcome>,
     provisions: usize,
+    close_during_send: Option<FakeMarket>,
     cleaned: Vec<A64>,
     /// Whether the route confirms the disposal of an attempt without a placement.
     disposes: bool,
+    submissions: Vec<Vec<u8>>,
     /// The daughter's state by endpoint allocation: its assigned scope once submitted.
     assigned: BTreeMap<Vec<u8>, Assignment>,
+    /// The parent's addresses and the salt submitted with each Assignment (Interfaces §4.2).
+    parent_addresses: Vec<(Vec<String>, [u8; 32])>,
+    /// The assign challenges issued, each connection its own (Interfaces §4.2).
+    assign_challenges: u8,
+    pending: BTreeMap<Vec<u8>, ([u8; 32], Boot)>,
     /// Whether the Session the daughter attests names another Boot.
     wrong_session: bool,
     /// One fault of the daughter or the hosting route (see `FakeDaughter::post`, `co_sign` and
     /// `clean`).
     fault: Option<&'static str>,
+    /// The daughter at this endpoint gives no `connection`, no `answer` on it, or no `session`.
+    silent: Option<(Origin, &'static str)>,
+    /// The daughter of this placement answers nothing on this path, or no connection.
+    unanswering: Option<(Placed, &'static str)>,
     /// An order event the chain commits while the daughter answers the Boot challenge.
     during_boot: Option<(FakeMarket, Event)>,
     /// The daughters serve inference orders: the Session names the inference wallet key
     /// `wallet_key`, and the final Session waits for `wallet_init` (Security Protocol S8.2).
     inference: bool,
     wallet_init: bool,
+    /// The orders whose Terms are not those of `order` or `inference_order`.
+    orders: Vec<VerifiedOrder>,
     /// The original evidence handoffs the daughter acknowledged (Extensions X12.2): the
     /// Delivery, the evidence and the Decision.
     handoffs: Vec<(Delivery, DeliveryEvidence, Decision)>,
+    /// The exact bytes of each handoff.
+    handed: Vec<Vec<u8>>,
     /// Extensions X12: the candidate key the daughter serves new connections with, and the
     /// rekey authorizations it consumed.
     candidate: Option<[u8; 32]>,
@@ -736,6 +903,17 @@ impl FakeHosting {
     fn state(&self) -> std::sync::MutexGuard<'_, HostingState> {
         self.0.lock().unwrap()
     }
+    async fn silence(&self, endpoint: Origin, what: &'static str) {
+        while self.state().silent == Some((endpoint, what)) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+    async fn answers(&self, placed: &Placed, path: &str) {
+        let silent = self.state().unanswering.clone();
+        if silent.is_some_and(|(p, at)| p == *placed && at == path) {
+            std::future::pending().await
+        }
+    }
     fn holds(&self, order: &VerifiedOrder, placed: Placed) {
         let id = sbc3::rental_correlation(&release().network, &order.order, &SELLER_WALLET);
         self.state().resources.insert(id, placed);
@@ -746,9 +924,13 @@ impl FakeHosting {
 impl Hosting for FakeHosting {
     async fn find(&self, rental: &Rental) -> Result<Found, String> {
         let state = self.state();
+        if state.fault == Some("find_fails") {
+            return Err("unavailable".into());
+        }
         Ok(match state.resources.get(&rental.identity) {
             Some(placed) => Found::Placed(Box::new(placed.clone())),
             None if state.attempts.contains(&rental.identity) => match state.retired {
+                _ if state.failed.is_some() => Found::Failed(state.failed.clone().unwrap()),
                 true => Found::Retired,
                 false => Found::Attempt,
             },
@@ -757,6 +939,11 @@ impl Hosting for FakeHosting {
         })
     }
     async fn provision(&self, rental: &Rental) -> Outcome {
+        let closing = self.state().close_during_send.take();
+        if let Some(market) = closing {
+            market.event(closed(&rental.order.order));
+            tokio::time::sleep(market.block_production() * 2).await;
+        }
         let mut state = self.state();
         state.provisions += 1;
         let outcome = if state.outcomes.is_empty() {
@@ -780,7 +967,7 @@ impl Hosting for FakeHosting {
             return None;
         }
         Some(
-            SigningKey::from_bytes(&[0x41; 32])
+            SigningKey::from_bytes(&[ORDERING; 32])
                 .sign(&assignment.sha256())
                 .to_bytes(),
         )
@@ -801,21 +988,23 @@ impl Hosting for FakeHosting {
         state.cleaned.push(rental.order.order);
         Ok(true)
     }
-    async fn connect(&self, endpoint: &Origin) -> Option<Box<dyn Connection>> {
+    async fn connect(&self, _: &Rental, endpoint: &Origin) -> Option<Box<dyn Connection>> {
+        self.silence(*endpoint, "connection").await;
         let placed = self
             .state()
             .resources
             .values()
             .find(|p| p.endpoint == *endpoint)?
             .clone();
+        self.answers(&placed, "connect").await;
         let spki = self.state().candidate.unwrap_or(SPKI);
         Some(Box::new(FakeDaughter {
             hosting: self.clone(),
             placed,
             boot: None,
-            challenge: None,
             spki,
             openings: Vec::new(),
+            open: true,
         }))
     }
 }
@@ -825,11 +1014,11 @@ struct FakeDaughter {
     hosting: FakeHosting,
     placed: Placed,
     boot: Option<Boot>,
-    challenge: Option<[u8; 32]>,
     /// The key this connection holds.
     spki: [u8; 32],
     /// The Boot and Session openings this connection answered.
     openings: Vec<Vec<u8>>,
+    open: bool,
 }
 
 fn boot(placed: &Placed) -> Boot {
@@ -840,9 +1029,10 @@ fn boot(placed: &Placed) -> Boot {
         profile: profile(),
         tls_spki_sha256: SPKI,
         endpoint: placed.endpoint,
+        nonce: [0x6e; 32],
         key: match placed.placement {
             Placement::Module { .. } => BootKey::MachineIdSha256([0; 32]),
-            Placement::Vlek { .. } => BootKey::AssignmentPubkey(key(0x41)),
+            Placement::Vlek { .. } => BootKey::AssignmentPubkey(key(ORDERING)),
         },
     }
 }
@@ -866,8 +1056,16 @@ impl Connection for FakeDaughter {
     fn spki_sha256(&self) -> [u8; 32] {
         self.spki
     }
+    fn is_open(&self) -> bool {
+        self.open
+    }
     async fn post(&mut self, path: &str, body: Vec<u8>) -> Option<Vec<u8>> {
+        self.hosting.silence(self.placed.endpoint, "answer").await;
+        self.hosting.answers(&self.placed, path).await;
         let prepare = String::from_utf8_lossy(&body).contains(r#""purpose":"prepare""#);
+        if prepare || String::from_utf8_lossy(&body).contains(r#""purpose":"delivery""#) {
+            self.hosting.silence(self.placed.endpoint, "session").await;
+        }
         let mut r = Reader::new(&body).ok()?;
         let mut o = r.obj().ok()?;
         let hosting = self.hosting.clone();
@@ -887,10 +1085,13 @@ impl Connection for FakeDaughter {
                 if let Some((market, event)) = state.during_boot.take() {
                     market.event(event);
                 }
-                let boot = Boot {
+                let mut boot = Boot {
                     tls_spki_sha256: self.spki,
                     ..boot(&self.placed)
                 };
+                if state.fault == Some("boot_endpoint") {
+                    boot.endpoint = origin(8);
+                }
                 self.boot = Some(boot.clone());
                 let stage = match state.fault {
                     Some("boot_stage") => STAGE_SESSION,
@@ -902,10 +1103,11 @@ impl Connection for FakeDaughter {
             }
             "/v1/sandbox/attest" => {
                 let assignment = state.assigned.get(&allocation)?.clone();
-                let order = match state.inference {
+                let own = state.orders.iter().find(|o| o.order == assignment.lease);
+                let order = own.cloned().unwrap_or_else(|| match state.inference {
                     true => inference_order(assignment.lease[0]),
                     false => order(assignment.lease[0]),
-                };
+                });
                 if order.terms.inference.is_some() && !prepare && !state.wallet_init {
                     return None;
                 }
@@ -913,7 +1115,7 @@ impl Connection for FakeDaughter {
                     network: release().network,
                     lease: assignment.lease,
                     terms_sha256: order.terms_sha256,
-                    seller_wallet: SELLER_WALLET,
+                    seller_wallet: order.terms.seller_wallet,
                     parent_identity_sha256: [5; 32],
                     daughter_release: RELEASE_ID,
                     boot_sha256: if state.wrong_session {
@@ -927,10 +1129,17 @@ impl Connection for FakeDaughter {
                     artifacts: artifacts(),
                     accounting_pubkey: key(3),
                     tls_spki_sha256: SPKI,
-                    endpoint: self.placed.endpoint,
+                    endpoint: [0x62; 66],
                     inference: order.terms.inference_policy_sha256().map(|policy| {
                         sandbox_records::SessionInference {
-                            buyer_wallet_pubkey: wallet_key(&assignment.lease),
+                            buyer_wallet: sandbox_records::BuyerWalletIdentity::Stable {
+                                wallet_id: crate::daughter_chain::session_wallet_id(
+                                    &order.payer,
+                                    &assignment.lease,
+                                ),
+                                operational_key: [0x62; 32],
+                                generation: 1,
+                            },
                             recovery_capsule_sha256: [2; 32],
                             inference_policy_sha256: policy,
                         }
@@ -938,16 +1147,22 @@ impl Connection for FakeDaughter {
                 };
                 let mut stage = STAGE_SESSION;
                 match state.fault {
-                    Some("session_none") => return None,
+                    Some("session_lost") => {
+                        self.open = false;
+                        return None;
+                    }
                     Some("session_stage") => stage = STAGE_BOOT,
                     Some("session_release") => session.daughter_release = [0x72; 32],
                     Some("session_assignment") => session.assignment_sha256 = [0; 32],
                     Some("session_spki") => session.tls_spki_sha256 = [0; 32],
-                    Some("session_endpoint") => session.endpoint = origin(8),
                     Some("session_artifacts") => session.artifacts.rootfs_sha256 = [0; 32],
                     Some("session_inference") => {
                         session.inference = Some(sandbox_records::SessionInference {
-                            buyer_wallet_pubkey: [1; 32],
+                            buyer_wallet: sandbox_records::BuyerWalletIdentity::Stable {
+                                wallet_id: [1; 32],
+                                operational_key: [0x62; 32],
+                                generation: 1,
+                            },
                             recovery_capsule_sha256: [2; 32],
                             inference_policy_sha256: [3; 32],
                         })
@@ -990,10 +1205,14 @@ impl Connection for FakeDaughter {
                 let mut ack = handoff_ack(&evidence.sha256(), &delivery.sha256());
                 match state.fault {
                     Some("handoff") => ack[2] ^= 1,
-                    Some("handoff_lost") => return None,
+                    Some("handoff_lost") => {
+                        self.open = false;
+                        return None;
+                    }
                     _ => {}
                 }
                 state.handoffs.push((delivery, evidence, decision));
+                state.handed.push(body.clone());
                 Some(ack)
             }
             // Interfaces §4.4: the one-use RekeyStart challenge and the signed RekeyStart.
@@ -1027,7 +1246,7 @@ impl Connection for FakeDaughter {
                     authorization: a.clone(),
                     parent_signature,
                 };
-                let record = Rekey {
+                let mut record = Rekey {
                     network: a.network,
                     lease: a.lease,
                     delivery_sha256: a.delivery_sha256,
@@ -1037,6 +1256,12 @@ impl Connection for FakeDaughter {
                     session_sha256: a.session_sha256,
                     evidence_sha256: evidence.sha256(),
                 };
+                match state.fault {
+                    Some("rekey_evidence") => record.evidence_sha256[0] ^= 1,
+                    Some("rekey_boot") => record.boot_sha256[0] ^= 1,
+                    Some("rekey_generation") => record.generation += 1,
+                    _ => {}
+                }
                 let signer = match state.fault {
                     Some("rekey_signature") => SigningKey::from_bytes(&[4; 32]),
                     _ => SigningKey::from_bytes(&[3; 32]),
@@ -1118,24 +1343,46 @@ impl Connection for FakeDaughter {
                 if state.assigned.contains_key(&allocation) {
                     return None;
                 }
-                let challenge = [0x44; 32];
-                self.challenge = Some(challenge);
+                state.assign_challenges += 1;
+                let challenge = [state.assign_challenges; 32];
+                state
+                    .pending
+                    .insert(allocation.clone(), (challenge, self.boot.clone()?));
                 if state.fault == Some("assign_challenge") {
                     return Some(br#"{"challenge":"44"}"#.to_vec());
                 }
                 Some(format!("{{\"challenge\":\"{}\"}}", hex::encode(challenge)).into_bytes())
             }
             "/v1/sandbox/assign" => {
+                state.submissions.push(body.clone());
                 let assignment = Assignment::decode(o.key("assignment").ok()?).ok()?;
-                let boot = self.boot.as_ref()?;
+                let _: [u8; 64] = o.key("assignment_signature").ok()?.hex().ok()?;
+                let addresses = o.key("parent_addresses").ok()?;
+                let addresses = addresses.array(Reader::string).ok()?;
+                let _: [u8; 64] = o.key("parent_signature").ok()?.hex().ok()?;
+                let salt = o.key("salt").ok()?.hex().ok()?;
+                o.end().ok()?;
+                if state.assigned.get(&allocation) == Some(&assignment) {
+                    return Some(b"{}".to_vec());
+                }
+                if matches!(state.fault, Some("before_body" | "partial_body")) {
+                    self.open = false;
+                    return None;
+                }
+                let (issued, boot) = state.pending.get(&allocation)?;
                 if state.assigned.contains_key(&allocation)
-                    || Some(assignment.challenge) != self.challenge
+                    || assignment.challenge != *issued
                     || assignment.boot_sha256 != boot.sha256()
                     || assignment.allocation != boot.placement.sha256()
                 {
                     return None;
                 }
                 state.assigned.insert(allocation, assignment);
+                state.parent_addresses.push((addresses, salt));
+                if state.fault == Some("reply_lost") {
+                    self.open = false;
+                    return None;
+                }
                 if state.fault == Some("submit") {
                     return Some(br#"{"assigned":true}"#.to_vec());
                 }
@@ -1160,6 +1407,7 @@ impl Appraiser for FakeAppraiser {
             release: RELEASE_ID,
             csp_id: Some(CSP.to_vec()),
             hw_identity: [0; 32],
+            collateral_expires_at: u64::MAX,
         })
     }
     fn view(&self, decision_block: &[u8; 32]) -> Option<AppraisalView> {
@@ -1179,6 +1427,16 @@ impl Appraiser for FakeAppraiser {
             admissions: Vec::new(),
         })
     }
+    fn authority_until(&self, _parent: &[u8; 32], until: u64) -> Option<u64> {
+        Some(until)
+    }
+}
+
+#[async_trait]
+impl Authorization for FakeAppraiser {
+    async fn appraiser(&self) -> Arc<dyn Appraiser> {
+        Arc::new(FakeAppraiser)
+    }
 }
 
 struct Run {
@@ -1191,21 +1449,29 @@ impl Run {
     fn new(market: FakeMarket, hosting: FakeHosting, config: SandboxConfigure) -> Self {
         let life = Lifecycle::new(inputs());
         market.configure(config);
+        // The chain and miner survive, the seller memory is fresh. A restart with acknowledged
+        // protected state uses restart_pending to load a fresh copy.
         Self {
             life,
-            market,
+            market: FakeMarket(market.0, Arc::default()),
             hosting,
         }
     }
     async fn steps(&mut self, n: usize) {
         for _ in 0..n {
-            self.life
-                .step(&self.market, &self.hosting, &FakeAppraiser)
-                .await;
+            self.step(&FakeAppraiser).await;
         }
     }
+    async fn step(&self, appraiser: &dyn Appraiser) {
+        let (market, hosting) = (&self.market, &self.hosting);
+        self.life.step(market, hosting, appraiser).await;
+    }
     fn phase(&self, order: &A64) -> Phase {
-        self.life.work[order].phase.clone()
+        self.life
+            .state()
+            .work
+            .get(order)
+            .map_or(Phase::Done, |w| w.phase.clone())
     }
 }
 
@@ -1229,18 +1495,32 @@ async fn a_verified_order_goes_through_every_lifecycle_step() {
     run.steps(1).await;
     assert_eq!(run.life.config(), Some(config(true, 1)));
     assert_eq!(market.sends("sandbox.configure"), 0);
+    for undelivered in [Phase::Read, Phase::Waiting, Phase::Stalled(vlek(1))] {
+        let work = |phase| {
+            let mut state = run.life.state();
+            std::mem::replace(&mut state.work.get_mut(&a.order).unwrap().phase, phase)
+        };
+        let phase = work(undelivered);
+        assert!(run.life.under_way());
+        work(phase);
+    }
     assert_eq!(run.phase(&a.order), Phase::Provision);
     assert_eq!(run.life.used(), 1);
+    // M 3.1: from here to the delivery each step follows after one block.
+    assert!(run.life.under_way());
     run.steps(1).await;
     assert_eq!(run.phase(&a.order), Phase::Ordered);
     assert_eq!(hosting.state().provisions, 1);
+    assert!(run.life.under_way());
     run.steps(1).await;
     assert_eq!(run.phase(&a.order), Phase::Placed(vlek(1)));
+    assert!(run.life.under_way());
     run.steps(1).await;
     assert!(matches!(
         run.phase(&a.order),
         Phase::Delivering { sent: None, .. }
     ));
+    assert!(run.life.under_way());
     assert_eq!(market.state().signed, ["ASSIGNMENT"]);
     run.steps(1).await;
     assert_eq!(market.state().signed, ["ASSIGNMENT", "LEASE_DELIVERED"]);
@@ -1269,15 +1549,23 @@ async fn a_verified_order_goes_through_every_lifecycle_step() {
     run.steps(1).await;
     assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
     assert_eq!(market.sends("sandbox.close"), 0);
+    assert!(!run.life.under_way());
     market.state().now = 3_700;
     run.steps(2).await;
     assert_eq!(market.sends("sandbox.close"), 1);
+    assert!(run.life.under_way());
     assert!(hosting.state().cleaned.is_empty());
     market.event(closed(&a.order));
     run.steps(1).await;
     assert_eq!(hosting.state().cleaned, [a.order]);
     assert_eq!(run.phase(&a.order), Phase::Done);
+    assert!(!run.life.under_way());
     assert_eq!(run.life.used(), 0);
+    run.steps(3).await;
+    assert!(run.life.state().work.is_empty());
+    assert!(run.life.sent.lock().unwrap().is_empty());
+    assert_eq!(run.life.stage(&a.order), None);
+    assert_eq!(hosting.state().cleaned, [a.order]);
 }
 
 /// GOSH Sandbox §§1-5: two independent paid orders of one customer to the seller's one slot. The
@@ -1409,6 +1697,8 @@ async fn an_undelivered_order_holds_the_slot_for_one_interval() {
         assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
         assert_eq!(hosting.state().provisions, 3);
         assert_eq!(market.sends("sandbox.invoice"), usize::from(!assigned));
+        // The seller never cancels the order of its customer.
+        assert_eq!(market.sends("sandbox.close"), 0);
     }
 }
 
@@ -1419,6 +1709,7 @@ async fn an_undelivered_order_holds_the_slot_for_one_interval() {
 async fn serve(run: &mut Run, order: &A64, n: usize) {
     let others: Vec<A64> = run
         .life
+        .state()
         .work
         .keys()
         .filter(|o| *o != order)
@@ -1442,9 +1733,10 @@ async fn serve(run: &mut Run, order: &A64, n: usize) {
     assert_eq!(run.phase(order), Phase::Done);
 }
 
-/// GOSH Sandbox §5 "Customer BYOP", Interfaces §2: a BYOP Assignment carries the parent's
-/// address inventory in its co-signed parent_addresses and other Terms carry none; without an
-/// inventory a BYOP order takes no slot and is never provisioned.
+/// GOSH Sandbox §5 "Customer BYOP", Interfaces §2, §4.2: a BYOP Assignment signs the hash of the
+/// parent's address inventory and of a fresh salt, which go to the Sandbox with it, and other
+/// Terms have no address; without an inventory a BYOP order takes no slot and is never
+/// provisioned.
 #[tokio::test]
 async fn a_byop_assignment_carries_the_parent_addresses() {
     let mut byop = order(0x45);
@@ -1457,6 +1749,7 @@ async fn a_byop_assignment_carries_the_parent_addresses() {
     assert_eq!(run.life.used(), 0);
     assert_eq!(hosting.state().provisions, 0);
     let addresses: Vec<String> = vec!["198.51.100.7".into(), "2001:db8::7".into()];
+    let mut salts = Vec::new();
     for (o, expected) in [(byop, addresses.clone()), (order(0x44), Vec::new())] {
         let (market, hosting) = fresh(std::slice::from_ref(&o));
         let life = Lifecycle::new(Inputs {
@@ -1474,8 +1767,15 @@ async fn a_byop_assignment_carries_the_parent_addresses() {
         let assigned: Vec<Assignment> = hosting.state().assigned.values().cloned().collect();
         assert_eq!(assigned.len(), 1);
         assert_eq!(assigned[0].lease, o.order);
-        assert_eq!(assigned[0].parent_addresses, expected);
+        let submitted = hosting.state().parent_addresses.clone();
+        assert_eq!(submitted.len(), 1);
+        let (list, salt) = &submitted[0];
+        assert_eq!(*list, expected);
+        let hash = sandbox_records::parent_addresses_sha256(list, salt);
+        assert_eq!(assigned[0].parent_addresses_sha256, hash);
+        salts.push(*salt);
     }
+    assert_ne!(salts[0], salts[1]);
 }
 
 /// Extensions X12, X12.2, Security Protocol S4: the evidence carries both historical appraisal
@@ -1516,12 +1816,62 @@ async fn the_original_evidence_is_handed_off_before_the_w4_invoice() {
     assert_eq!(handed_evidence, *evidence);
     assert_eq!(handed_decision.block_id, decision.0);
     assert_eq!(handed_decision.checkpoint_time, decision.1);
+
+    // Security Protocol S4: after the certificate the service keeps the evidence and the verdict
+    // that each request of it named.
+    let requests = market.state().delivered.clone();
+    assert_eq!(requests.len(), 2);
+    let Phase::Delivering {
+        delivery: kept,
+        evidence: kept_evidence,
+        decision: kept_decision,
+        sent: Some(_),
+        ..
+    } = run.phase(&a.order)
+    else {
+        panic!("{:?}", run.phase(&a.order))
+    };
+    for (delivery, evidence, decision) in requests {
+        assert_eq!((&*kept, &*kept_evidence), (&delivery, &evidence));
+        let named = (decision.block_id, decision.checkpoint_time);
+        assert_eq!(kept_decision, named);
+    }
 }
 
-/// Extensions X12.2: a lost assigning connection cannot hand the evidence off: no W4 invoice and
-/// no new assignment.
+/// Extensions X12.2 "No private material in this upload": the exact bytes of the handoff that the
+/// seller sends hold no seed of the seller, of its ordering wallet or of the miner, raw or in
+/// hexadecimal digits; they hold what those keys signed.
 #[tokio::test]
-async fn a_lost_handoff_connection_stalls_the_delivery() {
+async fn the_handoff_holds_no_seed_of_the_parent() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(5).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    let handed = hosting.state().handed.clone();
+    let [body] = &handed[..] else {
+        panic!("{} handoffs", handed.len())
+    };
+    let text = String::from_utf8(body.clone()).unwrap().to_lowercase();
+    for seed in [SELLER, ORDERING, MINER] {
+        assert!(!body.windows(32).any(|w| w == [seed; 32]), "{seed:x}");
+        assert!(!text.contains(&hex::encode([seed; 32])), "{seed:x}");
+    }
+    let evidence = hosting.state().handoffs[0].1.clone();
+    assert!(sandbox_records::crypto::verify_strict(
+        &key(ORDERING),
+        &evidence.assignment.sha256(),
+        &evidence.assignment_signature
+    ));
+    let certificate = text.split("\"certificate\":\"").nth(1).unwrap();
+    let certificate = hex::decode(&certificate[..2 * sbc3::CERT_LEN]).unwrap();
+    let certificate = Certificate::parse(&certificate).unwrap();
+    assert!(certificate.verify(&key(MINER)));
+}
+
+/// Interfaces §4.2, X12.2: recover the same pending assignment before invoicing.
+#[tokio::test]
+async fn a_lost_handoff_connection_recovers_the_delivery() {
     let a = order(0x44);
     let (market, hosting) = fresh(std::slice::from_ref(&a));
     let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
@@ -1529,10 +1879,12 @@ async fn a_lost_handoff_connection_stalls_the_delivery() {
     assert!(matches!(run.phase(&a.order), Phase::Delivering { .. }));
     hosting.state().fault = Some("handoff_lost");
     run.steps(1).await;
-    assert!(matches!(run.phase(&a.order), Phase::Stalled(_)));
+    assert_eq!(market.sends("sandbox.invoice"), 0);
     hosting.state().fault = None;
     run.steps(2).await;
-    assert_eq!(market.sends("sandbox.invoice"), 0);
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    assert_eq!(hosting.state().assign_challenges, 1);
+    assert_eq!(hosting.state().parent_addresses.len(), 1);
 }
 
 /// §§2-3: a funded order whose Terms select another seller is never provisioned by this one: no
@@ -1556,6 +1908,90 @@ async fn an_order_of_another_seller_is_never_provisioned() {
     run.steps(1).await;
     assert_eq!(run.phase(&mine.order), Phase::Provision);
     assert_eq!(run.life.used(), 1);
+}
+
+/// GOSH Sandbox §§1-2: three orders of two customers select two sellers. Both sellers read the same
+/// orders at the same time; each one buys, signs and invoices only for an order that selects it.
+/// The money of an order is its own: a customer's order without money waits alone, before the other
+/// customer's order at that seller and beside his own at the other seller, and is served once paid.
+#[tokio::test]
+async fn two_sellers_serve_their_own_orders_and_each_order_has_its_own_money() {
+    let selected = |seed, customer, seller| {
+        let mut order = order(seed);
+        order.terms.customer_pubkey = key(customer);
+        order.terms.seller_wallet = seller;
+        order.terms_sha256 = order.terms.sha256();
+        order
+    };
+    let unpaid = selected(0x43, 1, SELLER_WALLET);
+    let paid = selected(0x44, 0x5c, SELLER_WALLET);
+    let elsewhere = selected(0x45, 1, OTHER_WALLET);
+    let all = [unpaid.clone(), paid.clone(), elsewhere.clone()];
+    let [mut first, mut second] = [SELLER_WALLET, OTHER_WALLET].map(|seller| {
+        let (market, hosting) = fresh(&all);
+        market.state().poor = vec![unpaid.order];
+        market.state().seller = Some(seller);
+        hosting.state().orders = all.to_vec();
+        let mut run = Run::new(market, hosting, config(true, 2));
+        run.life = Lifecycle::new(Inputs {
+            seller_wallet: seller,
+            ..inputs()
+        });
+        run
+    });
+    second.hosting.state().creates = Some(vlek(2));
+    for _ in 0..6 {
+        first.steps(1).await;
+        second.steps(1).await;
+    }
+    // Each invoice carries the Delivery of its own order, seller and paid terms.
+    let served = |run: &Run, orders: &[&VerifiedOrder]| {
+        let seller = run.market.seller();
+        let market = run.market.state();
+        let sent = |method: &str| -> Vec<A64> {
+            let calls = market.sent.iter().filter(|c| c.method == method);
+            calls.map(|c| c.to).collect()
+        };
+        let named: Vec<_> = market
+            .delivered
+            .iter()
+            .map(|(d, _, _)| {
+                let m = &d.manifest;
+                (m.lease, m.seller_wallet, m.terms_sha256)
+            })
+            .collect();
+        let wanted: Vec<_> = orders
+            .iter()
+            .map(|o| (o.order, seller, o.terms_sha256))
+            .collect();
+        assert_eq!(named, wanted);
+        assert_eq!(
+            sent("sandbox.invoice"),
+            wanted.iter().map(|w| w.0).collect::<Vec<_>>()
+        );
+        assert_eq!(run.hosting.state().provisions, orders.len());
+    };
+    let seller = first.market.seller();
+    assert_eq!(
+        (seller, second.market.seller()),
+        (SELLER_WALLET, OTHER_WALLET)
+    );
+    served(&first, &[&paid]);
+    served(&second, &[&elsewhere]);
+    assert_eq!(first.phase(&unpaid.order), Phase::Waiting);
+    assert_eq!((first.life.used(), second.life.used()), (1, 1));
+    assert!(first.life.stage(&elsewhere.order).is_none());
+    assert!([&unpaid, &paid]
+        .iter()
+        .all(|o| second.life.stage(&o.order).is_none()));
+    first.market.state().poor.clear();
+    first.hosting.state().creates = Some(vlek(3));
+    for _ in 0..6 {
+        first.steps(1).await;
+        second.steps(1).await;
+    }
+    served(&first, &[&paid, &unpaid]);
+    served(&second, &[&elsewhere]);
 }
 
 /// §5: a close before delivery stops the rental in each phase; the Boot is never assigned
@@ -1665,7 +2101,7 @@ async fn a_restart_reconstructs_every_phase() {
             terms_sha256: assigned.terms_sha256,
             challenge: [0; 32],
             seller_wallet: SELLER_WALLET,
-            parent_addresses: Vec::new(),
+            parent_addresses_sha256: sandbox_records::parent_addresses_sha256(&[], &[0; 32]),
         },
     );
     market.event(delivered(&delivered_one.order, 3_700));
@@ -1755,7 +2191,8 @@ async fn a_recorded_module_rental_is_released_before_deletion() {
     );
     let parts = |c: &WalletCall| (c.to, c.method.clone(), c.body.clone(), c.value);
     assert_eq!(parts(&call), parts(&expected));
-    assert_eq!(call.value, sandbox::RELEASE_RESERVE + STORAGE.attachment);
+    let least = tee_market_api::SANDBOX_RELEASE_DAUGHTER_FUNDING;
+    assert_eq!(call.value, least + STORAGE.attachment);
     // Deletion waits for the exact order's committed release.
     run.steps(2).await;
     assert!(hosting.state().cleaned.is_empty());
@@ -1769,11 +2206,26 @@ async fn a_recorded_module_rental_is_released_before_deletion() {
     assert_eq!(market.sends("sandbox.release_daughter"), 2);
 }
 
-/// S8.4: the release brings one attachment for each started interval since the order's last storage
-/// phase, whatever its last event's time, and its storage debt; with an unknown storage state
-/// nothing is sent.
+/// G6, P19: the order refused the fixed reserve of a release as too small: it does not go again.
 #[tokio::test]
-async fn a_release_funds_the_order_from_its_current_storage_state() {
+async fn a_release_that_was_too_small_is_not_repeated() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.holds(&a, module());
+    market.event(closed(&a.order));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(1).await;
+    assert_eq!(market.sends("sandbox.release_daughter"), 1);
+    let status = tee_market_api::status::NOT_COVERED;
+    market.failed(&a.order, "sandbox.release_daughter", status);
+    run.steps(5).await;
+    assert_eq!(market.sends("sandbox.release_daughter"), 1);
+    assert!(hosting.state().cleaned.is_empty());
+}
+
+/// S8.4: one configured attachment for every started storage interval, plus recorded debt.
+#[tokio::test]
+async fn a_release_covers_each_storage_interval_and_recorded_debt() {
     let a = order(0x44);
     for (rent, periods) in [
         (Err("unreachable".into()), None),
@@ -1868,11 +2320,11 @@ fn module() -> Placed {
             certification: checkpoint,
             recording: checkpoint,
             machine: checkpoint,
-            ordering_pubkey: key(0x41),
+            ordering_signer: key(0x41),
             answer_sha256: [0; 32],
             machine_id_sha256: [0; 32],
             boot_sha256: [0; 32],
-            endpoint: origin(9),
+            address: Vec::new(),
             hw_identity: [0; 32],
             current_hw_identity: [0; 32],
             current_nitro_epoch: 0,
@@ -1929,18 +2381,15 @@ async fn an_exchange_refused_before_the_submission_assigns_nothing() {
 }
 
 /// Interfaces §4.2, GOSH Sandbox §3: after the submission the daughter may hold the assignment;
-/// an answer other than `{}`, a failed stage-1 attestation, a Session that does not hold or a
-/// Delivery the seller's own check refuses stalls the rental: no new assignment, no delivery.
+/// an answer other than `{}`, a Session that does not hold or a Delivery the seller's own check refuses stalls the rental: no new assignment, no delivery.
 #[tokio::test]
 async fn an_exchange_that_fails_after_the_submission_stalls() {
     for fault in [
         "submit",
-        "session_none",
         "session_stage",
         "session_release",
         "session_assignment",
         "session_spki",
-        "session_endpoint",
         "session_artifacts",
         "session_inference",
     ] {
@@ -1954,6 +2403,178 @@ async fn an_exchange_that_fails_after_the_submission_stalls() {
         assert_eq!(market.state().signed, ["ASSIGNMENT"], "{fault}");
         assert_eq!(market.sends("sandbox.invoice"), 0, "{fault}");
     }
+}
+
+/// T §10.12, Interfaces §4.2: recover the signed body even if the answer never arrived.
+#[tokio::test]
+async fn restart_after_assignment() {
+    check_assignment_restart(None, false).await;
+}
+
+#[tokio::test]
+async fn restart_after_assignment_reply_loss() {
+    for fault in ["before_body", "partial_body", "reply_lost"] {
+        check_assignment_restart(Some(fault), false).await;
+    }
+}
+
+#[tokio::test]
+async fn restart_after_assignment_requires_the_original_signature() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().fault = Some("before_body");
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(4).await;
+    restart_pending(&mut run);
+    hosting.state().fault = None;
+    for fault in ["assignment", "different_assignment"] {
+        market.state().sign_fault = Some(fault);
+        run.steps(6).await;
+        assert_eq!(hosting.state().submissions.len(), 1);
+        assert_eq!(market.sends("sandbox.invoice"), 0);
+    }
+    market.state().sign_fault = None;
+    run.steps(6).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+}
+
+#[tokio::test]
+async fn restart_after_assignment_close() {
+    check_assignment_restart(None, true).await;
+}
+
+fn restart_pending(run: &mut Run) {
+    let snapshot = run
+        .market
+        .state()
+        .protected
+        .clone()
+        .expect("pending assignment");
+    let restored = Assignments::restore(&serde_json::json!({"assignments":snapshot})).unwrap();
+    run.market.state().retained.clear();
+    run.market = FakeMarket(run.market.0.clone(), Arc::new(restored));
+    run.life = Lifecycle::new(inputs());
+}
+
+#[tokio::test]
+async fn restart_after_assignment_wallet_funding() {
+    let a = inference_order(0x45);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().inference = true;
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(5).await;
+    assert_eq!(market.sends("receive"), 1);
+    restart_pending(&mut run);
+    run.steps(5).await;
+    market.state().now += 12_000;
+    run.steps(5).await;
+    assert_eq!(market.sends("receive"), 1);
+    market.state().wallet_inits.insert(
+        wallet_key(&a.order),
+        Checkpoint {
+            block_id: [0xb1; 32],
+            transaction_id: [0xc1; 32],
+            event_index: 2,
+        },
+    );
+    hosting.state().wallet_init = true;
+    run.steps(3).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    assert_eq!(market.sends("receive"), 1);
+}
+
+#[tokio::test]
+async fn restart_after_assignment_store_failure_blocks_submission() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    market.state().store_failed = true;
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(7).await;
+    assert!(hosting.state().submissions.is_empty());
+    assert_eq!(market.sends("sandbox.invoice"), 0);
+    market.state().store_failed = false;
+    run.steps(5).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    assert_eq!(hosting.state().assign_challenges, 1);
+}
+
+/// T §10.12, GOSH Sandbox §3: the key of a machine order outlives a restart, and the state drops it once
+/// its rental has ended.
+#[tokio::test]
+async fn the_key_of_an_order_is_kept_until_its_rental_has_ended() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
+    market.assignments().keep_key(&a.order, &key);
+    let saved = market.assignments().keys_snapshot().unwrap();
+    let restored = Assignments::restore(&serde_json::json!({ "order_keys": saved })).unwrap();
+    assert_eq!(restored.order_keys(), std::slice::from_ref(&key));
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.market.assignments().replace(restored);
+    run.steps(5).await;
+    market.event(delivered(&a.order, 3_700));
+    run.steps(1).await;
+    assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
+    assert_eq!(run.market.assignments().order_keys(), [key]);
+    market.event(closed(&a.order));
+    run.steps(3).await;
+    assert_eq!(run.phase(&a.order), Phase::Done);
+    // The next pass drops it.
+    run.steps(1).await;
+    assert!(run.market.assignments().keys_snapshot().is_none());
+}
+
+async fn check_assignment_restart(fault: Option<&'static str>, ended: bool) {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().fault = fault;
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(4).await;
+    assert_eq!(hosting.state().submissions.len(), 1);
+    assert_eq!(market.sends("sandbox.invoice"), 0);
+    hosting.state().fault = None;
+    if ended {
+        market.event(closed(&a.order));
+    }
+    restart_pending(&mut run);
+    run.steps(6).await;
+    assert_eq!(market.sends("sandbox.invoice"), usize::from(!ended));
+    if !ended {
+        assert!(market.state().protected.is_some());
+        market.event(delivered(&a.order, 3700));
+        run.steps(1).await;
+    }
+    assert!(market.state().protected.is_none());
+    let state = hosting.state();
+    assert_eq!(state.assign_challenges, 1);
+    assert_eq!(state.submissions.len(), if ended { 1 } else { 2 });
+    assert!(state
+        .submissions
+        .iter()
+        .all(|body| body == &state.submissions[0]));
+    assert_eq!(
+        market
+            .state()
+            .signed
+            .iter()
+            .filter(|s| *s == "ASSIGNMENT")
+            .count(),
+        if ended { 1 } else { 2 }
+    );
+}
+
+#[tokio::test]
+async fn a_lost_session_connection_reuses_the_assignment() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().fault = Some("session_lost");
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(5).await;
+    assert_eq!(market.sends("sandbox.invoice"), 0);
+    hosting.state().fault = None;
+    run.steps(3).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    assert_eq!(hosting.state().assign_challenges, 1);
 }
 
 /// GOSH Sandbox §4: no invoice without the measured parent's LEASE_DELIVERED certificate of
@@ -1986,6 +2607,49 @@ async fn the_sellers_close_is_resent_only_after_a_refusal() {
         market.state().now = 3_700;
         run.steps(3).await;
         assert_eq!(market.sends("sandbox.close"), sends, "{first:?}");
+    }
+}
+
+/// §5, W1, P19: from the start of the program to the end of the rental, any read or call can stay
+/// without an answer, alone or for a long time. The seller closes the order once, and once more
+/// only when its wallet passed over the first close; the rental ends with its order's event.
+#[tokio::test]
+async fn a_close_at_the_paid_end_survives_each_unanswered_request_and_an_outage() {
+    for (length, ran) in [(1, true), (1, false), (60, true), (60, false)] {
+        let mut lost_closes = 0;
+        for k in 0.. {
+            let case = format!("{k}+{length} {ran}");
+            let a = order(0x44);
+            let (market, hosting) = fresh(std::slice::from_ref(&a));
+            hosting.holds(&a, vlek(1));
+            market.event(delivered(&a.order, 3_700));
+            market.state().now = 3_700;
+            market.state().unanswered = k..k + length;
+            let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+            run.steps(length + 10).await;
+            let closes = || nonces_of(&market, &a.order, "sandbox.close");
+            let first = closes();
+            assert_eq!(first.len(), 1, "{case}");
+            assert!(hosting.state().cleaned.is_empty(), "{case}");
+            assert_eq!(run.life.used(), 1, "{case}");
+            // The wallet ran the close, or a later call without it.
+            let lost = market.state().unknown == first;
+            lost_closes += usize::from(lost);
+            market.state().executed.push(first[0] + u64::from(!ran));
+            run.steps(length + 4).await;
+            let sends = if lost && !ran { 2 } else { 1 };
+            assert_eq!(closes().len(), sends, "{case}");
+            market.event(closed(&a.order));
+            run.steps(length + 4).await;
+            assert_eq!(run.phase(&a.order), Phase::Done, "{case}");
+            assert_eq!(run.life.used(), 0, "{case}");
+            assert_eq!(hosting.state().cleaned, [a.order], "{case}");
+            assert_eq!(closes().len(), sends, "{case}");
+            if market.state().requests <= k {
+                break;
+            }
+        }
+        assert!(lost_closes > 0, "{length} {ran}");
     }
 }
 
@@ -2024,7 +2688,7 @@ fn unpaid(unpaid_s: u64, due: u128, frozen: bool) -> Rent {
 /// later payment of the rent and CLOSED change nothing.
 #[tokio::test]
 async fn a_rental_ends_at_its_paid_end_when_its_order_cannot_pay_for_the_close() {
-    const UNPAID_S: u64 = 30 * 86_400;
+    const UNPAID_S: u64 = 60;
     let rent = 1_200 * u128::from(UNPAID_S + 300);
     for (balance, due, frozen, pays) in [
         (0, 0, false, false),
@@ -2032,6 +2696,10 @@ async fn a_rental_ends_at_its_paid_end_when_its_order_cannot_pay_for_the_close()
         (rent, 7, false, false),
         (5, 7, true, false),
         (rent, 0, false, true),
+        (1_100_000, 0, false, true),
+        (990_000_000, 0, false, true),
+        (999_999_999, 0, false, true),
+        (1_000_000_000, 0, false, true),
         (u128::MAX, 7, false, true),
     ] {
         for (placed, restart) in [
@@ -2121,6 +2789,12 @@ async fn a_clock_ahead_of_the_chain_ends_no_paid_rental() {
         assert!(hosting.state().cleaned.is_empty());
         assert!(market.state().sent.is_empty());
         market.state().chain_unknown = false;
+        // The order refuses a close before its paid end, so one that it can pay waits too.
+        market.state().now -= 1;
+        market.state().balance = Some(Ok(1_200 * 10_000));
+        run.steps(3).await;
+        assert!(market.state().sent.is_empty(), "{placed:?}");
+        market.state().now += 1;
         // By the chain's time the order pays exactly its rent.
         market.state().balance = Some(Ok(1_200 * 1_300));
         run.steps(1).await;
@@ -2237,7 +2911,7 @@ async fn a_close_waits_for_the_known_state_of_its_order() {
         last_paid: 0,
         ..known
     };
-    let enough = 1_200 * 360;
+    let enough = 1_200 * 1_560;
     for (balance, state) in [
         (Err("unavailable".into()), Ok(Some(known))),
         (Ok(0), Err("unavailable".into())),
@@ -2254,10 +2928,18 @@ async fn a_close_waits_for_the_known_state_of_its_order() {
         run.steps(3).await;
         assert_eq!(run.market.sends("sandbox.close"), 1, "{case}");
         assert_eq!(run.life.stage(&order), Some(Stage::Active), "{case}");
-        run.market.failed(&order, "sandbox.close", 56);
-        run.market.state().now += 1_000;
+        for (n, status) in [(1, 56), (2, tee_market_api::status::NOT_COVERED)] {
+            run.market.failed(&order, "sandbox.close", status);
+            run.market.state().now += 100;
+            run.steps(3).await;
+            assert_eq!(run.market.sends("sandbox.close"), n, "{case} {status}");
+            run.market.state().balance = Some(Ok(enough + n as u128));
+            run.steps(3).await;
+            assert_eq!(run.market.sends("sandbox.close"), n + 1, "{case} {status}");
+        }
+        run.market.event(closed(&order));
         run.steps(3).await;
-        assert_eq!(run.market.sends("sandbox.close"), 1, "{case}");
+        assert_eq!(run.market.sends("sandbox.close"), 3, "{case}");
         assert_eq!((run.phase(&order), run.life.used()), (Phase::Done, 0));
     }
 }
@@ -2319,7 +3001,7 @@ async fn a_clock_ahead_of_the_chain_repeats_no_executed_call() {
                         last_paid: 1,
                         ..Rent::default()
                     };
-                    let (_, run) = ended(Ok(0), Ok(Some(paid))).await;
+                    let (_, run) = ended(Ok(tee_market_api::ACCOUNT_MINIMUM), Ok(Some(paid))).await;
                     (run.market.clone(), run)
                 }
                 _ => {
@@ -2371,7 +3053,7 @@ async fn the_read_that_proves_a_lost_close_does_not_grow_with_the_rental() {
             last_paid: 1,
             ..Rent::default()
         };
-        let (_, mut run) = ended(Ok(0), Ok(Some(paid))).await;
+        let (_, mut run) = ended(Ok(tee_market_api::ACCOUNT_MINIMUM), Ok(Some(paid))).await;
         let market = run.market.clone();
         market.state().now = EVENT_TIME + rental;
         market.next("sandbox.close", Outcome::Unknown);
@@ -2514,12 +3196,13 @@ async fn a_closed_order_disposes_of_an_attempt_without_a_placement() {
     assert_eq!(run.phase(&a.order), Phase::Done);
 }
 
-/// M D5: an attempt of a retired daughter release is disposed of while its order is still
-/// pending, also after a restart; its slot is held until the disposal is confirmed and the order
+/// M D4, D5: an attempt of a retired daughter release, or one that failed permanently, is disposed
+/// of while its order is still pending, also after a restart; its slot is held until the disposal is
+/// confirmed and the order
 /// is not provisioned again.
 #[tokio::test]
-async fn a_pending_attempt_of_a_retired_daughter_is_disposed_of() {
-    for restart in [false, true] {
+async fn a_pending_attempt_without_a_delivery_to_come_is_disposed_of() {
+    for (restart, failed) in [(false, false), (true, false), (false, true), (true, true)] {
         let a = order(0x44);
         let (market, hosting) = fresh(std::slice::from_ref(&a));
         hosting.state().creates = None;
@@ -2530,7 +3213,8 @@ async fn a_pending_attempt_of_a_retired_daughter_is_disposed_of() {
         run.steps(2).await;
         assert!(hosting.state().cleaned.is_empty());
         hosting.state().disposes = false;
-        hosting.state().retired = true;
+        hosting.state().retired = !failed;
+        hosting.state().failed = failed.then(|| "bad_secret".to_owned());
         if restart {
             run = Run::new(market.clone(), hosting.clone(), config(true, 1));
         }
@@ -2606,12 +3290,12 @@ async fn a_reserved_rental_does_not_provision_after_a_disable() {
 }
 
 /// §2, step 3, M G6: an order whose current balance does not cover its rent and the outgoing
-/// funding of that payment, or is unknown, holds no slot and starts no purchase; it is read again
-/// before the purchase.
+/// funding of both payments of its close, or is unknown, holds no slot and starts no purchase; it
+/// is read again before the purchase.
 #[tokio::test]
 async fn an_order_that_does_not_hold_its_rent_gets_no_slot_and_no_server() {
     let a = order(0x44);
-    let enough = a.rent + tee_market_api::PAYOUT_FEE;
+    let enough = sandbox::held(a.rent).unwrap();
     for withheld in [Ok(enough - 1), Ok(0), Err("unavailable".to_owned())] {
         let (market, hosting) = fresh(std::slice::from_ref(&a));
         let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
@@ -2635,19 +3319,15 @@ async fn an_order_that_does_not_hold_its_rent_gets_no_slot_and_no_server() {
     }
 }
 
-/// §2, step 3: the balance that the node serves does not show the storage rent since the last
-/// storage phase; an order that does not hold it, also for the time until its delivery, gets no
-/// slot, and one that holds it gets one however old it is. The delivery comes at most the
-/// lifetime of the hosting call and the provider's hour later.
+/// The fixed minimum and debt are unavailable for the seller payment.
 #[tokio::test]
-async fn the_storage_rent_of_an_order_until_its_delivery_is_not_its_money() {
+async fn the_order_covers_current_rent_and_minimum() {
     let a = order(0x44);
-    let enough = a.rent + tee_market_api::PAYOUT_FEE;
+    let enough = sandbox::held(a.rent).unwrap();
     let now = 2_000_000_000;
-    const UNTIL_DELIVERY_S: u64 = 300 + 3600;
     const BYTES: u32 = 1_200;
     for (unpaid_s, due) in [(0, 0), (0, 7), (60, 0), (700_000, 0), (900_000, 7)] {
-        let missing = u128::from(BYTES) * u128::from(unpaid_s + UNTIL_DELIVERY_S) + due;
+        let missing = u128::from(BYTES) * u128::from(unpaid_s) + due;
         for (short, expected) in [(1, (Phase::Waiting, 0)), (0, (Phase::Provision, 1))] {
             let (market, hosting) = fresh(std::slice::from_ref(&a));
             {
@@ -2955,7 +3635,7 @@ async fn an_inference_order_funds_the_daughters_wallet_once_and_delivers_after_i
     run.steps(4).await;
     assert!(matches!(
         run.phase(&a.order),
-        Phase::Preparing { funded: None, buyer_wallet_pubkey, .. } if buyer_wallet_pubkey == key(0x62)
+        Phase::Preparing { funded: None, buyer_identity, .. } if buyer_identity == Some((wallet_key(&a.order),[0x62;32]))
     ));
     // An unknown funding is not sent again without a proof.
     market.next("receive", Outcome::Unknown);
@@ -2963,7 +3643,7 @@ async fn an_inference_order_funds_the_daughters_wallet_once_and_delivers_after_i
     let wallet = sbc3::wallet(
         &release().network,
         &release().market_package_vector,
-        &key(0x62),
+        &wallet_key(&a.order),
     )
     .unwrap();
     let funding = market.state().sent.last().cloned().unwrap();
@@ -2972,7 +3652,7 @@ async fn an_inference_order_funds_the_daughters_wallet_once_and_delivers_after_i
         (
             wallet,
             "receive",
-            1_010 + tee_market_api::WALLET_BOOSTS_FUNDING
+            1_010 + tee_market_api::ACCOUNT_START + tee_market_api::WALLET_BOOSTS_FUNDING
         )
     );
     run.steps(3).await;
@@ -2990,7 +3670,10 @@ async fn an_inference_order_funds_the_daughters_wallet_once_and_delivers_after_i
         transaction_id: [0xc1; 32],
         event_index: 2,
     };
-    market.state().wallet_inits.insert(key(0x62), init);
+    market
+        .state()
+        .wallet_inits
+        .insert(wallet_key(&a.order), init);
     run.steps(1).await;
     assert!(matches!(run.phase(&a.order), Phase::Preparing { .. }));
     hosting.state().wallet_init = true;
@@ -3003,8 +3686,11 @@ async fn an_inference_order_funds_the_daughters_wallet_once_and_delivers_after_i
     };
     assert_eq!(evidence.buyer_wallet_init, Some(init));
     assert_eq!(
-        delivery.manifest.inference.map(|i| i.buyer_wallet_pubkey),
-        Some(key(0x62))
+        delivery
+            .manifest
+            .inference
+            .map(|i| i.buyer_wallet.wallet_id()),
+        Some(wallet_key(&a.order))
     );
     assert_eq!(delivery.evidence_sha256, evidence.sha256());
     run.steps(1).await;
@@ -3125,26 +3811,143 @@ async fn a_restart_with_an_attempt_without_placement_never_provisions_again() {
     assert_eq!(run.life.used(), 1);
 }
 
-/// M 3.1: a pass starts once per block production time, and at once after a pass that took
-/// longer.
+/// M 3.1: a pass starts every 5 s, once per block production time after a read without an answer,
+/// and at once after a pass that took longer.
 #[tokio::test(start_paused = true)]
 async fn a_pass_longer_than_the_block_production_time_is_followed_at_once() {
     let (market, hosting) = fresh(&[]);
     {
         let mut s = market.state();
         s.period = std::time::Duration::from_secs(2);
-        s.slow = Some(std::time::Duration::from_secs(5));
+        s.slow = Some(std::time::Duration::from_secs(6));
+        s.discovery_fails = 2;
     }
     let start = tokio::time::Instant::now();
     let pass = run(Lifecycle::new(inputs()), &market, &hosting, &FakeAppraiser);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), pass).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(14), pass).await;
     let at: Vec<u64> = market
         .state()
         .reads_at
         .iter()
         .map(|t| t.duration_since(start).as_secs())
         .collect();
-    assert_eq!(at, [0, 5, 7]);
+    assert_eq!(at, [0, 6, 8, 13]);
+}
+
+/// Closing during a paid send still leaves its machine to be deleted.
+#[tokio::test(start_paused = true)]
+async fn closing_during_a_paid_send_keeps_the_order_for_cleanup() {
+    let paid = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&paid));
+    market.state().period = std::time::Duration::from_secs(1);
+    hosting.state().close_during_send = Some(market.clone());
+    market.configure(config(true, 1));
+    let seller = run(Lifecycle::new(inputs()), &market, &hosting, &FakeAppraiser);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), seller).await;
+    assert_eq!(hosting.state().provisions, 1);
+    assert_eq!(hosting.state().cleaned, [paid.order]);
+}
+
+/// A machine that answers nothing holds up no other rental and has no time: its own rental waits
+/// until the buyer closes the order.
+#[tokio::test(start_paused = true)]
+async fn a_silent_machine_holds_up_no_other_rental() {
+    let second = std::time::Duration::from_secs(1);
+    for path in ["connect", "/v1/sandbox/attest", "/v1/sandbox/assign"] {
+        let (silent, other) = (order(0x44), order(0x45));
+        let (market, hosting) = fresh(&[silent.clone(), other.clone()]);
+        market.state().period = second;
+        hosting.holds(&silent, vlek(3));
+        hosting.holds(&other, vlek(4));
+        hosting.state().unanswering = Some((vlek(3), path));
+        let life = Lifecycle::new(inputs());
+        market.configure(config(true, 2));
+        let seller = run(life, &market, &hosting, &FakeAppraiser);
+        let buyer = async {
+            while nonces_of(&market, &other.order, "sandbox.invoice").is_empty() {
+                tokio::time::sleep(second).await;
+            }
+            tokio::time::sleep(second * 7_200).await;
+            assert!(hosting.state().cleaned.is_empty(), "{path}");
+            assert!(nonces_of(&market, &silent.order, "sandbox.invoice").is_empty());
+            market.event(closed(&silent.order));
+            while hosting.state().cleaned.is_empty() {
+                tokio::time::sleep(second).await;
+            }
+            assert_eq!(hosting.state().cleaned, [silent.order], "{path}");
+        };
+        let buyer = tokio::time::timeout(second * 10_000, buyer);
+        tokio::select! {
+            () = seller => unreachable!(),
+            done = buyer => done.unwrap_or_else(|_| panic!("{path}: a rental waits for another")),
+        }
+    }
+}
+
+/// Waits until `done`, at most a minute of the paused clock.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let wait = async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let minute = std::time::Duration::from_secs(60);
+    tokio::time::timeout(minute, wait).await.expect(what);
+}
+
+/// §§1-5: a daughter that gives no connection or no answer holds only its own rental: another one
+/// is delivered meanwhile. The silent one is waited for only until its order is closed.
+#[tokio::test(start_paused = true)]
+async fn a_silent_daughter_holds_only_its_own_rental() {
+    for silent in ["connection", "answer"] {
+        let (a, b) = (order(0x41), order(0x42));
+        let (market, hosting) = fresh(&[a.clone(), b.clone()]);
+        market.configure(config(true, 2));
+        market.state().period = std::time::Duration::from_secs(1);
+        hosting.holds(&a, vlek(1));
+        hosting.holds(&b, vlek(2));
+        hosting.state().silent = Some((vlek(1).endpoint, silent));
+        let served = async {
+            until("the other rental is served", || {
+                market.sends("sandbox.invoice") == 1
+            })
+            .await;
+            assert_eq!(market.state().sent.last().unwrap().to, b.order);
+            assert!(hosting.state().cleaned.is_empty());
+            market.event(closed(&a.order));
+            until("the closed rental is cleaned", || {
+                hosting.state().cleaned == [a.order]
+            })
+            .await;
+        };
+        tokio::select! {
+            () = run(Lifecycle::new(inputs()), &market, &hosting, &FakeAppraiser) => {}
+            () = served => {}
+        }
+    }
+}
+
+/// §5: a delivered rental whose daughter stopped answering is closed at its paid end.
+#[tokio::test(start_paused = true)]
+async fn a_rental_with_a_silent_daughter_is_closed_at_its_paid_end() {
+    let a = order(0x44);
+    for silent in ["connection", "answer"] {
+        let (delivered, market, hosting, _) = delivered_rental(&a).await;
+        market.state().period = std::time::Duration::from_secs(1);
+        hosting.state().silent = Some((vlek(1).endpoint, silent));
+        // A new key, which the parent asks the daughter about.
+        hosting.state().candidate = Some([0x14; 32]);
+        let closed = async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            assert_eq!(market.sends("sandbox.close"), 0);
+            market.state().now = 3_700;
+            until("the close goes out", || market.sends("sandbox.close") == 1).await;
+        };
+        tokio::select! {
+            () = run(delivered.life, &market, &hosting, &FakeAppraiser) => {}
+            () = closed => {}
+        }
+    }
 }
 
 /// An Active rental of `a` whose daughter delivered the Delivery this run certified.
@@ -3220,27 +4023,16 @@ async fn a_new_daughter_key_is_authorized_and_committed_once() {
     run.steps(1).await;
     assert_eq!(market.sends("sandbox.rekey"), 2);
     assert_eq!(market.state().sent.last().unwrap().body, call.body);
-    market.event(order_event(
+    market.event(rekey_event(
         &a.order,
-        sandbox::REKEY,
-        vec![
-            field(
-                "binding_sha256",
-                "data",
-                &hex::encode(rekey.record.sha256()),
-            ),
-            field("generation", "u64", "1"),
-            field(
-                "session_sha256",
-                "data",
-                &hex::encode(rekey.session.sha256()),
-            ),
-        ],
+        1,
+        &rekey.record.sha256(),
+        &rekey.session.sha256(),
     ));
     run.steps(2).await;
     assert_eq!(market.sends("sandbox.rekey"), 2);
     assert_eq!(hosting.state().rekeys.len(), 2);
-    let committed = run.life.work[&a.order].committed.clone().unwrap();
+    let committed = run.life.state().work[&a.order].committed.clone().unwrap();
     assert_eq!(committed.generation, 1);
     assert_eq!(committed.binding, rekey.record.sha256());
     assert_eq!(committed.session, rekey.session);
@@ -3286,8 +4078,11 @@ fn rekey_event(order: &A64, generation: u64, binding: &[u8; 32], session: &[u8; 
         sandbox::REKEY,
         vec![
             field("binding_sha256", "data", &hex::encode(binding)),
+            field("boot_sha256", "data", &"00".repeat(32)),
+            field("evidence_sha256", "data", &"00".repeat(32)),
             field("generation", "u64", &generation.to_string()),
             field("session_sha256", "data", &hex::encode(session)),
+            field("signature", "data", &"00".repeat(64)),
         ],
     )
 }
@@ -3312,13 +4107,13 @@ async fn a_restart_recovers_the_committed_lineage_and_rekeys_from_it() {
     run.steps(1).await;
     let first = commit_rekey(&market, &hosting, &a.order);
     run.steps(1).await;
-    let before = run.life.work[&a.order].committed.clone().unwrap();
+    let before = run.life.state().work[&a.order].committed.clone().unwrap();
     assert_eq!(before.generation, 1);
     // A restart keeps nothing; the order's events and the daughter's reads restore it.
     let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
     run.steps(2).await;
     assert_eq!(run.life.stage(&a.order), Some(Stage::Active));
-    let recovered = run.life.work[&a.order].committed.clone().unwrap();
+    let recovered = run.life.state().work[&a.order].committed.clone().unwrap();
     assert_eq!(recovered, before);
     assert_eq!(recovered.binding, first.record.sha256());
     assert_eq!(market.sends("sandbox.rekey"), 1);
@@ -3361,7 +4156,8 @@ async fn a_wrong_stale_or_foreign_opening_never_enables_a_rekey() {
         run.steps(2).await;
         hosting.state().candidate = Some([0x15; 32]);
         run.steps(3).await;
-        let work = &run.life.work[&a.order];
+        let state = run.life.state();
+        let work = &state.work[&a.order];
         assert_eq!(work.lost, lost, "{fault}");
         assert!(work.committed.is_none(), "{fault}");
         assert_eq!(market.sends("sandbox.rekey"), 1, "{fault}");
@@ -3374,6 +4170,28 @@ async fn a_wrong_stale_or_foreign_opening_never_enables_a_rekey() {
     }
 }
 
+/// Extensions X12: a generation that the order commits while the daughter answers the recovery is
+/// recovered next; the lineage without it is not kept.
+#[tokio::test(start_paused = true)]
+async fn a_generation_committed_during_the_recovery_is_not_lost() {
+    let a = order(0x44);
+    let (_, market, hosting, _) = delivered_rental(&a).await;
+    let run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    let life = &run.life;
+    hosting.state().silent = Some((vlek(1).endpoint, "answer"));
+    let meanwhile = async {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        market.event(rekey_event(&a.order, 1, &[0x36; 32], &[0x37; 32]));
+        let busy = BTreeSet::from([a.order]);
+        let (due, _) = life.pass(&market, &hosting, &busy).await;
+        assert!(due.is_empty(), "the rental is still with its daughter");
+        hosting.state().silent = None;
+    };
+    tokio::join!(life.step(&market, &hosting, &FakeAppraiser), meanwhile);
+    assert_eq!(life.state().work[&a.order].rekeys.len(), 1);
+    assert!(life.state().work[&a.order].committed.is_none());
+}
+
 /// Extensions X12: a committed generation this run did not send drops the binding; until the
 /// daughter's reads match it nothing is authorized or spent.
 #[tokio::test]
@@ -3382,11 +4200,11 @@ async fn a_committed_generation_this_run_did_not_send_is_never_built_on() {
     let (mut run, market, hosting, _) = delivered_rental(&a).await;
     market.event(rekey_event(&a.order, 1, &[0x36; 32], &[0x37; 32]));
     run.steps(1).await;
-    assert!(run.life.work[&a.order].committed.is_none());
+    assert!(run.life.state().work[&a.order].committed.is_none());
     hosting.state().candidate = Some([0x14; 32]);
     run.steps(3).await;
-    assert!(run.life.work[&a.order].committed.is_none());
-    assert!(!run.life.work[&a.order].lost);
+    assert!(run.life.state().work[&a.order].committed.is_none());
+    assert!(!run.life.state().work[&a.order].lost);
     assert_eq!(market.sends("sandbox.rekey"), 0);
     assert!(!market.state().signed.iter().any(|s| s == "REKEY_AUTHORIZE"));
 }
@@ -3437,16 +4255,19 @@ async fn a_moved_daughter_with_the_current_key_gets_a_signed_rekey_start() {
 async fn a_module_rekey_names_the_proved_recheck_of_the_candidate_boot() {
     let a = order(0x44);
     let (mut run, market, hosting, _) = delivered_rental(&a).await;
-    let Phase::Active { placed, .. } = &mut run.life.work.get_mut(&a.order).unwrap().phase else {
-        panic!("not active")
+    let candidate = {
+        let mut state = run.life.state();
+        let Phase::Active { placed, .. } = &mut state.work.get_mut(&a.order).unwrap().phase else {
+            panic!("not active")
+        };
+        let placed = placed.as_mut().unwrap();
+        placed.lineage = module().lineage;
+        Boot {
+            tls_spki_sha256: [0x14; 32],
+            ..boot(placed)
+        }
+        .sha256()
     };
-    let placed = placed.as_mut().unwrap();
-    placed.lineage = module().lineage;
-    let candidate = Boot {
-        tls_spki_sha256: [0x14; 32],
-        ..boot(placed)
-    }
-    .sha256();
     hosting.state().candidate = Some([0x14; 32]);
     let at = Checkpoint {
         block_id: [0xb1; 32],
@@ -3492,6 +4313,136 @@ impl Appraiser for ModuleMachine {
     fn view(&self, decision_block: &[u8; 32]) -> Option<AppraisalView> {
         FakeAppraiser.view(decision_block)
     }
+    fn authority_until(&self, parent: &[u8; 32], until: u64) -> Option<u64> {
+        FakeAppraiser.authority_until(parent, until)
+    }
+}
+
+/// The K3 retirement of the daughter release and of the parent's miner release that this run knows:
+/// the earlier one, or unestablished facts.
+struct Retiring(Option<u64>);
+
+impl Appraiser for Retiring {
+    fn appraise(
+        &self,
+        evidence: &[u8],
+        collateral: &[Vec<u8>],
+        report_data: &[u8; 64],
+    ) -> Option<Daughter> {
+        FakeAppraiser.appraise(evidence, collateral, report_data)
+    }
+    fn view(&self, decision_block: &[u8; 32]) -> Option<AppraisalView> {
+        FakeAppraiser.view(decision_block)
+    }
+    fn authority_until(&self, parent: &[u8; 32], until: u64) -> Option<u64> {
+        // The miner release of the seller's registration.
+        assert_eq!(*parent, [0; 32]);
+        Some(until.min(self.0?))
+    }
+}
+
+/// Security Protocol S4 "authority_until is the minimum known applicable exclusive authority
+/// cutoff": the Decision of each signature ends at the known K3 retirement, or at the
+/// registration's expiry without one; without the K3 facts the seller asks for no signature.
+#[tokio::test]
+async fn the_decision_ends_at_the_earliest_known_cutoff() {
+    for (known, expected) in [
+        (Some(EVENT_TIME + 60), vec![EVENT_TIME + 60; 2]),
+        (Some(u64::MAX), vec![u64::MAX; 2]),
+        (None, vec![]),
+    ] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        let run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        for _ in 0..5 {
+            run.step(&Retiring(known)).await;
+        }
+        let state = market.state();
+        let ends: Vec<u64> = state.decisions.iter().map(|d| d.authority_until).collect();
+        assert_eq!(ends, expected);
+        assert_eq!(state.signed.len(), ends.len());
+    }
+}
+
+/// An appraisal whose collateral ends at the given time, or that refuses the report now.
+struct Collateral(Option<u64>);
+
+impl Appraiser for Collateral {
+    fn appraise(
+        &self,
+        evidence: &[u8],
+        collateral: &[Vec<u8>],
+        report_data: &[u8; 64],
+    ) -> Option<Daughter> {
+        let daughter = FakeAppraiser.appraise(evidence, collateral, report_data)?;
+        Some(Daughter {
+            collateral_expires_at: self.0?,
+            ..daughter
+        })
+    }
+    fn view(&self, decision_block: &[u8; 32]) -> Option<AppraisalView> {
+        FakeAppraiser.view(decision_block)
+    }
+    fn authority_until(&self, parent: &[u8; 32], until: u64) -> Option<u64> {
+        FakeAppraiser.authority_until(parent, until)
+    }
+}
+
+/// Security Protocol S3, S4: the prepared Session's evidence is appraised again immediately before
+/// the certificate. Refused by then, it gets no certificate and no invoice while the refusal
+/// stands; accepted, its collateral's end is a cutoff of the Decision.
+#[tokio::test]
+async fn a_prepared_session_is_appraised_again_before_its_certificate() {
+    for until in [EVENT_TIME + 60, u64::MAX] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(4).await;
+        let prepared = run.phase(&a.order);
+        assert!(matches!(prepared, Phase::Delivering { sent: None, .. }));
+        for _ in 0..2 {
+            run.step(&Collateral(None)).await;
+        }
+        assert_eq!(run.phase(&a.order), prepared);
+        assert_eq!(market.state().signed, ["ASSIGNMENT"]);
+        assert_eq!(market.sends("sandbox.invoice"), 0);
+        run.step(&Collateral(Some(until))).await;
+        assert_eq!(market.state().signed, ["ASSIGNMENT", "LEASE_DELIVERED"]);
+        let decision = market.state().decisions.last().copied().unwrap();
+        assert_eq!(decision.authority_until, until);
+        assert_eq!(market.sends("sandbox.invoice"), 1);
+    }
+}
+
+/// Security Protocol S4: the parent signs one Assignment of an order, so after a lost answer the
+/// seller asks again for the identical one on the connection whose challenge it answers, and the
+/// rental goes on; no second challenge is requested.
+#[tokio::test]
+async fn a_lost_assignment_answer_is_asked_for_again_and_the_rental_goes_on() {
+    for fault in ["lost", "assignment", "garbled"] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        market.state().sign_fault = Some(fault);
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(5).await;
+        assert_eq!(run.phase(&a.order), Phase::Placed(vlek(1)), "{fault}");
+        assert!(hosting.state().assigned.is_empty(), "{fault}");
+        market.state().sign_fault = None;
+        run.steps(2).await;
+        assert_eq!(market.sends("sandbox.invoice"), 1, "{fault}");
+        assert_eq!(hosting.state().assign_challenges, 1, "{fault}");
+        // A close while the answer is missing ends the rental without an assignment.
+        let b = order(0x45);
+        let (market, hosting) = fresh(std::slice::from_ref(&b));
+        market.state().sign_fault = Some(fault);
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(4).await;
+        market.state().sign_fault = None;
+        market.event(closed(&b.order));
+        run.steps(2).await;
+        assert_eq!(run.phase(&b.order), Phase::Done, "{fault}");
+        assert!(hosting.state().assigned.is_empty(), "{fault}");
+    }
 }
 
 /// The module daughter whose latest accepted answer is of the Nitro `epoch`.
@@ -3511,20 +4462,20 @@ async fn a_module_answer_of_an_older_epoch_gives_no_assignment() {
     let a = order(0x44);
     let (market, hosting) = fresh(std::slice::from_ref(&a));
     hosting.state().creates = Some(of_epoch(0));
-    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    let run = Run::new(market.clone(), hosting.clone(), config(true, 1));
     for _ in 0..3 {
-        run.life.step(&market, &hosting, &ModuleMachine).await;
+        run.step(&ModuleMachine).await;
     }
     assert_eq!(run.phase(&a.order), Phase::Placed(of_epoch(0)));
     for epoch in [Some(2_000), None] {
         market.state().nitro_epoch = Some(epoch);
-        run.life.step(&market, &hosting, &ModuleMachine).await;
+        run.step(&ModuleMachine).await;
         assert!(market.state().signed.is_empty(), "{epoch:?}");
         assert_eq!(run.phase(&a.order), Phase::Placed(of_epoch(0)));
     }
     market.state().nitro_epoch = Some(Some(2_000));
     hosting.holds(&a, of_epoch(2_000));
-    run.life.step(&market, &hosting, &ModuleMachine).await;
+    run.step(&ModuleMachine).await;
     assert_eq!(market.state().signed, ["ASSIGNMENT"]);
 }
 
@@ -3536,24 +4487,74 @@ async fn an_epoch_that_rose_after_the_assignment_withholds_the_delivery() {
     let a = order(0x44);
     let (market, hosting) = fresh(std::slice::from_ref(&a));
     hosting.state().creates = Some(of_epoch(0));
-    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    let run = Run::new(market.clone(), hosting.clone(), config(true, 1));
     for _ in 0..4 {
-        run.life.step(&market, &hosting, &ModuleMachine).await;
+        run.step(&ModuleMachine).await;
     }
     let assigned = run.phase(&a.order);
     assert!(matches!(assigned, Phase::Delivering { sent: None, .. }));
     for epoch in [Some(2_000), None] {
         market.state().nitro_epoch = Some(epoch);
-        run.life.step(&market, &hosting, &ModuleMachine).await;
+        run.step(&ModuleMachine).await;
         assert_eq!(market.state().signed, ["ASSIGNMENT"], "{epoch:?}");
         assert_eq!(market.sends("sandbox.invoice"), 0);
         assert_eq!(run.phase(&a.order), assigned);
     }
     market.state().nitro_epoch = Some(Some(2_000));
     hosting.holds(&a, of_epoch(2_000));
-    run.life.step(&market, &hosting, &ModuleMachine).await;
+    run.step(&ModuleMachine).await;
     assert_eq!(market.state().signed, ["ASSIGNMENT", "LEASE_DELIVERED"]);
     assert_eq!(market.sends("sandbox.invoice"), 1);
+}
+
+/// Security Protocol S4: LEASE_DELIVERED is signed only for the order that is still funded. An
+/// order whose money went, or whose balance no read shows, gets no certificate and no invoice and
+/// keeps its assigned daughter; once it holds the money of §2, step 3 again, it is delivered.
+#[tokio::test]
+async fn an_order_that_lost_its_money_after_the_assignment_is_not_delivered() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    market.state().now = 1_000;
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(4).await;
+    let assigned = run.phase(&a.order);
+    assert!(matches!(assigned, Phase::Delivering { sent: None, .. }));
+    let storage = Rent {
+        last_paid: 1_000,
+        bytes: 1_000_000,
+        ..Rent::default()
+    };
+    let needed = sandbox::held(a.rent).unwrap();
+    let needed = needed + storage.owed(1_000).unwrap();
+    market.state().rent = Some(Ok(Some(storage)));
+    for balance in [Ok(needed - 1), Err("unavailable".into())] {
+        market.state().balance = Some(balance);
+        run.steps(2).await;
+        assert_eq!(market.state().signed, ["ASSIGNMENT"]);
+        assert_eq!(market.sends("sandbox.invoice"), 0);
+        assert_eq!(run.phase(&a.order), assigned);
+    }
+    market.state().balance = Some(Ok(needed));
+    run.steps(1).await;
+    assert_eq!(market.state().signed, ["ASSIGNMENT", "LEASE_DELIVERED"]);
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    assert_eq!(hosting.state().provisions, 1);
+}
+
+/// Security Protocol S4: without a registration of its wallet the seller asks the measured core
+/// for no ASSIGNMENT signature.
+#[tokio::test]
+async fn no_assignment_is_signed_without_a_registration() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    market.state().registration_fails = usize::MAX;
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(6).await;
+    assert!(market.state().signed.is_empty());
+    assert!(hosting.state().assigned.is_empty());
+    market.state().registration_fails = 0;
+    run.steps(6).await;
+    assert_eq!(market.state().signed, ["ASSIGNMENT", "LEASE_DELIVERED"]);
 }
 
 /// The seller's registration, renewed after every order was created.
@@ -3713,6 +4714,9 @@ async fn an_order_closed_before_the_renewed_registration_is_not_delivered() {
     assert_eq!(hosting.state().cleaned, [a.order]);
 }
 
+#[path = "sandbox_run_rule_tests.rs"]
+mod rule_tests;
+
 /// The appraiser of a pass that could not read the verifier's policy: it answers nothing.
 struct NoPolicy;
 
@@ -3721,6 +4725,9 @@ impl Appraiser for NoPolicy {
         None
     }
     fn view(&self, _: &[u8; 32]) -> Option<AppraisalView> {
+        None
+    }
+    fn authority_until(&self, _: &[u8; 32], _: u64) -> Option<u64> {
         None
     }
 }
@@ -3752,10 +4759,94 @@ async fn a_failed_policy_read_before_the_final_session_stalls_no_order() {
         }
         market.state().registered_at = RENEWED;
         let before = run.phase(&a.order);
-        run.life.step(&market, &hosting, &NoPolicy).await;
+        run.step(&NoPolicy).await;
         assert_eq!(run.phase(&a.order), before, "inference: {inference}");
         run.steps(4).await;
         assert_delivered_once(&market, &hosting, &a);
+    }
+}
+
+/// The reads of the verifier's policy: each one fails while the daughter that consumed its
+/// Assignment keeps back a Session. Counts the failed ones.
+struct FailsMeanwhile(FakeHosting, Mutex<usize>);
+
+#[async_trait]
+impl Authorization for FailsMeanwhile {
+    async fn appraiser(&self) -> Arc<dyn Appraiser> {
+        let state = self.0.state();
+        if state.silent.is_none() || state.assigned.is_empty() {
+            return Arc::new(FakeAppraiser);
+        }
+        *self.1.lock().unwrap() += 1;
+        Arc::new(NoPolicy)
+    }
+}
+
+/// Security Protocol S2: a read of the verifier's policy that fails beside the exchange with a
+/// daughter decides nothing for it: the first Session after the Assignment, the final one or the
+/// one of the key preparation, is judged by the policy that its pass had read, and the paid order
+/// is delivered.
+#[tokio::test(start_paused = true)]
+async fn a_policy_read_that_fails_beside_the_first_session_stalls_no_order() {
+    for inference in [false, true] {
+        let a = match inference {
+            true => inference_order(0x44),
+            false => order(0x44),
+        };
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        market.configure(config(true, 1));
+        market.state().period = std::time::Duration::from_secs(1);
+        market.state().registered_at = RENEWED;
+        if inference {
+            let init = Checkpoint {
+                block_id: [0xb1; 32],
+                transaction_id: [0xc1; 32],
+                event_index: 2,
+            };
+            let key = wallet_key(&a.order);
+            market.state().wallet_inits.insert(key, init);
+        }
+        hosting.state().inference = inference;
+        hosting.state().wallet_init = inference;
+        hosting.state().silent = Some((vlek(1).endpoint, "session"));
+        let policy = FailsMeanwhile(hosting.clone(), Mutex::new(0));
+        let delivered = async {
+            until("a read fails", || *policy.1.lock().unwrap() > 0).await;
+            hosting.state().silent = None;
+            until("the delivery", || market.sends("sandbox.invoice") == 1).await;
+        };
+        tokio::select! {
+            () = run(Lifecycle::new(inputs()), &market, &hosting, &policy) => {}
+            () = delivered => {}
+        }
+        assert_delivered_once(&market, &hosting, &a);
+    }
+}
+
+/// After definitive native refusal, a pending rental can retry only through
+/// the existing provisioning admission gate. An unresolved attempt stays held.
+#[tokio::test]
+async fn refused_ordered_rental_reenters_provisioning_only_while_eligible() {
+    for enabled in [false, true] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.state().creates = None;
+        hosting.state().outcomes = vec![Outcome::Unknown];
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(6).await;
+        assert_eq!(run.phase(&a.order), Phase::Ordered);
+        assert_eq!(hosting.state().provisions, 1);
+        // The native receiver's definitive refusal is observed by Hosting::find.
+        hosting.state().attempts.clear();
+        market.configure(config(enabled, 1));
+        run.steps(4).await;
+        assert_eq!(hosting.state().provisions, if enabled { 2 } else { 1 });
+        if enabled {
+            assert_eq!(run.phase(&a.order), Phase::Ordered);
+        } else {
+            assert_eq!(run.phase(&a.order), Phase::Waiting);
+            assert_eq!(run.life.used(), 0);
+        }
     }
 }
 
@@ -3778,4 +4869,155 @@ async fn a_delivered_order_without_a_placement_still_closes_at_expiry() {
     run.steps(3).await;
     assert_eq!(market.sends("sandbox.close"), 1);
     assert_eq!(hosting.state().provisions, 0);
+}
+
+#[path = "sandbox_run_outage_tests.rs"]
+mod outage;
+#[tokio::test]
+async fn only_the_orders_failed_release_to_the_operator_allows_a_second_request() {
+    // G6: the Order's fixed reserve never covers what ran out of it once, so 31 is not asked for again.
+    for (status, sends) in [("102", 2), ("31", 1)] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.holds(&a, module());
+        market.event(closed(&a.order));
+        market.state().orders_answer_releases = true;
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(1).await;
+        assert_eq!(market.sends("sandbox.release_daughter"), 1);
+        let release = release();
+        let to = sbc3::operator_order(
+            &release.network,
+            &release.market_package_vector,
+            &[0x0a; 32],
+        )
+        .unwrap();
+        let failed = |to: A64| {
+            order_event(
+                &a.order,
+                sandbox::CALL_FAILED,
+                vec![
+                    field("cause_msg_hash", "data", &"ab".repeat(32)),
+                    field(
+                        "method",
+                        "u64",
+                        &crate::method_id("miner.order.release_daughter").to_string(),
+                    ),
+                    field("status", "u64", status),
+                    field(
+                        "to",
+                        "address",
+                        &format!("{}:{}", hex::encode(&to[..32]), hex::encode(&to[32..])),
+                    ),
+                ],
+            )
+        };
+        market.event(failed([9; 64]));
+        market.event(failed(to));
+        run.steps(1).await;
+        assert!(hosting.state().cleaned.is_empty());
+        assert_eq!(market.sends("sandbox.release_daughter"), sends);
+        run.steps(1).await;
+        assert_eq!(hosting.state().cleaned, vec![a.order; sends - 1]);
+        assert_eq!(market.sends("sandbox.release_daughter"), sends);
+    }
+}
+
+async fn funding_restart(refused: bool) {
+    let a = inference_order(0x45);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    hosting.state().inference = true;
+    market
+        .state()
+        .outcomes
+        .insert("receive".into(), vec![Outcome::Refused]);
+    let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+    run.steps(5).await;
+    assert_eq!(market.sends("receive"), 1);
+    if !refused {
+        market.state().sent.clear();
+        market.state().sent_at.clear();
+    }
+    restart_pending(&mut run);
+    run.steps(5).await;
+    let before = usize::from(refused);
+    assert_eq!(market.sends("receive"), before);
+    market.state().now += 12_000;
+    market.state().executed_unknown = true;
+    run.steps(3).await;
+    assert_eq!(market.sends("receive"), before);
+    market.state().executed_unknown = false;
+    run.steps(20).await;
+    assert_eq!(market.sends("receive"), before + 1);
+    market.state().wallet_inits.insert(
+        wallet_key(&a.order),
+        Checkpoint {
+            block_id: [0xb1; 32],
+            transaction_id: [0xc1; 32],
+            event_index: 2,
+        },
+    );
+    hosting.state().wallet_init = true;
+    run.steps(5).await;
+    assert_eq!(market.sends("sandbox.invoice"), 1);
+    assert_eq!(market.sends("receive"), before + 1);
+}
+
+#[tokio::test]
+async fn sandbox_funding_stop_before_the_send() {
+    funding_restart(false).await;
+}
+
+#[tokio::test]
+async fn sandbox_funding_refused_then_restart() {
+    funding_restart(true).await;
+}
+
+#[tokio::test]
+async fn an_invoice_out_of_fuel_is_not_sent_again() {
+    let a = order(0x44);
+    let (market, hosting) = fresh(std::slice::from_ref(&a));
+    let mut run = Run::new(market.clone(), hosting, config(true, 1));
+    run.steps(8).await;
+    let method = "sandbox.invoice";
+    let nonce = market.nonce_of(method);
+    market.failed_nonce(&a.order, nonce, 31);
+    run.steps(3).await;
+    assert_eq!(market.sends(method), 1);
+}
+
+#[tokio::test]
+async fn a_refused_forwarded_release_blocks_deletion_and_one_out_of_fuel_is_not_repeated() {
+    for (status, sends) in [("56", 2), ("31", 1)] {
+        let a = order(0x44);
+        let (market, hosting) = fresh(std::slice::from_ref(&a));
+        hosting.holds(&a, module());
+        market.event(closed(&a.order));
+        let mut run = Run::new(market.clone(), hosting.clone(), config(true, 1));
+        run.steps(2).await;
+        let r = release();
+        let to = sbc3::operator_order(&r.network, &r.market_package_vector, &[0x0a; 32]).unwrap();
+        market.event(release_requested(&a.order, [0x0a; 32], 7));
+        market.event(order_event(
+            &a.order,
+            sandbox::CALL_FAILED,
+            vec![
+                field("cause_msg_hash", "data", &hex::encode([7; 32])),
+                field(
+                    "method",
+                    "u64",
+                    &crate::method_id("miner.order.release_daughter").to_string(),
+                ),
+                field("status", "u64", status),
+                field(
+                    "to",
+                    "address",
+                    &format!("{}:{}", hex::encode(&to[..32]), hex::encode(&to[32..])),
+                ),
+            ],
+        ));
+        run.steps(2).await;
+        assert!(hosting.state().cleaned.is_empty());
+        assert_eq!(market.sends("sandbox.release_daughter"), sends);
+    }
 }

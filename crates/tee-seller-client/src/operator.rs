@@ -1,5 +1,5 @@
-//! T §9: the miner's operator API at the machine's address, HTTPS on TCP 8700 with the miner's IP
-//! certificate (T §8.1).
+//! T §9: the miner's operator API at the machine's address, HTTPS with the miner's attested TLS
+//! key (T §8.1).
 
 use crate::{Failure, Miner};
 use async_trait::async_trait;
@@ -12,21 +12,17 @@ use hpke::{
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{atomic::AtomicBool, Arc};
+use tee_miner_provider_api::attested_tls::{client_config, spki_sha256};
 
-/// The port of the operator API (T §8.1).
-const OPERATOR_PORT: u16 = 8700;
 /// T §9.4: the HPKE `info` and the domain of the operator's signature.
 const SECRET: &[u8] = b"tee-miner/v1/secret";
 const KIND: &str = "tool_data";
 const TARGET: &str = "seller/config";
 /// T §9.3, §14 step 3: the operator API's answer while the miner has no attestation yet.
 const NOT_READY: &str = "not_ready";
-/// T §8.1, "Test builds": the committed test CA of the miner's test builds.
-#[cfg(feature = "test-certificates")]
-const TEST_CA: &[u8] = include_bytes!("../../tee-miner/test-ca/test-ca.der");
 
 /// T §9.4: the operator's request that sets `config` as the seller's tool data `seller/config`,
 /// encrypted to the miner's `kem` and signed with the operator key over the miner's `sign`.
@@ -88,8 +84,8 @@ pub struct Answer {
     pub spki_sha256: Option<[u8; 32]>,
 }
 
-/// T §9: the operator API of the machine at `ip`; `body` is a JSON request body, without one
-/// the request is a `GET`.
+/// T §9: the operator API at `api`; `body` is a JSON request body, without one the request is a
+/// `GET`.
 #[async_trait]
 pub trait OperatorApi: Send + Sync {
     /// Bind subsequent requests to the verified key before sending HTTP data.
@@ -100,40 +96,40 @@ pub trait OperatorApi: Send + Sync {
 
     async fn request(
         &self,
-        ip: IpAddr,
+        api: SocketAddr,
         method: http::Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Answer, String>;
 }
 
-/// The operator API over HTTPS on TCP 8700 of the machine's address (T §8.1, §9), which reports
+/// T §9.3: the read of the evidence, a `POST` that changes nothing.
+const ATTEST: &str = "/v1/attest";
+
+/// The HTTPS client of a machine with the attested TLS key `pin`, or of one with any key.
+fn machine_client(pin: Option<[u8; 32]>) -> Result<reqwest::Client, String> {
+    let client = crate::https_client()
+        .use_preconfigured_tls(client_config(pin)?)
+        .tls_info(true)
+        .build();
+    client.map_err(|_| "cannot build the HTTPS client".into())
+}
+
+/// The operator API over HTTPS at the machine's address (T §8.1, §9), which reports
 /// the leaf key of each connection.
 pub struct Https(reqwest::Client, Arc<AtomicBool>);
 
 pub(crate) const REPLACED: &str = "the miner TLS key changed";
+pub(crate) const REGISTERED: &str = "another miner is registered for this wallet";
+
+/// Whether `reason` says that the miner was replaced.
+pub(crate) fn replaced(reason: &str) -> bool {
+    [REPLACED, REGISTERED].contains(&reason)
+}
 
 impl Https {
     pub fn new() -> Result<Self, String> {
-        let client = crate::https_client().tls_info(true);
-        // T §8.1: the roots that verify the miner's IP certificate, in a test build only the test CA.
-        #[cfg(feature = "test-certificates")]
-        let client = client.tls_built_in_root_certs(false).add_root_certificate(
-            reqwest::Certificate::from_der(TEST_CA).map_err(|_| "the test CA is invalid")?,
-        );
-        let client = client.build();
-        Ok(Self(
-            client.map_err(|_| "cannot build the HTTPS client")?,
-            Arc::default(),
-        ))
-    }
-}
-
-/// SHA-256 of the SubjectPublicKeyInfo of the DER certificate `certificate`.
-fn spki_sha256(certificate: &[u8]) -> Option<[u8; 32]> {
-    match x509_parser::parse_x509_certificate(certificate) {
-        Ok(([], leaf)) => Some(Sha256::digest(leaf.public_key().raw).into()),
-        _ => None,
+        Ok(Self(machine_client(None)?, Arc::default()))
     }
 }
 
@@ -143,7 +139,10 @@ impl OperatorApi for Https {
         let changed = Arc::new(AtomicBool::new(false));
         let client = crate::https_client()
             .tls_info(true)
-            .use_preconfigured_tls(pinned_tls(pin, changed.clone())?)
+            .use_preconfigured_tls(tee_miner_provider_api::attested_tls::watched_client_config(
+                pin,
+                changed.clone(),
+            )?)
             .build()
             .map_err(|_| "cannot build the pinned HTTPS client")?;
         Ok(Some(Arc::new(Self(client, changed))))
@@ -151,12 +150,12 @@ impl OperatorApi for Https {
 
     async fn request(
         &self,
-        ip: IpAddr,
+        api: SocketAddr,
         method: http::Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Answer, String> {
-        let url = format!("https://{}{path}", SocketAddr::new(ip, OPERATOR_PORT));
+        let url = format!("https://{api}{path}");
         let request = self.0.request(method, &url);
         let request = match body {
             Some(body) => request.json(body),
@@ -196,19 +195,18 @@ pub struct Operator {
 }
 
 impl Operator {
-    /// `key` is the operator key of the owner binding; `sign` and `kem` are the miner's keys in its
-    /// verified manifest (T §14 step 3); `seq` is the first secret number above the miner's
-    /// `last_seq` (T §9.4).
-    pub fn new(key: SigningKey, sign: [u8; 32], kem: [u8; 32], seq: u64) -> Result<Self, String> {
-        let client = crate::https_client();
-        // T §8.1: the roots that verify the miner's IP certificate, in a test build only the test CA.
-        #[cfg(feature = "test-certificates")]
-        let client = client.tls_built_in_root_certs(false).add_root_certificate(
-            reqwest::Certificate::from_der(TEST_CA).map_err(|_| "the test CA is invalid")?,
-        );
-        let client = client.build();
+    /// `key` is the operator key of the owner binding; `sign`, `kem` and `tls_spki_sha256` are the
+    /// miner's keys in its verified manifest (T §14 step 3); `seq` is the first secret number above
+    /// the miner's `last_seq` (T §9.4).
+    pub fn new(
+        key: SigningKey,
+        sign: [u8; 32],
+        kem: [u8; 32],
+        tls_spki_sha256: [u8; 32],
+        seq: u64,
+    ) -> Result<Self, String> {
         Ok(Self {
-            client: client.map_err(|_| "cannot build the HTTPS client")?,
+            client: machine_client(Some(tls_spki_sha256))?,
             key,
             sign,
             kem,
@@ -219,11 +217,11 @@ impl Operator {
     /// The status and the body of the answer of the operator API at the machine's address.
     async fn post(
         &self,
-        ip: IpAddr,
+        api: SocketAddr,
         path: &str,
         body: &Value,
     ) -> Result<(StatusCode, Vec<u8>), Failure> {
-        let url = format!("https://{}{path}", SocketAddr::new(ip, OPERATOR_PORT));
+        let url = format!("https://{api}{path}");
         let response = self.client.post(&url).json(body).send().await;
         let response = response.map_err(|_| Failure::Transient(format!("{url} is unavailable")))?;
         let status = response.status();
@@ -238,7 +236,8 @@ impl Operator {
 /// T §9.3: the evidence of a `200`, or `None` while the miner answers `503 not_ready`.
 pub(crate) fn attested(status: StatusCode, body: &[u8]) -> Result<Option<Value>, Failure> {
     if status == StatusCode::OK {
-        let evidence = serde_json::from_slice(body).map_err(|_| "the evidence is not JSON")?;
+        let evidence = serde_json::from_slice(body)
+            .map_err(|_| Failure::Transient("the evidence is not JSON".into()))?;
         return Ok(Some(evidence));
     }
     let error: Value = serde_json::from_slice(body).unwrap_or_default();
@@ -251,107 +250,21 @@ pub(crate) fn attested(status: StatusCode, body: &[u8]) -> Result<Option<Value>,
 
 #[async_trait]
 impl Miner for Operator {
-    async fn attest(&self, ip: IpAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure> {
+    async fn attest(&self, api: SocketAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure> {
         let body = json!({"nonce":hex::encode(nonce)});
-        let (status, body) = self.post(ip, "/v1/attest", &body).await?;
+        let (status, body) = self.post(api, ATTEST, &body).await?;
         attested(status, &body)
     }
 
-    async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), Failure> {
+    async fn config(&self, api: SocketAddr, config: &[u8]) -> Result<(), Failure> {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let request = config_request(&self.key, self.sign, self.kem, seq, config)?;
-        match self.post(ip, "/v1/secrets", &request).await? {
+        match self.post(api, "/v1/secrets", &request).await? {
             (StatusCode::OK, _) => Ok(()),
             (status, _) => {
                 let text = format!("POST /v1/secrets answered {status}");
                 Err(Failure::of(status, text))
             }
         }
-    }
-}
-
-use rustls::{
-    client::{
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        WebPkiServerVerifier,
-    },
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    DigitallySignedStruct, SignatureScheme,
-};
-
-/// T §8.1 and §14. Keep IP certificate validation and require the attested key
-/// in the same handshake, before the first byte of the operator request.
-#[derive(Debug)]
-struct Pinned {
-    pin: [u8; 32],
-    changed: Arc<AtomicBool>,
-    verifier: Arc<WebPkiServerVerifier>,
-}
-
-fn pinned_tls(pin: [u8; 32], changed: Arc<AtomicBool>) -> Result<rustls::ClientConfig, String> {
-    #[cfg(not(feature = "test-certificates"))]
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[cfg(feature = "test-certificates")]
-    let roots = {
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(TEST_CA))
-            .map_err(|_| "invalid test CA")?;
-        roots
-    };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .map_err(|_| "invalid trust roots")?;
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| "invalid TLS versions")?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned {
-            pin,
-            changed,
-            verifier,
-        }))
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(tls)
-}
-
-impl ServerCertVerifier for Pinned {
-    fn verify_server_cert(
-        &self,
-        leaf: &CertificateDer<'_>,
-        chain: &[CertificateDer<'_>],
-        name: &ServerName<'_>,
-        ocsp: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        if spki_sha256(leaf) != Some(self.pin) {
-            self.changed.store(true, Ordering::Release);
-            return Err(rustls::CertificateError::ApplicationVerificationFailure.into());
-        }
-        self.verifier
-            .verify_server_cert(leaf, chain, name, ocsp, now)
-    }
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.verifier
-            .verify_tls12_signature(message, cert, signature)
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.verifier
-            .verify_tls13_signature(message, cert, signature)
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.verifier.supported_verify_schemes()
     }
 }

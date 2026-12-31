@@ -4,13 +4,14 @@
 import argparse
 import hashlib
 import http.client
+import math
 import ipaddress
 import json
-import math
 import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import stat
 import sys
@@ -22,7 +23,6 @@ import urllib.request
 
 
 API_ROOT = "https://api.vpsbg.eu/v1"
-MAX_IMAGE_BYTES = 1024 * 1024 * 1024
 
 
 class Error(Exception):
@@ -30,11 +30,11 @@ class Error(Exception):
 
 
 class Unavailable(Error):
-    pass
+    retry_after = None
 
 
 class Locked(Error):
-    """The console refused the request while the server was locked."""
+    """The console refused the request while the server was locked or busy."""
 
 
 def require(condition, message):
@@ -81,6 +81,24 @@ def reject_json_constant(_value):
     raise ValueError("non-finite JSON number")
 
 
+def connect(address, _timeout=None, source_address=None):
+    """A request has no time of its own: a connection whose other side is gone breaks by TCP keep-alive."""
+    connection = socket.create_connection(address, None, source_address)
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    return connection
+
+
+class Connection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = connect
+
+
+class Https(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(Connection, request, context=self._context)
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, _request, _response, _code, _message, _headers, _url):
         return None
@@ -98,7 +116,7 @@ class Client:
                 "API token is empty or contains invalid HTTP header characters")
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), NoRedirect(),
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            Https(context=ssl.create_default_context()),
         )
 
     def _redact(self, value):
@@ -114,7 +132,7 @@ class Client:
         return value
 
     def _request(self, method, url, body=None, *, content_type=None,
-                 content_length=None, statuses=(200,), timeout=60):
+                 content_length=None, statuses=(200,)):
         headers = {"Accept": "application/json", "Authorization": "Bearer " + self._token}
         if content_type is not None:
             headers["Content-Type"] = content_type
@@ -122,7 +140,7 @@ class Client:
             headers["Content-Length"] = str(content_length)
         try:
             request = urllib.request.Request(url, data=body, headers=headers, method=method)
-            with self._opener.open(request, timeout=timeout) as response:
+            with self._opener.open(request) as response:
                 require(response.status in statuses, "API returned an unexpected HTTP status")
                 if response.status == 204:
                     return None
@@ -130,10 +148,14 @@ class Client:
         except urllib.error.HTTPError as error:
             code = error.code
             error.close()
-            if code == 423:
-                raise Locked("API server locked") from None
-            if 500 <= code < 600:
-                raise Unavailable(f"API request failed with HTTP {code}") from None
+            if code in (409, 423):
+                raise Locked(f"API server locked or busy: HTTP {code}") from None
+            if code in (408, 429) or 500 <= code < 600:
+                failure = Unavailable(f"API request failed with HTTP {code}")
+                after = (error.headers.get("retry-after") or "").strip()
+                if after.isascii() and after.isdecimal():
+                    failure.retry_after = int(after)
+                raise failure from None
             raise Error(f"API request failed with HTTP {code}") from None
         except (OSError, http.client.HTTPException, UnicodeError, ValueError):
             raise Unavailable("API transport failed; the request was not retried") from None
@@ -142,7 +164,7 @@ class Client:
                                parse_constant=reject_json_constant)
             return self._redact(value)
         except (ValueError, UnicodeError, RecursionError):
-            raise Error("API returned invalid JSON") from None
+            raise Unavailable("API returned invalid JSON") from None
 
     def _page_url(self, url, collection):
         require(not any(ord(c) <= 32 or ord(c) == 127 for c in url) and "#" not in url,
@@ -169,7 +191,7 @@ class Client:
     def _collection(self, collection):
         url = self._page_url(API_ROOT + "/" + collection + "?per_page=50", collection)
         visited, records = set(), []
-        for _ in range(100):
+        while True:
             require(url not in visited, "API pagination repeated a page")
             visited.add(url)
             value = self._request("GET", url)
@@ -195,7 +217,6 @@ class Client:
                 url = self._page_url(urllib.parse.urljoin(url, next_link), collection)
             except ValueError:
                 raise Error("invalid API pagination link") from None
-        raise Error("API pagination exceeded 100 pages")
 
     def servers(self):
         return self._collection("servers")
@@ -209,10 +230,9 @@ class Client:
                 value["id"] == server_id, "API server identity does not match the requested target")
         return value
 
-    def inspect(self, server_id, timeout=60):
+    def inspect(self, server_id):
         server_id = positive_integer(server_id)
-        return self._server(self._request("GET", API_ROOT + f"/servers/{server_id}", timeout=timeout),
-                            server_id)
+        return self._server(self._request("GET", API_ROOT + f"/servers/{server_id}"), server_id)
 
     def upload(self, uki_path, sha256):
         require(isinstance(sha256, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha256) is not None,
@@ -229,8 +249,8 @@ class Client:
             flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
             with os.fdopen(os.open(path, flags), "rb") as source, tempfile.TemporaryFile() as body:
                 info = os.fstat(source.fileno())
-                require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_IMAGE_BYTES,
-                        "UKI must be a nonempty regular file of at most 1 GiB")
+                require(stat.S_ISREG(info.st_mode) and info.st_size > 0,
+                        "UKI must be a nonempty regular file")
                 body.write(prefix)
                 digest, size = hashlib.sha256(), 0
                 for chunk in iter(lambda: source.read(1024 * 1024), b""):
@@ -246,7 +266,7 @@ class Client:
                 body.seek(0)
                 result = self._request("POST", API_ROOT + "/measured-boot-images", body,
                                        content_type="multipart/form-data; boundary=" + boundary,
-                                       content_length=length, statuses=(200, 201), timeout=180)
+                                       content_length=length, statuses=(200, 201))
         except OSError:
             raise Error("cannot read or stage the UKI file") from None
         require(isinstance(result, dict) and type(result.get("id")) is int and result["id"] > 0,
@@ -255,8 +275,8 @@ class Client:
                 "API upload receipt size does not match the UKI")
         return {"id": result["id"], "size": size, "sha256": local_sha256}
 
-    def _target(self, server_id, expected_ip, timeout=60):
-        current = self.inspect(server_id, timeout)
+    def _target(self, server_id, expected_ip):
+        current = self.inspect(server_id)
         addresses = current.get("ip_addresses")
         require(isinstance(addresses, list) and
                 all(isinstance(item, dict) for item in addresses), "API server IP records are invalid")
@@ -268,9 +288,23 @@ class Client:
         require(type(current.get("locked")) is bool, "API server lock state is invalid")
         return current
 
-    def select(self, server_id, image_id, expected_ip, max_polls=150, poll_interval=4):
+    def _until(self, look, interval, effect):
+        """Asks until `look` shows the effect of an accepted change. No answer tells nothing, and no
+        number of questions and no time ends the wait: the person who started the command does."""
+        while True:
+            pause = interval
+            try:
+                if look():
+                    return
+            except Unavailable as error:
+                if error.retry_after is not None:
+                    pause = error.retry_after
+            print(f"VPSBG: waiting for {effect}; asking again in {pause} s", file=sys.stderr, flush=True)
+            time.sleep(pause)
+            interval += 1
+
+    def select(self, server_id, image_id, expected_ip, poll_interval=1):
         server_id, image_id = positive_integer(server_id), positive_integer(image_id)
-        max_polls = positive_integer(max_polls)
         interval = interval_seconds(poll_interval)
         expected_ip = ip_address(expected_ip)
         require(self._target(server_id, expected_ip)["locked"] is False,
@@ -279,85 +313,66 @@ class Client:
                                json.dumps({"kernel_image_id": image_id}).encode(),
                                content_type="application/json")
         self._server(result, server_id)
-        for attempt in range(max_polls):
+
+        def selected():
             current = self._target(server_id, expected_ip)
             state = current["state"]
             measured = state.get("measured_boot")
             image = measured.get("kernel_image") if isinstance(measured, dict) else None
-            if (current["locked"] is False and state.get("running") is True and
-                    isinstance(image, dict) and type(image.get("id")) is int and image["id"] == image_id):
-                return {"server_id": server_id, "image_id": image_id,
-                        "status": "api-state-confirmed", "attestation_verified": False}
-            if attempt + 1 < max_polls:
-                time.sleep(interval)
-        raise Error("API selection did not complete within the poll bound; it was not reissued")
+            return (current["locked"] is False and state.get("running") is True and
+                    isinstance(image, dict) and type(image.get("id")) is int and image["id"] == image_id)
+        self._until(selected, interval, f"server {server_id} to finish selecting image {image_id}")
+        return {"server_id": server_id, "image_id": image_id,
+                "status": "api-state-confirmed", "attestation_verified": False}
 
     def restart(self, server_id, expected_ip):
+        """Once a stop may have been taken, only an answer of the console ends the command, so an
+        outage never leaves the server off. The state decides: an unlocked server that does not
+        show the change gets the request again."""
         server_id = positive_integer(server_id)
         expected_ip = ip_address(expected_ip)
         for action in ("stop", "start"):
-            deadline = time.monotonic() + 180
-            sent = False
-
-            def remaining(action=action, deadline=deadline):
-                left = deadline - time.monotonic()
-                require(left > 0, f"server {action} not confirmed")
-                return left
-
+            posted = False
+            interval = 0
             while True:
+                interval += 1
+                pause = interval
                 try:
-                    posting = False
-                    current = self._target(server_id, expected_ip, min(remaining(), 60))
-                    remaining()
+                    current = self._target(server_id, expected_ip)
                     running = current["state"].get("running")
                     require(type(running) is bool, "invalid server running state")
                     if not current["locked"]:
                         if running == (action == "start"):
                             break
-                        if not sent:
-                            url = API_ROOT + f"/servers/{server_id}/{action}"
-                            posting = True
-                            reply = self._request("POST", url, timeout=min(remaining(), 60))
-                            self._server(reply, server_id)
-                            sent = True
+                        posted = True
+                        reply = self._request("POST", API_ROOT + f"/servers/{server_id}/{action}")
+                        self._server(reply, server_id)
                 except Locked:
                     pass
-                except Unavailable:
-                    if not sent and (posting or action == "stop"):
-                        raise
-                time.sleep(min(4, remaining()))
+                except Unavailable as error:
+                    if error.retry_after is not None:
+                        pause = error.retry_after
+                    if action == "stop" and not posted:
+                        raise  # nothing was changed yet
+                    print(f"VPSBG: {error}; asking again", file=sys.stderr)
+                time.sleep(pause)
         return {"server_id": server_id, "status": "api-state-confirmed"}
 
-    def stop(self, server_id, expected_ip, max_polls=45, poll_interval=4):
-        server_id, max_polls = positive_integer(server_id), positive_integer(max_polls)
-        require(max_polls <= 45, "stop poll count must be at most 45")
+    def stop(self, server_id, expected_ip, poll_interval=1):
+        server_id = positive_integer(server_id)
         interval = interval_seconds(poll_interval)
         expected_ip = ip_address(expected_ip)
-        # One monotonic deadline covers the inspection, the stop request, every wait and every poll.
-        deadline = time.monotonic() + 180
 
-        def remaining():
-            seconds = deadline - time.monotonic()
-            require(seconds > 0,
-                    "API stop did not complete within its 180-second deadline; no request was retried")
-            return seconds
+        def stopped():
+            running = self._target(server_id, expected_ip)["state"].get("running")
+            require(type(running) is bool, "API server running state is invalid")
+            return not running
 
-        def running():
-            state = self._target(server_id, expected_ip, min(60, remaining()))["state"]
-            remaining()  # a reply after the deadline confirms nothing
-            require(type(state.get("running")) is bool, "API server running state is invalid")
-            return state["running"]
-
-        if not running():
+        if stopped():
             return {"server_id": server_id, "already_stopped": True, "status": "api-state-confirmed"}
-        self._server(self._request("POST", API_ROOT + f"/servers/{server_id}/stop",
-                                   timeout=min(60, remaining())), server_id)
-        for attempt in range(max_polls):
-            if not running():
-                return {"server_id": server_id, "already_stopped": False, "status": "api-state-confirmed"}
-            if attempt + 1 < max_polls:
-                time.sleep(min(interval, remaining()))
-        raise Error("API stop was not confirmed within the poll bound; it was not reissued")
+        self._server(self._request("POST", API_ROOT + f"/servers/{server_id}/stop"), server_id)
+        self._until(stopped, interval, f"server {server_id} to stop")
+        return {"server_id": server_id, "already_stopped": False, "status": "api-state-confirmed"}
 
     def delete_image(self, image_id):
         image_id = positive_integer(image_id)
@@ -420,12 +435,11 @@ class Client:
         require(len(found) <= 1, "API lists the firewall more than once")
         return found[0] if found else None
 
-    def delete_firewall(self, firewall_id, max_polls=45, poll_interval=4):
+    def delete_firewall(self, firewall_id, poll_interval=1):
         # VPSBG accepts the DELETE of an attached firewall and keeps it active on its servers, so the
         # firewall is first detached and checked unattached, and after the DELETE checked gone or deleting.
-        # The detach completes asynchronously: the listing is polled with the bounds of `stop`.
-        firewall_id, max_polls = positive_integer(firewall_id), positive_integer(max_polls)
-        require(max_polls <= 45, "detach poll count must be at most 45")
+        # The detach completes asynchronously: the listing is asked until it shows it.
+        firewall_id = positive_integer(firewall_id)
         interval = interval_seconds(poll_interval)
         current = self._firewall(firewall_id)
         require(current is not None and isinstance(current.get("name"), str), "API lists no such firewall")
@@ -433,15 +447,12 @@ class Client:
                                json.dumps({"name": current["name"], "rules": [], "server_ids": []}).encode(),
                                content_type="application/json", statuses=(202,))
         require(isinstance(stored, dict) and stored.get("id") == firewall_id, "API firewall identity does not match")
-        for attempt in range(max_polls):
+
+        def unattached():
             detached = self._firewall(firewall_id)
             require(detached is not None, f"API firewall {firewall_id} is no longer listed; it was not deleted")
-            if detached.get("servers_count") == 0:
-                break
-            if attempt + 1 < max_polls:
-                time.sleep(interval)
-        else:
-            raise Error(f"API firewall {firewall_id} is still attached; it was not deleted")
+            return detached.get("servers_count") == 0
+        self._until(unattached, interval, f"firewall {firewall_id} to detach")
         result = self._request("DELETE", API_ROOT + f"/firewalls/{firewall_id}", statuses=(202,))
         require(isinstance(result, dict), "API firewall deletion response is invalid")
         left = self._firewall(firewall_id)
@@ -464,16 +475,14 @@ def main(argv=None):
     select.add_argument("server_id")
     select.add_argument("image_id")
     select.add_argument("--expected-ip", required=True)
-    select.add_argument("--max-polls", default=150)
-    select.add_argument("--poll-interval", default=4)
+    select.add_argument("--poll-interval", default=1)
     restart = commands.add_parser("restart", help="stop and start the same server with its disk intact")
     restart.add_argument("server_id")
     restart.add_argument("--expected-ip", required=True)
     stop = commands.add_parser("stop", help="stop an existing server and wait until it is not running")
     stop.add_argument("server_id")
     stop.add_argument("--expected-ip", required=True)
-    stop.add_argument("--max-polls", default=45)
-    stop.add_argument("--poll-interval", default=4)
+    stop.add_argument("--poll-interval", default=1)
     commands.add_parser("delete-image", help="delete one exact unused image").add_argument("image_id")
     firewall = commands.add_parser("firewall", help="attach a new firewall that accepts inbound TCP only "
                                    "on the given ports from the given sources")
@@ -485,8 +494,7 @@ def main(argv=None):
     delete_firewall = commands.add_parser("delete-firewall", help="detach one firewall from its servers, "
                                           "wait until it is unattached and delete it")
     delete_firewall.add_argument("firewall_id")
-    delete_firewall.add_argument("--max-polls", default=45)
-    delete_firewall.add_argument("--poll-interval", default=4)
+    delete_firewall.add_argument("--poll-interval", default=1)
     try:
         args = parser.parse_args(argv)
     except SystemExit as error:
@@ -502,18 +510,17 @@ def main(argv=None):
         elif args.command == "upload":
             result = client.upload(args.uki, args.sha256)
         elif args.command == "select":
-            result = client.select(args.server_id, args.image_id, args.expected_ip,
-                                   args.max_polls, args.poll_interval)
+            result = client.select(args.server_id, args.image_id, args.expected_ip, args.poll_interval)
         elif args.command == "restart":
             result = client.restart(args.server_id, args.expected_ip)
         elif args.command == "stop":
-            result = client.stop(args.server_id, args.expected_ip, args.max_polls, args.poll_interval)
+            result = client.stop(args.server_id, args.expected_ip, args.poll_interval)
         elif args.command == "firewall":
             result = client.firewall(args.server_id, args.expected_ip, args.rule)
         elif args.command == "firewall-rules":
             result = client.firewall_rules(args.server_id)
         elif args.command == "delete-firewall":
-            result = client.delete_firewall(args.firewall_id, args.max_polls, args.poll_interval)
+            result = client.delete_firewall(args.firewall_id, args.poll_interval)
         else:
             result = client.delete_image(args.image_id)
         print(json.dumps(client._redact(result), sort_keys=True, allow_nan=False))

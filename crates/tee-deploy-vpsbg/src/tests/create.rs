@@ -58,7 +58,7 @@ async fn create_accepts_brief_202_and_documented_201_then_waits_processing_to_ac
         assert_eq!(
             Console::new(&net, &session)
                 .unwrap()
-                .create(&plan(), crate::Inspections::NOW)
+                .create(&plan(), crate::Inspections::ZERO)
                 .await
                 .unwrap(),
             active()
@@ -94,7 +94,7 @@ async fn create_allows_incomplete_processing_get_before_first_complete_state() {
     assert_eq!(
         Console::new(&net, &session)
             .unwrap()
-            .create(&plan(), crate::Inspections::NOW)
+            .create(&plan(), crate::Inspections::ZERO)
             .await
             .unwrap(),
         active()
@@ -115,7 +115,7 @@ async fn create_rejects_other_success_statuses_after_one_mutation() {
         failed(
             Console::new(&net, &session)
                 .unwrap()
-                .create(&plan(), crate::Inspections::NOW)
+                .create(&plan(), crate::Inspections::ZERO)
                 .await,
         );
         assert_eq!(dummy.methods(), ["GET", "POST"]);
@@ -132,7 +132,7 @@ async fn create_failure_or_redirect_is_never_replayed() {
         failed(
             Console::new(&net, &session)
                 .unwrap()
-                .create(&plan(), crate::Inspections::NOW)
+                .create(&plan(), crate::Inspections::ZERO)
                 .await,
         );
         assert_eq!(dummy.methods(), ["GET", "POST"]);
@@ -159,7 +159,7 @@ async fn create_receipt_requires_exactly_one_positive_integer_server_id() {
         failed(
             Console::new(&net, &session)
                 .unwrap()
-                .create(&plan(), crate::Inspections::NOW)
+                .create(&plan(), crate::Inspections::ZERO)
                 .await,
         );
         assert_eq!(dummy.methods(), ["GET", "POST"]);
@@ -183,7 +183,7 @@ async fn create_waits_through_processing_and_lock_without_reissuing_post() {
     assert_eq!(
         Console::new(&net, &session)
             .unwrap()
-            .create(&plan(), crate::Inspections::NOW)
+            .create(&plan(), crate::Inspections::ZERO)
             .await
             .unwrap(),
         active()
@@ -209,14 +209,14 @@ async fn create_repeats_an_unanswered_inspection_and_stops_on_refusal_or_failure
     assert_eq!(
         Console::new(&net, &session)
             .unwrap()
-            .create(&plan(), crate::Inspections::NOW)
+            .create(&plan(), crate::Inspections::ZERO)
             .await
             .unwrap(),
         active()
     );
     assert_eq!(dummy.remaining_count(), 0);
     for ending in [
-        Reply::status(503, json!({"error":"unavailable"})),
+        Reply::status(403, json!({"error":"refused"})),
         Reply::json(changed(processing(), "/status", json!("failed"))),
     ] {
         let dummy = Dummy::start(vec![
@@ -231,7 +231,7 @@ async fn create_repeats_an_unanswered_inspection_and_stops_on_refusal_or_failure
         failed(
             Console::new(&net, &session)
                 .unwrap()
-                .create(&plan(), crate::Inspections::NOW)
+                .create(&plan(), crate::Inspections::ZERO)
                 .await,
         );
         assert_eq!(dummy.methods(), ["GET", "POST", "GET", "GET"]);
@@ -258,7 +258,7 @@ async fn create_rechecks_id_ip_and_snp_during_provisioning() {
         failed(
             Console::new(&net, &session)
                 .unwrap()
-                .create(&plan(), crate::Inspections::NOW)
+                .create(&plan(), crate::Inspections::ZERO)
                 .await,
         );
         assert_eq!(dummy.methods(), ["GET", "POST", "GET", "GET"]);
@@ -269,7 +269,7 @@ async fn create_rechecks_id_ip_and_snp_during_provisioning() {
 async fn create_cannot_return_a_locked_or_malformed_active_server() {
     for value in [
         changed(active(), "/locked", json!(0)),
-        changed(active(), "/ip_addresses", json!([])),
+        changed(active(), "/ip_addresses", json!({})),
         changed(active(), "/ip_addresses/0/ip_address", json!("not-an-ip")),
         changed(active(), "/state/amd_sev_level", json!("3")),
         changed(active(), "/status", json!("terminated")),
@@ -284,7 +284,7 @@ async fn create_cannot_return_a_locked_or_malformed_active_server() {
         failed(
             Console::new(&net, &session)
                 .unwrap()
-                .create(&plan(), crate::Inspections::NOW)
+                .create(&plan(), crate::Inspections::ZERO)
                 .await,
         );
         assert_eq!(dummy.methods(), ["GET", "POST", "GET"]);
@@ -306,7 +306,7 @@ async fn create_validates_plan_before_network() {
         changed(plan(), "/plan", json!("")),
         changed(plan(), "/billing_cycle", json!("invalid")),
     ] {
-        failed(console.create(&value, crate::Inspections::NOW).await);
+        failed(console.create(&value, crate::Inspections::ZERO).await);
     }
     for (key, field) in [
         ("origin", json!("https://attacker.invalid")),
@@ -319,7 +319,7 @@ async fn create_validates_plan_before_network() {
     ] {
         let mut value = plan();
         value.as_object_mut().unwrap().insert(key.to_owned(), field);
-        failed(console.create(&value, crate::Inspections::NOW).await);
+        failed(console.create(&value, crate::Inspections::ZERO).await);
     }
     assert_eq!(dummy.connection_count(), 0);
 }
@@ -338,7 +338,7 @@ async fn unavailable_or_malformed_plans_never_order_a_server() {
         failed(
             Console::new(&net, &session)
                 .unwrap()
-                .create(&plan(), crate::Inspections::NOW)
+                .create(&plan(), crate::Inspections::ZERO)
                 .await,
         );
         assert_eq!(dummy.methods(), ["GET"]);
@@ -463,7 +463,7 @@ async fn independent_sessions_do_not_cross_console_credentials() {
 }
 
 // Strip the secret before diagnostics: failed assertions must never print it.
-fn create_metadata(body: &[u8]) -> Value {
+pub(super) fn create_metadata(body: &[u8]) -> Value {
     let mut value: Value = serde_json::from_slice(body).expect("create JSON");
     let password = value.as_object_mut().unwrap().remove("password");
     let valid = password
@@ -495,7 +495,7 @@ async fn create_generates_a_distinct_bootstrap_password_per_order() {
     let console = Console::new(&net, &session).unwrap();
     for _ in 0..2 {
         assert!(console
-            .create(&plan(), crate::Inspections::NOW)
+            .create(&plan(), crate::Inspections::ZERO)
             .await
             .is_ok());
     }
@@ -543,6 +543,29 @@ async fn bootstrap_response_echoes_do_not_escape_deployment_failures() {
     }
 }
 
+/// T §22 "Deployment order": the order completes when the console reports the machine "active and
+/// unlocked with its address; until then the plugin inspects the order every 5 s"; only a refused
+/// or failed order fails it. The bought machine is ordered once.
+#[tokio::test]
+async fn an_active_server_without_an_address_yet_is_inspected_again() {
+    let mut absent = active();
+    absent.as_object_mut().unwrap().remove("ip_addresses");
+    let dummy = Dummy::start(vec![
+        Reply::json(plans()),
+        Reply::status(202, created()),
+        Reply::json(absent),
+        Reply::json(changed(active(), "/ip_addresses", Value::Null)),
+        Reply::json(changed(active(), "/ip_addresses", json!([]))),
+        Reply::json(active()),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let console = Console::new(&net, &session).unwrap();
+    let server = console.create(&plan(), std::time::Duration::ZERO).await;
+    assert_eq!(server.unwrap(), active());
+    assert_eq!(dummy.methods(), ["GET", "POST", "GET", "GET", "GET", "GET"]);
+}
+
 #[tokio::test]
 async fn create_reports_acceptance_before_the_first_inspection() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -550,7 +573,7 @@ async fn create_reports_acceptance_before_the_first_inspection() {
     struct Cancel(AtomicBool);
     impl DeployProgress for Cancel {
         fn record(&self, _: DeployStep, _: Option<&str>, _: Option<&str>) {}
-        fn accepted(&self) {
+        fn changing(&self) {
             self.0.store(true, Ordering::Relaxed);
         }
         fn finish_requested(&self) -> bool {
@@ -559,6 +582,7 @@ async fn create_reports_acceptance_before_the_first_inspection() {
     }
     let dummy = Dummy::start(vec![
         Reply::json(plans()),
+        Reply::json(json!([])),
         Reply::status(202, created()),
         Reply::json(active()),
     ])
@@ -568,9 +592,38 @@ async fn create_reports_acceptance_before_the_first_inspection() {
     let mut console = Console::new(&net, &session).unwrap();
     console.observer = Some(&cancelled);
     assert!(console
-        .create(&plan(), crate::Inspections::NOW)
+        .create(&plan(), crate::Inspections::ZERO)
         .await
         .is_err());
     assert!(cancelled.finish_requested());
-    assert_eq!(dummy.methods(), ["GET", "POST"]);
+    assert_eq!(dummy.methods(), ["GET", "GET", "POST"]);
+}
+
+#[tokio::test]
+async fn active_without_address_and_locked_with_address_are_both_pending() {
+    let ready = active();
+    let dummy = Dummy::start(vec![
+        Reply::json(plans()),
+        Reply::status(202, created()),
+        Reply::json(changed(ready.clone(), "/ip_addresses", json!([]))),
+        Reply::json(changed(ready.clone(), "/locked", json!(true))),
+        Reply::json(ready.clone()),
+    ])
+    .await;
+    let (net, session) = dummy.activate().await;
+    let seen = Console::new(&net, &session)
+        .unwrap()
+        .create(&plan(), std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        (seen, dummy.methods()),
+        (
+            ready,
+            ["GET", "POST", "GET", "GET", "GET"]
+                .map(String::from)
+                .to_vec()
+        ),
+        "credit only the addressed unlocked server after a single order"
+    );
 }

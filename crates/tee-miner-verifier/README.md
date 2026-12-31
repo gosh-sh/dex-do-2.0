@@ -97,11 +97,12 @@ Fixed bytes use lowercase hexadecimal. In the evidence envelope,
 the complete current VersionedAttestation MessagePack bytes. TDX collateral
 retains `dcap_qvl::QuoteCollateralV3`'s own representation, including hex-string
 CRLs. SNP collateral contains explicit ARK, ASK/ASVK and VCEK/VLEK DER slots
-plus CRLs, encoded as base64. Project-owned JSON rejects unknown fields and
+plus CRLs, encoded as base64. Project-owned envelope JSON rejects unknown fields and
 versions other than 1; vendor collateral retains its library parser semantics.
 Old SCALE/v0, other platform families and dstack-pod evidence are unsupported.
 
-The manifest must be the miner's exact canonical JSON. Its bytes are not
+The key manifest requires version 2 and a valid `tls_spki_sha256` field; version 1
+is refused. The manifest must be the miner's exact canonical JSON. Its bytes are not
 normalized before hashing. Authenticated REPORT_DATA must equal
 `SHA512(b"tee-miner/v1/attest\0" || expected_nonce || SHA256(manifest_bytes))`.
 `VerifiedTee.attestation_hash` is SHA-256 of the exact decoded attestation

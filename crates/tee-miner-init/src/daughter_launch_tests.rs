@@ -1,4 +1,4 @@
-use super::{daughter_inputs, read_daughter_locator};
+use super::{daughter_inputs, read_launch_data};
 use std::{
     env, fs,
     path::Path,
@@ -10,6 +10,7 @@ use tee_miner_provider_api::daughter_locator;
 const CLOUD_CONFIG: &[u8] = b"#cloud-config\n{}\n";
 /// The console number of the server that holds the seed.
 const MACHINE: u64 = 0x1234;
+const PORT: u16 = 0x5ba0;
 
 fn locator() -> [u8; 40] {
     let mut locator = [0xa3; 40];
@@ -32,13 +33,13 @@ fn seed(test: impl FnOnce(&Path)) {
 #[test]
 fn the_production_locator_is_accepted() {
     let wire = format!(
-        "#cloud-config\n# gosh-sandbox-r2-locator-v2\n# {}00000000000001020000000000001234\n{{}}",
+        "#cloud-config\n# gosh-sandbox-r2-locator-v3\n# {}000000000000010200000000000012345ba0\n{{}}",
         "a3".repeat(32)
     );
-    assert_eq!(daughter_locator::envelope(&locator(), MACHINE), wire);
+    assert_eq!(daughter_locator::envelope(&locator(), MACHINE, PORT), wire);
     assert_eq!(
         daughter_locator::parse(wire.as_bytes()),
-        Ok((locator(), MACHINE))
+        Ok((locator(), MACHINE, PORT))
     );
 }
 
@@ -53,7 +54,7 @@ fn module_startup_stages_locator_and_observations_without_the_three_json_files()
         .unwrap();
         fs::write(
             cidata.join("vendor-data"),
-            daughter_locator::envelope(&locator(), MACHINE),
+            daughter_locator::envelope(&locator(), MACHINE, PORT),
         )
         .unwrap();
         fs::write(
@@ -68,6 +69,7 @@ fn module_startup_stages_locator_and_observations_without_the_three_json_files()
         assert_eq!(fs::read(runtime.join("r2-locator")).unwrap(), locator());
         assert_eq!(fs::read(runtime.join("machine-id")).unwrap(), b"4660");
         assert_eq!(fs::read(runtime.join("public-ip")).unwrap(), b"8.8.8.8");
+        assert_eq!(fs::read(runtime.join("port")).unwrap(), b"23456");
         assert!(!etc.exists());
         assert!(!runtime.join("boot-input.json").exists());
 
@@ -93,12 +95,12 @@ fn no_cloud_accepts_one_locator_in_either_file_and_refuses_two() {
         seed(|cidata| {
             fs::write(
                 cidata.join(name),
-                daughter_locator::envelope(&locator(), MACHINE),
+                daughter_locator::envelope(&locator(), MACHINE, PORT),
             )
             .unwrap();
             assert_eq!(
-                read_daughter_locator(cidata).unwrap(),
-                Some((locator(), MACHINE))
+                read_launch_data(cidata).unwrap(),
+                Some((locator(), MACHINE, PORT))
             );
         });
     }
@@ -106,11 +108,11 @@ fn no_cloud_accepts_one_locator_in_either_file_and_refuses_two() {
         for name in ["user-data", "vendor-data"] {
             fs::write(
                 cidata.join(name),
-                daughter_locator::envelope(&locator(), MACHINE),
+                daughter_locator::envelope(&locator(), MACHINE, PORT),
             )
             .unwrap();
         }
-        assert!(read_daughter_locator(cidata)
+        assert!(read_launch_data(cidata)
             .unwrap_err()
             .to_string()
             .contains("duplicate"));
@@ -119,18 +121,19 @@ fn no_cloud_accepts_one_locator_in_either_file_and_refuses_two() {
 
 #[test]
 fn no_cloud_refuses_malformed_and_legacy_envelopes() {
-    let wire = daughter_locator::envelope(&locator(), MACHINE);
+    let wire = daughter_locator::envelope(&locator(), MACHINE, PORT);
     for candidate in [
-        wire.replace("locator-v2", "locator-v1"),
+        wire.replace("locator-v3", "locator-v2"),
         format!(
-            "#cloud-config\n# gosh-sandbox-r2-locator-v1\n# {}0000000000000102\n{{}}",
+            "#cloud-config\n# gosh-sandbox-r2-locator-v2\n# {}00000000000001020000000000001234\n{{}}",
             "a3".repeat(32)
         ),
         wire.replace("0000000000001234", "0000000000000000"),
         wire.replace("0000000000000102", "0000000000000000"),
+        wire.replace("5ba0", "03ff"),
         wire.replace("0000000000001234", ""),
-        wire.replace("1234", "123"),
-        wire.replace("1234", "12345"),
+        wire.replace("5ba0", "5ba"),
+        wire.replace("5ba0", "5ba00"),
         wire.replace("a3a3", "A3A3"),
         wire.replace("a3a3", "a3"),
         wire.replace("# a3", "#  a3"),
@@ -144,7 +147,7 @@ fn no_cloud_refuses_malformed_and_legacy_envelopes() {
     }
     seed(|cidata| {
         fs::write(cidata.join("user-data"), CLOUD_CONFIG).unwrap();
-        assert_eq!(read_daughter_locator(cidata).unwrap(), None);
+        assert_eq!(read_launch_data(cidata).unwrap(), None);
         let error = daughter_inputs(
             cidata,
             &cidata.join("runtime"),

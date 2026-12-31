@@ -33,6 +33,11 @@ pub fn enabled() -> bool {
 }
 
 pub fn invoke(frame: &[u8], init: bool) -> (MessageOutput, usize) {
+    invoke_as(frame, init, "acceptance")
+}
+
+/// `invoke` under the case name by which `tests/runtime/run.py` finds the call.
+pub fn invoke_as(frame: &[u8], init: bool, name: &str) -> (MessageOutput, usize) {
     let config: Config = serde_json::from_slice(&fs::read(config_path()).unwrap()).unwrap();
     let input = decode_message_input(frame).expect("SDK acceptance input");
     let output = if init {
@@ -40,7 +45,7 @@ pub fn invoke(frame: &[u8], init: bool) -> (MessageOutput, usize) {
     } else {
         TeeVerifier::process_message(input)
     };
-    let output_len = record(&config, frame, init, &output, "acceptance");
+    let output_len = record(&config, frame, init, &output, name);
     // The runner's success requires replay of every recorded byte pair. It
     // reports no runtime acceptance before all batched comparisons complete.
     static OWN_CODE: AtomicBool = AtomicBool::new(false);
@@ -74,7 +79,7 @@ pub(crate) fn record(
     let mut row = json!({"case": name, "entrypoint": if init { "init" } else { "process_message" },
         "input": hex::encode(frame), "output": hex::encode(expected), "vm_status": 0,
         "fuel_budget": 1_031_871_955_u64, "output_cap": 1_048_576});
-    // SDK 0.7.2 / runtime 8fd9a745 refuses oversized frames before guest work.
+    // The pinned SDK's runtime refuses oversized frames before guest work.
     // Init uses the distinct code-deploy cap, including the own-code case. The
     // account data of a ProcessMessage frame does not count against its
     // 1,048,576-byte input cap, so the frame may add the 4,194,304-byte account

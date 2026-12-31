@@ -8,11 +8,25 @@ use sandbox_records::{
 };
 use tee_market_api::{Address, MinerRelease, Release};
 
+mod published;
+
 const NOW: u32 = 9_000;
 const DAUGHTER: Hash = [0xd1; 32];
 const OPERATOR: Hash = [0x0e; 32];
 
 /// C11.6: the ServiceBinding digest of the admitted release's opening.
+fn funded_call(to: AccountAddress, from: Caller, method: u64, body: Vec<u8>, time: u32) -> Call {
+    let mut c = Call::new(to, from, method, body, time);
+    c.balance = vec![(tee_market_api::SHELL_CURRENCY_ID, 1_000_000_000_000_000_000)];
+    if method == crate::ORDER_DAUGHTER_DELIVERED {
+        c.value = vec![(
+            tee_market_api::SHELL_CURRENCY_ID,
+            tee_market_api::CODE_STORE_DAUGHTER_FORWARD_FUNDING,
+        )];
+    }
+    c
+}
+
 fn binding() -> Hash {
     sandbox_records::crypto::sha256(&network_release().service_binding().to_canonical())
 }
@@ -30,7 +44,7 @@ fn order_of(operator: &Hash) -> Address {
 }
 
 fn fresh() -> Vec<u8> {
-    testing::state(&testing::init::<CodeStore>(Call::new(
+    testing::state(&testing::init::<CodeStore>(funded_call(
         avm(me()),
         Caller::Internal(multisig()),
         0xd3,
@@ -75,10 +89,15 @@ fn publication(module: u8, miners: &[(u8, u8)]) -> AddArgs {
 }
 
 fn run(state: &[u8], from: AccountAddress, m: u64, body: Vec<u8>, time: u32) -> MessageOutput {
-    testing::call::<CodeStore>(
-        state,
-        Call::new(avm(me()), Caller::Internal(from), m, body, time),
-    )
+    let mut call = funded_call(avm(me()), Caller::Internal(from), m, body, time);
+    if m == crate::ORDER_TRANSFER {
+        call.value = vec![(
+            tee_market_api::SHELL_CURRENCY_ID,
+            tee_market_api::MINER_ORDER_TURNOVER_REPLY_FUNDING,
+        )];
+        call.balance = call.value.clone();
+    }
+    testing::call::<CodeStore>(state, call)
 }
 
 fn add(state: &[u8], a: &AddArgs) -> Vec<u8> {
@@ -106,7 +125,6 @@ fn network_release() -> NetworkRelease {
         market_package_vector: ids().to_bytes().try_into().unwrap(),
         service_package: [0x5e; 32],
         order_package: [0x0c; 32],
-        sponsor: [0; 64],
         order_selected_code_id: [0x5c; 32],
         order_code_hash: [0x5d; 32],
         order_descriptor_hash: [0x5f; 32],
@@ -200,7 +218,7 @@ fn opening_body(
         format!(r#","vlek_miner_release":"{}""#, hexs(v))
     });
     abi(&format!(
-        r#"{{"release_id":"{}","platform":"{platform}","manifest_sha256":"{}","manifest":{},"network_release":{}{vlek}}}"#,
+        r#"{{"manifest":{2},"manifest_sha256":"{1}","network_release":{3},"platform":"{platform}","release_id":"{0}"{vlek}}}"#,
         hexs(id),
         hexs(&m.sha256()),
         String::from_utf8(m.to_canonical()).unwrap(),
@@ -215,7 +233,7 @@ fn add_daughter_body(id: &Hash, platform: &str, vlek: Option<&Hash>) -> Vec<u8> 
 
 fn allow_at(id: &Hash, operator: &Hash, binding: &Hash, module: u8, generation: u64) -> Vec<u8> {
     abi(&format!(
-        r#"{{"release_id":"{}","operator":"{}","service_binding_sha256":"{}","hosting_profile_sha256":"{}","module_release_id":"{}","module_generation":{generation}}}"#,
+        r#"{{"hosting_profile_sha256":"{3}","module_generation":{generation},"module_release_id":"{4}","operator":"{1}","release_id":"{0}","service_binding_sha256":"{2}"}}"#,
         hexs(id),
         hexs(operator),
         hexs(binding),
@@ -289,7 +307,7 @@ fn fields() -> Fields {
 
 fn forwarded(f: &Fields) -> String {
     format!(
-        r#""order":{},"wallet":"{}","provider":{},"release_id":"{}","machine_id_sha256":"{}","image_id_sha256":"{}","delivery_answer_sha256":"{}","module_release_id":"{}","module_generation":{},"submitting_release_id":"{}""#,
+        r#""delivery_answer_sha256":"{6}","image_id_sha256":"{5}","machine_id_sha256":"{4}","module_generation":{8},"module_release_id":"{7}","order":{0},"provider":{2},"release_id":"{3}","submitting_release_id":"{9}","wallet":"{1}""#,
         f.order,
         hexs(&f.wallet),
         f.provider,
@@ -304,12 +322,25 @@ fn forwarded(f: &Fields) -> String {
 }
 
 fn delivered_body(f: &Fields, relay: Option<&str>) -> Vec<u8> {
-    let relay = relay.map_or(String::new(), |r| format!(r#","relay":"{r}""#));
-    abi(&format!(
-        r#"{{"order_contract":"{}",{}{relay}}}"#,
-        hexs(&f.order_contract.0),
-        forwarded(f)
-    ))
+    let mut value = common::json::parse(format!("{{{}}}", forwarded(f)).as_bytes()).unwrap();
+    let common::json::Kind::Obj(fields) = &mut value.kind else {
+        unreachable!("constructed object")
+    };
+    fields.push((
+        b"order_contract".to_vec(),
+        common::json::Value {
+            kind: common::json::Kind::Str(hexs(&f.order_contract.0).into_bytes()),
+        },
+    ));
+    if let Some(relay) = relay {
+        fields.push((
+            b"relay".to_vec(),
+            common::json::Value {
+                kind: common::json::Kind::Str(relay.as_bytes().to_vec()),
+            },
+        ));
+    }
+    abi(core::str::from_utf8(&value.canonical()).unwrap())
 }
 
 /// Interfaces §2: the canonical object of all notification members except
@@ -347,7 +378,7 @@ fn callback(
     status_code: u32,
     body: Vec<u8>,
 ) -> MessageOutput {
-    let mut c = Call::new(avm(me()), Caller::Internal(from), handler, body, NOW);
+    let mut c = funded_call(avm(me()), Caller::Internal(from), handler, body, NOW);
     c.callback = Some(CallbackHeader {
         cause_msg_hash: [9; 32],
         cause_address: avm(me()),
@@ -358,7 +389,7 @@ fn callback(
 
 fn receipt(f: &Fields) -> Vec<u8> {
     abi(&format!(
-        r#"{{"order":{},"module_generation":{},"delivery_answer_sha256":"{}"}}"#,
+        r#"{{"delivery_answer_sha256":"{2}","module_generation":{1},"order":{0}}}"#,
         f.order,
         f.generation,
         hexs(&f.answer)
@@ -416,7 +447,11 @@ fn only_the_multisig_admits_a_daughter_release_once_in_its_own_class() {
     assert_refused(&call(testing::at(7), good.clone()), status::UNAUTHORIZED);
     assert_refused(&call(nitro(), good.clone()), status::UNAUTHORIZED);
     let ok = call(multisig(), good.clone());
-    assert_eq!(names(&ok), [daughter::ADMITTED]);
+    assert_eq!(ok.event_intents[0].event_name, daughter::ADMITTED);
+    assert_eq!(
+        testing::joined_numbered(&ok.event_intents, "tee.daughter_release.body", "data"),
+        &good[4..]
+    );
     assert!(
         ok.outbound_intents.is_empty(),
         "no measurements go to a verifier"
@@ -474,25 +509,25 @@ fn only_the_multisig_admits_a_daughter_release_once_in_its_own_class() {
         add_daughter_body(&DAUGHTER, "snp", Some(&[0x40; 32])),
         add_daughter_body(&DAUGHTER, "snp", Some(&[0x99; 32])),
         abi(&format!(
-            r#"{{"release_id":"{upper}","platform":"snp","manifest_sha256":"{}"}}"#,
+            r#"{{"manifest_sha256":"{0}","platform":"snp","release_id":"{upper}"}}"#,
             hexs(&manifest_sha256)
         )),
         abi(&format!(
-            r#"{{"release_id":"{}","platform":"snp"}}"#,
+            r#"{{"platform":"snp","release_id":"{0}"}}"#,
             hexs(&DAUGHTER)
         )),
         abi(&format!(
-            r#"{{"release_id":"{}","platform":"snp","manifest_sha256":"{}","extra":1}}"#,
+            r#"{{"extra":1,"manifest_sha256":"{1}","platform":"snp","release_id":"{0}"}}"#,
             hexs(&DAUGHTER),
             hexs(&manifest_sha256)
         )),
         abi(&format!(
-            r#"{{"release_id":"{}","platform":"snp","manifest_sha256":"{}","vlek_miner_release":null}}"#,
+            r#"{{"manifest_sha256":"{1}","platform":"snp","release_id":"{0}","vlek_miner_release":null}}"#,
             hexs(&DAUGHTER),
             hexs(&manifest_sha256)
         )),
         abi(&format!(
-            r#"{{"release_id":"{}","platform":"snp","manifest_sha256":"{}"}}"#,
+            r#"{{"manifest_sha256":"{1}","platform":"snp","release_id":"{0}"}}"#,
             hexs(&DAUGHTER[..31]),
             hexs(&manifest_sha256)
         )),
@@ -579,7 +614,11 @@ fn a_daughter_admission_checks_its_exact_release_opening() {
     for body in [
         // The NetworkRelease of another network or vector.
         bad_release(&|r| r.network = [0x0d; 32]),
-        bad_release(&|r| r.market_package_vector[0] ^= 1),
+        bad_release(&|r| {
+            let mut raw = r.market_package_vector.to_vec();
+            raw[0] ^= 1;
+            r.market_package_vector = sandbox_records::sbc3::Vector::parse(&raw).unwrap();
+        }),
         // The manifest of another release, platform or NetworkRelease, or binding.
         bad_manifest(&|m| m.release_id = [0xd2; 32]),
         bad_manifest(&|m| {
@@ -708,7 +747,7 @@ fn allowing_an_operator_freezes_its_binding_and_notifies_its_order_contract() {
     );
     let expected = |generation: u64, module: u8| {
         abi(&format!(
-            r#"{{"release_id":"{}","hosting_profile_sha256":"{}","provider_name":"vpsbg","service_binding_sha256":"{}","module_release_id":"{}","module_generation":{generation}}}"#,
+            r#"{{"hosting_profile_sha256":"{1}","module_generation":{generation},"module_release_id":"{3}","provider_name":"vpsbg","release_id":"{0}","service_binding_sha256":"{2}"}}"#,
             hexs(&DAUGHTER),
             hexs(&profile),
             hexs(&binding()),
@@ -880,13 +919,26 @@ fn a_fresh_nitro_notification_is_certified_once_and_forwarded_to_r7() {
     assert_eq!(e.topics, [me().0.to_vec()]);
     assert_eq!(
         testing::fields(e),
-        [("answer_sha256".into(), f.answer.to_vec())]
+        [
+            ("answer_sha256".into(), f.answer.to_vec()),
+            ("image_id_sha256".into(), f.image.to_vec()),
+            ("machine_id_sha256".into(), f.machine.to_vec()),
+            (
+                "module_generation".into(),
+                f.generation.to_le_bytes().to_vec()
+            ),
+            ("module_release_id".into(), f.module.to_vec()),
+            ("order".into(), f.order.to_le_bytes().to_vec()),
+            ("order_contract".into(), f.order_contract.0.to_vec()),
+            ("submitting_release_id".into(), f.submitting.to_vec()),
+        ]
     );
-    assert_eq!(testing::event_size(e), 134);
+    assert_eq!(testing::event_size(e), 448);
     assert_eq!(out.outbound_intents.len(), 1);
     let m = &out.outbound_intents[0];
     assert_eq!(m.destination, avm(f.order_contract));
     assert_eq!(m.method_id, crate::ORDER_DAUGHTER_DELIVERED);
+    assert_eq!(m.fuel_fee_shells, tee_market_api::VERIFIER_NOTIFY_FUEL);
     assert_eq!(m.body, abi(&format!("{{{}}}", forwarded(&f))));
     assert_eq!(out.callback_intents.len(), 1);
     let s1 = testing::state(&out);
@@ -1059,11 +1111,12 @@ fn only_the_matching_r7_receipt_discards_a_pending_certification() {
             ("cause_msg_hash".into(), [9; 32].to_vec()),
             ("method".into(), h.to_le_bytes().to_vec()),
             ("status".into(), 1006u64.to_le_bytes().to_vec()),
+            ("ticket".into(), 0u64.to_le_bytes().to_vec()),
             ("to".into(), [r7.dapp_id, r7.account_id].concat()),
         ]
     );
     // A callback caused by another account is not ours.
-    let mut c = Call::new(avm(me()), Caller::Internal(r7), h, receipt(&f), NOW);
+    let mut c = funded_call(avm(me()), Caller::Internal(r7), h, receipt(&f), NOW);
     c.callback = Some(CallbackHeader {
         cause_msg_hash: [9; 32],
         cause_address: testing::at(8),
@@ -1086,7 +1139,7 @@ fn turnover_is_authorized_only_for_an_older_uncertified_generation() {
     let s = ready();
     let f = fields();
     let r7 = avm(f.order_contract);
-    let body = |order: u64, g: u64| abi(&format!(r#"{{"order":{order},"module_generation":{g}}}"#));
+    let body = |order: u64, g: u64| abi(&format!(r#"{{"module_generation":{g},"order":{order}}}"#));
     let transfer = |s: &[u8], from, b| run(s, from, crate::ORDER_TRANSFER, b, NOW);
     assert_refused(
         &transfer(&s, testing::at(7), body(7, 1)),
@@ -1112,7 +1165,14 @@ fn turnover_is_authorized_only_for_an_older_uncertified_generation() {
         (m.destination, m.method_id, m.body.clone()),
         (r7, crate::ORDER_TRANSFER, body(7, 1))
     );
-    assert!(m.extra.is_empty(), "zero principal");
+    assert_eq!(
+        m.extra,
+        common::shell(tee_market_api::MINER_ORDER_REFUND_FUNDING)
+    );
+    assert_eq!(
+        m.fuel_fee_shells,
+        tee_market_api::MINER_ORDER_TURNOVER_REPLY_FUEL
+    );
     assert_eq!(out.callback_intents.len(), 1);
     assert_eq!(testing::state(&out), s2);
     // A pending certification of that order blocks the authorization.
@@ -1123,12 +1183,76 @@ fn turnover_is_authorized_only_for_an_older_uncertified_generation() {
 }
 
 #[test]
+fn turnover_response_is_fully_funded_by_its_original_request() {
+    let state = add(&ready(), &publication(0x41, &[]));
+    let f = fields();
+    for attached in [
+        0,
+        tee_market_api::MINER_ORDER_TURNOVER_REPLY_FUNDING - 1,
+        tee_market_api::MINER_ORDER_TURNOVER_REPLY_FUNDING,
+    ] {
+        let mut call = funded_call(
+            avm(me()),
+            Caller::Internal(avm(f.order_contract)),
+            crate::ORDER_TRANSFER,
+            abi(r#"{"module_generation":1,"order":7}"#),
+            NOW,
+        );
+        call.value = vec![(tee_market_api::SHELL_CURRENCY_ID, attached)];
+        // A large operating balance must not subsidize an underfunded request.
+        call.balance = vec![(tee_market_api::SHELL_CURRENCY_ID, 1_000_000 + attached)];
+        let output = testing::call::<CodeStore>(&state, call);
+        if attached < tee_market_api::MINER_ORDER_TURNOVER_REPLY_FUNDING {
+            assert_refused(&output, status::NOT_COVERED);
+        } else {
+            assert_eq!(output.status_code, 0, "{output:?}");
+            assert_eq!(
+                output.outbound_intents[0].extra[0].amount,
+                tee_market_api::MINER_ORDER_REFUND_FUNDING
+            );
+            let charge = output.outbound_intents[0].fuel_fee_shells
+                + tee_market_api::DELIVERY_FEE
+                + tee_market_api::CALLBACK_FEE
+                + output.outbound_intents[0].extra[0].amount;
+            assert_eq!(charge, attached);
+        }
+    }
+}
+
+#[test]
+fn a_foreign_turnover_currency_is_refused_even_with_sufficient_shell() {
+    let state = add(&ready(), &publication(0x41, &[]));
+    let f = fields();
+    let mut call = funded_call(
+        avm(me()),
+        Caller::Internal(avm(f.order_contract)),
+        crate::ORDER_TRANSFER,
+        abi(r#"{"module_generation":1,"order":7}"#),
+        NOW,
+    );
+    call.value = vec![
+        (
+            tee_market_api::SHELL_CURRENCY_ID,
+            tee_market_api::MINER_ORDER_TURNOVER_REPLY_FUNDING,
+        ),
+        (tee_market_api::NACKL_CURRENCY_ID, 1),
+    ];
+    call.balance = vec![
+        (tee_market_api::SHELL_CURRENCY_ID, 1_000_000),
+        (tee_market_api::NACKL_CURRENCY_ID, 1),
+    ];
+    call.value.sort_by_key(|(currency, _)| *currency);
+    call.balance.sort_by_key(|(currency, _)| *currency);
+    assert_refused(&testing::call::<CodeStore>(&state, call), status::MALFORMED);
+}
+
+#[test]
 fn the_daughter_section_survives_patched_publications_and_retirements() {
     let s = ready();
     let s = testing::state(&deliver(&s, &fields(), None, NOW));
     let expected = daughters(&s);
     let patched = |s: &[u8], m: u64, body: Vec<u8>, from| {
-        let mut c = Call::new(avm(me()), Caller::Internal(from), m, body, NOW);
+        let mut c = funded_call(avm(me()), Caller::Internal(from), m, body, NOW);
         c.mode = StateOutputMode::DataPatchList;
         let out = testing::call::<CodeStore>(s, c);
         testing::applied(s, &out)
@@ -1179,7 +1303,8 @@ fn padded(total: usize) -> Vec<u8> {
     let s = ready();
     let mut r = Reader::new(&s);
     let crate::Account::Store(mut c) = crate::Account::decode(&mut r).unwrap();
-    let tail = s[r.position()..].to_vec();
+    let tail = daughters(&s).to_bytes();
+    let empty_tail_len = daughter::Daughters::default().to_bytes().len();
     let mut a = publication(0x40, &[]);
     c.releases.push(a.clone());
     c.next_release += 1;
@@ -1187,6 +1312,7 @@ fn padded(total: usize) -> Vec<u8> {
         crate::Account::Store(alloc::boxed::Box::new(c.clone()))
             .to_bytes()
             .len()
+            - empty_tail_len
             + tail.len()
     };
     let pad = total - size(&c);
@@ -1195,6 +1321,7 @@ fn padded(total: usize) -> Vec<u8> {
         .extend(core::iter::repeat_n(b' ', pad));
     *c.releases.last_mut().unwrap() = a;
     let mut out = crate::Account::Store(c).to_bytes();
+    out.truncate(out.len() - empty_tail_len);
     out.extend_from_slice(&tail);
     assert_eq!(out.len(), total);
     out
@@ -1207,7 +1334,7 @@ fn a_pending_record_without_room_is_full() {
     assert_eq!(serving(&fits), Some(([0x40; 32], 1)));
     for mode in [StateOutputMode::FullReplace, StateOutputMode::DataPatchList] {
         let call = |s: &[u8]| {
-            let mut c = Call::new(
+            let mut c = funded_call(
                 avm(me()),
                 Caller::Internal(nitro()),
                 crate::ORDER_DAUGHTER_DELIVERED,
@@ -1313,6 +1440,39 @@ fn a_profile_with_a_non_admitted_adapter_is_refused() {
     assert_refused(&out, status::NOT_READY);
 }
 
+/// `ready()` with `pending` records and a reannouncement of its module padded so that the state is
+/// exactly `total` bytes.
+fn filled(total: usize, pending: usize) -> Vec<u8> {
+    let s = ready();
+    let crate::Account::Store(mut c) = crate::Account::decode(&mut Reader::new(&s)).unwrap();
+    let mut d = daughters(&s);
+    d.pending = (0..pending as u64)
+        .map(|order| daughter::Pending {
+            order_contract: [0xff; 64],
+            order,
+            module_generation: u64::MAX,
+            digest: [0xff; 32],
+            answer: [0xff; 32],
+        })
+        .collect();
+    let tail = d.to_bytes();
+    let empty_tail_len = daughter::Daughters::default().to_bytes().len();
+    let mut a = publication(0x40, &[]);
+    c.releases.push(a.clone());
+    c.next_release += 1;
+    let head = crate::Account::Store(c.clone()).to_bytes().len() - empty_tail_len;
+    let pad = total - (head + tail.len());
+    a.module
+        .measurements
+        .extend(core::iter::repeat_n(b' ', pad));
+    *c.releases.last_mut().unwrap() = a;
+    let mut out = crate::Account::Store(c).to_bytes();
+    out.truncate(out.len() - empty_tail_len);
+    out.extend_from_slice(&tail);
+    assert_eq!(out.len(), total);
+    out
+}
+
 /// G6: `miner.order.daughter_delivered` from the Nitro verifier at the largest
 /// state and body, the receiver reserve that the verifier's `NOTIFY_RESERVE`
 /// covers. MARKET_CODE_STORE_RESERVES=<file> writes the cases as
@@ -1328,38 +1488,6 @@ fn g6_daughter_delivered_at_the_largest_state_and_body() {
     let Some(path) = std::env::var_os("MARKET_CODE_STORE_RESERVES") else {
         return;
     };
-    // `ready()` with `pending` records and a reannouncement of its module
-    // padded so that the state is exactly `total` bytes.
-    let filled = |total: usize, pending: usize| {
-        let s = ready();
-        let mut r = Reader::new(&s);
-        let role: u8 = r.get().unwrap();
-        let mut c: CodeStoreState = r.get().unwrap();
-        let mut d: daughter::Daughters = Reader::new(&s[r.position()..]).get().unwrap();
-        d.pending = (0..pending as u64)
-            .map(|order| daughter::Pending {
-                order_contract: [0xff; 64],
-                order,
-                module_generation: u64::MAX,
-                digest: [0xff; 32],
-                answer: [0xff; 32],
-            })
-            .collect();
-        let tail = d.to_bytes();
-        let mut a = publication(0x40, &[]);
-        c.releases.push(a.clone());
-        c.next_release += 1;
-        let pad = total - (1 + c.to_bytes().len() + tail.len());
-        a.module
-            .measurements
-            .extend(core::iter::repeat_n(b' ', pad));
-        *c.releases.last_mut().unwrap() = a;
-        let mut out = vec![role];
-        c.encode(&mut out);
-        out.extend_from_slice(&tail);
-        assert_eq!(out.len(), total);
-        out
-    };
     let mut f = fields();
     f.order = u64::MAX;
     f.provider = u16::MAX;
@@ -1369,7 +1497,7 @@ fn g6_daughter_delivered_at_the_largest_state_and_body() {
         k1::abi_bytes(&body)
     };
     let call = |relay, mode| {
-        let mut c = Call::new(
+        let mut c = funded_call(
             avm(me()),
             Caller::Internal(nitro()),
             crate::ORDER_DAUGHTER_DELIVERED,
@@ -1412,3 +1540,778 @@ fn g6_daughter_delivered_at_the_largest_state_and_body() {
     ];
     std::fs::write(path, cases.concat()).unwrap();
 }
+
+/// A top-up leaves all canonical indexed state bytes untouched, regardless
+/// of the count of saved publications/receipts or required host output mode.
+#[test]
+fn indexed_receive_is_exact_at_legal_state_bounds() {
+    let ordinary = ready();
+    let small = filled(65_536, 0);
+    // Build the publication-heavy state through ordinary accepted operations;
+    // each publication respects the actual message-body bound.
+    let mut metadata = ready();
+    let mut sequence = 0u32;
+    while metadata.len() < MAX_STATE {
+        let mut p = publication(0x40, &[]);
+        p.snapshot_hash[..4].copy_from_slice(&sequence.to_le_bytes());
+        sequence += 1;
+        let base = p.to_bytes().len();
+        let room = MAX_STATE - metadata.len();
+        assert!(room >= base);
+        let mut size = room.min(base + 32_000);
+        if room > size && room - size < base {
+            size = room - base;
+        }
+        p.module
+            .measurements
+            .extend(core::iter::repeat_n(b' ', size - base));
+        assert_eq!(p.to_bytes().len(), size);
+        let mut c = funded_call(
+            avm(me()),
+            Caller::Internal(multisig()),
+            method::CODE_STORE_ADD,
+            p.to_body(),
+            NOW,
+        );
+        c.mode = StateOutputMode::DataPatchList;
+        let out = testing::call::<CodeStore>(&metadata, c);
+        assert_eq!(out.status_code, 0);
+        metadata = testing::applied(&metadata, &out);
+    }
+    let pending = (MAX_STATE - 4096) / daughter::PENDING_BYTES;
+    let dense = filled(MAX_STATE, pending);
+    let st = read(&dense).unwrap();
+    let mut records = st.daughters;
+    let f = fields();
+    for (i, p) in records.pending.iter_mut().enumerate() {
+        p.order_contract = f.order_contract.0;
+        p.order = i as u64;
+        p.module_generation = f.generation;
+    }
+    let mut indexed_dense = dense[..st.tail].to_vec();
+    records.encode(&mut indexed_dense);
+    assert_eq!(indexed_dense.len(), MAX_STATE);
+    let dense = indexed_dense;
+    let mut cases = Vec::new();
+    for (name, state, mode) in [
+        (
+            "indexed-receive-ordinary",
+            ordinary,
+            StateOutputMode::FullReplace,
+        ),
+        (
+            "indexed-receive-fullreplace-cap",
+            small,
+            StateOutputMode::FullReplace,
+        ),
+        (
+            "indexed-receive-metadata-cap",
+            metadata,
+            StateOutputMode::DataPatchList,
+        ),
+        (
+            "indexed-receive-dense-cap",
+            dense,
+            StateOutputMode::DataPatchList,
+        ),
+    ] {
+        let saved = read(&state).unwrap();
+        assert!(saved.indexed && saved.daughters.sorted());
+        let make_call = |from: Caller| {
+            let mut c = funded_call(avm(me()), from, method::RECEIVE, abi("{}"), NOW);
+            c.mode = mode;
+            c.value = vec![(tee_market_api::SHELL_CURRENCY_ID, 1_000_000_000)];
+            c
+        };
+        // Any internal or external payer, even on a code-locked account.
+        for locked in [false, true] {
+            let mut state = state.clone();
+            state[saved.count - 1] = 2 | u8::from(locked);
+            for from in [
+                Caller::Internal(testing::at(7)),
+                Caller::External([0x37; 32]),
+            ] {
+                let out = testing::call::<CodeStore>(&state, make_call(from));
+                assert_eq!(out.status_code, 0);
+                assert_eq!(testing::applied(&state, &out), state);
+                assert!(
+                    out.outbound_intents.is_empty()
+                        && out.callback_intents.is_empty()
+                        && out.event_intents.is_empty()
+                );
+                if mode == StateOutputMode::DataPatchList {
+                    assert_eq!(
+                        out.state_update,
+                        Some(StateUpdate::DataPatchList(Vec::new()))
+                    );
+                }
+            }
+            if !locked {
+                cases.push(testing::vector::<CodeStore>(
+                    name,
+                    &state,
+                    &make_call(Caller::Internal(testing::at(7))),
+                ));
+            }
+        }
+        let mut malformed = make_call(Caller::Internal(testing::at(7)));
+        malformed.body = abi(r#"{"x":1}"#);
+        assert_refused(
+            &testing::call::<CodeStore>(&state, malformed),
+            status::MALFORMED,
+        );
+        let mut foreign = make_call(Caller::Internal(testing::at(7)));
+        foreign.value = vec![(3, 1)];
+        assert_refused(
+            &testing::call::<CodeStore>(&state, foreign),
+            status::MALFORMED,
+        );
+        let mut bad_footer = state.clone();
+        let end = bad_footer.len();
+        bad_footer[end - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_refused(
+            &testing::call::<CodeStore>(&bad_footer, make_call(Caller::Internal(testing::at(7)))),
+            status::MALFORMED,
+        );
+    }
+    if let Some(path) = std::env::var_os("CODE_STORE_RECEIVE_VECTORS") {
+        std::fs::write(path, cases.concat()).unwrap();
+    }
+}
+
+/// Reconstruct the exact pre-v6 storage from valid obligations, preserving
+/// every non-pending byte. The old format retained insertion order.
+fn legacy_state(current: &[u8], reverse: bool, locked: bool) -> Vec<u8> {
+    let store = read(current).unwrap();
+    let mut daughters = store.daughters;
+    if reverse {
+        daughters.pending.reverse();
+    }
+    let mut old = current[..store.tail].to_vec();
+    old[store.count - 1] = u8::from(locked);
+    old.extend_from_slice(&daughters.legacy_bytes());
+    assert_eq!(old.len(), current.len());
+    old
+}
+
+#[test]
+fn legacy_activation_preserves_every_pending_record_and_lock_in_both_modes() {
+    for mode in [StateOutputMode::FullReplace, StateOutputMode::DataPatchList] {
+        let first = fields();
+        let initial = ready();
+        let one = testing::state(&deliver(&initial, &first, None, NOW));
+        let mut second = first.clone();
+        second.order += 1;
+        let two = testing::state(&deliver(&one, &second, None, NOW));
+        let old = legacy_state(&two, true, true);
+        let migration = |state: &[u8], from: AccountAddress| {
+            let mut c = funded_call(
+                avm(me()),
+                Caller::Internal(from),
+                method::RECEIVE,
+                abi("{}"),
+                NOW,
+            );
+            c.mode = mode;
+            testing::call::<CodeStore>(state, c)
+        };
+        // Before activation the old still-in-flight receipt retains its identity.
+        let answered = callback(
+            &old,
+            avm(first.order_contract),
+            crate::ORDER_DAUGHTER_DELIVERED,
+            0,
+            receipt(&first),
+        );
+        assert_eq!(answered.status_code, 0);
+        let old_after = testing::applied(&old, &answered);
+        assert!(!read(&old_after).unwrap().indexed);
+        assert_eq!(read(&old_after).unwrap().daughters.pending.len(), 1);
+        assert_refused(&migration(&old, nitro()), status::UNAUTHORIZED);
+        let activated = migration(&old, multisig());
+        assert_eq!(activated.status_code, 0);
+        assert!(activated.outbound_intents.is_empty() && activated.callback_intents.is_empty());
+        let next = testing::applied(&old, &activated);
+        let expected = read(&two).unwrap();
+        let actual = read(&next).unwrap();
+        assert!(actual.indexed && actual.code_locked);
+        assert_eq!(actual.daughters, expected.daughters);
+        assert_eq!(old.len(), next.len());
+        let mut wanted = two.clone();
+        wanted[expected.count - 1] = 3;
+        assert_eq!(next, wanted);
+        let repeated = migration(&next, multisig());
+        assert_eq!(testing::applied(&next, &repeated), next);
+    }
+}
+
+#[test]
+fn legacy_activation_respects_native_patch_capacity_without_losing_obligations() {
+    // The existing protocol cap, not an additional per-contract state limit,
+    // determines whether a one-shot reordering can be activated.
+    let pending = common::MAX_PATCH_BYTES / daughter::PENDING_BYTES + 16;
+    let indexed = filled(512 * 1024, pending);
+    let sorted = legacy_state(&indexed, false, false);
+    let reversed = legacy_state(&indexed, true, false);
+    let migration = |state: &[u8]| {
+        let mut c = funded_call(
+            avm(me()),
+            Caller::Internal(multisig()),
+            method::RECEIVE,
+            abi("{}"),
+            NOW,
+        );
+        c.mode = StateOutputMode::DataPatchList;
+        testing::call::<CodeStore>(state, c)
+    };
+    let done = migration(&sorted);
+    assert_eq!(testing::applied(&sorted, &done), indexed);
+    assert_refused(&migration(&reversed), status::FULL);
+    assert_eq!(read(&reversed).unwrap().daughters.pending.len(), pending);
+}
+
+/// Raw fixture exporter must preserve the native callback flag and header.
+/// common::testing::raw_input deliberately encodes ordinary messages only.
+fn callback_vector(name: &str, state: &[u8], call: &Call) -> String {
+    let mut raw = testing::raw_input(state, call);
+    let callback = call.callback.expect("native callback fixture");
+    let ordinary_len = 176 + call.value.len() * 20 + call.body.len();
+    let message = raw.len() - 4 - ordinary_len;
+    raw[message + 1] = 1;
+    let mut header = Vec::new();
+    header.extend_from_slice(&callback.cause_msg_hash);
+    header.extend_from_slice(&callback.cause_address.dapp_id);
+    header.extend_from_slice(&callback.cause_address.account_id);
+    header.extend_from_slice(&callback.status_code.to_le_bytes());
+    assert_eq!(header.len(), 100);
+    raw[message - 4..message]
+        .copy_from_slice(&((ordinary_len + header.len()) as u32).to_le_bytes());
+    raw.splice(message + 176..message + 176, header);
+    let decoded = decode_message_input(&raw).expect("canonical native callback");
+    assert!(decoded.message.is_callback());
+    let direct = testing::call::<CodeStore>(state, call.clone());
+    let output = CodeStore::process_message(decoded);
+    assert_eq!(
+        encode_message_output(&output).unwrap(),
+        encode_message_output(&direct).unwrap()
+    );
+    assert_eq!(output.status_code, 0);
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    format!("{{\"name\":\"{name}\",\"entrypoint\":\"process_message\",\"input\":\"{}\",\"output\":\"{}\",\"vm_status\":0,\"fuel_budget\":1031871955,\"output_cap\":1048576,\"direct\":true}}\n",
+        hex(&raw),hex(&encode_message_output(&output).unwrap()))
+}
+
+#[test]
+fn indexed_callback_exact_state_removal_at_legal_bounds() {
+    let first = fields();
+    let callback = |f: &Fields, mode| {
+        let mut c = funded_call(
+            avm(me()),
+            Caller::Internal(avm(f.order_contract)),
+            crate::ORDER_DAUGHTER_DELIVERED,
+            receipt(f),
+            NOW,
+        );
+        c.callback = Some(CallbackHeader {
+            cause_msg_hash: [9; 32],
+            cause_address: avm(me()),
+            status_code: 0,
+        });
+        c.mode = mode;
+        c.value.clear();
+        c
+    };
+    let certify = |s: &[u8], f: &Fields, mode| {
+        let mut c = funded_call(
+            avm(me()),
+            Caller::Internal(nitro()),
+            crate::ORDER_DAUGHTER_DELIVERED,
+            delivered_body(f, None),
+            NOW,
+        );
+        c.mode = mode;
+        let output = testing::call::<CodeStore>(s, c);
+        assert_eq!(output.status_code, 0);
+        testing::applied(s, &output)
+    };
+    let ordinary = ready();
+    let small = filled(65_536 - 144, 0);
+    let small_dense = filled(65_536 - 144, (65_536 - 4096) / daughter::PENDING_BYTES);
+    // Previous benchmark: publication-heavy full state with a valid pending list.
+    let metadata = filled(
+        MAX_STATE - 144,
+        common::MAX_PATCH_BYTES / daughter::PENDING_BYTES - 4,
+    );
+    // A dense lawful fixed-record state close to the byte limit. Use the same
+    // associated order contract and even numeric orders, leaving middle and
+    // last positions for actual new certifications in the same generation.
+    let pending = (MAX_STATE - 4096) / daughter::PENDING_BYTES;
+    let dense = filled(MAX_STATE - 144, pending);
+    let st = read(&dense).unwrap();
+    let mut records = st.daughters;
+    for (i, p) in records.pending.iter_mut().enumerate() {
+        p.order_contract = first.order_contract.0;
+        p.order = (2 * i) as u64;
+        p.module_generation = first.generation;
+    }
+    let mut large = dense[..st.tail].to_vec();
+    records.encode(&mut large);
+    assert_eq!(large.len(), MAX_STATE - 144);
+    let mut middle = first.clone();
+    middle.order = (2 * (pending / 2) + 1) as u64;
+    let mut last = first.clone();
+    last.order = u64::MAX;
+    let mut cases = Vec::new();
+    let mut legacy_cases = Vec::new();
+    for (name, old, f, mode) in [
+        (
+            "v6-callback-ordinary",
+            &ordinary,
+            &first,
+            StateOutputMode::FullReplace,
+        ),
+        (
+            "v6-callback-fullreplace",
+            &small,
+            &first,
+            StateOutputMode::FullReplace,
+        ),
+        (
+            "v6-callback-fullreplace-dense-first",
+            &small_dense,
+            &first,
+            StateOutputMode::FullReplace,
+        ),
+        (
+            "v6-callback-metadata",
+            &metadata,
+            &first,
+            StateOutputMode::DataPatchList,
+        ),
+        (
+            "v6-callback-maxrecords-middle",
+            &large,
+            &middle,
+            StateOutputMode::DataPatchList,
+        ),
+        (
+            "v6-callback-maxrecords-last",
+            &large,
+            &last,
+            StateOutputMode::DataPatchList,
+        ),
+    ] {
+        let recorded = certify(old, f, mode);
+        let done = testing::call::<CodeStore>(&recorded, callback(f, mode));
+        assert_eq!(done.status_code, 0);
+        assert_eq!(testing::applied(&recorded, &done), *old);
+        assert!(done.outbound_intents.is_empty() && done.callback_intents.is_empty());
+        let repeated = testing::call::<CodeStore>(old, callback(f, mode));
+        assert_eq!(testing::applied(old, &repeated), *old);
+        cases.push(callback_vector(name, &recorded, &callback(f, mode)));
+        cases.push(callback_vector(
+            &format!("{name}-replay"),
+            old,
+            &callback(f, mode),
+        ));
+        if matches!(
+            name,
+            "v6-callback-fullreplace-dense-first" | "v6-callback-maxrecords-middle"
+        ) {
+            let mut failed = callback(f, mode);
+            failed.callback.as_mut().unwrap().status_code = 1006;
+            failed.body.clear();
+            let out = testing::call::<CodeStore>(&recorded, failed.clone());
+            assert_eq!(testing::applied(&recorded, &out), recorded);
+            assert_eq!(names(&out), ["tee.call.failed"]);
+            cases.push(callback_vector(
+                &format!("{name}-refusal"),
+                &recorded,
+                &failed,
+            ));
+        }
+        if matches!(name, "v6-callback-ordinary" | "v6-callback-metadata") {
+            let legacy_recorded = legacy_state(&recorded, false, false);
+            let legacy_old = legacy_state(old, false, false);
+            let legacy_done = testing::call::<CodeStore>(&legacy_recorded, callback(f, mode));
+            assert_eq!(testing::applied(&legacy_recorded, &legacy_done), legacy_old);
+            legacy_cases.push(callback_vector(
+                &format!("v5-{name}"),
+                &legacy_recorded,
+                &callback(f, mode),
+            ));
+        }
+    }
+    if let Some(path) = std::env::var_os("CODE_STORE_V6_CALLBACK_VECTORS") {
+        std::fs::write(path, cases.concat()).unwrap();
+    }
+    if let Some(path) = std::env::var_os("CODE_STORE_V6_LEGACY_CALLBACK_VECTORS") {
+        std::fs::write(path, legacy_cases.concat()).unwrap();
+    }
+}
+
+mod admission_bounds;
+mod certification_keys;
+
+/// TEE_Market.md K1, K3; Extensions X3: every method of the store takes only the whole address of its caller.
+#[test]
+fn every_method_of_the_store_takes_only_the_whole_address_of_its_caller() {
+    let empty = add(&fresh(), &publication(0x40, &[(platform::SNP, 0x51)]));
+    let ready = ready();
+    let newer = add(&ready, &publication(0x41, &[]));
+    let retiring = testing::state(&run(
+        &ready,
+        multisig(),
+        crate::CODE_STORE_RETIRE_DAUGHTER,
+        retire_body(&DAUGHTER, u64::from(NOW) + 50),
+        NOW,
+    ));
+    let f = fields();
+    let (ms, order_contract) = (multisig(), avm(f.order_contract));
+    let nothing = || k1::abi_bytes(&[]);
+    for (what, state, rights, method, body) in [
+        (
+            "add, continued",
+            &empty,
+            vec![avm(me()), ms],
+            method::CODE_STORE_ADD,
+            nothing(),
+        ),
+        (
+            "add_daughter",
+            &empty,
+            vec![ms],
+            crate::CODE_STORE_ADD_DAUGHTER,
+            add_daughter_body(&DAUGHTER, "snp", None),
+        ),
+        (
+            "allow_daughter_order",
+            &ready,
+            vec![ms],
+            crate::CODE_STORE_ALLOW_DAUGHTER_ORDER,
+            allow_body(&DAUGHTER, &[0x0f; 32], &binding()),
+        ),
+        (
+            "retire_daughter",
+            &ready,
+            vec![ms],
+            crate::CODE_STORE_RETIRE_DAUGHTER,
+            retire_body(&DAUGHTER, u64::from(NOW) + 50),
+        ),
+        (
+            "retire_daughter, continued",
+            &retiring,
+            vec![avm(me()), ms],
+            crate::CODE_STORE_RETIRE_DAUGHTER,
+            nothing(),
+        ),
+        (
+            "daughter_delivered",
+            &ready,
+            vec![nitro()],
+            crate::ORDER_DAUGHTER_DELIVERED,
+            delivered_body(&f, None),
+        ),
+        (
+            "transfer",
+            &newer,
+            vec![order_contract],
+            crate::ORDER_TRANSFER,
+            abi(r#"{"module_generation":1,"order":7}"#),
+        ),
+    ] {
+        for right in rights {
+            for from in testing::foreign_callers(right) {
+                let mut c = funded_call(avm(me()), from, method, body.clone(), NOW);
+                c.value = vec![(
+                    tee_market_api::SHELL_CURRENCY_ID,
+                    tee_market_api::MINER_ORDER_TURNOVER_REPLY_FUNDING,
+                )];
+                c.balance = c.value.clone();
+                let out = testing::call::<CodeStore>(state, c);
+                assert_eq!(out.status_code, status::UNAUTHORIZED, "{what} {from:?}");
+                assert_refused(&out, status::UNAUTHORIZED);
+            }
+            let out = run(state, right, method, body.clone(), NOW);
+            assert_eq!(out.status_code, 0, "{what}: {out:?}");
+        }
+    }
+}
+
+/// Interfaces §2, G11: a receipt counts only from the whole address of the order contract of the pending
+/// certification, and only as the answer to a message of this store.
+#[test]
+fn a_receipt_is_matched_by_whole_addresses() {
+    let f = fields();
+    let s = testing::state(&deliver(&ready(), &f, None, NOW));
+    let source = avm(f.order_contract);
+    let answer = |from: AccountAddress, cause_address| {
+        let handler = crate::ORDER_DAUGHTER_DELIVERED;
+        let mut c = funded_call(avm(me()), Caller::Internal(from), handler, receipt(&f), NOW);
+        c.callback = Some(CallbackHeader {
+            cause_msg_hash: [9; 32],
+            cause_address,
+            status_code: 0,
+        });
+        testing::call::<CodeStore>(&s, c)
+    };
+    for wrong in testing::halves(f.order_contract) {
+        assert_no_effect(&s, &answer(avm(wrong), avm(me())));
+    }
+    for wrong in testing::halves(me()) {
+        assert_refused(&answer(source, avm(wrong)), status::UNAUTHORIZED);
+    }
+    let done = testing::state(&answer(source, avm(me())));
+    assert!(daughters(&done).pending.is_empty());
+}
+
+/// Canon Changes K3: a VLEK-capable release designates the same admitted SNP miner release in the call and in the
+/// manifest.
+#[test]
+fn the_call_and_the_manifest_designate_the_same_miner_release() {
+    let (one, other) = ([0x51; 32], [0x52; 32]);
+    let miners = [(platform::SNP, 0x51), (platform::SNP, 0x52)];
+    let s = add(&fresh(), &publication(0x40, &miners));
+    let admit = |in_manifest: Option<&Hash>, in_call: Option<&Hash>| {
+        let m = manifest(&DAUGHTER, "snp", in_manifest);
+        let body = opening_body(&DAUGHTER, "snp", &m, &network_release(), in_call);
+        run(&s, multisig(), crate::CODE_STORE_ADD_DAUGHTER, body, NOW)
+    };
+    for (in_manifest, in_call) in [
+        (None, Some(&one)),
+        (Some(&one), None),
+        (Some(&one), Some(&other)),
+    ] {
+        assert_refused(&admit(in_manifest, in_call), status::MALFORMED);
+    }
+    for both in [None, Some(&one), Some(&other)] {
+        assert_eq!(admit(both, both).status_code, 0);
+    }
+}
+
+/// Canon Changes K3: after the serving pair changed, the original association is not repeated for the old pair;
+/// the new pair needs its own authorization.
+#[test]
+fn a_repeated_association_needs_the_pair_that_serves_now() {
+    let s = add(&ready(), &publication(0x41, &[]));
+    let allow = |module, generation| {
+        let body = allow_at(&DAUGHTER, &OPERATOR, &binding(), module, generation);
+        run(
+            &s,
+            multisig(),
+            crate::CODE_STORE_ALLOW_DAUGHTER_ORDER,
+            body,
+            NOW,
+        )
+    };
+    assert_refused(&allow(0x40, 1), status::NOT_READY);
+    let out = allow(0x41, 2);
+    assert_eq!(names(&out), [daughter::ALLOWED]);
+}
+
+/// Canon Changes K3: a generation has the adapters of its own publication, not those of an earlier one.
+#[test]
+fn a_profile_needs_an_adapter_of_the_publication_that_serves() {
+    let daughter = testing::state(&run(
+        &fresh(),
+        multisig(),
+        crate::CODE_STORE_ADD_DAUGHTER,
+        add_daughter_body(&DAUGHTER, "snp", None),
+        NOW,
+    ));
+    // `publication` has the adapter of the profile.
+    let with = publication(0x40, &[]);
+    let without = AddArgs {
+        adapter_digests: vec![[0xae; 32]],
+        ..publication(0x41, &[])
+    };
+    for (first, second, code) in [(&with, &without, status::NOT_READY), (&without, &with, 0)] {
+        let s = add(&add(&daughter, first), second);
+        let module = second.module.release_id[0];
+        let body = allow_at(&DAUGHTER, &OPERATOR, &binding(), module, 2);
+        let out = run(
+            &s,
+            multisig(),
+            crate::CODE_STORE_ALLOW_DAUGHTER_ORDER,
+            body,
+            NOW,
+        );
+        if code == 0 {
+            assert_eq!(names(&out), [daughter::ALLOWED]);
+        } else {
+            assert_refused(&out, code);
+        }
+    }
+}
+
+/// GOSH Sandbox Security Protocol, event names: the association of an operator and the retirement
+/// of a daughter release are published under these literal names.
+#[test]
+fn an_association_and_a_retirement_have_their_literal_event_names() {
+    let sent = |method, body| run(&ready(), multisig(), method, body, NOW);
+    let associate = allow_body(&DAUGHTER, &OPERATOR, &binding());
+    assert_eq!(
+        names(&sent(crate::CODE_STORE_ALLOW_DAUGHTER_ORDER, associate)),
+        ["tee.daughter_order.allowed"]
+    );
+    let retire = retire_body(&DAUGHTER, u64::from(NOW) + 50);
+    assert_eq!(
+        names(&sent(crate::CODE_STORE_RETIRE_DAUGHTER, retire)),
+        ["tee.daughter_release.retiring"]
+    );
+}
+
+mod table_cases;
+
+#[test]
+fn anchored_daughter_admission_requires_the_exact_full_network_release() {
+    let anchored = k1::shared_with_root(&DAPP, &ids(), &[0x91; 32]);
+    let to = avm(k1::code_store(&anchored));
+    let initialized = testing::init::<CodeStore>(funded_call(
+        to,
+        Caller::Internal(multisig()),
+        0xd3,
+        envelope(
+            ids().packages.code_store,
+            DAPP,
+            k1::CODE_STORE_SALT,
+            &k1::shared_init(&anchored),
+        ),
+        NOW,
+    ));
+    assert_eq!(initialized.status_code, 0);
+    let state = testing::state(&initialized);
+    let publication = testing::call::<CodeStore>(
+        &state,
+        funded_call(
+            to,
+            Caller::Internal(multisig()),
+            method::CODE_STORE_ADD,
+            publication(0x40, &[(platform::SNP, 0x51)]).to_body(),
+            NOW,
+        ),
+    );
+    assert_eq!(publication.status_code, 0);
+    let state = testing::state(&publication);
+    let call = |release: NetworkRelease| {
+        let mut m = manifest(&DAUGHTER, "snp", None);
+        m.network_release_sha256 = release.sha256();
+        m.service_binding = release.service_binding();
+        testing::call::<CodeStore>(
+            &state,
+            funded_call(
+                to,
+                Caller::Internal(multisig()),
+                crate::CODE_STORE_ADD_DAUGHTER,
+                opening_body(&DAUGHTER, "snp", &m, &release, None),
+                NOW,
+            ),
+        )
+    };
+    assert_refused(&call(network_release()), status::MALFORMED);
+    let mut release = network_release();
+    release.market_package_vector =
+        sandbox_records::sbc3::Vector::parse(&k1::shared_init(&anchored)).unwrap();
+    assert_eq!(call(release).status_code, 0);
+    release.market_package_vector = sandbox_records::sbc3::Vector::parse(&k1::shared_init(
+        &k1::shared_with_root(&DAPP, &ids(), &[0x92; 32]),
+    ))
+    .unwrap();
+    assert_refused(&call(release), status::MALFORMED);
+}
+
+#[test]
+fn owner_module_receipt_funds_r7_and_terminal_ack_repair() {
+    let state = ready();
+    let f = fields();
+    let id = [0x95; 32];
+    let body = |relay: Option<&str>| {
+        let original = delivered_body(&f, relay);
+        let mut v = common::json::parse(&original[4..]).unwrap();
+        let common::json::Kind::Obj(fields) = &mut v.kind else {
+            panic!("object")
+        };
+        fields.push((
+            b"receipt_id".to_vec(),
+            common::json::Value {
+                kind: common::json::Kind::Str(hexs(&id).into_bytes()),
+            },
+        ));
+        k1::abi_bytes(&v.canonical())
+    };
+    let run_v2 = |state: &[u8], relay: Option<&str>| {
+        let mut c = funded_call(
+            avm(me()),
+            Caller::Internal(nitro()),
+            crate::ORDER_DAUGHTER_DELIVERED,
+            body(relay),
+            NOW,
+        );
+        c.value = vec![(
+            tee_market_api::SHELL_CURRENCY_ID,
+            tee_market_api::CODE_STORE_DAUGHTER_FORWARD_FUNDING
+                + tee_market_api::MODULE_TERMINAL_ROUTE,
+        )];
+        if let Ok(path) = std::env::var("B_CODE_STORE_VECTORS") {
+            use std::io::Write;
+            let name = if relay.is_some() {
+                "owner-module-terminal-repair"
+            } else {
+                "owner-module-forward"
+            };
+            let row = testing::vector::<CodeStore>(name, state, &c);
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .unwrap(),
+                "{row}"
+            )
+            .unwrap();
+        }
+        testing::call::<CodeStore>(state, c)
+    };
+    let first = run_v2(&state, None);
+    assert_eq!(first.status_code, 0, "{first:?}");
+    assert_eq!(
+        first.outbound_intents[0].extra[0].amount,
+        tee_market_api::MODULE_TERMINAL_ROUTE
+    );
+    let json = common::json::abi(&first.outbound_intents[0].body).unwrap();
+    let common::json::Kind::Obj(fields) = json.kind else {
+        panic!("object")
+    };
+    assert!(fields
+        .iter()
+        .any(|(k, v)| k == b"receipt_id" && v.hex::<32>() == Some(id)));
+    let pending = testing::state(&first);
+    assert_eq!(daughters(&pending).pending.len(), 1);
+    // Exact real R7 native callback receipt: the terminal notification may
+    // need a separately funded idempotent ACK repair after K3 clears pending.
+    let callback = callback(
+        &pending,
+        avm(f.order_contract),
+        crate::ORDER_DAUGHTER_DELIVERED,
+        0,
+        receipt(&f),
+    );
+    let completed = testing::state(&callback);
+    assert!(daughters(&completed).pending.is_empty());
+    let repair = run_v2(&completed, Some("record"));
+    assert_eq!(repair.status_code, 0, "{repair:?}");
+    assert_eq!(testing::state(&repair), completed);
+    let json = common::json::abi(&repair.outbound_intents[0].body).unwrap();
+    let common::json::Kind::Obj(fields) = json.kind else {
+        panic!("object")
+    };
+    assert!(fields
+        .iter()
+        .any(|(k, v)| k == b"terminal_only" && matches!(v.kind, common::json::Kind::Bool(true))));
+    assert_eq!(
+        repair.outbound_intents[0].extra[0].amount,
+        tee_market_api::MODULE_TERMINAL_ROUTE
+    );
+}
+
+mod native_reserves;

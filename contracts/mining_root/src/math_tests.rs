@@ -1,4 +1,4 @@
-use super::{coefficients, math, math_oracle as oracle, share, tap_vector};
+use super::{coefficients, math, math_oracle as oracle, share, tap_vector, CachedShare};
 use tee_market_api::{MAMABOARD_LEVELS, MAMABOARD_VECTOR_SIZE};
 
 const P64: u128 = 1 << 64;
@@ -14,7 +14,11 @@ fn root(
 ) -> Option<u128> {
     let b = coefficients(levels);
     let d = math::denominator(&b, &tap_vector(taps))?;
-    share(rpc, tap, &b, level, d)
+    let expected = share(rpc, tap, &b, level, d);
+    let mut cached = CachedShare::new();
+    assert_eq!(cached.compute(rpc, tap, &b, level, d), expected);
+    assert_eq!(cached.compute(rpc, tap, &b, level, d), expected);
+    expected
 }
 
 fn reference(

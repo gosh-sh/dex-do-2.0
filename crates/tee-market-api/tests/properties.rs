@@ -8,6 +8,8 @@ fn prices() -> impl Strategy<Value = Prices> {
         Prices {
             input,
             cached,
+            write_short: input,
+            write_long: input,
             output: c,
         }
     })
@@ -24,11 +26,19 @@ fn small_prices() -> impl Strategy<Value = Prices> {
             Prices {
                 input,
                 cached,
+                write_short: input,
+                write_long: input,
                 output: c,
             }
         })
 }
 
+fn rates(p: Prices, context: u32) -> Rates {
+    Rates::from_chat(vec![RateRow {
+        up_to: context.max(1),
+        prices: p,
+    }])
+}
 fn address() -> impl Strategy<Value = Address> {
     proptest::array::uniform32(any::<u8>()).prop_flat_map(|d| {
         proptest::array::uniform32(any::<u8>()).prop_map(move |a| Address::new(d, a))
@@ -39,7 +49,7 @@ fn registration() -> impl Strategy<Value = Registration> {
     (
         any::<[u8; 32]>(),
         any::<[u8; 32]>(),
-        any::<u8>(),
+        1u8..=3,
         any::<[u8; 32]>(),
         any::<u64>(),
         any::<u64>(),
@@ -69,16 +79,18 @@ fn terms() -> impl Strategy<Value = StreamTerms> {
             prices(),
             any::<u32>(),
         ),
-        (any::<u32>(), any::<u32>(), any::<u128>()),
+        any::<u128>(),
     )
         .prop_map(
             |(
                 (model_hash, buyer_wallet, buyer_pubkey, buyer_box_pubkey),
                 (wallet, mk, tls, p, ctx),
-                (closing_s, stream_idle_s, deal_money),
+                deal_money,
             )| {
                 StreamTerms {
                     model_hash,
+                    model_name: tee_market_api::ModelName::new(b"model").unwrap(),
+                    flags: 0,
                     buyer_wallet,
                     buyer_pubkey,
                     buyer_box_pubkey,
@@ -86,12 +98,9 @@ fn terms() -> impl Strategy<Value = StreamTerms> {
                         wallet,
                         miner_pubkey: mk,
                         tls_spki_sha256: tls,
-                        prices: p,
-                        context_length: ctx,
+                        rates: rates(p, ctx),
                         provider: b"https://openrouter.ai/api/v1".to_vec(),
                     },
-                    closing_s,
-                    stream_idle_s,
                     commission_bp: 50,
                     deal_money,
                     handover_backing: deal_money,
@@ -120,13 +129,13 @@ proptest! {
                          ctx in any::<u32>(), recv in any::<u64>(), p in prices(), done in any::<bool>(),
                          seller in address(), key in any::<[u8; 32]>(), used in any::<[u8; 32]>(),
                          ends in any::<u64>()) {
-        prop_assert_eq!(t.to_bytes().len(), 361 + t.seller.provider.len());
+        prop_assert_eq!(t.to_bytes().len(), 562 + t.seller.provider.len());
         check_roundtrip(&t);
         check_roundtrip(&StreamState { terms: t, window: { let mut w = [0u8; WINDOW_BYTES]; w[..32].copy_from_slice(&used); w }, remaining_allocations: None, low: recv, last_activity: recv, ends_at: ends, done, handover_sent: true, funded: u128::from(ends) << 64, paid: u128::from(recv),
         epoch: EpochTotals { epoch: ctx, input: recv, cached: ends, output: recv, amount: u128::from(recv) << 3, commission: u128::from(ends), paid_n: ctx, refused_n: ctx ^ 7 } });
-        check_roundtrip(&SellArgs { wallet_pubkey: key, registration: r, offer: Offer { prices: p, provider: format!("https://{provider}.example.com/v1").into_bytes(), context_length: ctx }, signed_at: recv, boost_previous_signed_at: 0, boost_through: 0, add_slots: 1, slot_backing: 1, expires_at: recv + 300, offer_sig: [7; 64], protected: None, });
+        check_roundtrip(&SellArgs { wallet_pubkey: key, registration: r, offer: Offer { rates: rates(p,ctx), provider: format!("https://{provider}.example.com/v1").into_bytes(), text: vec![] }, signed_at: recv, boost_previous_signed_at: 0, boost_through: 0, add_slots: 1, slot_backing: 1, expires_at: recv + 300, offer_sig: [7; 64], protected: None, });
         check_roundtrip(&OrderArgs { seller_wallet: seller, provider: used.to_vec(), buyer_pubkey: key,
-        buyer_box_pubkey: [0xbc; 32], prices: p, context_length: ctx, covered: None, protected: None, });
+        buyer_box_pubkey: [0xbc; 32], rates: rates(p,ctx), covered: None, protected: None, });
         check_roundtrip(&SendArgs { to: seller, method: recv, value: vec![Amount { currency_id: ctx, amount: u128::from(recv) }], fuel: 1, body: key.to_vec() });
     }
 
@@ -147,10 +156,11 @@ proptest! {
         let _ = ClosedArgs::from_bytes(&raw);
         let _ = RefusalArgs::from_bytes(&raw);
         let _ = BookInit::from_bytes(&raw);
-        let _ = Tmu3::parse(&raw);
+        let _ = Tmu5::parse(&raw);
         let _ = WalletState::from_bytes(&raw);
         let _ = SendArgs::from_bytes(&raw);
         let _ = InvoiceArgs::from_bytes(&raw);
+        let _ = StreamInvoice::from_bytes(&raw);
         let _ = PaidArgs::from_bytes(&raw);
         let _ = AddArgs::from_bytes(&raw);
         let _ = CodeStoreState::from_bytes(&raw);
@@ -162,10 +172,12 @@ proptest! {
     #[test]
     fn huge_vec_counts_fail_without_allocating(count in 1_000_000u32..=u32::MAX) {
         let mut raw = book::Header {
-            init: BookInit { shared: test_shared(), model_hash: [0; 32], flags: 0 },
+            init: BookInit { shared: test_shared(), model_hash: <sha2::Sha256 as sha2::Digest>::digest(b"model").into(), model_name: tee_market_api::ModelName::new(b"model").unwrap(), flags: 0 },
             order_counter: 0, fund_next: 0, market: None,
             boosts: BookBoosts::default(), deploying: 0, offers: 0,
             seller_root: book::NONE, expiry_root: book::NONE, liabilities: 0, failed: 0,
+            retained_count: 0, group_count: 0,
+
         }.encode();
         raw[book::OFFER_COUNT..book::OFFER_COUNT + 4].copy_from_slice(&count.to_le_bytes());
         raw[book::SELLER_ROOT..book::SELLER_ROOT + 4].copy_from_slice(&0u32.to_le_bytes());
@@ -176,7 +188,7 @@ proptest! {
     #[test]
     fn amount_matches_the_formula(p in prices(), input in any::<u32>(), cached in any::<u32>(), output in any::<u32>()) {
         let (input, cached) = (u64::from(input), u64::from(cached));
-        let got = amount(&p, input, cached, u64::from(output));
+        let got = amount(&rates(p,u32::MAX), input, cached,0,0,u64::from(output));
         if cached > input {
             prop_assert_eq!(got, None);
         } else {
@@ -192,16 +204,18 @@ proptest! {
                                                  frac_out in 0.0f64..=1.0, frac_cached in 0.0f64..=1.0,
                                                  limit in proptest::option::of(1u32..2_000_000)) {
         let max_tokens = limit.map(|m| m.min(l));
-        let r = reserve(&p, l, max_tokens).unwrap();
+        let rates=rates(p,l);
+        let r = reserve(&rates, max_tokens).unwrap();
         let cap_out = max_tokens.unwrap_or(l);
-        let output = ((f64::from(cap_out) * frac_out) as u32).min(cap_out);
-        let input = l - output.min(l);
+        let output = ((f64::from(cap_out) * frac_out) as u32).min(cap_out).min(1_000_000);
+        let input = 1_000_000u32.saturating_sub(output);
         let cached = ((f64::from(input) * frac_cached) as u32).min(input);
-        let due = amount(&p, input.into(), cached.into(), output.into()).unwrap();
+        let due = amount(&rates,input.into(),cached.into(),0,0,output.into()).unwrap();
         prop_assert!(due <= r, "due {} reserve {}", due, r);
-        prop_assert!(r <= worst_reserve(&p, l).unwrap());
-        prop_assert!(invoice_payout(&p, l, u128::MAX, input.into(), cached.into(), output.into()).unwrap() <= worst_reserve(&p, l).unwrap());
-        prop_assert_eq!(reserve(&p, l, Some(l + 1)), None);
+        prop_assert!(r <= worst_reserve(&rates).unwrap());
+        prop_assert!(invoice_payout(&rates, u128::MAX, input.into(),cached.into(),0,0,output.into()).unwrap() <= worst_reserve(&rates).unwrap());
+        prop_assert_eq!(reserve(&rates, Some(l + 1)), Some(r));
+        prop_assert_eq!(r, u128::from(p.input.max(p.output)));
     }
 
     #[test]
@@ -214,11 +228,11 @@ proptest! {
     }
 
     #[test]
-    fn tmu3_roundtrip(m in any::<[u8; 32]>(), c in any::<[u8; 32]>(), h in any::<[u8; 32]>(),
-                      v in any::<[u32; 5]>(), status in any::<u8>(), code in any::<u16>()) {
-        let t = Tmu3 { miner_pubkey: m, context: c, model_hash: h, input_tokens: v[0], output_tokens: v[1],
-                       cached_tokens: v[2], first_token_ms: v[3], generation_ms: v[4], status, code };
-        prop_assert_eq!(Tmu3::parse(&t.preimage()), Some(t));
+    fn tmu5_roundtrip(m in any::<[u8; 32]>(), c in any::<[u8; 32]>(), h in any::<[u8; 32]>(),
+                      v in any::<[u32; 2]>(), status in any::<u8>(), code in any::<u16>(), usage in proptest::collection::vec((any::<u16>(),any::<u32>()),0..20)) {
+        let t = Tmu5 { miner_pubkey: m, context: c, model_hash: h, first_token_ms: v[0], generation_ms: v[1], status, code, usage: usage.into_iter().map(|(line,count)|LineCount{line,count}).collect() };
+        let expected = t.valid_usage().then_some(t.clone());
+        prop_assert_eq!(Tmu5::parse(&t.preimage()), expected);
     }
 }
 
@@ -295,8 +309,8 @@ proptest! {
 
 fn test_shared() -> Shared {
     Shared {
-        root_account: [0; 32],
         gosh: [0; 32],
+        root_account: [0; 32],
         ids: Ids::from_bytes(&[0; <Ids as codec::Fixed>::LEN]).unwrap(),
     }
 }

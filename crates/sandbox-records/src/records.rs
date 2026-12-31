@@ -102,7 +102,7 @@ impl Record for Profile {
 pub struct SandboxConfigure {
     pub enabled: bool,
     pub profile: Profile,
-    pub min_price_per_minute: u128,
+    pub min_price_per_second: u128,
     pub slots: u64,
 }
 
@@ -110,7 +110,7 @@ impl Record for SandboxConfigure {
     fn encode(&self, o: &mut Vec<u8>) {
         let mut w = obj(o);
         canon::bool(w.key("enabled"), self.enabled);
-        canon::dec(w.key("min_price_per_minute"), self.min_price_per_minute);
+        canon::dec(w.key("min_price_per_second"), self.min_price_per_second);
         self.profile.encode(w.key("profile"));
         canon::dec(w.key("slots"), self.slots);
         w.end();
@@ -120,7 +120,7 @@ impl Record for SandboxConfigure {
         let mut o = r.obj()?;
         let v = SandboxConfigure {
             enabled: o.key("enabled")?.bool()?,
-            min_price_per_minute: o.key("min_price_per_minute")?.u128()?,
+            min_price_per_second: o.key("min_price_per_second")?.u128()?,
             profile: Profile::decode(o.key("profile")?)?,
             slots: o.key("slots")?.u64()?,
         };
@@ -156,13 +156,11 @@ impl Record for SandboxReleaseDaughter {
     }
 }
 
-/// ServiceBinding (GOSH Sandbox §4). `sponsor` is the retained wire member of exactly 64 zero
-/// bytes, kept solely for address and layout compatibility, never a sponsor or authority.
+/// ServiceBinding (GOSH Sandbox §4): the service and order packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceBinding {
     pub service_package: Hash,
     pub order_package: Hash,
-    pub sponsor: A64,
 }
 
 impl Record for ServiceBinding {
@@ -170,7 +168,6 @@ impl Record for ServiceBinding {
         let mut w = obj(o);
         canon::hex(w.key("order_package"), &self.order_package);
         canon::hex(w.key("service_package"), &self.service_package);
-        canon::hex(w.key("sponsor"), &self.sponsor);
         w.end();
     }
 
@@ -179,20 +176,10 @@ impl Record for ServiceBinding {
         let v = ServiceBinding {
             order_package: o.key("order_package")?.hex()?,
             service_package: o.key("service_package")?.hex()?,
-            sponsor: o.key("sponsor")?.hex()?,
         };
         o.end()?;
-        zero_sponsor(&v.sponsor)?;
         Ok(v)
     }
-}
-
-/// GOSH Sandbox §4: the retained ServiceBinding member `sponsor` is exactly 64 zero bytes.
-fn zero_sponsor(sponsor: &A64) -> Result<()> {
-    if *sponsor != [0; 64] {
-        return Err(Error::Malformed);
-    }
-    Ok(())
 }
 
 /// ReferralPolicy: exactly `{covered:bool}`; `covered` is true only with
@@ -347,8 +334,8 @@ pub struct TermsInference {
 pub struct Terms {
     pub customer_pubkey: [u8; 32],
     pub profile: Profile,
-    pub minutes: u64,
-    pub price_per_minute: u128,
+    pub seconds: u64,
+    pub price_per_second: u128,
     pub access_key: [u8; 32],
     /// The full K1 wallet address of the selected seller.
     pub seller_wallet: A64,
@@ -359,10 +346,10 @@ pub struct Terms {
 }
 
 impl Terms {
-    /// R = minutes * price_per_minute, checked.
+    /// R = seconds * price_per_second, checked.
     pub fn rent(&self) -> Result<u128> {
-        self.price_per_minute
-            .checked_mul(self.minutes.into())
+        self.price_per_second
+            .checked_mul(self.seconds.into())
             .ok_or(Error::Overflow)
     }
 
@@ -382,13 +369,13 @@ impl Record for Terms {
         if let Some(i) = &self.inference {
             i.inference_policy.encode(w.key("inference_policy"));
         }
-        canon::dec(w.key("minutes"), self.minutes);
-        canon::dec(w.key("price_per_minute"), self.price_per_minute);
+        canon::dec(w.key("price_per_second"), self.price_per_second);
         self.profile.encode(w.key("profile"));
         if let Some(i) = &self.inference {
             canon::hex(w.key("recovery_key"), &i.recovery_key);
         }
         self.referral_policy.encode(w.key("referral_policy"));
+        canon::dec(w.key("seconds"), self.seconds);
         canon::hex(w.key("seller_wallet"), &self.seller_wallet);
         w.end();
     }
@@ -404,8 +391,7 @@ impl Record for Terms {
         } else {
             None
         };
-        let minutes = o.key("minutes")?.u64()?;
-        let price_per_minute = o.key("price_per_minute")?.u128()?;
+        let price_per_second = o.key("price_per_second")?.u128()?;
         let profile = Profile::decode(o.key("profile")?)?;
         let inference = match policy {
             Some(inference_policy) => {
@@ -420,15 +406,17 @@ impl Record for Terms {
             }
             None => None,
         };
+        let referral_policy = ReferralPolicy::decode(o.key("referral_policy")?)?;
+        let seconds = o.key("seconds")?.u64()?;
         let t = Terms {
             access_key,
             byop,
             customer_pubkey,
             inference,
-            minutes,
-            price_per_minute,
+            seconds,
+            price_per_second,
             profile,
-            referral_policy: ReferralPolicy::decode(o.key("referral_policy")?)?,
+            referral_policy,
             seller_wallet: o.key("seller_wallet")?.hex()?,
         };
         o.end()?;
@@ -437,11 +425,15 @@ impl Record for Terms {
         if (t.byop && native) || (t.referral_policy.covered && !native) {
             return Err(Error::Malformed);
         }
-        if t.minutes == 0 || t.rent()? == 0 {
+        if t.seconds == 0 || t.rent()? == 0 {
             return Err(Error::Malformed);
         }
         Ok(t)
     }
+}
+
+fn market_packages(r: &mut Reader<'_>) -> Result<crate::sbc3::Vector> {
+    crate::sbc3::Vector::parse(&r.hex_var()?).map_err(|_| Error::Malformed)
 }
 
 /// OrderInit: its canonical bytes are the K1 init data.
@@ -464,11 +456,104 @@ impl Record for OrderInit {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let mut o = r.obj()?;
         let v = OrderInit {
-            market_package_vector: o.key("market_package_vector")?.hex()?,
+            market_package_vector: market_packages(o.key("market_package_vector")?)?,
             network: o.key("network")?.hex()?,
             terms: Terms::decode(o.key("terms")?)?,
         };
         o.end()?;
+        Ok(v)
+    }
+}
+
+/// Frozen intended stable Wallet identity of a new lease. This is committed
+/// by the independent customer's signed native Init, not proof of payment.
+/// The order subsequently authenticates the actual internal principal payer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseFundingWallet {
+    pub deployment_nonce: Hash,
+    pub migrate_boosts: bool,
+    pub owner: A64,
+    pub wallet_id: Hash,
+}
+impl LeaseFundingWallet {
+    pub fn address(&self, order: &OrderInit) -> Result<A64> {
+        use tee_market_api::{wallet_account, Address};
+        let owner = Address(self.owner);
+        if self.wallet_id == [0; 32]
+            || self.wallet_id
+                != wallet_account::multisig_identity(
+                    owner,
+                    &self.deployment_nonce,
+                    self.migrate_boosts,
+                )
+        {
+            return Err(Error::Malformed);
+        }
+        let shared = crate::sbc3::shared(&order.network, &order.market_package_vector)?;
+        let wallet = wallet_account::multisig_wallet(
+            &shared,
+            owner,
+            &self.deployment_nonce,
+            self.migrate_boosts,
+        );
+        if !wallet_account::valid_owner(owner, wallet) {
+            return Err(Error::Malformed);
+        }
+        Ok(wallet.0)
+    }
+}
+impl Record for LeaseFundingWallet {
+    fn encode(&self, o: &mut Vec<u8>) {
+        let mut w = obj(o);
+        canon::hex(w.key("deployment_nonce"), &self.deployment_nonce);
+        canon::bool(w.key("migrate_boosts"), self.migrate_boosts);
+        canon::hex(w.key("owner"), &self.owner);
+        canon::hex(w.key("wallet_id"), &self.wallet_id);
+        w.end();
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let mut o = r.obj()?;
+        let v = Self {
+            deployment_nonce: o.key("deployment_nonce")?.hex()?,
+            migrate_boosts: o.key("migrate_boosts")?.bool()?,
+            owner: o.key("owner")?.hex()?,
+            wallet_id: o.key("wallet_id")?.hex()?,
+        };
+        o.end()?;
+        Ok(v)
+    }
+}
+
+/// Canonical V2 external Init: independent lease customer signer and the
+/// original OrderInit terms are unchanged; the actual stable payer will
+/// establish custody only by the authenticated internal `sandbox.fund`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderInitV2 {
+    pub funding_wallet: LeaseFundingWallet,
+    pub order: OrderInit,
+}
+impl OrderInitV2 {
+    pub const DOMAIN: &'static str = "gosh-sandbox/order-init-v2";
+}
+impl Record for OrderInitV2 {
+    fn encode(&self, o: &mut Vec<u8>) {
+        let mut w = obj(o);
+        canon::string(w.key("domain"), Self::DOMAIN);
+        self.funding_wallet.encode(w.key("funding_wallet"));
+        self.order.encode(w.key("order"));
+        w.end();
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let mut o = r.obj()?;
+        if o.key("domain")?.string()? != Self::DOMAIN {
+            return Err(Error::Malformed);
+        }
+        let v = Self {
+            funding_wallet: LeaseFundingWallet::decode(o.key("funding_wallet")?)?,
+            order: OrderInit::decode(o.key("order")?)?,
+        };
+        o.end()?;
+        v.funding_wallet.address(&v.order)?;
         Ok(v)
     }
 }
@@ -550,6 +635,41 @@ impl Record for DaughterOrder {
         if !v.provider_name.is_ascii() || v.provider_name.len() > 16 {
             return Err(Error::Malformed);
         }
+        Ok(v)
+    }
+}
+
+/// The distinctly signed stable-Wallet order. Every V1 order term remains
+/// committed; stable Wallet ids and the seller's authority generation are
+/// additionally bound to the exact order. V1 canonical bytes do not change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaughterOrderV2 {
+    pub order: DaughterOrder,
+    pub ordering_wallet_id: Hash,
+    pub seller_generation: u64,
+    pub seller_wallet_id: Hash,
+}
+impl Record for DaughterOrderV2 {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let mut w = obj(out);
+        canon::string(w.key("domain"), "gosh-sandbox/daughter-order-v2");
+        self.order.encode(w.key("order"));
+        canon::hex(w.key("ordering_wallet_id"), &self.ordering_wallet_id);
+        canon::dec(w.key("seller_generation"), self.seller_generation);
+        canon::hex(w.key("seller_wallet_id"), &self.seller_wallet_id);
+        w.end();
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let mut o = r.obj()?;
+        o.key("domain")?
+            .constant("gosh-sandbox/daughter-order-v2")?;
+        let v = Self {
+            order: DaughterOrder::decode(o.key("order")?)?,
+            ordering_wallet_id: o.key("ordering_wallet_id")?.hex()?,
+            seller_generation: o.key("seller_generation")?.u64()?,
+            seller_wallet_id: o.key("seller_wallet_id")?.hex()?,
+        };
+        o.end()?;
         Ok(v)
     }
 }
@@ -651,6 +771,9 @@ pub struct Boot {
     pub profile: Profile,
     pub tls_spki_sha256: Hash,
     pub endpoint: Origin,
+    /// Random, made by the daughter at its start: H(Boot) is public, and without it anybody could
+    /// find the endpoint by trying.
+    pub nonce: [u8; 32],
     pub key: BootKey,
 }
 
@@ -666,6 +789,7 @@ impl Record for Boot {
             canon::hex(w.key("machine_id_sha256"), h);
         }
         canon::hex(w.key("network"), &self.network);
+        canon::hex(w.key("nonce"), &self.nonce);
         self.placement.encode(w.key("placement"));
         self.profile.encode(w.key("profile"));
         canon::hex(w.key("tls_spki_sha256"), &self.tls_spki_sha256);
@@ -687,6 +811,7 @@ impl Record for Boot {
             None
         };
         let network = o.key("network")?.hex()?;
+        let nonce = o.key("nonce")?.hex()?;
         let placement = Placement::decode(o.key("placement")?)?;
         let profile = Profile::decode(o.key("profile")?)?;
         let tls_spki_sha256 = o.key("tls_spki_sha256")?.hex()?;
@@ -703,6 +828,7 @@ impl Record for Boot {
             profile,
             tls_spki_sha256,
             endpoint,
+            nonce,
             key,
         })
     }
@@ -717,12 +843,25 @@ pub struct Assignment {
     pub terms_sha256: Hash,
     pub challenge: [u8; 32],
     pub seller_wallet: A64,
-    /// The parent's actual reachable public control-plane IP literals for BYOP, empty for other
-    /// Terms (Interfaces §2 Assignment): canonical, sorted by bytes and unique.
-    pub parent_addresses: Vec<String>,
+    /// The hash of the parent's addresses and a salt, which the parent gives to the Sandbox alone
+    /// (Interfaces §2 Assignment, §4.2).
+    pub parent_addresses_sha256: Hash,
 }
 
-/// Interfaces §2 Assignment.parent_addresses: canonical IP literals without port or brackets
+/// Interfaces §2 Assignment: SHA-256 of the canonical `{parent_addresses:IP[],salt:X32}`. The salt
+/// keeps a reader of the hash from trying the possible addresses against it.
+pub fn parent_addresses_sha256(addresses: &[String], salt: &[u8; 32]) -> Hash {
+    let mut o = Vec::new();
+    let mut w = canon::obj(&mut o);
+    canon::array(w.key("parent_addresses"), addresses, |o, a| {
+        canon::string(o, a)
+    });
+    canon::hex(w.key("salt"), salt);
+    w.end();
+    sha256(&o)
+}
+
+/// Interfaces §2 Assignment: the parent's addresses are canonical IP literals without port or brackets
 /// (IPv4 in shortest dotted decimal, IPv6 in RFC 5952 form, never IPv4-mapped), sorted by
 /// unsigned UTF-8 bytes and unique.
 pub fn parent_addresses_valid(addresses: &[String]) -> bool {
@@ -743,9 +882,10 @@ impl Record for Assignment {
         canon::string(w.key("domain"), ASSIGN_DOMAIN);
         canon::hex(w.key("lease"), &self.lease);
         canon::hex(w.key("network"), &self.network);
-        canon::array(w.key("parent_addresses"), &self.parent_addresses, |o, a| {
-            canon::string(o, a)
-        });
+        canon::hex(
+            w.key("parent_addresses_sha256"),
+            &self.parent_addresses_sha256,
+        );
         canon::hex(w.key("seller_wallet"), &self.seller_wallet);
         canon::hex(w.key("terms_sha256"), &self.terms_sha256);
         w.end();
@@ -763,14 +903,11 @@ impl Record for Assignment {
             challenge,
             lease: o.key("lease")?.hex()?,
             network: o.key("network")?.hex()?,
-            parent_addresses: o.key("parent_addresses")?.array(Reader::string)?,
+            parent_addresses_sha256: o.key("parent_addresses_sha256")?.hex()?,
             seller_wallet: o.key("seller_wallet")?.hex()?,
             terms_sha256: o.key("terms_sha256")?.hex()?,
         };
         o.end()?;
-        if !parent_addresses_valid(&v.parent_addresses) {
-            return Err(Error::Malformed);
-        }
         Ok(v)
     }
 }
@@ -803,10 +940,33 @@ impl Record for Artifacts {
     }
 }
 
+/// The Session's explicitly versioned Wallet authority. Legacy public keys
+/// remain their exact old field/bytes. A V2 identity is an opaque stable hash,
+/// not an Ed25519 key. The operational key and generation commit the initial
+/// finalized session proof; subsequent canonical Wallet calls may use its
+/// newly authorized operation key without changing the committed Delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuyerWalletIdentity {
+    LegacyPublicKey([u8; 32]),
+    Stable {
+        wallet_id: Hash,
+        operational_key: [u8; 32],
+        generation: u64,
+    },
+}
+impl BuyerWalletIdentity {
+    pub fn wallet_id(self) -> Hash {
+        match self {
+            Self::LegacyPublicKey(key) => key,
+            Self::Stable { wallet_id, .. } => wallet_id,
+        }
+    }
+}
+
 /// The Session members present exactly when `inference = true`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionInference {
-    pub buyer_wallet_pubkey: [u8; 32],
+    pub buyer_wallet: BuyerWalletIdentity,
     pub recovery_capsule_sha256: Hash,
     pub inference_policy_sha256: Hash,
 }
@@ -826,7 +986,8 @@ pub struct Session {
     pub artifacts: Artifacts,
     pub accounting_pubkey: [u8; 32],
     pub tls_spki_sha256: Hash,
-    pub endpoint: Origin,
+    /// The address box of `Boot.endpoint` for `Terms.access_key` (T §22.6).
+    pub endpoint: [u8; 66],
     /// `Some` exactly when `inference = true`.
     pub inference: Option<SessionInference>,
 }
@@ -839,10 +1000,24 @@ impl Record for Session {
         canon::hex(w.key("assignment_sha256"), &self.assignment_sha256);
         canon::hex(w.key("boot_sha256"), &self.boot_sha256);
         if let Some(i) = &self.inference {
-            canon::hex(w.key("buyer_wallet_pubkey"), &i.buyer_wallet_pubkey);
+            match i.buyer_wallet {
+                BuyerWalletIdentity::LegacyPublicKey(key) => {
+                    canon::hex(w.key("buyer_wallet_pubkey"), &key)
+                }
+                BuyerWalletIdentity::Stable {
+                    wallet_id,
+                    operational_key,
+                    generation,
+                } => {
+                    canon::dec(w.key("buyer_generation"), generation);
+                    canon::hex(w.key("buyer_operational_key"), &operational_key);
+                    canon::hex(w.key("buyer_wallet_id"), &wallet_id);
+                    canon::dec(w.key("buyer_wallet_identity_version"), 2u64);
+                }
+            }
         }
         canon::hex(w.key("daughter_release"), &self.daughter_release);
-        self.endpoint.encode(w.key("endpoint"));
+        canon::hex(w.key("endpoint"), &self.endpoint);
         canon::bool(w.key("inference"), self.inference.is_some());
         if let Some(i) = &self.inference {
             canon::hex(w.key("inference_policy_sha256"), &i.inference_policy_sha256);
@@ -870,13 +1045,27 @@ impl Record for Session {
         let artifacts = Artifacts::decode(o.key("artifacts")?)?;
         let assignment_sha256 = o.key("assignment_sha256")?.hex()?;
         let boot_sha256 = o.key("boot_sha256")?.hex()?;
-        let buyer = if o.has("buyer_wallet_pubkey") {
-            Some(ed(o.key("buyer_wallet_pubkey")?)?)
+        let buyer = if o.has("buyer_generation") {
+            let generation = o.key("buyer_generation")?.u64()?;
+            let operational_key = ed(o.key("buyer_operational_key")?)?;
+            let wallet_id = o.key("buyer_wallet_id")?.hex()?;
+            if o.key("buyer_wallet_identity_version")?.u64()? != 2 {
+                return Err(Error::Malformed);
+            }
+            Some(BuyerWalletIdentity::Stable {
+                wallet_id,
+                operational_key,
+                generation,
+            })
+        } else if o.has("buyer_wallet_pubkey") {
+            Some(BuyerWalletIdentity::LegacyPublicKey(ed(
+                o.key("buyer_wallet_pubkey")?
+            )?))
         } else {
             None
         };
         let daughter_release = o.key("daughter_release")?.hex()?;
-        let endpoint = Origin::decode(o.key("endpoint")?)?;
+        let endpoint = o.key("endpoint")?.hex()?;
         let inference = o.key("inference")?.bool()?;
         let policy = if o.has("inference_policy_sha256") {
             Some(o.key("inference_policy_sha256")?.hex()?)
@@ -900,7 +1089,7 @@ impl Record for Session {
         let inference = match (inference, buyer, policy, capsule) {
             (false, None, None, None) => None,
             (true, Some(b), Some(p), Some(c)) => Some(SessionInference {
-                buyer_wallet_pubkey: b,
+                buyer_wallet: b,
                 recovery_capsule_sha256: c,
                 inference_policy_sha256: p,
             }),
@@ -1856,7 +2045,6 @@ pub struct NetworkRelease {
     pub market_package_vector: crate::sbc3::Vector,
     pub service_package: Hash,
     pub order_package: Hash,
-    pub sponsor: A64,
     pub order_selected_code_id: Hash,
     pub order_code_hash: Hash,
     pub order_descriptor_hash: Hash,
@@ -1868,7 +2056,6 @@ impl NetworkRelease {
         ServiceBinding {
             service_package: self.service_package,
             order_package: self.order_package,
-            sponsor: self.sponsor,
         }
     }
 }
@@ -1886,24 +2073,21 @@ impl Record for NetworkRelease {
             &self.order_selected_code_id,
         );
         canon::hex(w.key("service_package"), &self.service_package);
-        canon::hex(w.key("sponsor"), &self.sponsor);
         w.end();
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let mut o = r.obj()?;
         let v = NetworkRelease {
-            market_package_vector: o.key("market_package_vector")?.hex()?,
+            market_package_vector: market_packages(o.key("market_package_vector")?)?,
             network: o.key("network")?.hex()?,
             order_code_hash: o.key("order_code_hash")?.hex()?,
             order_descriptor_hash: o.key("order_descriptor_hash")?.hex()?,
             order_package: o.key("order_package")?.hex()?,
             order_selected_code_id: o.key("order_selected_code_id")?.hex()?,
             service_package: o.key("service_package")?.hex()?,
-            sponsor: o.key("sponsor")?.hex()?,
         };
         o.end()?;
-        zero_sponsor(&v.sponsor)?;
         Ok(v)
     }
 }
@@ -2294,7 +2478,7 @@ impl Record for Decision {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaseDelivered {
     pub decision: Decision,
-    pub order_init: OrderInit,
+    pub order_init: OrderInitV2,
     pub lease_nonce: [u8; 32],
     pub delivery: Delivery,
     pub evidence: DeliveryEvidence,
@@ -2318,7 +2502,7 @@ impl Record for LeaseDelivered {
             delivery: Delivery::decode(o.key("delivery")?)?,
             evidence: DeliveryEvidence::decode(o.key("evidence")?)?,
             lease_nonce: o.key("lease_nonce")?.hex()?,
-            order_init: OrderInit::decode(o.key("order_init")?)?,
+            order_init: OrderInitV2::decode(o.key("order_init")?)?,
         };
         o.end()?;
         Ok(v)

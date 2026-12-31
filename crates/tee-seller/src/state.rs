@@ -1,23 +1,31 @@
+use crate::calls;
 use crate::evidence;
+use crate::network::code::Selected;
 use crate::policy_opening::{policy_opening, PolicyOpening};
 use crate::stream_opening::{ExtendedStream, S1_FIELD};
+use crate::Funds;
 use ed25519_dalek::{Signature, VerifyingKey};
 use rand_core::{OsRng, RngCore};
-use sandbox_records::protected::AppraisalTime;
+use sandbox_records::{protected::AppraisalTime, Record as _};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tee_confidential_verify::release_profile;
-use tee_market_api::economics;
+use tee_market_api::{cert_status, economics, Decode as _, Encode as _, Rates, Tmu5};
+use tee_miner_provider_api::endpoint::{endpoint_host, host_port};
+use tee_miner_provider_api::form;
+use tee_miner_provider_api::prices::{self, PriceList as _};
+use tee_miner_provider_api::sale::Sale;
 use tee_miner_provider_api::seller_config::{
     self, PairConfig as PricesConfig, SellerConfig as Config,
 };
@@ -29,7 +37,7 @@ pub struct Identities {
     pub tls_spki_sha256: [u8; 32],
     pub parameters: [u8; 64],
     pub verifier: [u8; 64],
-    /// M K1: the (model, flags 0) Book address of the model with this SHA-256.
+    /// M K1: the Book address of the canonical model name and the pricing method.
     pub book: BookOf,
     /// The contract with the deployer and miner code (`tee.release.admitted`, P17).
     pub releases: [u8; 64],
@@ -37,10 +45,47 @@ pub struct Identities {
     pub platform: String,
 }
 
-/// M K1: the Book address of the model with this SHA-256, `None` for a model without one.
-pub type BookOf = Arc<dyn Fn(&[u8; 32]) -> Option<[u8; 64]> + Send + Sync>;
+/// M K1: the Book address of the canonical model name and the pricing method, `None` for a model without one.
+pub type BookOf = Arc<dyn Fn(&str, u64) -> Option<[u8; 64]> + Send + Sync>;
+/// B13: the event's exact name must bind its hash; `flags` is the pricing method.
+pub(crate) fn created_book(data: &Value) -> Option<(&str, u64)> {
+    let name = data["model_name"].as_str()?;
+    let flags = data["flags"].as_u64()?;
+    if tee_market_api::ModelName::new(name.as_bytes()).is_none()
+        || flags >= prices::METHODS
+        || decode_hex::<32>(data["model_hash"].as_str()?).ok()?
+            != <[u8; 32]>::from(Sha256::digest(name.as_bytes()))
+    {
+        return None;
+    }
+    Some((name, flags))
+}
 
-/// P3, P17: the name under which the seller keeps a book or an endpoint that
+#[test]
+fn book_creation_name_is_canonical_and_hash_bound() {
+    let name = "Org/Model-v1.2";
+    let good = serde_json::json!({
+        "flags": 0,
+        "model_hash": hex::encode(Sha256::digest(name)),
+        "model_name": name,
+    });
+    assert_eq!(created_book(&good), Some((name, 0)));
+    for wrong in ["org/Model-v1.2", "Org/Model-v1.2 ", ""] {
+        let mut event = good.clone();
+        event["model_name"] = serde_json::json!(wrong);
+        assert!(created_book(&event).is_none());
+    }
+    let mut event = good.clone();
+    event["flags"] = serde_json::json!(7);
+    assert_eq!(created_book(&event), Some((name, 7)));
+    event["flags"] = serde_json::json!(8);
+    assert!(created_book(&event).is_none());
+    event = good;
+    event.as_object_mut().unwrap().remove("model_name");
+    assert!(created_book(&event).is_none());
+}
+
+/// P3, P17: the name under which the seller keeps an endpoint that
 /// no `config` of this start names, known only by the SHA-256 in its events;
 /// no model ID and no canonical endpoint has a space (T §4).
 pub(crate) const UNNAMED: &str = "sha256 ";
@@ -54,7 +99,8 @@ pub struct Fees {
     /// The stream contract's rent for one day.
     pub rent_per_day: u128,
     pub payout: u128,
-    /// One required `market.closed` report per invoice, even with zero payment.
+    /// What the deal pays for the Book's report of one request with a short price list (S3);
+    /// `report` gives it for each list.
     pub invoice_report: u128,
     /// `work_fee`, of one work delivery.
     pub work: u128,
@@ -64,23 +110,75 @@ pub struct Fees {
 
 impl Fees {
     /// The fixed input amounts checked by the pinned market contracts.
-    pub const MARKET: Self = Self {
-        rent_per_day: tee_market_api::RENT_BYTES * 86_400,
-        payout: tee_market_api::PAYOUT_FEE,
-        invoice_report: tee_market_api::ROUTE,
-        work: tee_market_api::STREAM_REPORT_COST,
-        deploy: tee_market_api::INIT_FEE + tee_market_api::CALLBACK_FEE,
-    };
-
-    /// `rent_fee` of a deal with these times.
-    pub fn rent(&self, closing_s: u64, idle_s: u64) -> u128 {
-        economics::stream_rent(self.rent_per_day, closing_s.saturating_add(idle_s))
-            .unwrap_or(u128::MAX)
+    pub fn market() -> Self {
+        Self {
+            rent_per_day: (tee_market_api::RENT_BYTES + tee_market_api::STREAM_EXTRA_RENT_BYTES)
+                * 86_400,
+            payout: tee_market_api::PAYOUT_FEE,
+            invoice_report: report_funding(&one_price(), 1, false),
+            work: tee_market_api::STREAM_REPORT_COST,
+            deploy: tee_market_api::INIT_FEE + tee_market_api::CALLBACK_FEE,
+        }
     }
+
+    /// G8, S3: what a deal with these prices keeps for the Book's report of `rows` requests;
+    /// `covered`: the deal is the covered purchase of a Sandbox order.
+    pub fn report(&self, rates: &Rates, rows: usize, covered: bool) -> u128 {
+        self.invoice_report
+            .saturating_add(report_funding(rates, rows, covered))
+            .saturating_sub(report_funding(&one_price(), 1, false))
+    }
+}
+
+/// The shortest price list.
+fn one_price() -> Rates {
+    Rates {
+        text_sha256: [0; 32],
+        lines: vec![tee_market_api::RateLine {
+            kind: 0,
+            size: 0,
+            variant: 0,
+            up_to: 0,
+            price: 1,
+        }],
+    }
+}
+
+/// G8, S3: the most that the Book's report of `rows` requests takes from a deal: each request uses
+/// every price kind at its highest price.
+fn report_funding(rates: &Rates, rows: usize, covered: bool) -> u128 {
+    use tee_market_api::{InvoiceList, InvoiceRow, LineCount};
+    if rows <= 1 {
+        return economics::first_book_report_funding_with_coverage(rates, covered);
+    }
+    let lines = &rates.lines;
+    let mut dearest = BTreeMap::new();
+    for (line, rate) in lines.iter().enumerate() {
+        let highest = dearest.entry(rate.key()).or_insert(line);
+        if lines[*highest].price < rate.price {
+            *highest = line;
+        }
+    }
+    let count = |line| LineCount {
+        line: line as u16,
+        count: u32::MAX,
+    };
+    let row = InvoiceRow {
+        n: 1,
+        first_token_ms: 0,
+        generation_ms: 0,
+        status: 1,
+        code: 200,
+        usage: dearest.into_values().map(count).collect(),
+    };
+    let rows = vec![row; rows];
+    economics::book_report_funding_with_coverage(rates, &InvoiceList { rows }, covered)
 }
 
 #[derive(Clone, Debug)]
 pub struct Event {
+    /// Native position across account queries. Empty for adapters without a cursor.
+    pub chain_order: String,
     /// Unique opaque identity from the authenticated chain adapter.
     pub id: Vec<u8>,
     pub source: [u8; 64],
@@ -113,8 +211,13 @@ pub struct Admission {
     pub model: String,
     pub context: [u8; 32],
     pub stream: bool,
+    /// T section 10.6: what the deal sells, with the bytes of the offer's text.
+    pub sale: Arc<Sale>,
+    pub offer_text: Arc<[u8]>,
     pub body: Vec<u8>,
     pub cost: u128,
+    /// The path under the provider's URL and the content type of an operation beside chat.
+    pub operation: Option<(String, String)>,
 }
 impl fmt::Debug for Admission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -153,8 +256,8 @@ impl WalletCall {
 pub enum BookAccount {
     /// No account at the address.
     Absent,
-    /// A funded account without code.
-    Uninitialized,
+    /// An account without code and its SHELL, which anyone can have sent.
+    Uninitialized { shell: u128 },
     /// An account with code. Its K1 address follows from that code, so it is the book's.
     Initialized,
 }
@@ -205,6 +308,11 @@ pub enum Action {
     SaleCapacity {
         body: Value,
     },
+    /// P15: `POST /v1/invoice` for an empty bill; the last one ends the deal (S5).
+    Bill {
+        stream: [u8; 64],
+        last: bool,
+    },
     /// T section 10.9: `PUT /v1/tool/admitted` with this `probe_claim` body.
     ProbeClaim {
         body: Value,
@@ -237,6 +345,7 @@ impl SellerError {
             "closed" => {
                 "the request number is used, or the deal is closing or has no handover".into()
             }
+            "not_found" => "the deal has no such protected request".into(),
             _ => "the seller registration, clock or event view is not ready".to_owned(),
         };
         json!({"error":{"code":self.code,"message":message}})
@@ -285,64 +394,21 @@ mod outcome_tests;
 
 #[cfg(test)]
 #[path = "offer_tests.rs"]
-mod offer_tests;
+pub(crate) mod offer_tests;
 
 #[cfg(test)]
 #[path = "endpoint_tests.rs"]
 mod endpoint_tests;
-
-#[cfg(test)]
-#[test]
-fn p10_reads_of_foreign_deals_keep_no_early_events_and_no_seen_ids() {
-    use support::*;
-    let mut s = test_seller();
-    let seen = s.0.seen().len();
-    // 500 distinct foreign deals, then one of them 500 times again.
-    for n in (0..500u16).chain([7; 500]) {
-        let mut other = [0x77; 64];
-        other[..2].copy_from_slice(&n.to_be_bytes());
-        let mut fields = deal_fields(other);
-        fields["seller_wallet"] = json!(hex::encode([0x99u8; 64]));
-        let read = vec![
-            Event {
-                id: [b"handover".as_slice(), &other].concat(),
-                source: other,
-                name: "tee.stream.handover".into(),
-                data: handover(),
-                block_time: NOW,
-            },
-            Event {
-                id: [b"deployed".as_slice(), &other].concat(),
-                source: BOOK,
-                name: "tee.stream.deployed".into(),
-                data: pack(&fields),
-                block_time: NOW,
-            },
-        ];
-        s.apply_read(NOW * 1000, NOW * 1000, read).unwrap();
-    }
-    assert!(s.0.directory().early.is_empty());
-    assert_eq!(s.0.seen().len(), seen);
-}
-
-/// N2: `closing_s` is at least the inference request limit of T §17 and the
-/// delivery margin of G5, 900 s; a `market` object below it is malformed.
-#[cfg(test)]
-#[test]
-fn n2_a_market_closing_time_below_900_s_is_malformed() {
-    let mut market = support::market();
-    market["closing_s"] = json!(899);
-    assert!(matches!(parse_market(&market), Err(error) if error.code == "malformed"));
-    market["closing_s"] = json!(900);
-    assert_eq!(parse_market(&market).unwrap().closing_s, 900);
-}
 
 /// N2: `market` has exactly its six fields; with `view_lag_s` or any other
 /// field it is malformed.
 #[cfg(test)]
 #[test]
 fn n2_a_market_with_another_field_is_malformed() {
-    assert_eq!(parse_market(&support::market()).unwrap().closing_s, 1200);
+    assert_eq!(
+        parse_market(&support::market()).unwrap().offer_lifetime_s,
+        300
+    );
     for field in ["view_lag_s", "other"] {
         let mut market = support::market();
         market[field] = json!(10);
@@ -353,7 +419,7 @@ fn n2_a_market_with_another_field_is_malformed() {
 #[cfg(test)]
 pub(crate) fn test_seller() -> Seller {
     use support::*;
-    Seller::new(
+    let mut s = Seller::new(
         Identities {
             wallet: WALLET,
             wallet_address: SELLER_WALLET,
@@ -373,7 +439,11 @@ pub(crate) fn test_seller() -> Seller {
             deploy: DEPLOY_FEE,
         },
     )
-    .unwrap()
+    .unwrap();
+    let (wasm, data) = selected(0, false);
+    assert!(s.verifier_executable(&wasm));
+    clock_tests::event(&mut s, VERIFIER, "avm.account.init", data);
+    s
 }
 
 /// The offers of one book, keyed by endpoint.
@@ -387,7 +457,11 @@ type BookOffers = Arc<Mutex<BTreeMap<String, OfferState>>>;
 #[derive(Default)]
 struct Known {
     pairs: BTreeSet<(String, String)>,
+    /// P3, T section 10.9: the pairs that take no new request now.
+    unqualified: BTreeSet<(String, String)>,
     books: BTreeMap<String, [u8; 64]>,
+    /// The pricing method of each book in `books`.
+    methods: BTreeMap<String, u64>,
     offers: BTreeMap<String, BookOffers>,
     /// P8: the requests admitted for each endpoint since the start.
     admissions: BTreeMap<String, Arc<AtomicU64>>,
@@ -401,7 +475,6 @@ struct Known {
 struct Tuning {
     pause_threshold: PauseThreshold,
     recovery_share_percent: u32,
-    deal_ahead: u32,
     rank_window_s: u32,
 }
 #[derive(Deserialize)]
@@ -414,9 +487,8 @@ struct PauseThreshold {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Market {
+    invoice_s: u32,
     offer_lifetime_s: u32,
-    closing_s: u32,
-    stream_idle_s: u32,
     book_keep: u64,
     top_up: u64,
     /// G8, N2: the commission in hundredths of a percent, at most 10,000.
@@ -462,6 +534,18 @@ struct OfferState {
     funds: Option<u128>,
     /// P8, B §2: the offer version and when the Book actually stored it.
     stored: Option<StoredVersion>,
+    /// P2: the rates of the `sell` of the stored version.
+    stored_rates: Option<Rates>,
+    /// M B1, P8: the latest signed expiry of the versions that the Book
+    /// stored, also after a withdrawal: no later version ends before it.
+    horizon: u64,
+    /// T §10.10: the end of the pair's evidence, known once the core refused a protected offer that
+    /// would end after it.
+    evidence_end: Option<u64>,
+    /// B1: the `signed_at` of the latest version that the Book deleted. `signed_at` strictly
+    /// increases for a pair, so an event of this version or an earlier one, read again, changes
+    /// nothing.
+    deleted: u64,
     /// P8: the startup withdrawal's wallet event has been read.
     withdrawn_at_start: bool,
     /// P8, P17: the offer key of a withdrawal to be remade, until its wallet send.
@@ -476,6 +560,10 @@ struct OfferState {
     /// its `tee.offer.stored` event: no deal of the wallet, valid
     /// registration and a qualified pair at every observation.
     idle: bool,
+    /// B §2, §3: whether the stored version earns idle credit: the Book stored
+    /// it as eligible and the mining list held its endpoint then. None until
+    /// both accounts show it.
+    earns: Option<bool>,
     /// M P8: the evidence base of a version withdrawn at its signed expiry
     /// because its renewal stayed unproven; the next version waits for
     /// evidence after it.
@@ -489,9 +577,16 @@ impl OfferState {
             .filter(|proof| proof.signed_at == active.signed_at)
     }
 
-    fn standing_slots(&self) -> Option<u64> {
+    /// B2: whether the stored offer ended by this block of the event view. The
+    /// Book leaves none of its slots to a later version and returns its funds.
+    fn ended(&self, view_block_ms: Option<u64>) -> bool {
+        let terms = self.stored.and_then(|stored| stored.terms);
+        terms.is_some_and(|terms| view_block_ms.unwrap_or(0) / 1000 >= terms.expires_at)
+    }
+
+    fn standing_slots(&self, view_block_ms: Option<u64>) -> Option<u64> {
         let funds = self.funds?;
-        if funds == 0 {
+        if funds == 0 || self.ended(view_block_ms) {
             return Some(0);
         }
         let slots = funds.checked_div(self.stored?.terms?.backing)?;
@@ -509,8 +604,6 @@ struct StoredVersion {
 struct StoredTerms {
     backing: u128,
     expires_at: u64,
-    prices: [u64; 3],
-    context_length: u64,
 }
 
 impl StoredTerms {
@@ -518,8 +611,6 @@ impl StoredTerms {
         Some(Self {
             backing: amount(body, "slot_backing").ok()?,
             expires_at: body["expires_at"].as_u64()?,
-            prices: serde_json::from_value(body["offer"]["prices"].clone()).ok()?,
-            context_length: body["offer"]["context_length"].as_u64()?,
         })
     }
 }
@@ -542,6 +633,9 @@ struct Offer {
     /// stores it: it reserves no slot, and the pair's next version is due by
     /// new terms or its renewal.
     refused: bool,
+    /// P8: the most deals of its pair that were open at once since it was signed; with fewer, a
+    /// slot came back.
+    deals: u64,
 }
 
 struct ProtectedOffer {
@@ -560,15 +654,17 @@ struct Deal {
     buyer: [u8; 32],
     /// P16: the buyer's box key of the deal's terms.
     buyer_box: [u8; 32],
-    prices: [u64; 3],
-    length: u32,
-    idle_s: u64,
-    /// S1: the deal's closing time, which bounds its view lag (P10).
-    closing_s: u64,
+    /// S1: the deal's rates, of an ordinary deal once the `tee.stream.rates`
+    /// event is read that follows its deploy event (B5).
+    rates: OnceLock<Rates>,
+    /// The rates with their text.
+    sale: OnceLock<(Arc<Sale>, Arc<[u8]>)>,
     /// S1: the deal's commission rate (G8).
     commission_bp: u32,
     /// X6: the protected profile frozen in S1.
     protected_profile: Option<[u8; 32]>,
+    /// X7: S1 is of a covered order.
+    covered: bool,
     state: Mutex<DealState>,
 }
 #[derive(Default)]
@@ -581,20 +677,34 @@ struct DealState {
     /// P2, P16: handed over earlier; a handover with the current address is
     /// not sent yet.
     address_due: bool,
-    /// P16: that handover is asked for or waits for its send.
+    /// P16: a handover is asked for or waits for its send.
     address_asked: bool,
-    /// P8: the event view took this deal's handover fee from the count.
-    fee_counted: bool,
-    last_activity: u64,
-    ends_at: Option<u64>,
+    /// S5: the chain time of the seller's last message that the stream contract accepted.
+    last_message: u64,
+    /// P15: when the last empty bill was asked for.
+    billed_at: u64,
+    /// P15: an empty bill waits for the miner's signature.
+    bill_asked: bool,
+    /// S5: a `close` was accepted; the last bill ends the deal.
+    closing: bool,
+    /// P10: the deal ended; it is kept until its last running request finishes.
+    ended: bool,
+    /// P7, P8, P15: a native rent refusal of close suspends
+    /// admission and releases the slot until the account can pay again.
+    close_unpaid: bool,
     close_sent: bool,
-    final_close_sent: bool,
-    /// P3, P17: the `close` with `reason = key_change` was sent; the deal
-    /// admits no request any more.
-    ending: bool,
+    /// P15: when the last bill was asked for; the deal admits no request any more.
+    last_billed_at: Option<u64>,
+    /// P12: terminal records settle before a local close or handoff.
+    draining: bool,
+    /// P3, P17: its route or this miner's key goes, or it is a deal of another key. It admits no
+    /// request any more, also when the pair returns before the last receipt settles.
+    end_after_drain: bool,
     /// P8, P10: its stream has a `tee.stream.failed` event; the deal was not
     /// created (B5).
     failed: bool,
+    /// P8: the probe of its pair runs in the slot of this deal.
+    probed: bool,
     funding_count: u64,
     /// G8, X1: the stream's native SHELL balance in the authenticated account
     /// read after the latest event view; none when unknown.
@@ -606,6 +716,7 @@ struct DealState {
     floor: u64,
     pending: BTreeMap<u64, Pending>,
     /// P3: this deal's certificates not yet on chain.
+    completion_sequence: u64,
     unsent: BTreeMap<u64, Unsent>,
 }
 struct Pending {
@@ -614,9 +725,12 @@ struct Pending {
     /// P8, P10: an additional parallel request of its deal, admitted from an
     /// unpromised slot of `Shared::pool` that it holds while it runs.
     extra: bool,
-    /// T §10.6: its answer is fully delivered, so it no longer runs; its
-    /// money and certificate stay pending until its receipt is read.
+    /// T §10.6, §10.7: its answer is fully delivered, or the miner ended it
+    /// with an unknown outcome, so it no longer runs; its money and
+    /// certificate stay pending until its receipt is read.
     delivered: bool,
+    /// P3, P10: only the number and exposure remain after restart or an unknown outcome.
+    reservation_only: bool,
 }
 /// P8: one pair's distinct reservations in the common local pool, and its
 /// running requests (T section 9.1).
@@ -642,11 +756,13 @@ impl Reserved {
             .saturating_add(self.deals)
     }
 }
-/// P8: the reservations of every pair, in total and for each provider.
+/// P8: the reservations of every pair, in total and for each provider's
+/// quota pool.
 #[derive(Default)]
 struct Reservations {
     pairs: BTreeMap<(String, String), Reserved>,
     total: u64,
+    /// By the host of the provider's endpoint, whose endpoints share one pool.
     providers: BTreeMap<String, u64>,
     /// P8: a stored offer whose funds this start has not reconciled yet.
     unknown: bool,
@@ -662,22 +778,30 @@ impl Reservations {
             .or_default();
         pair.unresolved = pair.unresolved.saturating_add(slots);
         self.total = self.total.saturating_add(slots);
-        let sum = self.providers.entry(provider.to_owned()).or_default();
+        let host = endpoint_host(provider).to_owned();
+        let sum = self.providers.entry(host).or_default();
         *sum = sum.saturating_add(slots);
     }
 }
 /// P8, P10: what all reservations leave unpromised of C_local and of each
-/// provider's limit, and the additional parallel requests running in it.
+/// provider pool's limit, and the additional parallel requests running in it.
 #[derive(Default, Clone)]
 struct Pool {
     limit: u64,
     extra: u64,
-    /// For each provider: its limit and its running additional requests.
+    /// For each host: its pool's limit and its running additional requests.
     providers: BTreeMap<String, (u64, u64)>,
 }
 /// A certificate not yet on chain, kept in the seller program's own state
 /// (P3, T §10.12, §15), with the receipt of its request in memory only (P11).
 struct Unsent {
+    // Already used by #14. Preserve these bytes only as part of an unresolved W1.
+    settled: bool,
+    // P12: request numbers are chosen by the buyer. Never use them for FIFO.
+    signed: Option<[u8; 64]>,
+    sequence: u64,
+    completed_ms: u64,
+    due: bool,
     call: WalletCall,
     /// The sealed request cost before the invoice report route.
     cost: u128,
@@ -689,12 +813,33 @@ struct Unsent {
 /// The deals of this seller and what waits for a deal not read yet.
 #[derive(Default)]
 struct Directory {
+    admissions: BTreeMap<[u8; 64], BTreeMap<u64, u128>>,
     deals: BTreeMap<[u8; 64], Arc<Deal>>,
     /// P10: handovers and fundings read before their deal's deployment.
     early: BTreeMap<[u8; 64], Vec<Event>>,
     /// P3: restored certificates of a deal not rebuilt from the chain yet.
     restored: BTreeMap<[u8; 64], BTreeMap<u64, Unsent>>,
 }
+/// 3.1: the events whose last one counts or which name something else. After an older one that was
+/// missing they count again, in their order; each has the same effect again.
+pub(crate) fn repeats(name: &str) -> bool {
+    matches!(
+        name,
+        "tee.params.tuning"
+            | "tee.params.market"
+            | "tee.release.retiring"
+            | "tee.code.selected"
+            | "tee.registration_v2"
+            | "tee.verifier.times"
+            | "tee.machine"
+            | "tee.offer.stored"
+            | "tee.offer.deleted"
+            | "tee.request.closed"
+            | "tee.stream.failed"
+            | "tee.stream.ended"
+    )
+}
+
 /// The values that chain reads, the event view and the miner's status set.
 /// A request reads the ones it needs from `Shared::gate` and
 /// `Shared::registered_until`, never under this lock (P18).
@@ -709,36 +854,45 @@ struct Program {
     status_read_sequence: u64,
     /// P8: the sequence of the last status read that replaced `status`.
     status_accepted: u64,
+    // W3, R2: keep the wallet's latest event even after replacement or expiry.
+    latest_registration: Option<(u64, String, [u8; 32])>,
     registration: Option<Registration>,
     tuning: Option<Tuning>,
     market: Option<Market>,
     books_ready: BTreeSet<String>,
     /// P7: the models whose book has a native account read pending, or reads initialized.
     books_checking: BTreeSet<String>,
-    /// P7: the models whose absent book this run funded; it is not funded again while its
-    /// account still reads absent.
-    books_funded: BTreeSet<String>,
-    /// P7, P19: unresolved deployments, with the original node and message hash when known.
-    books_deploying: BTreeMap<String, Option<(String, String)>>,
+    /// P7: what the seller wallet paid of a model's book for its opening, also before this start;
+    /// it is not paid again until its account shows that money.
+    books_funded: BTreeMap<String, u128>,
+    /// P7, G8: the top-up of a Book that has no outcome yet; no other goes out before that.
+    books_paying: BTreeMap<[u8; 64], u128>,
+    /// P7, P19: unresolved deployments: the time after the send in ms, and the original node and
+    /// message hash when known.
+    books_deploying: BTreeMap<String, (u64, Option<(String, String)>)>,
     admitted: VecDeque<Value>,
     /// T §10.13, M K3: the exact `measurements` bytes of each admitted
-    /// release of the platform, opened from the proved event's linked input.
+    /// release of the platform, from the `tee.release.body` of its event.
     measurements: BTreeMap<[u8; 32], Vec<u8>>,
-    /// M K3: the `measurements` of the platform's releases of each proved
-    /// `tee.release.added` entry, before their admission.
-    added: BTreeMap<[u8; 32], Vec<u8>>,
     /// P17: the `effective_at` of each critical change of the miner's
     /// platform: of the opened current selection (K4) and of the historical
-    /// `tee.policy` notices of earlier selections.
+    /// `tee.code.selected` notices of earlier selections.
     critical: BTreeSet<u64>,
     /// K4, P17: the verifier's newest successful code selection, its
-    /// `selected_code_id`, its `code_hash`, and its authenticated opening
+    /// `selected_code_id`, the package of its code, and its authenticated opening
     /// once supplied. A selection without its opening refuses the affected
     /// operation.
     selection: Option<([u8; 32], [u8; 32], Option<PolicyOpening>)>,
+    /// K4: the place of that selection in the chain; an earlier one, read again, replaces nothing.
+    selected_order: String,
+    /// K4, P17: by the package of its code each selection until that code is read, then `None`. A
+    /// critical change of an earlier one still counts, so the current one opens after all are read.
+    codes: BTreeMap<[u8; 32], Option<Selected>>,
     /// K4, T §15: the openings of the exact public verifier executables of
-    /// the approved release, by code hash; the raw WASM is not kept.
+    /// the approved release, by the package of the code; the raw WASM is not kept.
     openings: BTreeMap<[u8; 32], PolicyOpening>,
+    /// T §15: the package of the previous selection, whose opening stays.
+    previous: Option<[u8; 32]>,
     /// P17: the first registration of each miner key of the seller wallet.
     first_registered: BTreeMap<[u8; 32], u64>,
     /// P3: the releases with a `tee.release.retiring` event.
@@ -749,7 +903,7 @@ struct Program {
     accepted_critical_at: u64,
     /// P17: the last body for `PUT /v1/tool/admitted`.
     admitted_sent: Option<Value>,
-    /// P17: a start or a new `tee.release.admitted` or `tee.policy` event of
+    /// P17: a start or a new `tee.release.admitted` or `tee.code.selected` event of
     /// the miner's platform asks for the body to be sent.
     admitted_due: bool,
     guest_ms: u64,
@@ -762,10 +916,15 @@ struct Program {
     /// P10: the newest block's time of the event view's reads, in
     /// milliseconds.
     view_block_ms: Option<u64>,
+    /// G8: the finalized time of the next balance read of each Book and other account of the
+    /// seller wallet. An event of the account, or a call of the wallet to it, makes it due at once.
+    balance_due: BTreeMap<[u8; 64], u64>,
     /// P10: the guest kernel's monotonic clock, in milliseconds, at the last
     /// event view read that brought a block newer than every block of its
     /// earlier reads.
     view_fresh_ms: Option<u64>,
+    /// 3.1: the event view lacks events that are read later.
+    view_incomplete: bool,
     /// P8, P10, P13, P17: the guest clock is set: a setting succeeded and
     /// none failed since. Offers, the admitted body and admission need it.
     clock_set: bool,
@@ -790,7 +949,7 @@ struct Program {
     unpaid_at: Option<u64>,
     /// P4, P19: what the refusal of the pending `verify` holds P4 for.
     hold: Option<Hold>,
-    /// P4, P19: a `config`, or a `tee.policy` or `tee.release.admitted` event
+    /// P4, P19: a `config`, or a `tee.code.selected` or `tee.release.admitted` event
     /// of the miner's platform, came since the pending `verify` was built.
     config_since: bool,
     policy_since: bool,
@@ -801,22 +960,34 @@ struct Program {
     /// T section 10.9, M P8: the live claim of each provider's probe group,
     /// held until the core answers its outcome.
     probe_claims: BTreeMap<String, ProbeClaim>,
-    /// T section 10.9: the last claim's preceding group IDs and status
-    /// read. Recovery can try again on the next read, even after deferral.
+    /// T section 10.9: the group IDs before the last higher trial, and the
+    /// status read of the last claim. A deferred recovery can try again on
+    /// the next read.
     claimed_after: BTreeMap<String, (Vec<Value>, u64)>,
-    /// T section 10.9 and section 18 (probe before `sell`): the model of
-    /// each provider's claimed higher trial, with its group once it ended;
-    /// until a later group of the pair fails, the pair keeps its prior
-    /// qualified bound.
-    trials: BTreeMap<String, (String, Option<Value>)>,
-    /// Last provider granted a claim; rotate at the next existing trigger.
-    last_probe_provider: Option<String>,
+    /// T section 10.9 and section 18 (probe before `sell`): the level of the
+    /// claimed higher trial of each (provider, model) pair; until a later group
+    /// of the pair fails, the pair keeps its prior qualified bound.
+    trials: BTreeMap<(String, String), u64>,
+    /// T section 10.9 "reduce/defer": the level of each host's last failed
+    /// trial, until a later trial passes or a `config`.
+    failed_trials: BTreeMap<String, u64>,
+    /// T section 10.9 "reduce/defer": the groups in a row that failed for each
+    /// (provider, model) pair.
+    failed_rows: BTreeMap<(String, String), FailedRow>,
+    /// P3, T section 10.9: the (provider, model) pairs whose model the provider
+    /// did not have at a probe group, until a later group passes.
+    gone: BTreeSet<(String, String)>,
+    /// T section 10.9: how often the probes of a provider were claimed anew.
+    reclaimed: BTreeMap<String, u32>,
     /// A terminal claim requires a later status read before another claim.
     probe_refresh_after: Option<u64>,
     /// T section 10.9: the (provider, model) pairs of the renewal rechecks
     /// answered since the last status read; each pending entry keeps the
     /// prior pass until that later status read.
     rechecked: BTreeSet<(String, String)>,
+    /// X6: the guest second at which the core last refused the protected
+    /// evidence of each (provider, model) pair.
+    evidence_refused: BTreeMap<(String, String), u64>,
     /// M P8: the guest second at which a certified paid response of each
     /// (model, provider) was last kept; renewal reuses normal requests.
     served: BTreeMap<(String, String), u64>,
@@ -825,11 +996,29 @@ struct Program {
     /// claim holds new capacity.
     probes_reconciled: bool,
 }
+/// T section 10.9: how long, in seconds, a failed pair waits for its next group
+/// after the first, second and third failed one in a row and after each later one;
+/// the last pause takes the place of the fourth when a group of the row cost money.
+const PROBE_PAUSES: [u64; 5] = [1, 5, 15, 60, 600];
+
+/// T section 10.9: groups of a pair that failed in a row, at one level of its host.
+#[derive(Default)]
+struct FailedRow {
+    /// The request ID of the latest one, and how many there are.
+    latest: Value,
+    groups: usize,
+    /// One of them cost the seller money.
+    paid: bool,
+    level: u64,
+}
+
 /// T section 10.9: a claim of `slots` unpromised local slots for a probe
 /// group of `model` at the proposed `total`; `due` until it is sent for this
 /// status read.
 struct ProbeClaim {
     model: String,
+    /// P8: the deal whose own slot the probe takes in place of an unpromised one.
+    deal: Option<Arc<Deal>>,
     id: u64,
     total: u64,
     slots: u64,
@@ -840,6 +1029,22 @@ struct ProbeClaim {
     /// pending, the pair keeps its prior qualification.
     recheck: bool,
     due: bool,
+    /// The monotonic time at which its group was last claimed anew.
+    claimed_ms: u64,
+}
+
+/// The step by which the pause before a silent probe group is claimed anew grows.
+const PROBE_AGAIN: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A new seller process must not alias an old completed claim in a surviving
+/// miner. Polls retain the exact generated ID.
+fn claim_id(claims: &BTreeMap<String, ProbeClaim>) -> u64 {
+    loop {
+        let id = OsRng.next_u64();
+        if id != 0 && !claims.values().any(|claim| claim.id == id) {
+            return id;
+        }
+    }
 }
 
 /// P19: a call of the seller program sent through the seller wallet that
@@ -848,34 +1053,72 @@ struct Flight {
     call: WalletCall,
     /// P7, P16: the wallet's acceptance has been applied.
     wallet_accepted: bool,
-    /// Its `tee.wallet.sent` (W1) was read.
+    /// The newest block time read when it was made.
+    made: u64,
+    /// W1: its `tee.wallet.sent` has been read.
     executed: bool,
     /// Its refusal's status, or `NEVER_RAN`, and what it waits for before it
     /// goes out again.
     refused: Option<(u64, Wait)>,
+    /// P19: recovery can see a refusal before the view reaches its position.
+    refusal_order: String,
     /// P19: executed, past its `expire_at` and without an outcome; it stays
     /// in flight until its native outcome is read.
+    /// P10: sent before this start, so its event can be older than the event view.
+    restored: bool,
+    /// P19: past its `expire_at` and without an outcome, or restored; it stays in flight
+    /// until its native outcome or the proof that it never ran is read.
     unresolved: bool,
-    /// B1, P8: a `withdraw` made while the book held its offer; a `withdraw`
-    /// without an offer has no outcome event.
-    withdraws_stored: bool,
+    /// B1, P8: the version this withdrawal names, including a deletion
+    /// already observed before the wallet send.
+    withdrawal: Option<Withdrawal>,
+}
+
+#[derive(Clone, Copy)]
+enum Withdrawal {
+    Stored(u64),
+    Deleted,
+}
+impl Flight {
+    /// P19: compare blocks. The guest clock only numbers calls.
+    fn precedes(&self, block_time: u64) -> bool {
+        self.made <= block_time
+    }
+
+    /// P19: the account that refused it cannot pay its storage rent.
+    fn unpaid(&self) -> bool {
+        matches!(
+            self.refused,
+            Some((FROZEN | INSUFFICIENT_BALANCE, Wait::Event))
+        )
+    }
+    /// P7: money for `account`.
+    fn pays(&self, account: &[u8; 64]) -> bool {
+        self.call.to == *account && self.call.method == "receive"
+    }
 }
 /// P19: what a refused call waits for.
 #[derive(Clone, Copy, PartialEq)]
 enum Wait {
-    /// The next event of its contract `to`, for a stream contract also a
-    /// `tee.request.closed` of its deal from its book. A frozen contract may
-    /// become active without an event, so its account state ends the wait too.
+    /// P12: a rejection alone names no consumed request. Only a finalized
+    /// usage bit or a linked report resolves the competing group.
+    UsedNumber,
+    /// The next event of its contract `to`. A contract that could not pay its
+    /// storage rent gets its money without an event, so only its account state
+    /// ends the wait then (P7).
     Event,
     /// The first block of the event view newer than this one, in
     /// milliseconds.
     Block(u64),
+    /// A restart: the contract refused the fixed amount of the call as too small, and the same
+    /// amount never covers it.
+    Restart,
 }
 /// P4, P19: what the refusal of a `verify` holds P4 for.
 enum Hold {
     /// The next `config`.
     Config,
-    /// The next `tee.policy` or `tee.release.admitted` event of the miner's
+    /// The next `tee.code.selected` or `tee.release.admitted` event of the miner's
     /// platform.
     Policy,
     /// A restart.
@@ -894,13 +1137,18 @@ pub(crate) const UNPAID: &str = "cannot pay the external: InsufficientBalance";
 /// P19, W1: an external message expires the AVM SDK's default of 300 s after
 /// its `created_at`, which is not later than its ingress nonce.
 pub(crate) const EXTERNAL_EXPIRE_S: u64 = 300;
+/// S5: anyone may end a deal later than this after the seller's last message to its stream.
+const SELLER_SILENCE_S: u64 = 1200;
 /// P9, T §17: the bound of a buyer request body.
 pub(crate) const REQUEST_BODY: usize = 4 * 1024 * 1024;
 /// W1, P19: no refusal: the wallet executed a later nonce first, so AVM never
 /// runs the call (AVM SDK `owner-key-and-external-calls.md`).
 const NEVER_RAN: u64 = 0;
-/// AVM `errors.md`.
+/// AVM `statuses-and-errors.md`.
+const ACCOUNT_NOT_FOUND: u64 = 10;
 const FROZEN: u64 = 12;
+const OUT_OF_FUEL: u64 = 31;
+const INSUFFICIENT_BALANCE: u64 = 56;
 /// §3.2.
 const MALFORMED: u64 = 1002;
 const NOT_ACTIVE: u64 = 1003;
@@ -960,7 +1208,15 @@ fn next_after(call: &WalletCall, status: u64, block: u64, challenge_s: u64) -> N
     let again = Next::Wait(Wait::Block(block));
     let event = Next::Wait(Wait::Event);
     match (call.method.as_str(), status) {
+        // G6: the same amount never covers it.
+        ("challenge" | "verify", OUT_OF_FUEL) => Next::Defect,
+        (_, OUT_OF_FUEL) => Next::Wait(Wait::Restart),
+        // P7: the account's state decides the next payment.
+        ("receive", _) => Next::Defect,
+        ("withdraw", NOT_COVERED) => Next::Wait(Wait::Restart),
         (_, FROZEN) | ("withdraw", _) => event,
+        // P7: the Book or the deal cannot pay its storage rent: its state shows when it can.
+        ("sell" | "handover" | "invoice" | "refusal" | "close", INSUFFICIENT_BALANCE) => event,
         // S9: the stream's money comes with an event of the stream.
         ("handover" | "invoice", NOT_COVERED) => event,
         // V3, V11: a challenge leaves the full verifier only by its lifetime,
@@ -971,11 +1227,12 @@ fn next_after(call: &WalletCall, status: u64, block: u64, challenge_s: u64) -> N
         }
         ("sell", NOT_READY | FULL | BAD_OFFER | NOT_COVERED) => again,
         ("sell" | "invoice", NOT_ACTIVE) => again,
-        // S5: the close for the idle time or the final close follows.
-        ("close", NOT_EXPIRED) if call.body["reason"] == 1 => Next::Done,
-        // The time alone ends it; P15 decides whether the close is due.
-        ("close", NOT_EXPIRED) => again,
+        // The time alone ends it; P15 decides whether the close is due, and reads what the deal
+        // lacks again.
+        ("close", NOT_EXPIRED | NOT_COVERED) => again,
         ("handover" | "invoice" | "refusal" | "close", CLOSED) => Next::Done,
+        // P15 asks for another empty bill while the deal needs one.
+        ("bill", _) => Next::Done,
         _ => Next::Defect,
     }
 }
@@ -991,10 +1248,18 @@ fn hold_after(status: u64) -> Option<Hold> {
     }
 }
 
+// P10: advancing old blocks reset only the monotonic part of the lag.
+fn view_lag(fresh: u64, block: u64, guest: u64, mono: u64) -> u64 {
+    if fresh == u64::MAX {
+        return u64::MAX;
+    }
+    mono.saturating_sub(fresh).max(guest.saturating_sub(block))
+}
+
 impl Program {
     /// K4, P17: the opening of the current selection, applied: a critical
     /// change becomes a mark at its `effective_at`, with no historical
-    /// `tee.policy` notice. An opening whose scope names another platform
+    /// `tee.code.selected` notice. An opening whose scope names another platform
     /// is incompatible and opens nothing, so the selection refuses.
     fn open(&mut self, opening: Option<PolicyOpening>, platform: &str) -> Option<PolicyOpening> {
         let opening = opening.filter(|o| o.scope.split(':').next() == Some(platform))?;
@@ -1002,6 +1267,10 @@ impl Program {
             self.critical.insert(opening.effective_at);
         }
         Some(opening)
+    }
+    /// K4: the code of every selection is read.
+    fn all_read(&self) -> bool {
+        self.codes.values().all(Option::is_none)
     }
     /// P19: a call to `to` with `method` is in flight.
     fn in_flight(&self, to: &[u8; 64], method: &str) -> bool {
@@ -1034,33 +1303,47 @@ impl Program {
             f.call.to == *book
                 && f.call.method == "withdraw"
                 && f.call.provider() == Some(provider)
-                && (stored && f.withdraws_stored || f.refused.is_some())
+                && (stored && f.withdrawal.is_some() || f.refused.is_some())
         })
     }
+    /// P7: the outcome of the `receive` `call`: of the opening funding of the book of `model`, or
+    /// of the last top-up of its account.
+    fn receive_ended(&mut self, call: &WalletCall, model: Option<&String>) {
+        if let Some(model) = model.filter(|m| self.books_funded.get(*m) == Some(&call.value)) {
+            self.books_funded.remove(model);
+        } else if self.books_paying.get(&call.to) == Some(&call.value) {
+            self.books_paying.remove(&call.to);
+        }
+    }
     /// P19: an accept event at `block_time` ends the calls in flight to `to`
-    /// with `method` that were made at or before it. An invoice or a refusal
-    /// is matched only by its `n`.
-    fn accepted(&mut self, to: &[u8; 64], method: &str, key: Option<u64>, block_time: u64) {
-        self.flights.retain(|nonce, f| {
-            let other = key.is_some_and(|n| f.call.body["n"] != n);
-            f.call.to != *to || f.call.method != method || other || block_time < nonce / 1000
-        });
+    /// with `method` that were made at or before it. A settlement names the invoice numbers.
+    fn accepted(&mut self, to: &[u8; 64], method: &str, block_time: u64) {
+        self.flights
+            .retain(|_, f| f.call.to != *to || f.call.method != method || !f.precedes(block_time));
     }
     fn accepted_offer(
         &mut self,
         book: [u8; 64],
         method: &str,
         provider: &str,
-        signed_at: Option<u64>,
-        block_time: u64,
+        signed_at: u64,
     ) -> Option<Value> {
         let mut body = None;
-        self.flights.retain(|nonce, f| {
-            let matches = f.call.to == book
-                && f.call.method == method
-                && f.call.provider() == Some(provider)
-                && nonce / 1000 <= block_time
-                && signed_at.map_or(f.executed, |at| f.call.body["signed_at"] == at);
+        self.flights.retain(|_, f| {
+            if f.call.to != book || f.call.method != method || f.call.provider() != Some(provider) {
+                return true;
+            }
+            let matches = if method == "withdraw" {
+                if !matches!(f.withdrawal, Some(Withdrawal::Stored(at)) if at == signed_at) {
+                    return true;
+                }
+                // B1 and W1 can arrive in either order. The deletion alone
+                // releases the version, but cannot prove a wallet send.
+                f.withdrawal = Some(Withdrawal::Deleted);
+                f.executed
+            } else {
+                f.call.body["signed_at"] == signed_at
+            };
             if matches {
                 body = Some(f.call.body.clone());
             }
@@ -1081,6 +1364,20 @@ impl Program {
         self.unpaid_at
             .is_some_and(|at| self.view_block_ms.unwrap_or(0) <= at)
     }
+    // P3: offer and deal cleanup depends on the wallet's key, even across a TLS renewal.
+    fn current_miner(&self, miner: &[u8; 32]) -> bool {
+        self.latest_registration
+            .as_ref()
+            .is_some_and(|(_, _, key)| key == miner)
+    }
+    // P3, P4: a fresh key may start registration. A key already replaced must stand down.
+    fn replaced(&self, miner: &[u8; 32]) -> bool {
+        self.first_registered.contains_key(miner)
+            && self
+                .latest_registration
+                .as_ref()
+                .is_some_and(|(_, _, key)| key != miner)
+    }
     fn registered(&self, now: u64) -> bool {
         self.registration
             .as_ref()
@@ -1093,8 +1390,7 @@ impl Program {
         probe["ok"] == true
             || self
                 .trials
-                .get(provider)
-                .is_some_and(|(trial, _)| trial == model)
+                .contains_key(&(provider.to_owned(), model.to_owned()))
             // T section 10.9: a pending same-level renewal recheck is not a
             // loss of qualification; a failed one is, and so is an entry
             // the miner cleared after an ordinary failure.
@@ -1108,15 +1404,78 @@ impl Program {
                         .rechecked
                         .contains(&(provider.to_owned(), model.to_owned())))
     }
+    /// P8, T §4: the miner is granted the endpoint, discovered this exact model
+    /// there, and the pair is qualified; a revoked grant has no profile.
+    fn usable(&self, provider: &str, model: &str) -> bool {
+        self.status["profiles"][provider]["models"]
+            .as_array()
+            .is_some_and(|models| models.iter().any(|m| m == model))
+            && self.qualified(provider, model)
+    }
+    /// P16: the accepted `config` sells the deal's pair and its route is usable.
+    fn routed(&self, deal: &Deal) -> bool {
+        let models = self.config.as_ref().map(|config| &config.models);
+        models
+            .and_then(|models| models.get(&deal.model))
+            .is_some_and(|pairs| pairs.contains_key(&deal.provider))
+            && self.usable(&deal.provider, &deal.model)
+    }
+    /// P3: the provider no longer has the model of the pair: the discovery of
+    /// its ready endpoint lists only others, or a probe group found it gone. A
+    /// pair that waits for its discovery, with no model listed yet, or for its
+    /// probe, as after a restart of the miner, is not dropped, nor is one whose
+    /// provider fails for a time.
+    fn dropped(&self, provider: &str, model: &str) -> bool {
+        let profile = &self.status["profiles"][provider];
+        let unlisted =
+            |models: &Vec<Value>| !models.is_empty() && !models.iter().any(|m| m == model);
+        profile["ready"] == true && profile["models"].as_array().is_some_and(unlisted)
+            || self.gone.contains(&(provider.to_owned(), model.to_owned()))
+    }
+    /// P3, P8, T section 10.9 "On invalidation stop new admissions": the pair is
+    /// dropped, or a failed probe group took its qualification and none passed
+    /// since. One failed request of a buyer only makes a probe due.
+    fn unqualified(&self, provider: &str, model: &str) -> bool {
+        let pair = (provider.to_owned(), model.to_owned());
+        self.dropped(provider, model)
+            || self.failed_rows.contains_key(&pair) && !self.qualified(provider, model)
+    }
+    /// P3: the route of the deal is removed: the accepted `config` no longer
+    /// selects its pair, the miner has no grant of its endpoint any more, or its
+    /// provider no longer has the model. One that is only not usable is not.
+    fn removed(&self, deal: &Deal) -> bool {
+        let profiles = self.status["profiles"].as_object();
+        let Some((config, profiles)) = self.config.as_ref().zip(profiles) else {
+            return false;
+        };
+        // A deal read before a `config` named its pair keeps their digests.
+        let is = |kept: &str, name: &str| {
+            kept == name || kept.starts_with(UNNAMED) && kept == unnamed(&provider_digest(name))
+        };
+        !config
+            .models
+            .iter()
+            .filter(|(model, _)| is(&deal.model, model))
+            .flat_map(|(model, pairs)| pairs.keys().map(move |provider| (model, provider)))
+            .any(|(model, provider)| {
+                is(&deal.provider, provider)
+                    && profiles.contains_key(provider)
+                    && !self.dropped(provider, model)
+            })
+    }
     /// P8: an already published version cannot renew from its startup
-    /// qualification. Use a completed fresh group of the exact pair, or a
-    /// certified paid response of the pair kept after that signature.
+    /// qualification. Use a certified paid response of the pair kept within
+    /// the last offer lifetime, or a completed group of the exact pair after
+    /// that signature.
     /// The timestamp is in milliseconds, whereas signed_at is chain seconds.
     fn revalidated(&self, provider: &str, model: &str, signed_at: u64, now: u64) -> bool {
         if self
             .served
             .get(&(model.to_owned(), provider.to_owned()))
-            .is_some_and(|served| *served > signed_at && *served <= now)
+            .zip(self.market.as_ref())
+            .is_some_and(|(served, market)| {
+                *served <= now && now - *served < u64::from(market.offer_lifetime_s)
+            })
         {
             return true;
         }
@@ -1129,8 +1488,20 @@ impl Program {
                 at / 1000 > signed_at && at / 1000 <= now
             })
     }
+    /// X6: whether the pair is offered as ordinary inference, without a TEE
+    /// claim: its evidence was refused less than half an offer lifetime ago,
+    /// the time after which an offer is signed anew (P8).
+    fn evidence_refused(&self, provider: &str, model: &str, now: u64) -> bool {
+        let pair = (provider.to_owned(), model.to_owned());
+        self.evidence_refused
+            .get(&pair)
+            .zip(self.market.as_ref())
+            .is_some_and(|(at, market)| {
+                now.saturating_sub(*at).saturating_mul(2) < market.offer_lifetime_s as u64
+            })
+    }
     /// P8: a version due for its half-lifetime renewal is not signed again
-    /// until the pair shows current evidence after that version's signature.
+    /// until the pair shows current evidence.
     fn renewal_unproven(&self, provider: &str, model: &str, signed_at: u64, now: u64) -> bool {
         self.market.as_ref().is_some_and(|market| {
             now.saturating_sub(signed_at).saturating_mul(2) >= market.offer_lifetime_s as u64
@@ -1145,26 +1516,122 @@ impl Program {
             (None, None) => false,
         }
     }
-    /// T section 10.9: a pending or failed higher trial confers no capacity
-    /// and takes none; a pass ends the trial, and a later failed group of
-    /// the pair invalidates the prior qualification.
-    fn follow_trials(&mut self) {
-        let status = &self.status["profiles"];
-        self.trials.retain(|provider, (model, group)| {
-            let probe = &status[provider.as_str()]["probe"][model.as_str()];
-            if probe.is_null() || probe["ok"] == true {
-                return false;
+    /// T section 10.9: what the ended groups of each pair say. A pending or
+    /// failed higher trial confers no capacity and takes none; a pass ends the
+    /// trial, and a later failed group of the pair invalidates the prior
+    /// qualification. A pass, an entry that the miner cleared (as for a new
+    /// credential) and a lower level of the host end a row of failed groups.
+    /// After a failed trial neither the recovery nor the next trial, once it
+    /// passes, is a trigger for another one: a provider that always slows down
+    /// or refuses under it does not run both in turn without end, and one with a
+    /// limit for each minute gets one trial at a time.
+    fn follow_groups(&mut self) {
+        let mut trials = BTreeMap::new();
+        let mut rows = BTreeMap::new();
+        let profiles = self.status["profiles"].as_object();
+        for (provider, profile) in profiles.into_iter().flatten() {
+            let host = endpoint_host(provider);
+            let level = slots_max(&profile["slots"]);
+            for (model, probe) in profile["probe"].as_object().into_iter().flatten() {
+                if probe.is_null() {
+                    continue;
+                }
+                let pair = (provider.clone(), model.clone());
+                let trial = self.trials.remove(&pair);
+                let row = self.failed_rows.remove(&pair);
+                if probe["ok"] == true {
+                    let ended = trial.is_some() || row.is_some();
+                    if ended && self.failed_trials.contains_key(host) {
+                        if row.is_none() {
+                            self.failed_trials.remove(host);
+                        }
+                        if let Some((groups, _)) = self.claimed_after.get_mut(provider) {
+                            groups.push(probe["request_id"].clone());
+                        }
+                    }
+                    continue;
+                }
+                if probe["at"].is_null() {
+                    trials.extend(trial.map(|trial| (pair.clone(), trial)));
+                    rows.extend(row.map(|row| (pair, row)));
+                    continue;
+                }
+                let latest = &probe["request_id"];
+                let first = row
+                    .as_ref()
+                    .is_none_or(|row| row.groups == 1 && row.latest == *latest);
+                if let Some(trial) = trial.filter(|_| first) {
+                    if row.is_none() {
+                        self.failed_trials.insert(host.to_owned(), trial);
+                    }
+                    trials.insert(pair.clone(), trial);
+                }
+                let row = row.filter(|row| level >= row.level);
+                let mut row = row.unwrap_or_else(|| FailedRow {
+                    level,
+                    ..FailedRow::default()
+                });
+                if row.latest != *latest {
+                    row.latest = latest.clone();
+                    row.groups += 1;
+                    row.paid |= probe["paid"] == true;
+                }
+                rows.insert(pair, row);
             }
-            if probe["at"].is_null() {
-                return true;
-            }
-            group.get_or_insert_with(|| probe["request_id"].clone()) == &probe["request_id"]
+        }
+        self.trials = trials;
+        self.failed_rows = rows;
+    }
+    /// T section 10.9 "retry at the next existing trigger": a failed pair is
+    /// tried again after a pause that grows with its failed groups in a row. So a
+    /// provider that counts refused requests to its limit for each minute gets rid
+    /// of them, and one whose answers do not pass is not paid for them each minute.
+    fn retry_due(&self, provider: &str, model: &str, now: u64) -> bool {
+        let probe = &self.status["profiles"][provider]["probe"][model];
+        let Some(at) = probe["at"].as_u64() else {
+            return false;
+        };
+        let pair = (provider.to_owned(), model.to_owned());
+        let pause = self.failed_rows.get(&pair).map_or(0, |row| {
+            PROBE_PAUSES[match row.groups {
+                4.. => 3 + usize::from(row.paid),
+                groups => groups.saturating_sub(1),
+            }]
         });
+        !(at / 1000..at.div_ceil(1000) + pause).contains(&now)
     }
     /// P7: a model of the accepted `config` whose book has no
     /// `tee.book.created` event.
     fn lacks_book(&self, model: &str) -> bool {
         !self.books_ready.contains(model) && self.configured(model)
+    }
+    /// P8, T section 4: the limit of the quota pool of `host`, which the miner
+    /// reports with each endpoint of that host.
+    fn quota(&self, host: &str) -> Option<u64> {
+        let profiles = self.status["profiles"].as_object()?;
+        profiles
+            .iter()
+            .filter(|(provider, _)| endpoint_host(provider) == host)
+            .filter_map(|(_, profile)| profile["slots"]["max"].as_u64())
+            .max()
+    }
+    /// P8, T section 10.9: the configured models that the ready endpoint
+    /// `provider` lists, each with its requested `deals`.
+    fn listed(&self, provider: &str) -> Vec<(&String, u64)> {
+        let status = &self.status["profiles"][provider];
+        if status["ready"] != true {
+            return Vec::new();
+        }
+        self.config
+            .iter()
+            .flat_map(|config| &config.models)
+            .filter_map(|(model, pairs)| Some((model, u64::from(pairs.get(provider)?.deals))))
+            .filter(|(model, _)| {
+                status["models"]
+                    .as_array()
+                    .is_some_and(|models| models.iter().any(|id| id == model.as_str()))
+            })
+            .collect()
     }
     /// P7, M K1: a model that the accepted `config` selects; no Parameters
     /// listing decides it (B13).
@@ -1173,23 +1640,29 @@ impl Program {
             .as_ref()
             .is_some_and(|config| config.models.contains_key(model))
     }
-    fn pending_attestation(&self, nonce: &[u8; 32], now: u64) -> bool {
-        self.challenge_nonce.as_ref() == Some(nonce)
-            && self.challenge_expires_at.is_some_and(|end| now < end)
+    /// P4, V3: the verifier measures a challenge's lifetime in block time.
+    fn live_challenge(&self) -> bool {
+        self.challenge_expires_at
+            .is_some_and(|end| self.newest_block_ms.is_some_and(|ms| ms / 1000 < end))
+    }
+    fn pending_attestation(&self, nonce: &[u8; 32]) -> bool {
+        self.challenge_nonce.as_ref() == Some(nonce) && self.live_challenge()
     }
     /// P10: the event view's lag in milliseconds at the monotonic `mono_ms`.
     fn view_lag_ms(&self, mono_ms: u64) -> u64 {
-        self.view_fresh_ms
-            .map_or(u64::MAX, |fresh| mono_ms.saturating_sub(fresh))
+        view_lag(
+            self.view_fresh_ms.unwrap_or(u64::MAX),
+            self.view_block_ms.unwrap_or(0),
+            self.guest_ms,
+            mono_ms,
+        )
     }
-    /// P8: the event view's lag (P10) is at most the current `closing_s` (N2)
-    /// less the inference request limit and the delivery margin.
+    /// P8: the event view's lag (P10) is at most the seller's longest silence in a deal (S5)
+    /// less the life of a message (W1), and it lacks no events (3.1).
     fn view_serves_new_deals(&self, mono_ms: u64) -> bool {
-        self.market.as_ref().is_some_and(|m| {
-            let served_s =
-                u64::from(m.closing_s).saturating_sub(INFERENCE_LIMIT_S + DELIVERY_MARGIN_S);
-            self.view_lag_ms(mono_ms) <= served_s.saturating_mul(1000)
-        })
+        !self.view_incomplete
+            && self.market.is_some()
+            && self.view_lag_ms(mono_ms) <= (SELLER_SILENCE_S - EXTERNAL_EXPIRE_S) * 1000
     }
 }
 impl Deal {
@@ -1203,12 +1676,46 @@ impl DealState {
     /// stays closed through `floor` should the highest be released.
     fn use_number(&mut self, n: u64) {
         use_number(&mut self.used, &mut self.floor, n);
+        // S1: floor excludes replay. Unsettled members still need their
+        // individual closure events even when the window moved over them.
+        while self.closed.first().is_some_and(|n| *n <= self.floor) {
+            self.closed.pop_first();
+        }
     }
     /// B5: a deal exists once its stream contract emitted its first
-    /// `tee.stream.funded`; its handover, also read on the request path
-    /// (P10), comes only after that. A failed deploy never exists.
+    /// `tee.stream.funded`; its handover comes only after that. A failed deploy never exists.
     fn exists(&self) -> bool {
         self.funding_count > 0 || self.handover
+    }
+    /// P8, P10: a request of this deal runs in its slot.
+    fn runs(&self) -> bool {
+        let mut pending = self.pending.values();
+        pending.any(|pending| !pending.submitted && !pending.delivered)
+    }
+    /// P15: the certificate of a request of this deal is still to come.
+    fn works(&self) -> bool {
+        let mut pending = self.pending.values();
+        pending.any(|pending| !pending.submitted && !pending.reservation_only)
+    }
+    /// S5: the stream contract accepted a message of the seller at the chain time `at`.
+    fn heard(&mut self, at: u64) {
+        if at > self.last_message {
+            self.last_message = at;
+            self.close_sent = false;
+        }
+    }
+    /// S5: at the chain time `at` anyone may end the deal.
+    fn silent(&self, at: u64) -> bool {
+        at > self.last_message.saturating_add(SELLER_SILENCE_S)
+    }
+    /// P15: at `now` an empty bill is due. Two messages can still run one after the other
+    /// before the deal is silent, so the first one may be lost.
+    fn bill_due(&self, now: u64) -> bool {
+        let last = self.last_message + SELLER_SILENCE_S - 2 * EXTERNAL_EXPIRE_S;
+        now >= last.max(self.billed_at + EXTERNAL_EXPIRE_S)
+    }
+    fn holds_slot(&self) -> bool {
+        !self.closing && !self.failed && (!self.close_unpaid || self.runs())
     }
     /// P10: `410 closed` without a handover, for a closing deal, a used `n`,
     /// an `n` at most the highest admitted number less 1,024, and an `n` at
@@ -1218,8 +1725,11 @@ impl DealState {
         let highest = self.used.last().copied().unwrap_or(0);
         n == 0
             || !self.handover
-            || self.ending
-            || self.ends_at.is_some()
+            || self.close_unpaid
+            || self.end_after_drain
+            || self.draining
+            || self.closing
+            || self.last_billed_at.is_some()
             || self.used.contains(&n)
             || n <= self.floor
             || highest
@@ -1240,6 +1750,8 @@ impl DealState {
         match event.name.as_str() {
             "tee.stream.handover" => {
                 self.handover = true;
+                self.draining = false;
+                self.heard(event.block_time);
                 // P16: a handover that this start did not send was made
                 // before it, perhaps with an earlier address.
                 if !self.handover_sent {
@@ -1254,17 +1766,29 @@ impl DealState {
                     .checked_add(1)
                     .ok_or_else(SellerError::malformed)?;
                 self.funding_count = count;
-                self.last_activity = self.last_activity.max(event.block_time);
-                if self.ends_at.is_none() {
+                if !self.closing {
+                    self.draining = false;
                     self.close_sent = false;
                 }
             }
-            "tee.stream.closing" if self.ends_at.is_none() => {
-                self.ends_at = Some(number(&event.data, "ends_at")?);
+            "tee.stream.closing" => {
+                self.closing = true;
             }
+            "tee.stream.empty_invoice" => self.heard(number(&event.data, "last_activity")?),
             _ => {}
         }
         Ok(())
+    }
+    /// P16: a handover is to be asked for: the first one, also while the deal
+    /// closes, or a later one (P2) while it does not.
+    fn handover_due(&self) -> bool {
+        if self.address_asked {
+            return false;
+        }
+        if self.address_due {
+            return !self.closing;
+        }
+        self.exists() && !self.handover && !self.handover_sent && self.handover_signed.is_none()
     }
     /// P16: the latest signed handover is sent.
     fn handed_over(&mut self) {
@@ -1274,9 +1798,34 @@ impl DealState {
     }
     /// P3: the kept certificates of this deal wait for their send again;
     /// one with the nonce of an earlier send comes with that nonce (P10).
+    fn recover_admission(&mut self, n: u64, cost: u128) -> bool {
+        if self.closed.contains(&n) || self.pending.contains_key(&n) || self.unsent.contains_key(&n)
+        {
+            return false;
+        }
+        self.use_number(n);
+        // Unknown execution pins the money and number without claiming a live slot.
+        self.pending.insert(
+            n,
+            Pending {
+                cost,
+                submitted: false,
+                extra: false,
+                delivered: true,
+                reservation_only: true,
+            },
+        );
+        true
+    }
     fn resume(&mut self, invoice_report: u128) -> Vec<(WalletCall, Option<u64>)> {
         let mut calls = Vec::new();
         for (n, unsent) in &self.unsent {
+            self.completion_sequence = self.completion_sequence.max(unsent.sequence);
+            if unsent.settled {
+                self.closed.insert(*n);
+                use_number(&mut self.used, &mut self.floor, *n);
+                continue;
+            }
             if self.closed.contains(n) || self.pending.contains_key(n) {
                 continue;
             }
@@ -1288,9 +1837,29 @@ impl DealState {
                     submitted: true,
                     extra: false,
                     delivered: false,
+                    reservation_only: false,
                 },
             );
-            calls.push((unsent.call.clone(), unsent.nonce));
+            if unsent.nonce.is_none() {
+                calls.push((unsent.call.clone(), None));
+            }
+        }
+        // A nonce identifies one W1 call, never one call per original.
+        self.closed.retain(|n| *n > self.floor);
+        let mut signed = BTreeMap::<u64, Vec<&Unsent>>::new();
+        for row in self.unsent.values() {
+            if let Some(nonce) = row.nonce {
+                signed.entry(nonce).or_default().push(row);
+            }
+        }
+        for (nonce, mut rows) in signed {
+            rows.sort_by_key(|r| r.sequence);
+            if let Some(sig) = rows[0].signed {
+                let originals = rows.into_iter().map(|r| r.call.clone()).collect::<Vec<_>>();
+                if let Ok(call) = crate::invoice_attempt(&originals, sig) {
+                    calls.push((call, Some(nonce)));
+                }
+            }
         }
         calls
     }
@@ -1321,6 +1890,12 @@ impl GuestClock for SystemClock {
             .as_millis()
             .min(u64::MAX as u128) as u64
     }
+    /// Only the miner's guest is set; no program sets the clock of Windows.
+    #[cfg(windows)]
+    fn set_ms(&self, _: u64) -> bool {
+        false
+    }
+    #[cfg(not(windows))]
     fn set_ms(&self, ms: u64) -> bool {
         let Ok(tv_sec) = libc::time_t::try_from(ms / 1000) else {
             return false;
@@ -1341,6 +1916,9 @@ pub(crate) struct StatusRead {
     answered: BTreeMap<String, u64>,
 }
 
+/// An event and its book or stream.
+type PartsOf = (&'static str, [u8; 64]);
+
 /// The seller program's state, shared by all its tasks (P18). No lock is
 /// shared by all deals: a request reads whether the guest clock is set, the event view and
 /// the registration from atomics, finds its deal in `directory`, changes
@@ -1354,6 +1932,7 @@ pub(crate) struct Shared {
     pub(crate) identities: Identities,
     fees: Fees,
     known: RwLock<Known>,
+    owned_funding: RwLock<BTreeSet<[u8; 64]>>,
     /// P8: offer decisions read complete book executions from the event view.
     offer_view: RwLock<()>,
     program: Mutex<Program>,
@@ -1361,8 +1940,11 @@ pub(crate) struct Shared {
     clock_set: AtomicBool,
     /// P10: `Program::view_fresh_ms`, `u64::MAX` without one.
     view_fresh: AtomicU64,
+    view_block: AtomicU64,
     /// P10: the registration's `expires_at`, 0 without one.
     registered_until: AtomicU64,
+    pub(crate) signer_paused: AtomicBool,
+    seal_admissions: AtomicBool,
     /// T §10.6: `slots.max` of the accepted status, the miner's C_local.
     slots_max: AtomicU64,
     /// T §10.6: `slots.connections` of the accepted status, the buyer socket
@@ -1371,25 +1953,36 @@ pub(crate) struct Shared {
     /// T §10.6: the bytes reserved now in `body_budget`: buyer request
     /// bodies and the key index that admission parses them with.
     pub(crate) bodies: Arc<AtomicUsize>,
+    /// The texts of the offers of this seller by their hash.
+    texts: Mutex<BTreeMap<[u8; 32], Arc<[u8]>>>,
+    /// B5: the numbered parts of a value that is not complete yet, by the event and its book or
+    /// stream.
+    parts: Mutex<BTreeMap<PartsOf, Vec<u8>>>,
     directory: RwLock<Directory>,
     /// P8, P10: the unpromised local pool of additional parallel requests.
     pool: Mutex<Pool>,
-    seen: Mutex<BTreeSet<Vec<u8>>>,
+    seen: Mutex<Seen>,
     queued: Mutex<Vec<Action>>,
+    pub(crate) assignments: crate::sandbox_run::Assignments,
     state_dirty: AtomicBool,
-    /// T §15: the miner refused the last stored state with `413 too_large`.
+    /// T §15: the last store of the state failed.
     state_refused: AtomicBool,
     /// M P10: the requests holding seller terminal-record space, admitted
-    /// (pending) or kept unsent, at most `RECORDS` (T §17).
+    /// (pending) or kept unsent, including held originals (T §17).
     records: AtomicUsize,
+    /// Bytes of terminal records accepted by the miner, including JSON separators.
+    pub(crate) room: AtomicUsize,
+    /// G12: the most kinds of lines in a price list of a deal; a request uses one line of each.
+    kinds: AtomicUsize,
+    stop_planned: AtomicBool,
 }
 
 /// The seller program's state with one owner; `Runtime` shares it among
-/// its tasks. The façade's guest clock is in memory: its caller states the
+/// its tasks. The interface's guest clock is in memory: its caller states the
 /// guest clock at each chain read.
 pub struct Seller(pub(crate) Shared, MemoryClock);
 
-/// The façade's guest clock in Unix milliseconds and its monotonic clock.
+/// The interface's guest clock in Unix milliseconds and its monotonic clock.
 #[derive(Default)]
 pub(crate) struct MemoryClock(AtomicU64, AtomicU64);
 impl GuestClock for MemoryClock {
@@ -1423,7 +2016,7 @@ impl Seller {
     pub fn update_status(&mut self, status: Value) -> Result<(), SellerError> {
         self.0.update_status(status)
     }
-    /// P10: the façade's monotonic clock reads `ms` from now on.
+    /// P10: the interface's monotonic clock reads `ms` from now on.
     pub fn set_monotonic_ms(&mut self, ms: u64) {
         self.1 .1.store(ms, SeqCst);
     }
@@ -1440,6 +2033,15 @@ impl Seller {
         self.0.observe(event)
     }
     /// G8, X1: the stream's native balance read after the latest event view.
+    pub fn finalized_window(
+        &self,
+        stream: &[u8; 64],
+        low: u64,
+        window: &[u8; tee_market_api::WINDOW_BYTES],
+        at: u64,
+    ) {
+        self.0.finalized_window(stream, low, window, at);
+    }
     pub fn stream_balance(&mut self, stream: [u8; 64], balance: Option<u128>) {
         self.0.stream_balance(&stream, balance)
     }
@@ -1450,16 +2052,17 @@ impl Seller {
         events: Vec<Event>,
     ) -> Result<(), SellerError> {
         self.1 .0.store(guest_ms, SeqCst);
-        self.0.apply_read(block_time_ms, events, &self.1)
+        self.0
+            .apply_read_update(block_time_ms, events, &self.1, Duration::ZERO)
     }
-    /// The guest time of the last chain read: the façade's uses of the
+    /// The guest time of the last chain read: the interface's uses of the
     /// clock act at it.
     fn now(&self) -> u64 {
         self.0.program().now()
     }
     /// P10 at the guest time of the last chain read.
     pub fn admit(&self, request: BuyerRequest) -> Result<Admission, SellerError> {
-        self.0.admit(request, self.now(), self.mono())
+        self.0.admit_ms(request, self.1.now_ms(), self.mono())
     }
     pub fn finish(
         &self,
@@ -1468,6 +2071,28 @@ impl Seller {
         certified: bool,
     ) -> Result<Vec<WalletCall>, SellerError> {
         self.0.finish(admission, certificate, certified, None)
+    }
+    /// P12: completion at guest time, independently of the block watermark.
+    pub fn finish_at(
+        &self,
+        admission: &Admission,
+        certificate: Option<Value>,
+        certified: bool,
+        completed_ms: u64,
+    ) -> Result<Vec<WalletCall>, SellerError> {
+        self.0
+            .finish_at(admission, certificate, certified, None, completed_ms)
+    }
+    /// P12: the originals due for T 10.8 at the last authenticated guest
+    /// instant. Reading a due trigger pins it until submission or settlement.
+    pub fn due_invoices(&self, drain: bool) -> Vec<Vec<WalletCall>> {
+        self.0.due_invoices(self.1 .0.load(SeqCst), drain)
+    }
+    pub fn plan_stop(&self) {
+        self.0.plan_stop();
+    }
+    pub fn drained(&self) -> bool {
+        self.0.drained()
     }
     pub fn handover_signed(&mut self, stream: [u8; 64], reply: Value) -> Result<(), SellerError> {
         self.0
@@ -1482,6 +2107,7 @@ impl Seller {
     /// P19: the call goes out with this ingress nonce (W1).
     pub fn flight_sent(&mut self, call: &WalletCall, nonce: u64) {
         self.0.record_flight(&mut self.0.program(), call, nonce);
+        self.0.record_nonce(call, nonce);
     }
     pub fn dropped(&mut self, call: &WalletCall) {
         self.0.dropped(call)
@@ -1490,7 +2116,7 @@ impl Seller {
         self.0.restore_state(state)
     }
     pub fn attested(&mut self, report: Value) -> Result<(), SellerError> {
-        self.0.attested(report, self.now())
+        self.0.attested(report)
     }
     pub fn signed_offer(&mut self, model: &str, reply: Value) -> Result<(), SellerError> {
         self.0.signed_offer(model, reply, self.now(), self.mono())
@@ -1517,31 +2143,61 @@ impl Seller {
 }
 
 impl Shared {
-    /// M P10: request `n` of `state` no longer holds terminal-record space
-    /// unless its record is kept unsent.
+    pub(crate) fn record_size(&self) -> usize {
+        record_bytes(self.kinds.load(SeqCst))
+    }
+
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.records.load(SeqCst).saturating_mul(self.record_size())
+    }
+
+    /// P10: the next snapshot can release spare bytes. Reduce the admission
+    /// room first so a racing request cannot take a released place.
+    pub(crate) fn keep_room(&self) -> usize {
+        let bytes = self.held_bytes();
+        self.room.fetch_min(bytes, SeqCst);
+        self.held_bytes().max(bytes)
+    }
+
+    /// P10: a claim can leave only with its last unsent row.
     fn release(&self, state: &DealState, n: u64) {
         if !state.unsent.contains_key(&n) {
             self.records.fetch_sub(1, SeqCst);
         }
     }
-    /// K4, T §15: keeps the opening of `wasm` by its BLAKE3 code hash and
-    /// opens the current selection of that code.
+    /// K4: the selections without a known executable, each with whether it is the current one.
+    pub(crate) fn unopened(&self) -> Vec<(Selected, bool)> {
+        let program = self.program();
+        let current = program.selection.as_ref().map(|(_, package, _)| *package);
+        let unread = program.codes.values().flatten();
+        unread.map(|s| (*s, Some(s.package) == current)).collect()
+    }
+    /// K4, T §15: keeps the opening of `wasm` by the package of its BLAKE3 code
+    /// hash and opens the selection of that code; the current one opens after all earlier ones.
     pub(crate) fn verifier_executable(&self, wasm: &[u8]) -> bool {
         let code_hash = *blake3::hash(wasm).as_bytes();
-        let Some(opening) = policy_opening(wasm, &code_hash) else {
-            return false;
-        };
+        let opening = policy_opening(wasm, &code_hash);
+        let opens = opening.is_some();
+        let package = crate::daughter_chain::package(&code_hash);
         let platform = &self.identities.platform;
         let mut program = self.program();
-        if matches!(program.selection, Some((_, selected, None)) if selected == code_hash) {
-            let opened = program.open(Some(opening.clone()), platform);
+        if let Some(code) = program.codes.get_mut(&package) {
+            // A code without a policy announces no critical change.
+            *code = None;
+            program.open(opening.clone(), platform);
+        }
+        program
+            .openings
+            .extend(opening.map(|opening| (package, opening)));
+        if let (true, Some((_, package, None))) = (program.all_read(), &program.selection) {
+            let opening = program.openings.get(package).cloned();
+            let opened = program.open(opening, platform);
             if let Some((_, _, slot)) = &mut program.selection {
                 *slot = opened;
             }
             program.admitted_due = true;
         }
-        program.openings.insert(code_hash, opening);
-        true
+        opens
     }
     fn new(identities: Identities, fees: Fees) -> Result<Self, String> {
         if fees.deploy.checked_add(fees.work).is_none() {
@@ -1551,6 +2207,7 @@ impl Shared {
             identities,
             fees,
             known: RwLock::default(),
+            owned_funding: RwLock::default(),
             offer_view: RwLock::default(),
             program: Mutex::new(Program {
                 config: None,
@@ -1560,19 +2217,23 @@ impl Shared {
                 counted: BTreeMap::new(),
                 status_read_sequence: 0,
                 status_accepted: 0,
+                latest_registration: None,
                 registration: None,
                 tuning: None,
                 market: None,
                 books_ready: BTreeSet::new(),
                 books_checking: BTreeSet::new(),
-                books_funded: BTreeSet::new(),
+                books_funded: BTreeMap::new(),
+                books_paying: BTreeMap::new(),
                 books_deploying: BTreeMap::new(),
                 admitted: VecDeque::new(),
                 measurements: BTreeMap::new(),
-                added: BTreeMap::new(),
                 critical: BTreeSet::new(),
                 selection: None,
+                selected_order: String::new(),
+                codes: BTreeMap::new(),
                 openings: BTreeMap::new(),
+                previous: None,
                 first_registered: BTreeMap::new(),
                 retiring: BTreeSet::new(),
                 ending: false,
@@ -1584,7 +2245,9 @@ impl Shared {
                 clock_set: false,
                 newest_block_ms: None,
                 view_block_ms: None,
+                balance_due: BTreeMap::new(),
                 view_fresh_ms: None,
+                view_incomplete: false,
                 challenge_at: None,
                 challenge_nonce: None,
                 challenge_expires_at: None,
@@ -1603,25 +2266,40 @@ impl Shared {
                 probe_claims: BTreeMap::new(),
                 claimed_after: BTreeMap::new(),
                 trials: BTreeMap::new(),
-                last_probe_provider: None,
+                failed_trials: BTreeMap::new(),
+                failed_rows: BTreeMap::new(),
+                gone: BTreeSet::new(),
+                reclaimed: BTreeMap::new(),
                 probe_refresh_after: None,
                 rechecked: BTreeSet::new(),
+                evidence_refused: BTreeMap::new(),
                 served: BTreeMap::new(),
                 probes_reconciled: false,
             }),
             clock_set: AtomicBool::new(false),
             view_fresh: AtomicU64::new(u64::MAX),
+            view_block: AtomicU64::new(0),
             registered_until: AtomicU64::new(0),
+            signer_paused: AtomicBool::new(false),
+            seal_admissions: AtomicBool::new(false),
             slots_max: AtomicU64::new(0),
             connections_max: AtomicU64::new(0),
             bodies: Arc::new(AtomicUsize::new(0)),
+            texts: Mutex::default(),
+            parts: Mutex::default(),
             directory: RwLock::default(),
             pool: Mutex::default(),
             seen: Mutex::default(),
             queued: Mutex::default(),
+            assignments: Default::default(),
             state_dirty: AtomicBool::new(false),
             state_refused: AtomicBool::new(false),
             records: AtomicUsize::new(0),
+            // T §6.1 for the caller-managed interface. The socket runtime
+            // starts at zero and measures each extension with the miner.
+            room: AtomicUsize::new(SEALED_STATE),
+            kinds: AtomicUsize::default(),
+            stop_planned: AtomicBool::new(false),
         })
     }
 
@@ -1680,10 +2358,10 @@ impl Shared {
         {
             return None;
         }
-        let policy_selection = match &program.selection {
-            Some((selection, _, Some(_))) => *selection,
-            Some((_, _, None)) => return None,
-            None => [0; 32],
+        // K4: the verifier's code selection with its opening, as every buyer
+        // takes it; a baseline without a selection gives no protected claim.
+        let Some((policy_selection, _, Some(_))) = program.selection else {
+            return None;
         };
         Some(AppraisalTime {
             chain_time,
@@ -1751,23 +2429,174 @@ impl Shared {
             .collect()
     }
     /// M K1: the book of a known model.
-    fn book(&self, model: &str) -> [u8; 64] {
+    pub(crate) fn book(&self, model: &str) -> [u8; 64] {
         self.known().books[model]
     }
-    /// P3, P17: `book`, the K1 book of the model with SHA-256 `hash`, which no
-    /// `config` of this start selects, is known under its unnamed model.
-    fn unnamed_book(&self, book: [u8; 64], hash: &[u8; 32]) -> String {
-        let model = unnamed(hash);
-        let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
-        known.books.insert(model.clone(), book);
-        known.offers.entry(model.clone()).or_default();
-        model
+    /// The pricing method of the book of a known model.
+    pub(crate) fn method(&self, model: &str) -> u64 {
+        self.known().methods.get(model).copied().unwrap_or(0)
     }
+    /// G8: The Books and the other accounts due for a balance read.
+    pub(crate) fn due_accounts(&self, others: &[[u8; 64]]) -> Vec<[u8; 64]> {
+        let mut program = self.program();
+        let now = program.view_block_ms.unwrap_or(0);
+        let known = self.known();
+        let mut owned: BTreeSet<_> = program
+            .books_ready
+            .iter()
+            .filter(|model| program.configured(model))
+            .filter_map(|model| known.books.get(model).copied())
+            .collect();
+        owned.extend(others);
+        program
+            .balance_due
+            .retain(|account, _| owned.contains(account));
+        owned
+            .into_iter()
+            .filter(|account| {
+                let due = program.balance_due.entry(*account).or_default();
+                if now < *due {
+                    return false;
+                }
+                *due = now.saturating_add(300_000);
+                true
+            })
+            .collect()
+    }
+    /// G8: the balance read of `account` had no answer, so it is due again.
+    pub(crate) fn account_unread(&self, account: &[u8; 64]) {
+        self.program().balance_due.remove(account);
+    }
+    /// P19: calls needing a history check after a later send, restart or expiry.
+    pub(crate) fn unresolved_calls(&self) -> Vec<(u64, [u8; 64])> {
+        let program = self.program();
+        let unknown = |f: &Flight| f.unresolved && !f.executed && f.refused.is_none();
+        let flights = program.flights.iter().filter(|(_, f)| unknown(f));
+        flights.map(|(nonce, f)| (*nonce, f.call.to)).collect()
+    }
+    /// B1, P8, P19: the Book can prove the old version gone even when
+    /// both its deletion and the wallet send were archived. The nonce
+    /// must no longer be able to withdraw a future version.
+    pub(crate) fn withdrawal_pending(&self, nonce: u64) -> bool {
+        self.program()
+            .flights
+            .get(&nonce)
+            .is_some_and(|flight| matches!(flight.withdrawal, Some(Withdrawal::Stored(_))))
+    }
+
+    pub(crate) fn reconcile_withdrawal(&self, nonce: u64, account: &crate::NativeAccount) {
+        let mut program = self.program();
+        let Some(flight) = program.flights.get(&nonce) else {
+            return;
+        };
+        let Some(Withdrawal::Stored(version)) = flight.withdrawal else {
+            return;
+        };
+        let Some(provider) = flight.call.provider() else {
+            return;
+        };
+        let Some(model) = self.book_model(&flight.call.to) else {
+            return;
+        };
+        let Some(offers) = self.book_offers(&model) else {
+            return;
+        };
+        let mut offers = lock(&offers);
+        let Some(offer) = offers.get_mut(provider) else {
+            return;
+        };
+        if !offer
+            .stored
+            .is_some_and(|stored| stored.signed_at == version)
+            || account.time_ms / 1000 <= expire_at(nonce)
+            || !crate::mining::offer_absent(
+                &account.data,
+                &self.identities.wallet_address,
+                &provider_digest(provider),
+            )
+        {
+            return;
+        }
+        // Only this version is gone. No claim about who removed it or
+        // how much the wallet paid follows from this observation.
+        offer.deleted = offer.deleted.max(version);
+        offer.stored = None;
+        offer.funds = Some(0);
+        offer.active.take_if(|a| a.signed_at == version);
+        offer.withdrawing.pop_front();
+        program.flights.remove(&nonce);
+    }
+
+    /// P19: the chain shows that the call of this nonce never ran.
+    pub(crate) fn never_ran(&self, nonce: u64) {
+        let mut program = self.program();
+        let block = program.view_block_ms.unwrap_or(0);
+        if let Some(flight) = program.flights.get_mut(&nonce) {
+            flight.refused = Some((NEVER_RAN, Wait::Block(block)));
+        }
+    }
+    /// G8: a definitively refused top-up of `to` is no longer pending, so the next read of its
+    /// balance can send another one.
+    fn top_up_refused(&self, to: &[u8; 64]) {
+        self.owned_funding
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(to);
+    }
+    /// G8: restore only accounts derived from the authenticated configuration.
+    pub(crate) fn restore_account(&self, to: [u8; 64], balance: u128, debt: u128) {
+        let value = tee_market_api::ACCOUNT_START
+            .saturating_add(debt)
+            .saturating_sub(balance);
+        let paid = balance.saturating_sub(debt) >= tee_market_api::ACCOUNT_MINIMUM;
+        self.fund_owned(to, paid, value);
+    }
+
+    /// W7: rent and liabilities already enter the committed floor. Fund only its deficit.
+    pub(crate) fn restore_boosts(&self, to: [u8; 64], balance: u128, floor: u128) {
+        self.fund_owned(to, balance >= floor, floor.saturating_sub(balance));
+    }
+
+    fn fund_owned(&self, to: [u8; 64], paid: bool, value: u128) {
+        if paid {
+            self.program().flights.retain(|_, flight| {
+                !(flight.executed && flight.call.to == to && flight.call.method == "receive")
+            });
+            self.owned_funding
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&to);
+            return;
+        }
+        // Keep a single transfer pending until a finalized recovery.
+        if !self.program().in_flight(&to, "receive")
+            && self
+                .owned_funding
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(to)
+        {
+            self.queued().push(Action::Wallet(WalletCall {
+                to,
+                method: "receive".into(),
+                body: json!({}),
+                value,
+            }));
+        }
+    }
+
     /// P10: whether the accepted `config` sells this pair.
     fn sells(&self, model: &str, provider: &str) -> bool {
         self.known()
             .pairs
             .contains(&(model.to_owned(), provider.to_owned()))
+    }
+    /// P3, P8: the pairs that take no new request after the status just read.
+    fn know_unqualified(&self, program: &Program) {
+        let mut pairs = self.known().pairs.clone();
+        pairs.retain(|(model, provider)| program.unqualified(provider, model));
+        let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
+        known.unqualified = pairs;
     }
     fn providers(&self) -> Vec<String> {
         self.known().admissions.keys().cloned().collect()
@@ -1783,33 +2612,51 @@ impl Shared {
     /// book address is not sold.
     fn know(&self, config: &Config) -> Vec<[u8; 64]> {
         let mut added = Vec::new();
+        let mut moved = Vec::new();
+        let sold: BTreeSet<_> = self
+            .directory()
+            .deals
+            .values()
+            .map(|deal| deal.model.clone())
+            .collect();
         let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
         let Known {
             pairs,
+            unqualified: _,
             books,
+            methods,
             offers,
             admissions,
             answers,
         } = &mut *known;
         pairs.clear();
-        let mut named = Vec::new();
         for (model, endpoints) in &config.models {
-            if !books.contains_key(model) {
-                let hash = Sha256::digest(model.as_bytes()).into();
-                // P3: a book read before under its unnamed model.
-                let kept_as = unnamed(&hash);
-                if let Some(book) = books.remove(&kept_as) {
-                    books.insert(model.clone(), book);
-                    let kept = offers.remove(&kept_as).unwrap_or_default();
-                    offers.insert(model.clone(), kept);
-                    named.push((kept_as, model.clone()));
-                } else {
-                    let Some(book) = (self.identities.book)(&hash) else {
-                        continue;
-                    };
-                    books.insert(model.clone(), book);
-                    added.push(book);
+            let method = endpoints
+                .values()
+                .next()
+                .map_or(0, |pair| pair.rates.method());
+            if books.contains_key(model) && methods.get(model) != Some(&method) {
+                // P7: the model leaves the book of its former method only when nothing of
+                // this seller is left there; until then it is not sold.
+                let left = offers.get(model).is_some_and(|offers| {
+                    let offers = lock(offers);
+                    offers
+                        .values()
+                        .any(|o| o.active.is_some() || o.stored.is_some())
+                });
+                if left || sold.contains(model) {
+                    continue;
                 }
+                books.remove(model);
+                moved.push(model.clone());
+            }
+            if !books.contains_key(model) {
+                let Some(book) = (self.identities.book)(model, method) else {
+                    continue;
+                };
+                books.insert(model.clone(), book);
+                methods.insert(model.clone(), method);
+                added.push(book);
             }
             for provider in endpoints.keys() {
                 pairs.insert((model.clone(), provider.clone()));
@@ -1839,13 +2686,9 @@ impl Shared {
             lock(&states).entry(provider).or_default();
         }
         let mut program = self.program();
-        for (kept_as, model) in named {
-            if program.books_ready.remove(&kept_as) {
-                program.books_ready.insert(model.clone());
-            }
-            if program.books_checking.remove(&kept_as) {
-                program.books_checking.insert(model);
-            }
+        for model in moved {
+            program.books_ready.remove(&model);
+            program.books_checking.remove(&model);
         }
         for flight in program.flights.values_mut() {
             self.name_withdraw(&mut flight.call);
@@ -1864,29 +2707,77 @@ impl Shared {
             call.body["provider"] = json!(self.provider_of(&digest));
         }
     }
-    fn seen(&self) -> MutexGuard<'_, BTreeSet<Vec<u8>>> {
+    fn seen(&self) -> MutexGuard<'_, Seen> {
         lock(&self.seen)
+    }
+    pub(crate) fn seen_turn(&self) {
+        let mut seen = self.seen();
+        seen.before = std::mem::take(&mut seen.now);
     }
     fn queued(&self) -> MutexGuard<'_, Vec<Action>> {
         lock(&self.queued)
     }
+    /// B5: the bytes of the field `name` of numbered events of one call, once the last part came.
+    fn joined(
+        &self,
+        event: &'static str,
+        of: [u8; 64],
+        data: &Value,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>, SellerError> {
+        let bytes = hex::decode(string(data, name)?).map_err(|_| SellerError::malformed())?;
+        let (part, parts) = (number(data, "part")?, number(data, "parts")?);
+        let mut all = lock(&self.parts);
+        if part == 1 {
+            all.insert((event, of), Vec::new());
+        }
+        // The end of a value whose beginning is not in this view.
+        let Some(value) = all.get_mut(&(event, of)) else {
+            return Ok(None);
+        };
+        value.extend(bytes);
+        Ok(if part == parts {
+            all.remove(&(event, of))
+        } else {
+            None
+        })
+    }
+    /// What `deal` sells, with the bytes of its text; `None` until the text is known.
+    fn sale(&self, deal: &Deal) -> Option<(Arc<Sale>, Arc<[u8]>)> {
+        if let Some(sale) = deal.sale.get() {
+            return Some(sale.clone());
+        }
+        let rates = deal.rates.get()?;
+        let text = lock(&self.texts).get(&rates.text_sha256)?.clone();
+        let sale = Sale::read(&rates.to_bytes(), &text)?;
+        Some(deal.sale.get_or_init(|| (Arc::new(sale), text)).clone())
+    }
     fn deal(&self, address: &[u8; 64]) -> Option<Arc<Deal>> {
         self.directory().deals.get(address).cloned()
     }
+    /// P12: the event view shows the deal closing or ended.
+    pub(crate) fn deal_closing(&self, address: &[u8; 64]) -> bool {
+        self.deal(address).is_none_or(|deal| deal.state().closing)
+    }
+    /// P9, S5: the deal ended, and so did its last running request.
+    pub(crate) fn deal_over(&self, address: &[u8; 64]) -> bool {
+        self.deal(address).is_none()
+    }
+
     fn dirty(&self) {
         self.state_dirty.store(true, SeqCst);
     }
-    /// T §15, P10: while the miner refuses the state with `413 too_large`, no
+    /// T §15, P10: after a store of the state failed, no
     /// new request is admitted and an added certificate stores nothing; a
     /// stored state admits requests again.
     pub(crate) fn state_refused(&self, refused: bool) {
         self.state_refused.store(refused, SeqCst);
     }
     /// T §6.1, §9.1: the miner's last read status says that it seals.
-    fn sealing(&self) -> bool {
+    pub(crate) fn sealing(&self) -> bool {
         self.program().status["sealed"] == true
     }
-    /// M P10, T §10.7: a sealing miner refused the state with `413`, so no
+    /// M P10, T §10.7: a store of the state of a sealing miner failed, so no
     /// invoice or refusal goes out until a store succeeds.
     pub(crate) fn withholding(&self) -> bool {
         self.state_refused.load(SeqCst) && self.sealing()
@@ -1894,30 +2785,44 @@ impl Shared {
     pub(crate) fn retry_state(&self) {
         self.dirty();
     }
-    /// M P10, P19: on a sealing miner the kept certificate of `call` records
-    /// the ingress nonce of its next send, which a store keeps before that
-    /// send; false when nothing is to be stored first.
+    /// P12, P19: reserve exactly the signed originals for this nonce. A
+    /// concurrent settlement can invalidate the list after it was signed.
     pub(crate) fn record_nonce(&self, call: &WalletCall, nonce: u64) -> bool {
-        if !matches!(call.method.as_str(), "invoice" | "refusal") || !self.sealing() {
+        let numbers = call.numbers();
+        if numbers.is_empty() {
             return false;
         }
-        let Some(n) = call.body["n"].as_u64() else {
-            return false;
-        };
         let Some(deal) = self.deal(&call.to) else {
             return false;
         };
-        let mut state = deal.state();
-        let Some(unsent) = state
-            .unsent
-            .get_mut(&n)
-            .filter(|u| u.call.method == call.method && u.call.body == call.body)
-        else {
+        let Ok(sig) = decode_hex::<64>(call.body["sig"].as_str().unwrap_or_default()) else {
             return false;
         };
-        unsent.nonce = Some(nonce);
+        let mut state = deal.state();
+        let originals = numbers
+            .iter()
+            .filter_map(|n| {
+                state
+                    .unsent
+                    .get(n)
+                    .filter(|row| row.nonce.is_none())
+                    .map(|r| r.call.clone())
+            })
+            .collect::<Vec<_>>();
+        if originals.len() != numbers.len()
+            || !crate::invoice_attempt(&originals, sig).is_ok_and(|signed| signed.body == call.body)
+        {
+            return false;
+        }
+        for n in numbers {
+            let item = state.unsent.get_mut(&n).expect("tested under deal lock");
+            item.nonce = Some(nonce);
+            item.signed = Some(sig);
+        }
         drop(state);
-        self.dirty();
+        if !self.state_refused.load(SeqCst) {
+            self.dirty();
+        }
         true
     }
 
@@ -1952,6 +2857,13 @@ impl Shared {
     pub(crate) fn configure(&self, bytes: &[u8]) -> Result<Vec<[u8; 64]>, SellerError> {
         let config = seller_config::validate(bytes).map_err(|_| SellerError::malformed())?;
         let books = self.know(&config);
+        // G12: the texts of its own prices are known before the events of their offers are read.
+        for pair in config.models.values().flat_map(|pairs| pairs.values()) {
+            if let Some(sale) = pair.rates.sale(u32::MAX, None) {
+                let text = sale.text_bytes().into();
+                lock(&self.texts).insert(sale.rates.text_sha256, text);
+            }
+        }
         let mut program = self.program();
         let moved = program
             .config
@@ -1960,6 +2872,8 @@ impl Shared {
         program.config = Some(config);
         program.capacity_seq = None;
         program.claimed_after.clear();
+        program.failed_trials.clear();
+        program.failed_rows.clear();
         // P4, P19: the next `config` releases a `verify` refused for its collateral or `cache_key`.
         program.config_since = true;
         program.hold.take_if(|hold| matches!(hold, Hold::Config));
@@ -1986,6 +2900,11 @@ impl Shared {
                 });
             }
         }
+    }
+    /// P2: the port of `config.address`, where the program listens for its buyers.
+    pub(crate) fn buyer_port(&self) -> Option<u16> {
+        let program = self.program();
+        Some(host_port(&program.config.as_ref()?.address)?.1)
     }
     /// P16: the changes of `address` so far, read before `POST /v1/handover`.
     pub(crate) fn address_changes(&self) -> u64 {
@@ -2029,8 +2948,9 @@ impl Shared {
         let mut program = self.program();
         program.counted = self.admitted();
         self.store_budgets(&status);
+        self.seal_admissions.store(status["sealed"] == true, SeqCst);
         program.status = status;
-        program.follow_trials();
+        program.follow_groups();
         // T section 10.9: a probe or group still running shows no end time.
         let running = program.status["profiles"]
             .as_object()
@@ -2046,6 +2966,7 @@ impl Shared {
         program.probes_reconciled |= !running;
         // P8, P10: the pool of additional requests follows the new limits.
         self.set_pool(&program, &self.reservations(&program));
+        self.know_unqualified(&program);
         // The synchronous status installation is itself a fresh observation.
         program.status_read_sequence = program
             .status_read_sequence
@@ -2084,8 +3005,9 @@ impl Shared {
         self.valid_status(&status)?;
         program.counted = read.answered;
         self.store_budgets(&status);
+        self.seal_admissions.store(status["sealed"] == true, SeqCst);
         program.status = status;
-        program.follow_trials();
+        program.follow_groups();
         // T section 10.9: a probe or group still running shows no end time.
         let running = program.status["profiles"]
             .as_object()
@@ -2101,6 +3023,7 @@ impl Shared {
         program.probes_reconciled |= !running;
         // P8, P10: the pool of additional requests follows the new limits.
         self.set_pool(&program, &self.reservations(&program));
+        self.know_unqualified(&program);
         program.status_accepted = read.sequence;
         if program
             .probe_refresh_after
@@ -2116,10 +3039,18 @@ impl Shared {
     /// the registration as requests read them, without a lock.
     fn publish(&self, program: &Program) {
         self.clock_set.store(program.clock_set, SeqCst);
+        self.view_block
+            .store(program.view_block_ms.unwrap_or(0), SeqCst);
         self.view_fresh
             .store(program.view_fresh_ms.unwrap_or(u64::MAX), SeqCst);
         self.registered_until.store(
-            program.registration.as_ref().map_or(0, |r| r.expires_at),
+            program.registration.as_ref().map_or(0, |r| {
+                let drain = program
+                    .market
+                    .as_ref()
+                    .map_or(0, |m| u64::from(m.invoice_s));
+                r.expires_at.saturating_sub(drain)
+            }),
             SeqCst,
         );
     }
@@ -2154,11 +3085,13 @@ impl Shared {
     pub(crate) fn view_serves_new_deals(&self, mono_ms: u64) -> bool {
         self.program().view_serves_new_deals(mono_ms)
     }
-    /// P10: the event view's lag in milliseconds at the monotonic `mono_ms`.
-    fn view_lag_ms(&self, mono_ms: u64) -> u64 {
-        match self.view_fresh.load(SeqCst) {
-            u64::MAX => u64::MAX,
-            fresh => mono_ms.saturating_sub(fresh),
+    /// 3.1: whether the event view lacks events, which stops new deals.
+    pub(crate) fn view_incomplete(&self, incomplete: bool) {
+        let mut program = self.program();
+        program.view_incomplete = incomplete;
+        // P19: the event of a call can be missing for good, so the chain is asked itself.
+        for flight in program.flights.values_mut() {
+            flight.restored |= incomplete;
         }
     }
     /// P13: a chain read whose newest block's time is `block_time_ms` sets
@@ -2167,14 +3100,14 @@ impl Shared {
     /// read under the program lock, so a concurrent chain read never sets it
     /// back. Only a successful setting ends a failed one; until then the read
     /// gives `not_ready`. An event view read (`view`) that brings a block
-    /// newer than every block of its earlier reads restarts the view's lag on
-    /// the monotonic clock (P10).
+    /// newer than every block of its earlier reads, which it got the time `view` ago, restarts
+    /// the view's lag on the monotonic clock (P10).
     fn check(
         &self,
         program: &mut Program,
         block_time_ms: u64,
         clock: &dyn GuestClock,
-        view: bool,
+        view: Option<Duration>,
     ) -> Result<(), SellerError> {
         let mut guest_ms = clock.now_ms();
         let mut set = program.clock_set;
@@ -2187,13 +3120,14 @@ impl Shared {
         }
         program.clock_set = set;
         program.guest_ms = guest_ms;
-        if view
-            && program
+        if let Some(age) = view.filter(|_| {
+            program
                 .view_block_ms
                 .is_none_or(|newest| block_time_ms > newest)
-        {
+        }) {
+            let age = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
             program.view_block_ms = Some(block_time_ms);
-            program.view_fresh_ms = Some(clock.monotonic_ms());
+            program.view_fresh_ms = Some(clock.monotonic_ms().saturating_sub(age));
         }
         self.publish(program);
         if !set {
@@ -2207,7 +3141,12 @@ impl Shared {
         Ok(())
     }
     fn check_clock(&self, block_time_ms: u64, clock: &dyn GuestClock) -> Result<(), SellerError> {
-        self.check(&mut self.program(), block_time_ms, clock, true)
+        self.check(
+            &mut self.program(),
+            block_time_ms,
+            clock,
+            Some(Duration::ZERO),
+        )
     }
     /// P13: the start's chain read set the guest clock before this state
     /// existed (`Runtime::start`), so the guest clock is set and a later read
@@ -2226,19 +3165,37 @@ impl Shared {
         program.view_fresh_ms = fresh;
         program.newest_block_ms = program.newest_block_ms.max(newest);
     }
-    /// P10: a deal is read from the chain once until its handover is seen.
+    /// P10: the background view has a handover for this deal.
     pub(crate) fn knows_handover(&self, address: &[u8; 64]) -> bool {
         self.deal(address).is_some_and(|deal| deal.state().handover)
     }
-    /// P16: the deal is this seller's and has no handover yet, also when it
-    /// is closing; a later one (P2) only while the deal is not closing.
+    /// P9: `key` is the `buyer_pubkey` of a deal of this miner key that exists (B5) and has not
+    /// ended.
+    pub(crate) fn has_buyer(&self, key: &[u8; 32]) -> bool {
+        let of = |deal: &Arc<Deal>| deal.buyer == *key && deal.miner == self.identities.miner;
+        let directory = self.directory();
+        let open = |deal: &Arc<Deal>| {
+            let state = deal.state();
+            state.exists() && !state.ended
+        };
+        let found = directory.deals.values().any(|deal| of(deal) && open(deal));
+        found
+    }
+    /// P16: the deal is this seller's, its route is usable and it has no
+    /// handover yet, also when it is closing; a later one (P2) only while the
+    /// deal is not closing.
     pub(crate) fn needs_handover(&self, address: &[u8; 64]) -> bool {
+        self.handover_needed(&self.program(), address)
+    }
+    fn handover_needed(&self, program: &Program, address: &[u8; 64]) -> bool {
         self.deal(address).is_some_and(|deal| {
             let state = deal.state();
-            if state.address_due {
-                return state.ends_at.is_none();
-            }
-            !state.handover
+            program.routed(&deal)
+                && if state.address_due {
+                    !state.closing
+                } else {
+                    !state.handover
+                }
         })
     }
     /// P16: this deal needs no handover now; `tick` asks for a later one
@@ -2247,6 +3204,32 @@ impl Shared {
         if let Some(deal) = self.deal(address) {
             deal.state().address_asked = false;
         }
+    }
+    /// X6: the core refused the protected evidence of the offer `body`.
+    pub(crate) fn evidence_refused(&self, model: &str, body: &Value, now: u64) {
+        let provider = body["provider"].as_str().unwrap_or_default();
+        let pair = (provider.to_owned(), model.to_owned());
+        self.program().evidence_refused.insert(pair, now);
+    }
+    /// T §10.10: `reply` signs the protected offer `signed`, a shorter form of the pending one, which
+    /// would end after its evidence. The next one ends with that evidence.
+    pub(crate) fn evidence_ends(
+        &self,
+        model: &str,
+        signed: &Value,
+        reply: &Value,
+        now: u64,
+        mono_ms: u64,
+    ) -> Result<(), SellerError> {
+        let (_, proof) = self
+            .signed_protected_offer(&self.program(), model, signed, reply, now, mono_ms)?
+            .ok_or_else(SellerError::malformed)?;
+        let offers = self.book_offers(model).ok_or_else(SellerError::malformed)?;
+        if let Some(state) = lock(&offers).get_mut(string(signed, "provider")?) {
+            state.evidence_end = Some(proof.valid_until);
+            state.pending = None;
+        }
+        Ok(())
     }
     pub(crate) fn pending_offer(&self, model: &str, body: &Value) -> bool {
         let program = self.program();
@@ -2283,6 +3266,60 @@ impl Shared {
         let stored = offer.stored?;
         (offer.idle && stored.signed_at == previous && stored.block_time < through)
             .then(|| (provider_digest(provider), stored.block_time, through))
+    }
+    /// B §2: the stored versions, each by its model, provider and `signed_at`, of which a wallet
+    /// without a deal does not know yet whether they earn.
+    pub(crate) fn unread_versions(&self) -> Vec<(String, String, u64)> {
+        let mut unread = Vec::new();
+        if self.no_deal() {
+            for (model, offers) in self.all_offers() {
+                for (provider, offer) in lock(&offers).iter() {
+                    let own = offer.stored.filter(|stored| stored.terms.is_some());
+                    if let (Some(stored), None) = (own, offer.earns) {
+                        unread.push((model.clone(), provider.clone(), stored.signed_at));
+                    }
+                }
+            }
+        }
+        unread
+    }
+    /// B §2: what the accounts showed of the version `signed_at` of this offer.
+    pub(crate) fn version_earns(&self, model: &str, provider: &str, signed_at: u64, earns: bool) {
+        if let Some(offers) = self.book_offers(model) {
+            if let Some(offer) = lock(&offers).get_mut(provider) {
+                if offer.stored.is_some_and(|s| s.signed_at == signed_at) {
+                    offer.earns = Some(earns);
+                }
+            }
+        }
+    }
+    /// B §2: the Book credits the idle time of a version only up to the end of the benchmark hour
+    /// in which it stored it, and a wallet earns each second once, however many offers it has. So
+    /// at the chain time `at` one version that earns is due again as soon as its hour has ended:
+    /// the first one of the latest hour, which holds the longest interval not claimed yet. None
+    /// while a version of the present hour earns or may turn out to.
+    fn hour_over(&self, at: u64) -> Option<(String, String, u64)> {
+        let mut ended = Vec::new();
+        for (model, offers) in self.all_offers() {
+            for (provider, offer) in lock(&offers).iter() {
+                let sells = offer.earns != Some(false) && offer.funds != Some(0);
+                let Some(stored) = offer.stored.filter(|_| sells) else {
+                    continue;
+                };
+                if stored.block_time / 3600 >= at / 3600 {
+                    return None;
+                }
+                // P8: a refused renewal is not made again before its own half lifetime.
+                let refused = offer.active.as_ref().is_none_or(|active| active.refused);
+                if offer.earns == Some(true) && !refused {
+                    let version = (model.clone(), provider.clone(), stored.signed_at);
+                    ended.push((stored.block_time, version));
+                }
+            }
+        }
+        let newest = ended.into_iter();
+        let newest = newest.max_by_key(|(at, _)| (at / 3600, Reverse(*at)));
+        newest.map(|(_, version)| version)
     }
     /// P17: this body is still the latest the seller program has sent and,
     /// at its sending, still the body the event view gives; otherwise the
@@ -2337,12 +3374,8 @@ impl Shared {
         if !program.clock_set {
             return None;
         }
-        // K4: a selection without its opening gives no view; zero is the
-        // historical baseline of `tee.policy` notices.
-        let selection = match &program.selection {
-            Some((selected, _, Some(_))) => *selected,
-            Some((_, _, None)) => return None,
-            None => [0; 32],
+        let (selection, _, Some(_)) = program.selection.as_ref()? else {
+            return None;
         };
         let critical_at = self.critical_at(program, chain);
         // T §10.13: the latest effective critical change, never deferred.
@@ -2409,9 +3442,8 @@ impl Shared {
         let passed = program.critical.range(..=chain).next_back();
         retiring || passed.is_some_and(|c| *c > program.accepted_critical_at)
     }
-    /// At the guest time `now`.
-    pub(crate) fn pending_attestation(&self, nonce: &[u8; 32], now: u64) -> bool {
-        self.program().pending_attestation(nonce, now)
+    pub(crate) fn pending_attestation(&self, nonce: &[u8; 32]) -> bool {
+        self.program().pending_attestation(nonce)
     }
     fn clear_challenge(&self, program: &mut Program) {
         program.challenge_at = None;
@@ -2425,8 +3457,10 @@ impl Shared {
             _ => true,
         });
     }
-    /// P7: the next step for the model's book from its actual native account. An absent book
-    /// is funded once with the approved starting amount. Read the account again while it is absent.
+    /// P7: the next step for the model's book from its actual native account. A book without code
+    /// gets once what its address lacks of the opening funding `funding`, and its deploy when the
+    /// address has it. An account without code keeps all its money (AVM `message-semantics.md`),
+    /// so a lower balance shows that the payment is still on its way.
     pub(crate) fn book_read(&self, model: &str, success: bool) {
         let mut program = self.program();
         if success {
@@ -2437,42 +3471,59 @@ impl Shared {
     }
     pub(crate) fn book_step(&self, model: &str, account: BookAccount, funding: u128) -> BookStep {
         let mut program = self.program();
-        match account {
-            BookAccount::Absent if program.books_funded.contains(model) => BookStep::Wait,
-            BookAccount::Absent => {
-                program.books_checking.remove(model);
-                program.books_funded.insert(model.to_owned());
-                self.queued().push(Action::Wallet(WalletCall {
-                    to: self.book(model),
-                    method: "receive".into(),
-                    body: json!({}),
-                    value: funding,
-                }));
-                BookStep::Done
-            }
-            BookAccount::Uninitialized => {
-                program.books_funded.remove(model);
-                match program.books_deploying.get(model) {
-                    Some(Some((node, hash))) => BookStep::Await {
-                        node: node.clone(),
-                        message_hash: hash.clone(),
-                    },
-                    Some(None) => BookStep::Wait,
-                    None => BookStep::Deploy,
-                }
-            }
+        let shell = match account {
+            BookAccount::Absent => 0,
+            BookAccount::Uninitialized { shell } => shell,
             BookAccount::Initialized => {
                 program.books_funded.remove(model);
                 program.books_deploying.remove(model);
-                BookStep::Done
+                return BookStep::Done;
             }
+        };
+        let block = program.view_block_ms.unwrap_or(0);
+        match program.books_deploying.get(model) {
+            // P19: past its `expire_at` the deploy can no longer run.
+            Some((sent, _)) if block / 1000 > expire_at(*sent) => {
+                program.books_deploying.remove(model);
+            }
+            Some((_, Some((node, hash)))) => {
+                return BookStep::Await {
+                    node: node.clone(),
+                    message_hash: hash.clone(),
+                };
+            }
+            Some((_, None)) => return BookStep::Wait,
+            None => {}
         }
+        if shell >= funding {
+            program.books_funded.remove(model);
+            return BookStep::Deploy;
+        }
+        if program.books_funded.contains_key(model) {
+            return BookStep::Wait;
+        }
+        let value = funding - shell;
+        program.books_funded.insert(model.to_owned(), value);
+        program.books_checking.remove(model);
+        self.queued().push(Action::Wallet(WalletCall {
+            to: self.book(model),
+            method: "receive".into(),
+            body: json!({}),
+            value,
+        }));
+        BookStep::Done
     }
-    /// P7, P19: the original unknown deploy, and where to read its status if the SDK returned it.
-    pub(crate) fn book_deploy_pending(&self, model: &str, status: Option<(String, String)>) {
+    /// P7, P19: the original unknown deploy, sent before `now_ms`, and where to read its status if
+    /// the SDK returned it.
+    pub(crate) fn book_deploy_pending(
+        &self,
+        model: &str,
+        now_ms: u64,
+        status: Option<(String, String)>,
+    ) {
         self.program()
             .books_deploying
-            .insert(model.to_owned(), status);
+            .insert(model.to_owned(), (now_ms, status));
     }
 
     pub(crate) fn book_deploy_refused(&self, model: &str) {
@@ -2485,10 +3536,7 @@ impl Shared {
             .find_map(|(m, a)| (a == source).then(|| m.clone()))
     }
     fn expire_challenge(&self, program: &mut Program) {
-        if program
-            .challenge_expires_at
-            .is_some_and(|end| program.now() >= end)
-        {
+        if program.challenge_expires_at.is_some() && !program.live_challenge() {
             self.clear_challenge(program);
         }
     }
@@ -2508,7 +3556,8 @@ impl Shared {
     /// P19, G11: the seller wallet's `tee.call.failed`. It names the contract
     /// and the original W1 ingress nonce of the refused call, which is the one
     /// call in flight with that nonce and destination and without an outcome.
-    fn call_failed(&self, to: [u8; 64], nonce: u64, status: u64, block_time: u64) {
+    fn call_failed(&self, to: [u8; 64], nonce: u64, status: u64, event: &Event) {
+        let block_time = event.block_time;
         let mut program = self.program();
         let block = program.view_block_ms.unwrap_or(0);
         let refused: Vec<u64> = program
@@ -2519,30 +3568,82 @@ impl Shared {
             .collect();
         for nonce in refused {
             let call = program.flights[&nonce].call.clone();
-            let next = next_after(&call, status, block, program.challenge_s);
+            if call.method == "invoice" && status == CLOSED && call.body.get("list").is_some() {
+                // P12: when the failure is read first, a signatures-only
+                // retry would contain the same invalid rows. Wait for usage
+                // evidence for this group, independently of other lists.
+                if self.deal(&to).is_some_and(|deal| {
+                    let state = deal.state();
+                    call.numbers().iter().any(|n| state.closed.contains(n))
+                }) {
+                    program.flights.remove(&nonce);
+                    self.release_group(&call, nonce);
+                } else if let Some(flight) = program.flights.get_mut(&nonce) {
+                    flight.refused = Some((CLOSED, Wait::UsedNumber));
+                }
+                continue;
+            }
+            if call.method == "receive"
+                && status == ACCOUNT_NOT_FOUND
+                && self
+                    .book_model(&to)
+                    .is_some_and(|model| program.books_funded.get(&model) == Some(&call.value))
+            {
+                // P7: the opening funding of a Book without an account stays at its address. It
+                // was paid, and only the read of that address ends its wait.
+                program.flights.remove(&nonce);
+                continue;
+            }
+            let mut next = next_after(&call, status, block, program.challenge_s);
+            if status == OUT_OF_FUEL {
+                println!(
+                    "{}",
+                    json!({"release_error":{"error":"out of the receiver reserve","method":call.method,
+                        "to":hex::encode(to),"nonce":nonce,"status":status,
+                        "fuel":self.call_fuel(&call).to_string()}})
+                );
+                if program.flights[&nonce].restored {
+                    // The run before this one sent it. This one sends the kept rows once.
+                    next = Next::Wait(Wait::Block(block));
+                } else if call.method == "sell" {
+                    self.sell_refused(&call, false);
+                }
+            }
             if status == NOT_ACTIVE && matches!(next, Next::Wait(_)) {
                 // P6: a call made after the registration was issued ends it
-                // until the next `tee.registration`; P4 renews it at once,
+                // until the next `tee.registration_v2`; P4 renews it at once,
                 // and the call goes out again then.
-                let after = |r: &&mut Registration| r.issued_at.saturating_mul(1000) <= nonce;
+                let made = program.flights[&nonce].made;
+                let after = |r: &&mut Registration| r.issued_at <= made;
                 if let Some(registration) = program.registration.as_mut().filter(after) {
                     registration.expires_at = registration.expires_at.min(block_time);
                     self.publish(&program);
                     program.flights.remove(&nonce);
+                    self.release_group(&call, nonce);
                     self.queued().push(Action::Wallet(call));
                     continue;
                 }
             }
             match next {
                 Next::Wait(wait) => {
-                    if status == FROZEN {
+                    if matches!(status, FROZEN | INSUFFICIENT_BALANCE)
+                        || wait == Wait::Restart && status != OUT_OF_FUEL
+                    {
                         println!(
                             "{}",
                             json!({"call_refused":{"to":hex::encode(to),"method":call.method,"status":status}})
                         );
                     }
                     if let Some(flight) = program.flights.get_mut(&nonce) {
+                        if flight.call.method == "close"
+                            && matches!(status, FROZEN | INSUFFICIENT_BALANCE)
+                        {
+                            if let Some(deal) = self.deal(&to) {
+                                deal.state().close_unpaid = true;
+                            }
+                        }
                         flight.refused = Some((status, wait));
+                        flight.refusal_order.clone_from(&event.chain_order);
                     }
                     continue;
                 }
@@ -2565,28 +3666,85 @@ impl Shared {
                     self.clear_challenge(&mut program);
                 }
                 "sell" => self.sell_refused(&call, false),
+                // P7: the debt can have taken its money, so it stays counted.
+                "receive" => {
+                    program.receive_ended(&call, self.book_model(&to).as_ref());
+                    self.top_up_refused(&to);
+                }
                 _ => {}
             }
             program.flights.remove(&nonce);
         }
     }
-    /// P19: the contracts that refused a call in flight as frozen.
-    pub(crate) fn frozen_accounts(&self) -> BTreeSet<[u8; 64]> {
-        let program = self.program();
-        let frozen = |f: &&Flight| f.refused == Some((FROZEN, Wait::Event));
-        let flights = program.flights.values().filter(frozen);
-        flights.map(|f| f.call.to).collect()
+    /// P15: the time of the newest block read.
+    pub(crate) fn newest_block_s(&self) -> u64 {
+        self.program().newest_block_ms.map_or(0, |ms| ms / 1000)
     }
-    /// P19: the account state shows that `account` is not frozen any more: the
-    /// calls that it refused go out again at the first newer block.
-    pub(crate) fn unfrozen(&self, account: &[u8; 64]) {
+    /// P7, P19: accounts with a refusal or pending payment. Each that refused a call
+    /// because it cannot pay its storage rent, and each whose payment is under way.
+    pub(crate) fn unpaid_accounts(&self) -> BTreeSet<[u8; 64]> {
+        let program = self.program();
+        let flights = program.flights.values().filter(|f| f.unpaid());
+        let refused = flights.map(|f| f.call.to);
+        refused
+            .chain(program.books_paying.keys().copied())
+            .collect()
+    }
+    /// P7, P19, G8: whether the account in the state `funds` has its fixed minimum. Then the calls
+    /// that it refused go out again at the first newer block. Else the seller fills its Book up in
+    /// a `receive`; a deal waits for its owner, the buyer, and no other contract gets anything.
+    pub(crate) fn account_funds(&self, account: &[u8; 64], funds: &Funds) -> bool {
         let mut program = self.program();
         let block = program.view_block_ms.unwrap_or(0);
-        for flight in program.flights.values_mut() {
-            if flight.call.to == *account && flight.refused == Some((FROZEN, Wait::Event)) {
-                flight.refused = Some((FROZEN, Wait::Block(block)));
+        // An execution of the account since the payment was sent is its outcome.
+        let last = funds.rent.last_paid.into();
+        let model = self.book_model(account);
+        let calls = program.flights.iter();
+        let calls = calls.filter(|(_, f)| f.pays(account) && f.precedes(last));
+        for call in calls.map(|(_, f)| f.call.clone()).collect::<Vec<_>>() {
+            program.receive_ended(&call, model.as_ref());
+        }
+        program.accepted(account, "receive", last);
+        // The seller funds its Book. A refused Stream waits for the buyer.
+        let kept = match model {
+            Some(_) => Some(funds.held.saturating_add(tee_market_api::ACCOUNT_MINIMUM)),
+            None => self.deal(account).map(|_| tee_market_api::ACCOUNT_MINIMUM),
+        };
+
+        let missing = kept
+            .unwrap_or(0)
+            .saturating_add(funds.rent.due)
+            .saturating_sub(funds.shell);
+        let paid = missing == 0 && !funds.rent.frozen;
+        if paid {
+            for flight in program.flights.values_mut() {
+                if flight.call.to == *account && flight.unpaid() {
+                    flight.refused = flight
+                        .refused
+                        .map(|(status, _)| (status, Wait::Block(block)));
+                }
+            }
+            if let Some(deal) = self.deal(account) {
+                deal.state().close_unpaid = false;
             }
         }
+        if paid || model.is_none() || program.books_paying.contains_key(account) {
+            return paid;
+        }
+        // A short Book keeps its offer backing and restores the opening amount.
+        let value = funds
+            .held
+            .saturating_add(tee_market_api::ACCOUNT_START)
+            .saturating_add(funds.rent.due)
+            .saturating_sub(funds.shell);
+        program.books_paying.insert(*account, value);
+        self.queued().push(Action::Wallet(WalletCall {
+            to: *account,
+            method: "receive".into(),
+            body: json!({}),
+            value,
+        }));
+        false
     }
     /// P19: a refused call goes out again when its wait ends;
     /// one without an outcome is reported once when the event view passes its
@@ -2602,7 +3760,7 @@ impl Shared {
             .filter(|(nonce, f)| match f.refused {
                 None => !f.unresolved && block / 1000 > expire_at(**nonce),
                 Some((_, Wait::Block(at))) => block > at,
-                Some((_, Wait::Event)) => false,
+                Some((_, Wait::Event | Wait::UsedNumber | Wait::Restart)) => false,
             })
             .map(|(nonce, _)| *nonce)
             .collect();
@@ -2610,7 +3768,8 @@ impl Shared {
             // P19: a call without an outcome is not dropped and not sent
             // again on silence: absence of `tee.wallet.sent` or of an outcome
             // past `expire_at` does not prove non-execution. It stays in
-            // flight until its native outcome, and its identity is reported once.
+            // flight until its native outcome or `never_ran`, and its identity
+            // is reported once.
             if let Some(flight) = program
                 .flights
                 .get_mut(&nonce)
@@ -2620,8 +3779,16 @@ impl Shared {
                 println!(
                     "{}",
                     json!({"call_unresolved":{"to":hex::encode(flight.call.to),
-                        "method":flight.call.method,"nonce":nonce}})
+                        "method":flight.call.method,"nonce":nonce,
+                        "action":"Check the destination state and wallet nonce if history is missing. No second payment."}})
                 );
+                // P15: a close carries no money, and the deal ends once: another one goes out
+                // until the event view shows its end.
+                if flight.call.method == "close" {
+                    if let Some(deal) = self.deal(&flight.call.to) {
+                        deal.state().close_sent = false;
+                    }
+                }
                 continue;
             }
             let Some(Flight {
@@ -2663,11 +3830,17 @@ impl Shared {
                     self.sell_refused(&call, true)
                 }
                 "handover" => self.hand_over_call(call),
-                // P7 makes it again; the funding that never ran is not awaited.
+                // P7 makes it again; the money that never went out is not awaited.
                 "receive" => {
-                    if let (false, Some(model)) = (executed, self.book_model(&call.to)) {
-                        program.books_funded.remove(&model);
-                    }
+                    program.receive_ended(&call, self.book_model(&call.to).as_ref());
+                    self.top_up_refused(&call.to);
+                    program.balance_due.remove(&call.to);
+                }
+                // P15 asks for another one while the deal needs it.
+                "bill" => {}
+                "invoice" if call.body.get("list").is_some() => {
+                    self.release_group(&call, nonce);
+                    self.queued().push(Action::Wallet(call));
                 }
                 _ => self.queued().push(Action::Wallet(call)),
             }
@@ -2706,6 +3879,22 @@ impl Shared {
             }
         }
     }
+    fn price_lines(&self, call: &WalletCall) -> usize {
+        if call.method.starts_with("sandbox.") {
+            return 0;
+        }
+        self.deal(&call.to).map_or(0, |deal| {
+            deal.rates
+                .get()
+                .map_or(tee_market_api::Rates::MAX_LINES, |rates| rates.lines.len())
+        })
+    }
+
+    pub(crate) fn call_fuel(&self, call: &WalletCall) -> u128 {
+        let fields = call.fields().unwrap_or_default();
+        tee_market_api::stream_fuel(call.method_id(), &fields, self.price_lines(call))
+    }
+
     /// G11: the ingress nonce of the newest call in flight equal to `call`.
     #[cfg(test)]
     pub(crate) fn flight_nonce(&self, call: &WalletCall) -> u64 {
@@ -2716,12 +3905,44 @@ impl Shared {
         let nonces = program.flights.iter().filter(|(_, f)| same(f));
         nonces.map(|(nonce, _)| *nonce).max().unwrap_or(0)
     }
+    /// The place of a waiting call among the others (P18: they need no common order). S5: first
+    /// the empty bills and the certificates of a closing deal, for whose end its buyer waits; P16:
+    /// then handovers and other work, with new offers last.
+    pub(crate) fn send_rank(&self, call: &WalletCall) -> u8 {
+        let closing = || self.deal(&call.to).is_some_and(|d| d.state().closing);
+        match call.method.as_str() {
+            "bill" => 0,
+            "invoice" | "refusal" if closing() => 0,
+            "handover" => 1,
+            "sell" => 3,
+            _ => 2,
+        }
+    }
+    /// P16: a deal waits for its handover to be signed or sent.
+    pub(crate) fn handover_waits(&self) -> bool {
+        self.queued().iter().any(|action| match action {
+            Action::Handover { .. } => true,
+            Action::Wallet(call) => call.method == "handover",
+            _ => false,
+        })
+    }
     /// P8: a `sell` of an offer waits for the outcome of the one before; P16:
     /// so does a deal's handover, which a new address signs anew. Any other
     /// call goes at once, as its own ingress nonce tells its outcome apart
     /// (G11, P19).
     pub(crate) fn flight_free(&self, call: &WalletCall) -> bool {
         let program = self.program();
+        // P12, W1. A distinct list may overlap Stream delivery, but its
+        // external ingress may not overtake an unproved wallet acceptance.
+        if call.body.get("list").is_some()
+            && program.flights.values().any(|flight| {
+                flight.call.method == "invoice"
+                    && !flight.wallet_accepted
+                    && flight.refused.is_none()
+            })
+        {
+            return false;
+        }
         match call.method.as_str() {
             "sell" => !program.sell_in_flight(&call.to, call.provider().unwrap_or_default()),
             "handover" => !program.in_flight(&call.to, "handover"),
@@ -2732,12 +3953,18 @@ impl Shared {
     /// earlier send is not sent with a new nonce: that attempt goes back in
     /// flight, and its own refusal, `tee.wallet.sent` and the stream's
     /// `tee.request.closed` decide it as for any call in flight; on silence
-    /// it stays unresolved. A certificate without a nonce goes out again.
+    /// it waits for `never_ran`. A certificate without a nonce goes out again.
     fn resumed(&self, calls: Vec<(WalletCall, Option<u64>)>) {
         for (call, nonce) in calls {
             match nonce {
                 Some(nonce) => {
-                    self.record_flight(&mut self.program(), &call, nonce);
+                    let mut program = self.program();
+                    self.record_flight(&mut program, &call, nonce);
+                    // The event view need not hold its event: only the chain's own answer shows
+                    // that it never ran.
+                    if let Some(flight) = program.flights.get_mut(&nonce) {
+                        (flight.restored, flight.unresolved) = (true, true);
+                    }
                 }
                 None => self.queued().push(Action::Wallet(call)),
             }
@@ -2749,10 +3976,42 @@ impl Shared {
     pub(crate) fn flight_sent(&self, call: &WalletCall, nonce: u64) {
         self.record_flight(&mut self.program(), call, nonce);
     }
+    /// M 3.1, P19: read each block until the business effect or refusal.
+    pub(crate) fn update_event_pace(&self, chain: &dyn crate::Chain) {
+        let program = self.program();
+        chain.waiting_for_effect(
+            program
+                .flights
+                .values()
+                .any(|flight| flight.refused.is_none()),
+        );
+    }
+
+    // R2: the wallet can change hands between planning a call and signing it.
+    fn still_responsible(&self, program: &Program, call: &WalletCall) -> bool {
+        match call.method.as_str() {
+            "challenge" | "verify" => !program.replaced(&self.identities.miner),
+            "withdraw" => program.current_miner(&self.identities.miner),
+            "close" => {
+                program.current_miner(&self.identities.miner)
+                    || self
+                        .deal(&call.to)
+                        .is_some_and(|d| d.miner == self.identities.miner)
+            }
+            _ => true,
+        }
+    }
+
     pub(crate) fn begin_send(&self, call: &WalletCall, nonce: u64, now: u64, mono_ms: u64) -> bool {
         let _view = (call.method == "sell")
             .then(|| self.offer_view.read().unwrap_or_else(|e| e.into_inner()));
         let mut program = self.program();
+        if !self.still_responsible(&program, call) {
+            return false;
+        }
+        if call.method == "invoice" && !self.record_nonce(call, nonce) {
+            return false;
+        }
         if call.method == "sell"
             && (program.sell_in_flight(&call.to, call.provider().unwrap_or_default())
                 || !self.sell_allowed(&program, call, now, mono_ms))
@@ -2766,23 +4025,29 @@ impl Shared {
     fn record_flight(&self, program: &mut Program, call: &WalletCall, nonce: u64) {
         let mut call = call.clone();
         self.name_withdraw(&mut call);
-        let withdraws_stored = call.method == "withdraw"
-            && self
-                .book_model(&call.to)
+        let withdrawal = if call.method == "withdraw" {
+            self.book_model(&call.to)
                 .and_then(|model| self.book_offers(&model))
                 .zip(call.provider())
-                .is_some_and(|(offers, provider)| {
+                .and_then(|(offers, provider)| {
                     lock(&offers)
-                        .get(provider)
-                        .is_some_and(|offer| offer.stored.is_some())
-                });
+                        .get(provider)?
+                        .stored
+                        .map(|offer| Withdrawal::Stored(offer.signed_at))
+                })
+        } else {
+            None
+        };
         let flight = Flight {
             call,
             wallet_accepted: false,
+            made: program.newest_block_ms.map_or(0, |ms| ms / 1000),
             executed: false,
             refused: None,
+            refusal_order: String::new(),
+            restored: false,
             unresolved: false,
-            withdraws_stored,
+            withdrawal,
         };
         program.flights.insert(nonce, flight);
     }
@@ -2791,20 +4056,30 @@ impl Shared {
     pub(crate) fn flight_unsent(&self, nonce: u64) {
         let flight = self.program().flights.remove(&nonce);
         let Some(flight) = flight else { return };
-        let Some(n) = flight.call.body["n"].as_u64() else {
+        self.release_group(&flight.call, nonce);
+    }
+    fn release_group(&self, call: &WalletCall, nonce: u64) {
+        if call.method != "invoice" {
             return;
-        };
-        let Some(deal) = self.deal(&flight.call.to) else {
-            return;
-        };
-        let mut state = deal.state();
-        if let Some(kept) = state
-            .unsent
-            .get_mut(&n)
-            .filter(|kept| kept.nonce == Some(nonce))
-        {
-            kept.nonce = None;
+        }
+        if let Some(deal) = self.deal(&call.to) {
+            let mut state = deal.state();
+            let before = state.unsent.len();
+            state
+                .unsent
+                .retain(|_, r| !r.settled || r.nonce != Some(nonce));
+            self.records.fetch_sub(before - state.unsent.len(), SeqCst);
             self.dirty();
+            for row in state
+                .unsent
+                .values_mut()
+                .filter(|row| row.nonce == Some(nonce))
+            {
+                row.nonce = None;
+                row.signed = None;
+                row.due = true;
+                self.dirty();
+            }
         }
     }
     fn apply_wallet_acceptance(
@@ -2841,14 +4116,25 @@ impl Shared {
 
     /// The event view applies one chain update: its guest clock (P13), then
     /// its events in order.
+    #[cfg(test)]
     pub(crate) fn apply_update(
         &self,
         block_time_ms: u64,
         events: Vec<Event>,
         guest_clock: &dyn GuestClock,
     ) -> Result<(), SellerError> {
+        self.apply_read_update(block_time_ms, events, guest_clock, Duration::ZERO)
+    }
+    /// `apply_update` of a read that got its newest block the time `age` ago (P10).
+    pub(crate) fn apply_read_update(
+        &self,
+        block_time_ms: u64,
+        events: Vec<Event>,
+        guest_clock: &dyn GuestClock,
+        age: Duration,
+    ) -> Result<(), SellerError> {
         let _view = self.offer_view.write().unwrap_or_else(|e| e.into_inner());
-        let clock = self.check_clock(block_time_ms, guest_clock);
+        let clock = self.check(&mut self.program(), block_time_ms, guest_clock, Some(age));
         // Historic events remain useful even while the guest clock is not set.
         for event in events {
             if let Err(error) = self.observe(event) {
@@ -2863,67 +4149,42 @@ impl Shared {
             return Err(SellerError::malformed());
         }
         if self.seen().contains(&event.id) {
-            return Ok(());
+            // 3.1: it comes again after an event that was missing before.
+            return if repeats(&event.name) {
+                self.apply_event(&event)
+            } else {
+                Ok(())
+            };
         }
-        // P19: an event of a contract, for a stream contract also a
-        // `tee.request.closed` of its deal from its book, ends the wait of
-        // its refused calls at the first newer block.
-        let stream = (event.name == "tee.request.closed"
-            && self.book_model(&event.source).is_some())
-        .then(|| decode_hex::<64>(event.data["stream"].as_str().unwrap_or_default()).ok())
-        .flatten();
+        // P19: an event of a contract ends the wait of its refused calls at
+        // the first newer block. P7: not of those that it cannot pay for, and
+        // an event of the book about a deal brings that deal no money: it can
+        // come from the deal's work before the refusal.
         let mut program = self.program();
+        program.balance_due.remove(&event.source);
         let block = program.view_block_ms.unwrap_or(0);
         for flight in program.flights.values_mut() {
-            let of_it = flight.call.to == event.source || Some(flight.call.to) == stream;
-            if let (true, Some((_, wait @ Wait::Event))) = (of_it, flight.refused.as_mut()) {
+            let needs_funding =
+                flight.call.method == "invoice" && matches!(flight.refused, Some((NOT_COVERED, _)));
+            let ends = flight.call.to == event.source
+                && (flight.refusal_order.is_empty() || event.chain_order > flight.refusal_order)
+                && !flight.unpaid()
+                && (!needs_funding || event.name == "tee.stream.funded");
+            if let (true, Some((_, wait @ Wait::Event))) = (ends, flight.refused.as_mut()) {
                 *wait = Wait::Block(block);
             }
         }
         drop(program);
-        self.apply_event(&event, true)?;
+        self.apply_event(&event)?;
         self.seen().insert(event.id);
         Ok(())
-    }
-
-    /// P10: a deal read on the request path changes no funds count and does
-    /// not advance the event view. The event view applies the deployment
-    /// again and takes its fee then; every other read event of a deal it
-    /// holds is seen, and the events of any other deal are dropped.
-    pub(crate) fn apply_read(
-        &self,
-        block_time_ms: u64,
-        mut events: Vec<Event>,
-        guest_clock: &dyn GuestClock,
-    ) -> Result<(), SellerError> {
-        let clock = self.check(&mut self.program(), block_time_ms, guest_clock, false);
-        // The deployment first, so the read keeps only events of a deal it holds.
-        events.sort_by_key(|event| !Terms::is_deploy(&event.name));
-        for event in events {
-            if event.id.is_empty() {
-                skipped(SellerError::malformed());
-                continue;
-            }
-            let deployed = Terms::is_deploy(&event.name);
-            if !deployed && self.deal(&event.source).is_none() {
-                continue;
-            }
-            if !self.seen().contains(&event.id) {
-                if let Err(error) = self.apply_event(&event, false) {
-                    skipped(error);
-                } else if !deployed {
-                    self.seen().insert(event.id);
-                }
-            }
-        }
-        clock
     }
 
     /// B5: the order consumed one whole frozen `slot_backing` allotment of
     /// the offer's signed `sell`; without that signed sell the funds are
     /// unknown until reconciled.
     fn take_deal_fee(&self, deal: &Deal) {
-        // A deal read under its unnamed model keeps it once a `config` names it.
+        // A deal read before its model was selected already has the canonical name.
         let Some(offers) = self.book_offers(&deal.model) else {
             return;
         };
@@ -2941,7 +4202,7 @@ impl Shared {
         }
     }
 
-    fn apply_event(&self, event: &Event, view: bool) -> Result<(), SellerError> {
+    fn apply_event(&self, event: &Event) -> Result<(), SellerError> {
         let data = &event.data;
         let source = event.source;
         let identities = &self.identities;
@@ -2949,7 +4210,7 @@ impl Shared {
             "tee.params.tuning" if source == identities.parameters => {
                 let t: Tuning = serde_json::from_value(data["tuning"].clone())
                     .map_err(|_| SellerError::malformed())?;
-                if t.recovery_share_percent > 100 || t.deal_ahead < 1 || t.rank_window_s < 1 {
+                if t.recovery_share_percent > 100 || t.rank_window_s < 1 {
                     return Err(SellerError::malformed());
                 }
                 let _ = (
@@ -2973,20 +4234,10 @@ impl Shared {
                 if string(data, "platform")? == identities.platform {
                     let release_id = decode_hex::<32>(string(data, "release_id")?)?;
                     let digest = decode_hex::<32>(string(data, "measurements_sha256")?)?;
-                    let own = platform_byte(&identities.platform);
-                    let linked = added_releases(data).and_then(|releases| {
-                        releases
-                            .into_iter()
-                            .find(|(p, id, _)| Some(*p) == own && *id == release_id)
-                    });
+                    // T §10.13, M K3, M 229: the exact `measurements` of the release; only bytes of
+                    // the event's digest.
+                    let bytes = admitted_measurements(data, &release_id);
                     let mut program = self.program();
-                    // T §10.13, M K3, M 229: the exact `measurements` of the release, from this
-                    // event's linked `add` input or, after a continuing empty `add`, from the
-                    // entry's `tee.release.added`; only bytes of the event's digest.
-                    let bytes = match linked {
-                        Some((_, _, bytes)) => Some(bytes),
-                        None => program.added.get(&release_id).cloned(),
-                    };
                     if let Some(bytes) =
                         bytes.filter(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == digest)
                     {
@@ -2997,19 +4248,6 @@ impl Shared {
                     program.hold.take_if(|hold| matches!(hold, Hold::Policy));
                     // P17: every admitted release of the platform that was read.
                     program.admitted.push_back(release);
-                }
-            }
-            // M K3: the entry's original `add` input holds the exact `measurements` of
-            // every release that later admissions, also continuing ones, admit.
-            "tee.release.added" if source == identities.releases => {
-                let own = platform_byte(&identities.platform);
-                if let Some(releases) = added_releases(data) {
-                    let mut program = self.program();
-                    for (platform, id, bytes) in releases {
-                        if Some(platform) == own {
-                            program.added.insert(id, bytes);
-                        }
-                    }
                 }
             }
             "tee.release.retiring" if source == identities.releases => {
@@ -3028,46 +4266,50 @@ impl Shared {
                     program.retiring.insert(release);
                 }
             }
-            // K4: a successful native code selection of the verifier. Its
-            // policy is the `tee.policy.v1` record of the selected WASM.
-            "tee.code.selected" if source == identities.verifier => {
+            // K4: a successful native code selection of the verifier, the
+            // first of them its deploy's (Extensions X12). Its policy is the
+            // `tee.policy.v1` record of the selected WASM.
+            "tee.code.selected" | crate::daughter_chain::ACCOUNT_INIT
+                if source == identities.verifier =>
+            {
                 let selected = decode_hex::<32>(string(data, "selected_code_id")?)?;
-                let code_hash = decode_hex::<32>(string(data, "code_hash")?)?;
+                let package = crate::daughter_chain::selected_package(data)
+                    .ok_or_else(SellerError::malformed)?;
                 let mut program = self.program();
-                let opening = program.openings.get(&code_hash).cloned();
+                let opening = program.openings.get(&package).cloned();
+                let earlier = event.chain_order < program.selected_order;
+                if opening.is_some() {
+                    program.codes.insert(package, None);
+                } else if !earlier || !program.codes.contains_key(&package) {
+                    let (id, at) = (selected, event.block_time);
+                    program
+                        .codes
+                        .insert(package, Some(Selected { package, id, at }));
+                    // An event can come late, after the current selection has opened.
+                    if let Some((_, _, slot)) = &mut program.selection {
+                        *slot = None;
+                    }
+                }
                 let opening = program.open(opening, &identities.platform);
+                let opening = opening.filter(|_| program.all_read());
+                if earlier {
+                    return Ok(());
+                }
+                program.selected_order.clone_from(&event.chain_order);
                 program.policy_since = true;
                 program.hold.take_if(|hold| matches!(hold, Hold::Policy));
                 program.admitted_due = true;
-                program.selection = Some((selected, code_hash, opening));
-            }
-            // K4: the historical notice of an old selection.
-            "tee.policy" if source == identities.verifier => {
-                let scope = string(data, "scope")?;
-                let effective_at = number(data, "effective_at")?;
-                let critical = match number(data, "critical")? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(SellerError::malformed()),
-                };
-                if !scope.is_ascii() {
-                    return Err(SellerError::malformed());
-                }
-                let platform = scope.split(':').next();
-                let mut program = self.program();
-                // P17: each change of the miner's platform sends the body,
-                // and a critical one also when its `effective_at` passes.
-                if platform == Some(identities.platform.as_str()) {
-                    // P4, P19: it releases a `verify` refused by the policy.
-                    program.policy_since = true;
-                    program.hold.take_if(|hold| matches!(hold, Hold::Policy));
-                    program.admitted_due = true;
-                    if critical {
-                        program.critical.insert(effective_at);
+                let last = program.selection.replace((selected, package, opening));
+                // T §15: the opening before the previous one is no longer required; one supplied
+                // for a later selection waits for it.
+                if let Some((_, last, _)) = last.filter(|(_, last, _)| *last != package) {
+                    let older = program.previous.replace(last);
+                    if let Some(older) = older.filter(|older| *older != package) {
+                        program.openings.remove(&older);
                     }
                 }
             }
-            "tee.registration" if source == identities.wallet_address => {
+            "tee.registration_v2" if source == identities.wallet_address => {
                 let issued_at = number(data, "issued_at")?;
                 let expires_at = number(data, "expires_at")?;
                 let miner = decode_hex::<32>(string(data, "miner_pubkey")?)?;
@@ -3082,17 +4324,28 @@ impl Shared {
                 ]
                 .into_iter()
                 .find(|code| tee_market_api::platform::name(*code) == name.as_deref());
-                let matches = decode_hex::<32>(string(data, "wallet_pubkey")?)?
-                    == identities.wallet
+                let matches = decode_hex::<32>(string(data, "wallet_id")?)? == identities.wallet
                     && miner == identities.miner
                     && tls == identities.tls_spki_sha256;
                 let mut program = self.program();
                 program.first_registered.entry(miner).or_insert(issued_at);
+                // P13: gaps may deliver an older event late. Wallet order breaks same-block ties.
+                if program
+                    .latest_registration
+                    .as_ref()
+                    .is_some_and(|(at, order, _)| (issued_at, &event.chain_order) < (*at, order))
+                {
+                    return Ok(());
+                }
+                program.latest_registration = Some((issued_at, event.chain_order.clone(), miner));
                 if matches && program.names_this_hardware() {
                     program.used = program.machine;
                 }
                 if !matches {
                     program.registration = None;
+                    if program.replaced(&identities.miner) {
+                        self.clear_challenge(&mut program);
+                    }
                 } else if program.challenge_at.is_none_or(|at| issued_at >= at) {
                     program.registration = Some(Registration {
                         miner_pubkey: miner,
@@ -3113,7 +4366,7 @@ impl Shared {
                     return Ok(());
                 }
                 let mut program = self.program();
-                program.accepted(&source, "challenge", None, event.block_time);
+                program.accepted(&source, "challenge", event.block_time);
                 if program.challenge_at.is_some() {
                     let nonce = decode_hex::<32>(string(data, "nonce")?)?;
                     let expires_at = number(data, "expires_at")?;
@@ -3121,7 +4374,7 @@ impl Shared {
                     program.challenge_at = Some(event.block_time);
                     program.challenge_nonce = Some(nonce);
                     program.challenge_expires_at = Some(expires_at);
-                    if expires_at > program.now() {
+                    if program.live_challenge() {
                         self.queued().push(Action::Attest { nonce });
                     } else {
                         self.expire_challenge(&mut program);
@@ -3147,12 +4400,12 @@ impl Shared {
                     let mut program = self.program();
                     // P19: only the refusal of the pending `verify` of this
                     // run, made at or before it, holds P4.
-                    let pending = program.flights.iter().any(|(nonce, f)| {
+                    let pending = program.flights.values().any(|f| {
                         f.call.method == "verify"
                             && program.pending_verification.as_ref() == Some(&f.call.body)
-                            && nonce / 1000 <= event.block_time
+                            && f.precedes(event.block_time)
                     });
-                    program.accepted(&source, "verify", None, event.block_time);
+                    program.accepted(&source, "verify", event.block_time);
                     if code != 0 && pending {
                         self.verify_refused(&mut program, code);
                     } else if code != 0 {
@@ -3163,17 +4416,38 @@ impl Shared {
             "tee.wallet.sent" if source == identities.wallet_address => {
                 let nonce = number(data, "nonce")?;
                 let mut program = self.program();
+                if let Some(to) = data["to"].as_str().and_then(|to| decode_hex(to).ok()) {
+                    program.balance_due.remove(&to);
+                }
                 let block = program.view_block_ms.unwrap_or(0);
+                let view_incomplete = program.view_incomplete;
                 let Program {
                     flights,
                     books_ready,
                     books_checking,
+                    books_funded,
                     ..
                 } = &mut *program;
+                // P7: also before this start; the book's account shows whether the money arrived.
+                let to = data["to"].as_str().and_then(|to| decode_hex(to).ok());
+                let value = data["value"].as_str().and_then(|value| value.parse().ok());
+                let paid = to.and_then(|to| self.book_model(&to)).zip(value);
+                if let Some((model, value)) = paid.filter(|(model, _)| !books_ready.contains(model))
+                {
+                    books_funded.entry(model).or_insert(value);
+                }
                 // P8, P19: the outcome of every earlier call that the wallet
-                // has not executed.
+                // has not executed. What is missing can hold its event (3.1), and of a
+                // restored one the chain is asked itself.
                 for (_, lost) in flights.range_mut(..nonce) {
-                    if !lost.executed && lost.refused.is_none() {
+                    let unknown = view_incomplete || lost.restored;
+                    if lost.executed || lost.refused.is_some() {
+                        continue;
+                    }
+                    if unknown {
+                        // A later send makes the full history check due now.
+                        lost.unresolved = true;
+                    } else {
                         lost.refused = Some((NEVER_RAN, Wait::Block(block)));
                     }
                 }
@@ -3183,6 +4457,12 @@ impl Shared {
                     (first && flight.call.method == "withdraw")
                         .then(|| (flight.call.to, flight.call.provider().map(str::to_owned)))
                 });
+                if flights
+                    .get(&nonce)
+                    .is_some_and(|f| matches!(f.withdrawal, Some(Withdrawal::Deleted)))
+                {
+                    flights.remove(&nonce);
+                }
                 if let Some((book, Some(provider))) = withdrawal {
                     if let Some(model) = self.book_model(&book) {
                         let offers = self.book_offers(&model).expect("known book");
@@ -3199,39 +4479,44 @@ impl Shared {
                     }
                 }
             }
-            // G11: only the original W1 ingress nonce names the refused call; a
-            // historical method-only refusal names none, and its outcome stays unknown.
-            "tee.call.failed"
-                if source == identities.wallet_address && data.get("nonce").is_some() =>
-            {
+            // G11: only the original W1 ingress nonce names the refused call; the event must carry it.
+            "tee.call.failed" if source == identities.wallet_address => {
                 let to = decode_hex::<64>(string(data, "to")?)?;
                 let status = number(data, "status")?;
                 let nonce = number(data, "nonce")?;
-                self.call_failed(to, nonce, status, event.block_time);
+                self.call_failed(to, nonce, status, event);
             }
             "tee.book.created" => {
                 let model = match self.book_model(&source) {
-                    Some(model) => {
-                        if decode_hex::<32>(string(data, "model_hash")?)?
-                            != <[u8; 32]>::from(Sha256::digest(model.as_bytes()))
-                        {
+                    Some(known) => {
+                        let (model, method) =
+                            created_book(data).ok_or_else(SellerError::malformed)?;
+                        if known != model || (identities.book)(model, method) != Some(source) {
                             return Err(SellerError::malformed());
                         }
-                        Some(model)
+                        Some(known)
                     }
-                    // P3, P17: the K1 book of a model that no `config` of this
-                    // start selects, so its offers and deals of the seller
-                    // wallet are read too.
-                    None => string(data, "model_hash")
-                        .and_then(decode_hex::<32>)
-                        .ok()
-                        .filter(|hash| (identities.book)(hash) == Some(source))
-                        .map(|hash| self.unnamed_book(source, &hash)),
+                    // P3/P17: Discover a canonical named Book even when the current
+                    // config does not select it. Ignore unrelated malformed emitters.
+                    // Of the books of a known model only the one of its method counts.
+                    None => created_book(data)
+                        .filter(|(model, method)| {
+                            (identities.book)(model, *method) == Some(source)
+                                && !self.known().books.contains_key(*model)
+                        })
+                        .map(|(model, method)| {
+                            let model = model.to_owned();
+                            let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
+                            known.books.insert(model.clone(), source);
+                            known.methods.insert(model.clone(), method);
+                            known.offers.entry(model.clone()).or_default();
+                            model
+                        }),
                 };
                 if let Some(model) = model {
                     // B13: membership only; the values come from `tee.params.market` (N4).
                     let mut program = self.program();
-                    program.accepted(&source, "receive", None, event.block_time);
+                    program.accepted(&source, "receive", event.block_time);
                     if !program.in_flight(&source, "receive") {
                         program.books_funded.remove(&model);
                     }
@@ -3245,6 +4530,10 @@ impl Shared {
                     if decode_hex::<64>(string(data, "seller_wallet")?)?
                         == identities.wallet_address
                     {
+                        if let Some(list) = data["list"].as_str() {
+                            let list = hex::decode(list).map_err(|_| SellerError::malformed())?;
+                            self.remember_list(decode_hex(string(data, "rates_sha256")?)?, &list)?;
+                        }
                         let signed_at = number(data, "signed_at")?;
                         let digest = event_provider(string(data, "provider")?)?;
                         let miner = decode_hex(string(data, "miner_pubkey")?)?;
@@ -3270,20 +4559,18 @@ impl Shared {
                             let passed = ran && f.refused.is_none() && own(f);
                             !(passed && sold.is_some_and(|sold| *nonce < sold))
                         });
-                        let sell = program.accepted_offer(
-                            source,
-                            "sell",
-                            &provider,
-                            Some(signed_at),
-                            event.block_time,
-                        );
+                        let sell = program.accepted_offer(source, "sell", &provider, signed_at);
                         let offers = self.book_offers(&model).expect("known book");
                         let mut offers = lock(&offers);
                         let offer = offers.entry(provider).or_default();
-                        if offer
-                            .stored
-                            .is_some_and(|stored| stored.signed_at == signed_at)
-                        {
+                        if let Some(expires_at) = data["expires_at"].as_u64() {
+                            offer.horizon = offer.horizon.max(expires_at);
+                        }
+                        // An event that was missing before can be older than the stored offer.
+                        let older = offer.stored.is_some_and(|stored| {
+                            stored.signed_at == signed_at || stored.block_time > event.block_time
+                        });
+                        if older || signed_at <= offer.deleted {
                             return Ok(());
                         }
                         let terms = sell.as_ref().and_then(StoredTerms::from_sell);
@@ -3294,12 +4581,16 @@ impl Shared {
                             } else {
                                 offer.funds
                             };
+                        offer.stored_rates = sell
+                            .as_ref()
+                            .and_then(|sell| calls::rates(sell["offer"]["rates"].as_str()?).ok());
                         offer.stored = Some(StoredVersion {
                             signed_at,
                             block_time: event.block_time,
                             terms,
                         });
                         offer.idle = idle && terms.is_some();
+                        offer.earns = None;
                         if let Some((terms, sell)) = terms.zip(sell) {
                             offer.funds =
                                 funds
@@ -3321,6 +4612,7 @@ impl Shared {
                                 anew: false,
                                 proven: signed_at,
                                 refused: false,
+                                deals: 0,
                             });
                         }
                     }
@@ -3333,18 +4625,14 @@ impl Shared {
                     if wallet == identities.wallet_address {
                         let digest = event_provider(string(data, "provider")?)?;
                         let provider = self.provider_of(&digest);
-                        self.program().accepted_offer(
-                            source,
-                            "withdraw",
-                            &provider,
-                            None,
-                            event.block_time,
-                        );
+                        self.program()
+                            .accepted_offer(source, "withdraw", &provider, signed_at);
                         let offers = self.book_offers(&model).expect("known book");
                         let mut offers = lock(&offers);
                         let Some(offer) = offers.get_mut(&provider) else {
                             return Ok(());
                         };
+                        offer.deleted = offer.deleted.max(signed_at);
                         if offer
                             .stored
                             .is_some_and(|stored| stored.signed_at == signed_at)
@@ -3356,7 +4644,20 @@ impl Shared {
                     }
                 }
             }
-            "tee.stream.deployed" | "tee.stream.extended" => return self.deployed(event, view),
+            "tee.stream.deployed" | "tee.stream.extended" => return self.deployed(event),
+            // B5: the rates of a deal follow its deploy event directly.
+            "tee.stream.rates" => {
+                let address = decode_hex::<64>(string(data, "stream")?)?;
+                if let Some(deal) = self.deal(&address).filter(|d| d.book == source) {
+                    if let Some(rates) = self.joined("tee.stream.rates", address, data, "rates")? {
+                        let rates = Rates::from_bytes(&rates);
+                        let rates = rates.map_err(|_| SellerError::malformed())?;
+                        let kinds: BTreeSet<_> = rates.lines.iter().map(|line| line.kind).collect();
+                        self.kinds.fetch_max(kinds.len(), SeqCst);
+                        let _ = deal.rates.set(rates);
+                    }
+                }
+            }
             "tee.stream.handover" | "tee.stream.funded" => {
                 if event.name == "tee.stream.handover" {
                     let mut program = self.program();
@@ -3368,25 +4669,28 @@ impl Shared {
                         books_checking,
                         ..
                     } = &mut *program;
-                    for (nonce, flight) in flights {
-                        if flight.call.to == source
-                            && flight.call.method == "handover"
-                            && flight.call.body == *data
-                            && *nonce / 1000 <= event.block_time
-                        {
+                    flights.retain(|_, flight| {
+                        let own = flight.call.to == source && flight.call.method == "handover";
+                        let shown = own && flight.call.body == *data;
+                        if shown {
                             self.apply_wallet_acceptance(flight, books_ready, books_checking);
                         }
-                    }
-                    program.accepted(&source, "handover", None, event.block_time);
+                        // P19
+                        !(shown || own && flight.precedes(event.block_time))
+                    });
                 }
-                if let Some(deal) = self.deal_or_keep(event, view)? {
+                if let Some(deal) = self.deal_or_keep(event)? {
                     self.apply_to(&deal, event)?;
                 }
             }
-            "tee.stream.closing" => {
+            "tee.stream.closing" | "tee.stream.empty_invoice" => {
                 // P19
-                self.program()
-                    .accepted(&source, "close", None, event.block_time);
+                let method = if event.name == "tee.stream.closing" {
+                    "close"
+                } else {
+                    "bill"
+                };
+                self.program().accepted(&source, method, event.block_time);
                 if let Some(deal) = self.deal(&source) {
                     self.apply_to(&deal, event)?;
                 }
@@ -3402,47 +4706,15 @@ impl Shared {
                 {
                     return Ok(());
                 }
-                let n = number(data, "n")?;
-                if n == 0 {
-                    return Ok(());
+                let list = report_numbers(data)?;
+                // S5: only the seller's bill brings an answer to the stream contract.
+                let refusal =
+                    |row: &tee_market_api::InvoiceRow| cert_status::is_refusal(row.status);
+                if !list.rows.iter().all(refusal) {
+                    deal.state().heard(event.block_time);
                 }
-                let mut program = self.program();
-                // P19
-                program.accepted(&address, "invoice", Some(n), event.block_time);
-                program.accepted(&address, "refusal", Some(n), event.block_time);
-                drop(program);
-                let status = number(data, "status");
-                let paid = amount(data, "amount");
-                let mut guard = deal.state();
-                let state = &mut *guard;
-                if state.closed.contains(&n) {
-                    return Ok(());
-                }
-                let status = status?;
-                if !matches!(status, 1 | 3 | 4 | 5 | 6) {
-                    return Err(SellerError::malformed());
-                }
-                // G8: what a paid invoice paid is gone from the native balance.
-                if let (1 | 6, Err(error)) = (status, paid) {
-                    return Err(error);
-                }
-                state.closed.insert(n);
-                state.use_number(n);
-                let held = state
-                    .pending
-                    .remove(&n)
-                    .inspect(|pending| self.stopped(&deal.provider, pending))
-                    .is_some();
-                if state.unsent.remove(&n).is_some() {
-                    self.dirty();
-                    self.records.fetch_sub(1, SeqCst);
-                } else if held {
-                    self.records.fetch_sub(1, SeqCst);
-                }
-                state.last_activity = state.last_activity.max(event.block_time);
-                if state.ends_at.is_none() {
-                    state.close_sent = false;
-                }
+                let numbers = list.rows.iter().map(|row| row.n).collect();
+                self.finalized_rows(address, &deal, numbers);
             }
             // P10: a deal whose stream was not created (B5) ends for the slot
             // count of P8. It is never served: no stream contract emits its
@@ -3459,25 +4731,31 @@ impl Shared {
                     && decode_hex::<64>(string(data, "seller_wallet")?)?
                         == identities.wallet_address
                 {
-                    // P19: the end of the stream ends its calls in flight.
-                    self.program().flights.retain(|_, f| f.call.to != address);
+                    // P19: the end of the stream ends its calls in flight, and what was kept of them.
+                    let mut program = self.program();
+                    program.flights.retain(|_, f| f.call.to != address);
+                    drop(program);
                     let mut directory = self.directory_mut();
-                    let deal = directory.deals.remove(&address);
+                    let deal = directory.deals.get(&address).cloned();
                     directory.early.remove(&address);
+                    let claims = directory.admissions.remove(&address);
                     let restored = directory.restored.remove(&address);
                     drop(directory);
-                    let held = deal.as_ref().map_or(0, |deal| {
-                        let state = deal.state();
-                        state.unsent.len()
-                            + state
-                                .pending
-                                .keys()
-                                .filter(|n| !state.unsent.contains_key(n))
-                                .count()
-                    }) + restored.as_ref().map_or(0, BTreeMap::len);
-                    if deal.is_some_and(|deal| !deal.state().unsent.is_empty())
-                        || restored.is_some_and(|kept| !kept.is_empty())
-                    {
+                    // P10: only the running requests go on; every bill is too late now.
+                    let mut held = restored.map_or(0, |kept| kept.len())
+                        + claims.map_or(0, |claims| claims.len());
+                    if let Some(deal) = deal {
+                        let mut state = deal.state();
+                        state.ended = true;
+                        state.closing = true;
+                        let unsent = std::mem::take(&mut state.unsent);
+                        let finished = |n: &u64| !unsent.contains_key(n);
+                        held += unsent.len() + state.pending.keys().filter(|n| finished(n)).count();
+                        state.pending.retain(|_, p| !p.submitted && !p.delivered);
+                        held -= state.pending.len();
+                    }
+                    self.forget_ended(&address);
+                    if held != 0 {
                         self.dirty();
                     }
                     self.records.fetch_sub(held, SeqCst);
@@ -3488,9 +4766,22 @@ impl Shared {
         Ok(())
     }
 
+    /// B2: only a complete price list authenticated by the stored event.
+    fn remember_list(&self, digest: [u8; 32], list: &[u8]) -> Result<(), SellerError> {
+        let mut rest = tee_market_api::Reader::new(list);
+        let rates: Rates = rest.get().map_err(|_| SellerError::malformed())?;
+        let text = rest
+            .bytes(rest.remaining())
+            .map_err(|_| SellerError::malformed())?;
+        if rates.digest() == digest && rates.text_sha256 == Sha256::digest(text)[..] {
+            lock(&self.texts).insert(rates.text_sha256, text.into());
+        }
+        Ok(())
+    }
+
     /// P10, P16: a new deal of this seller becomes known with the events
     /// kept for it, at once for every request (P3).
-    fn deployed(&self, event: &Event, view: bool) -> Result<(), SellerError> {
+    fn deployed(&self, event: &Event) -> Result<(), SellerError> {
         let Some(model) = self.book_model(&event.source) else {
             return Ok(());
         };
@@ -3504,25 +4795,27 @@ impl Shared {
         }
         let address = terms.stream;
         let mut directory = self.directory_mut();
-        if let Some(deal) = directory.deals.get(&address).cloned() {
-            drop(directory);
-            // A deal read on the request path left its fee to the event view.
-            if view && !std::mem::replace(&mut deal.state().fee_counted, true) {
-                self.take_deal_fee(&deal);
-            }
+        if directory.deals.contains_key(&address) {
             return Ok(());
         }
         // P10: a `buyer_pubkey` that is no Ed25519 point verifies no
         // signature, so the deal's requests get `401`.
         let mut state = DealState {
-            fee_counted: view,
-            last_activity: event.block_time,
+            last_message: event.block_time,
             ..DealState::default()
         };
         let early = directory.early.remove(&address).unwrap_or_default();
         let applied = early.iter().try_for_each(|saved| state.apply(saved));
         let exists = state.funding_count > 0;
         state.unsent = directory.restored.remove(&address).unwrap_or_default();
+        if let Some(claims) = directory.admissions.remove(&address) {
+            for (n, cost) in claims {
+                if !state.recover_admission(n, cost) {
+                    self.records.fetch_sub(1, SeqCst);
+                    self.dirty();
+                }
+            }
+        }
         let resumed = if applied.is_ok() {
             state.resume(self.fees.invoice_report)
         } else {
@@ -3535,12 +4828,11 @@ impl Shared {
             miner: terms.miner,
             buyer: terms.buyer,
             buyer_box: terms.buyer_box,
-            prices: terms.prices,
-            length: terms.length,
-            idle_s: terms.idle_s,
-            closing_s: terms.closing_s,
+            rates: terms.rates.map(OnceLock::from).unwrap_or_default(),
+            sale: OnceLock::new(),
             commission_bp: terms.commission_bp,
             protected_profile: terms.protected_profile,
+            covered: terms.covered,
             state: Mutex::new(state),
         });
         directory.deals.insert(address, deal.clone());
@@ -3551,20 +4843,21 @@ impl Shared {
                 .values_mut()
                 .for_each(|offer| offer.idle = false);
         }
-        if view {
-            self.take_deal_fee(&deal);
-        }
+        self.take_deal_fee(&deal);
         if exists {
             self.hand_over(address, &deal);
         }
         self.resumed(resumed);
         applied
     }
-    /// P16: the handover of a deal that exists, also of a closing one; none
-    /// of another key and none of a pair that the accepted `config` no longer
-    /// sells (P3, M L1382).
+    /// P16: the first handover of a deal that exists, also of a closing one, is
+    /// asked for at once, or by `tick` as soon as its route is usable; none of
+    /// another key (P3).
     fn hand_over(&self, stream: [u8; 64], deal: &Deal) {
-        if deal.miner == self.identities.miner && self.sells(&deal.model, &deal.provider) {
+        let routed = self.program().routed(deal);
+        let mut state = deal.state();
+        if deal.miner == self.identities.miner && routed && state.handover_due() {
+            state.address_asked = true;
             self.queued().push(Action::Handover {
                 stream,
                 buyer_box_pubkey: deal.buyer_box,
@@ -3573,20 +4866,16 @@ impl Shared {
     }
     /// The known deal of a handover or funding event; the event view keeps
     /// such an event of a deal it has not read yet for its deployment.
-    fn deal_or_keep(&self, event: &Event, view: bool) -> Result<Option<Arc<Deal>>, SellerError> {
+    fn deal_or_keep(&self, event: &Event) -> Result<Option<Arc<Deal>>, SellerError> {
         if let Some(deal) = self.deal(&event.source) {
             return Ok(Some(deal));
         }
-        if !view || !self.unknown_source(&event.source) {
+        if !self.unknown_source(&event.source) {
             return Ok(None);
         }
         let malformed = event.data.is_null()
             || event.name == "tee.stream.funded" && amount(&event.data, "amount").is_err();
         let mut directory = self.directory_mut();
-        // A deal read on the request path may have become known meanwhile.
-        if let Some(deal) = directory.deals.get(&event.source) {
-            return Ok(Some(deal.clone()));
-        }
         // The malformed event of an emitter that is no pending deal of this
         // seller (P3) is ignored.
         if malformed {
@@ -3606,7 +4895,7 @@ impl Shared {
         }
         Ok(None)
     }
-    /// The event view and a deal read change a deal under its lock, and
+    /// The event view changes a deal under its lock, and
     /// each event counts in it once (P10, P18).
     fn apply_to(&self, deal: &Deal, event: &Event) -> Result<(), SellerError> {
         let mut state = deal.state();
@@ -3617,7 +4906,9 @@ impl Shared {
         state.apply(event)?;
         self.seen().insert(event.id.clone());
         // B5: a deal exists once its stream contract emitted its first funding.
-        if !existed && state.funding_count > 0 {
+        let funded = !existed && state.funding_count > 0;
+        drop(state);
+        if funded {
             self.hand_over(event.source, deal);
         }
         Ok(())
@@ -3626,33 +4917,67 @@ impl Shared {
     /// P10 at `now`, the guest time in seconds, and `mono_ms`, the monotonic
     /// clock. The request is parsed and its signature checked with no lock
     /// held; its number and cost are taken under its deal's lock alone (P18).
+    #[cfg(test)]
     pub(crate) fn admit(
         &self,
         request: BuyerRequest,
         now: u64,
         mono_ms: u64,
     ) -> Result<Admission, SellerError> {
+        self.admit_ms(request, now.saturating_mul(1000), mono_ms)
+    }
+
+    pub(crate) fn admit_ms(
+        &self,
+        mut request: BuyerRequest,
+        guest_ms: u64,
+        mono_ms: u64,
+    ) -> Result<Admission, SellerError> {
+        self.admit_call(&mut request, None, guest_ms, mono_ms, None)?
+            .ok_or_else(SellerError::not_ready)
+    }
+
+    /// `admit_ms` of an `operation` beside chat: its path and content type.
+    pub(crate) fn admit_call(
+        &self,
+        request: &mut BuyerRequest,
+        operation: Option<(String, String)>,
+        guest_ms: u64,
+        mono_ms: u64,
+        space: Option<usize>,
+    ) -> Result<Option<Admission>, SellerError> {
+        let now = guest_ms / 1000;
         if request.body.len() > REQUEST_BODY {
             return Err(SellerError::new(413, "too_large"));
         }
         let address = decode_hex::<64>(&request.deal)?;
         let signature = Signature::from_bytes(&decode_hex::<64>(&request.sig)?);
-        if request.n.is_empty() || !request.n.bytes().all(|b| b.is_ascii_digit()) {
+        if request.n.is_empty()
+            || (request.n.len() > 1 && request.n.starts_with('0'))
+            || !request.n.bytes().all(|b| b.is_ascii_digit())
+        {
             return Err(SellerError::malformed());
         }
         let n: u64 = request.n.parse().map_err(|_| SellerError::malformed())?;
-        let body = request_head(&request.body, &self.bodies, self.body_budget())?;
+        let body = match &operation {
+            Some((_, content_type)) if !form::is_json(content_type) => {
+                json!({"model":form::model(content_type, &request.body)})
+            }
+            _ => request_head(&request.body, &self.bodies, self.body_budget())?,
+        };
         let object = body.as_object().ok_or_else(SellerError::malformed)?;
+        // K1: the deal has the market name; the miner sends the provider's own name.
         let model = object
             .get("model")
             .and_then(Value::as_str)
+            .map(crate::market_model)
             .ok_or_else(SellerError::malformed)?
             .to_owned();
         let stream = match object.get("stream") {
             None => false,
             Some(v) => v.as_bool().ok_or_else(SellerError::malformed)?,
         };
-        if !self.ready(now) || self.state_refused.load(SeqCst) {
+        if self.signer_paused.load(SeqCst) || !self.ready(now) || self.state_refused.load(SeqCst) {
             return Err(SellerError::not_ready());
         }
         // P3: a deal made with other keys is not served.
@@ -3660,20 +4985,32 @@ impl Shared {
             .deal(&address)
             .filter(|deal| deal.miner == self.identities.miner)
             .ok_or_else(|| SellerError::new(401, "unknown_deal"))?;
-        // P10: the deal must be in this model's book; M P8: a pair that the
-        // accepted `config` no longer sells takes no new request.
-        if deal.model != model || !self.sells(&model, &deal.provider) {
+        // P10: the deal must be in this model's book; P14: a closing deal is
+        // `closed`, also of a removed pair; M P8: a pair that the accepted
+        // `config` no longer sells takes no new request.
+        if deal.model != model {
             return Err(SellerError::new(401, "unknown_deal"));
         }
         if deal.state().closed_for(n) {
             return Err(SellerError::new(410, "closed"));
         }
-        // P10: a handed-over deal is served while the view lag leaves each
-        // invoice of a closing it cannot see time to arrive before `ends_at`.
-        let served_s = deal
-            .closing_s
-            .saturating_sub(INFERENCE_LIMIT_S + DELIVERY_MARGIN_S);
-        if self.view_lag_ms(mono_ms) > served_s.saturating_mul(1000) {
+        if !self.sells(&model, &deal.provider) {
+            return Err(SellerError::new(401, "unknown_deal"));
+        }
+        // P3: no private request goes to an unqualified route.
+        let pair = (model, deal.provider.clone());
+        if self.known().unqualified.contains(&pair) {
+            return Err(SellerError::not_ready());
+        }
+        let (model, _) = pair;
+        // P10, S5: beyond this lag a message that keeps the deal alive can come too late.
+        let lag_ms = view_lag(
+            self.view_fresh.load(SeqCst),
+            self.view_block.load(SeqCst),
+            guest_ms,
+            mono_ms,
+        );
+        if lag_ms > (SELLER_SILENCE_S - EXTERNAL_EXPIRE_S) * 1000 {
             return Err(SellerError::not_ready());
         }
         let mut digest = Sha256::new();
@@ -3684,15 +5021,37 @@ impl Shared {
             .map_err(|_| SellerError::new(401, "bad_signature"))?
             .verify_strict(&digest.finalize(), &signature)
             .map_err(|_| SellerError::new(401, "bad_signature"))?;
+        let (sale, offer_text) = self.sale(&deal).ok_or_else(SellerError::not_ready)?;
+        let rates = &sale.rates;
+        if let Some((path, _)) = &operation {
+            if !sale.sells(Some(path)) && !form::TOKENS.op.contains(path) {
+                return Err(SellerError::malformed());
+            }
+        }
         // T §4: a granted endpoint has no request overrides; the body is sent as is.
-        let max = max_tokens(&body, deal.length)?;
+        // Only chat states the most tokens of its answer in a way that all providers share.
+        let max = match &operation {
+            None => max_tokens(&body, rates.context_length())?,
+            Some(_) => None,
+        };
         // G8, S3: the reserve, commission, mandatory report and any seller payout.
-        let reserve = reserve(deal.length, deal.prices, max)?;
+        // What is not priced by tokens the request says itself.
+        let tokens = match sale.is_tokens() {
+            true => rates.highest(rates.context_length(), max),
+            false => Some(0),
+        };
+        let content_type = operation
+            .as_ref()
+            .map_or("application/json", |(_, content_type)| content_type);
+        let reserve = tokens
+            .zip(sale.ordered_in(content_type, &request.body))
+            .and_then(|(tokens, ordered)| tokens.checked_add(ordered))
+            .ok_or_else(SellerError::malformed)?;
         let payout = if reserve > 0 { self.fees.payout } else { 0 };
         let cost = reserve
             .checked_add(commission(reserve, deal.commission_bp))
             .and_then(|cost| cost.checked_add(payout))
-            .and_then(|cost| cost.checked_add(self.fees.invoice_report))
+            .and_then(|cost| cost.checked_add(self.fees.report(rates, 1, deal.covered)))
             .ok_or_else(|| SellerError::new(402, "not_covered"))?;
         {
             // P10: the number and the money are taken together.
@@ -3700,16 +5059,14 @@ impl Shared {
             if state.closed_for(n) {
                 return Err(SellerError::new(410, "closed"));
             }
-            if self.free_money(&state) < cost {
+            if self.free_money(rates, deal.covered, &state) < cost {
                 return Err(SellerError::new(402, "not_covered"));
             }
             // P8, P10: a request while another of this deal runs is an
-            // additional parallel request: only from an unpromised slot.
-            let extra = state
-                .pending
-                .values()
-                .any(|pending| !pending.submitted && !pending.delivered);
-            if extra && !self.claim_extra(&deal.provider) {
+            // additional parallel request: only from an unpromised slot. None
+            // runs beside the probe in the slot of this deal.
+            let extra = state.runs();
+            if state.probed || extra && !self.claim_extra(&deal.provider) {
                 return Err(SellerError::new(429, "busy"));
             }
             let pending = Pending {
@@ -3717,19 +5074,35 @@ impl Shared {
                 submitted: false,
                 extra,
                 delivered: false,
+                reservation_only: false,
             };
             // M P10: one maximal terminal record is reserved before n is
             // consumed; without room, the receipt-free `503 not_ready`.
+            let size = self.record_size();
             if self
                 .records
-                .fetch_update(SeqCst, SeqCst, |held| (held < *RECORDS).then_some(held + 1))
+                .fetch_update(SeqCst, SeqCst, |held| {
+                    (held < space.unwrap_or_else(|| self.room.load(SeqCst)) / size)
+                        .then_some(held + 1)
+                })
                 .is_err()
             {
+                self.stopped(&deal.provider, &pending);
+                // Only a validated request may trigger a measurement.
+                return Ok(None);
+            }
+            // The reservation is visible before the stop flag is checked.
+            // A concurrent drain sees either this record or a refused admission.
+            if self.stop_planned.load(SeqCst) {
+                self.records.fetch_sub(1, SeqCst);
                 self.stopped(&deal.provider, &pending);
                 return Err(SellerError::not_ready());
             }
             state.use_number(n);
             state.pending.insert(n, pending);
+        }
+        if self.seal_admissions.load(SeqCst) {
+            self.dirty();
         }
         // P8: the slot is counted before the miner can wait for provider
         // headers, until a status read that began after the miner answered
@@ -3737,16 +5110,19 @@ impl Shared {
         if let Some(count) = self.known().admissions.get(&deal.provider) {
             count.fetch_add(1, SeqCst);
         }
-        Ok(Admission {
+        Ok(Some(Admission {
+            sale: sale.clone(),
+            offer_text,
             deal: address,
             n,
             profile: deal.provider.clone(),
             model,
             context: request_context(address, n),
             stream,
-            body: request.body,
+            body: std::mem::take(&mut request.body),
             cost,
-        })
+            operation,
+        }))
     }
 
     /// P12: the miner's certificate of an admitted request; it is checked
@@ -3769,13 +5145,43 @@ impl Shared {
                 self.stopped(&deal.provider, &pending);
             }
             state.used.remove(&admission.n);
+            if self.seal_admissions.load(SeqCst) {
+                self.dirty();
+            }
             self.release(&state, admission.n);
+        }
+        drop(state);
+        self.forget_ended(&admission.deal);
+    }
+    /// P10: an ended deal goes with its last running request.
+    fn forget_ended(&self, address: &[u8; 64]) {
+        let Some(deal) = self.deal(address) else {
+            return;
+        };
+        let left = {
+            let state = deal.state();
+            if !state.ended || state.runs() {
+                return;
+            }
+            state.pending.len()
+        };
+        if self.directory_mut().deals.remove(address).is_some() {
+            self.records.fetch_sub(left, SeqCst);
         }
     }
     /// T §10.6, P8: one funded slot authorizes one simultaneous request; the
     /// answer of this one is fully delivered, so its slot is free for the next
-    /// request of the deal before its receipt is read.
+    /// request of the deal before its receipt is read. The same holds for one
+    /// that the miner ended and whose outcome stays unknown (M P10, P18).
     pub(crate) fn delivered(&self, admission: &Admission) {
+        self.end_request(admission, false);
+    }
+
+    /// P10, P18: an unreadable receipt leaves no executable work to drain.
+    pub(crate) fn unknown_result(&self, admission: &Admission) {
+        self.end_request(admission, true);
+    }
+    fn end_request(&self, admission: &Admission, unknown: bool) {
         let Some(deal) = self.deal(&admission.deal) else {
             return;
         };
@@ -3788,7 +5194,10 @@ impl Shared {
             self.stopped(&deal.provider, pending);
             pending.extra = false;
             pending.delivered = true;
+            pending.reservation_only |= unknown;
         }
+        drop(state);
+        self.forget_ended(&admission.deal);
     }
     pub(crate) fn finish(
         &self,
@@ -3797,9 +5206,20 @@ impl Shared {
         certified: bool,
         receipt: Option<Value>,
     ) -> Result<Vec<WalletCall>, SellerError> {
+        let completed_ms = self.program().guest_ms;
+        self.finish_at(admission, certificate, certified, receipt, completed_ms)
+    }
+    pub(crate) fn finish_at(
+        &self,
+        admission: &Admission,
+        certificate: Option<Value>,
+        certified: bool,
+        receipt: Option<Value>,
+        completed_ms: u64,
+    ) -> Result<Vec<WalletCall>, SellerError> {
         let checked = certificate
             .as_ref()
-            .map(|cert| self.certificate_status(admission, cert));
+            .map(|cert| self.checked_original(admission, cert));
         let context = request_context(admission.deal, admission.n) == admission.context;
         unlocked();
         let Some(deal) = self.deal(&admission.deal) else {
@@ -3810,27 +5230,51 @@ impl Shared {
         let Some(pending) = state.pending.get_mut(&admission.n) else {
             return Ok(Vec::new());
         };
+        if pending.submitted {
+            return Ok(Vec::new());
+        }
         if pending.cost != admission.cost || deal.model != admission.model || !context {
             return Err(SellerError::malformed());
         }
         // P8: the request no longer runs; its unpromised slot is free.
         self.stopped(&deal.provider, pending);
         pending.extra = false;
+        if state.ended {
+            // P10: a later bill is discarded.
+            pending.delivered = true;
+            drop(guard);
+            self.forget_ended(&admission.deal);
+            return Ok(Vec::new());
+        }
         let (Some(cert), Some(checked)) = (certificate, checked) else {
             state.pending.remove(&admission.n);
             self.release(state, admission.n);
             return Ok(Vec::new());
         };
-        if pending.submitted {
-            return Ok(Vec::new());
-        }
-        let method = match checked? {
+        let fields = checked?;
+        let row = tee_market_api::InvoiceRow::from_tmu5(admission.n, &fields);
+        let method = match row.status {
             1 | 6 if certified => "invoice",
             3..=5 => "refusal",
-            _ => return Ok(Vec::new()),
+            // P10: its outcome stays unknown, so no bill comes any more.
+            _ => {
+                (pending.delivered, pending.reservation_only) = (true, true);
+                return Ok(Vec::new());
+            }
         };
         // P3, T §15: kept at once; the clock, the registration (P6) and the
         // deal's end decide only when it is sent (`call_allowed`).
+        // G8: one authenticated completion replaces the admission reserve.
+        // Keep the report and positive payment independent until grouped.
+        let rates = deal.rates.get().ok_or_else(SellerError::not_ready)?;
+        let amount = row.due(rates).ok_or_else(SellerError::malformed)?;
+        let cost = amount
+            .checked_add(commission(amount, deal.commission_bp))
+            .and_then(|due| due.checked_add(if amount == 0 { 0 } else { self.fees.payout }))
+            .ok_or_else(SellerError::malformed)?;
+        pending.cost = cost
+            .checked_add(self.fees.report(rates, 1, deal.covered))
+            .ok_or_else(SellerError::malformed)?;
         pending.submitted = true;
         let served = method == "invoice";
         let call = WalletCall {
@@ -3839,12 +5283,21 @@ impl Shared {
             body: json!({"n":admission.n,"cert":certificate_record(&cert)}),
             value: 0,
         };
+        state.completion_sequence = state
+            .completion_sequence
+            .checked_add(1)
+            .ok_or_else(SellerError::malformed)?;
         state.unsent.insert(
             admission.n,
             Unsent {
+                settled: false,
+                signed: None,
+                sequence: state.completion_sequence,
+                completed_ms,
+                due: state.closing,
                 call: call.clone(),
                 // Keep the original sealed cost representation. Resume adds the report route.
-                cost: admission.cost - self.fees.invoice_report,
+                cost,
                 receipt,
                 nonce: None,
             },
@@ -3864,31 +5317,34 @@ impl Shared {
         }
         Ok(vec![call])
     }
-    /// The status of the miner's TMU3 certificate of this admission.
+    /// The status of the miner's TMU5 certificate of this admission.
     pub(crate) fn certificate_status(
         &self,
         admission: &Admission,
         cert: &Value,
     ) -> Result<u8, SellerError> {
-        let preimage = decode_hex::<123>(string(cert, "preimage")?)?;
-        let sig = Signature::from_bytes(&decode_hex::<64>(string(cert, "sig")?)?);
-        if &preimage[..4] != b"TMU3"
-            || preimage[4..36] != self.identities.miner
-            || preimage[36..68] != admission.context
-            || preimage[68..100] != <[u8; 32]>::from(Sha256::digest(admission.model.as_bytes()))
-        {
+        Ok(self.checked_original(admission, cert)?.status)
+    }
+
+    fn checked_original(&self, admission: &Admission, cert: &Value) -> Result<Tmu5, SellerError> {
+        let original = self.issued_original(&admission.context, cert)?;
+        if original.model_hash != <[u8; 32]>::from(Sha256::digest(&admission.model)) {
             return Err(SellerError::malformed());
         }
+        Ok(original)
+    }
+    fn issued_original(&self, context: &[u8; 32], cert: &Value) -> Result<Tmu5, SellerError> {
+        let preimage =
+            hex::decode(string(cert, "preimage")?).map_err(|_| SellerError::malformed())?;
+        let sig = Signature::from_bytes(&decode_hex::<64>(string(cert, "sig")?)?);
+        let fields = Tmu5::parse(&preimage)
+            .filter(|cert| cert.miner_pubkey == self.identities.miner && &cert.context == context)
+            .ok_or_else(SellerError::malformed)?;
         VerifyingKey::from_bytes(&self.identities.miner)
             .map_err(|_| SellerError::malformed())?
             .verify_strict(&Sha256::digest(preimage), &sig)
             .map_err(|_| SellerError::malformed())?;
-        let input = u32::from_be_bytes(preimage[100..104].try_into().expect("fixed certificate"));
-        let cached = u32::from_be_bytes(preimage[108..112].try_into().expect("fixed certificate"));
-        if cached > input {
-            return Err(SellerError::malformed());
-        }
-        Ok(preimage[120])
+        Ok(fields)
     }
 
     /// P16: the miner's `POST /v1/handover` answer becomes the wallet's
@@ -3917,7 +5373,7 @@ impl Shared {
         if program.address_changes != address_changes {
             return Err(SellerError::not_ready());
         }
-        let needed = self.needs_handover(&stream);
+        let needed = self.handover_needed(&program, &stream);
         if let Some(deal) = self.deal(&stream) {
             let mut state = deal.state();
             state.handover_signed = needed.then(|| body.clone());
@@ -3941,9 +5397,96 @@ impl Shared {
         if !self.state_dirty.swap(false, SeqCst) {
             return None;
         }
+        Some(self.snapshot())
+    }
+
+    /// P3: only the originals present before the buyer listener opens.
+    pub(crate) fn receipt_keys(&self) -> Vec<([u8; 64], u64)> {
+        let directory = self.directory();
+        let mut keys = Vec::new();
+        for (stream, claims) in &directory.admissions {
+            keys.extend(claims.keys().map(|n| (*stream, *n)));
+        }
+        for (stream, rows) in &directory.restored {
+            keys.extend(rows.keys().map(|n| (*stream, *n)));
+        }
+        for (stream, deal) in &directory.deals {
+            let state = deal.state();
+            keys.extend(
+                state
+                    .pending
+                    .keys()
+                    .chain(state.unsent.keys())
+                    .map(|n| (*stream, *n)),
+            );
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// The signed row, including its original W1 nonce, survives a second crash.
+    /// Only the envelope is volatile. A settled row stays ready for deletion.
+    pub(crate) fn reattach_receipt(
+        &self,
+        stream: &[u8; 64],
+        n: u64,
+        receipt: &Option<Value>,
+    ) -> bool {
+        let Some(deal) = self.deal(stream) else {
+            return false;
+        };
+        let mut state = deal.state();
+        let Some(row) = state.unsent.get_mut(&n) else {
+            return false;
+        };
+        if !row.settled {
+            row.receipt = receipt.clone();
+        }
+        true
+    }
+
+    /// P11: rebuild only the fields used for receipt verification and P12.
+    pub(crate) fn receipt_admission(&self, stream: [u8; 64], n: u64) -> Option<Admission> {
+        let deal = self.deal(&stream)?;
+        let (sale, offer_text) = self.sale(&deal)?;
+        let cost = {
+            let state = deal.state();
+            state
+                .pending
+                .get(&n)
+                .map(|p| p.cost)
+                .or_else(|| state.unsent.get(&n).map(|row| row.cost))?
+        };
+        Some(Admission {
+            deal: stream,
+            n,
+            profile: deal.provider.clone(),
+            model: deal.model.clone(),
+            context: request_context(stream, n),
+            stream: false,
+            sale,
+            offer_text,
+            body: Vec::new(),
+            cost,
+            operation: None,
+        })
+    }
+
+    /// The caller serializes stores, including reservations, on the miner socket.
+    pub(crate) fn snapshot(&self) -> Value {
         let mut unsent = BTreeMap::new();
+        let mut admissions = Vec::new();
+        let mut pin = |stream: &[u8; 64], n: u64, cost: u128| {
+            admissions.push(json!({"stream":hex::encode(stream),"n":n,"cost":cost.to_string()}));
+        };
         let deals: Vec<_> = {
             let directory = self.directory();
+            for (stream, claims) in &directory.admissions {
+                for (n, cost) in claims {
+                    pin(stream, *n, *cost);
+                }
+            }
             for (stream, kept) in &directory.restored {
                 for (n, item) in kept {
                     unsent.insert((*stream, *n), unsent_value(stream, *n, item));
@@ -3956,12 +5499,28 @@ impl Shared {
                 .collect()
         };
         for (stream, deal) in deals {
-            for (n, item) in &deal.state().unsent {
+            let state = deal.state();
+            for (n, pending) in &state.pending {
+                if !pending.submitted {
+                    pin(&stream, *n, pending.cost);
+                }
+            }
+            for (n, item) in &state.unsent {
                 unsent.insert((stream, *n), unsent_value(&stream, *n, item));
             }
         }
         let unsent: Vec<Value> = unsent.into_values().collect();
-        Some(json!({ "unsent": unsent }))
+        let mut state = json!({"unsent":unsent});
+        if let Some(rows) = self.assignments.snapshot() {
+            state["assignments"] = rows;
+        }
+        if let Some(rows) = self.assignments.keys_snapshot() {
+            state["order_keys"] = rows;
+        }
+        if !admissions.is_empty() {
+            state["admissions"] = Value::Array(admissions);
+        }
+        state
     }
     /// X6: the deal's C2 buyer key, book, provider and model.
     pub(crate) fn deal_parties(
@@ -3979,6 +5538,11 @@ impl Shared {
     pub(crate) fn deal_protected_profile(&self, stream: &[u8; 64]) -> Option<[u8; 32]> {
         self.deal(stream)?.protected_profile
     }
+    /// P10: request `n` was admitted and its certificate is still to come.
+    pub(crate) fn request_pending(&self, stream: &[u8; 64], n: u64) -> bool {
+        self.deal(stream)
+            .is_some_and(|deal| deal.state().pending.contains_key(&n))
+    }
     /// P11: the receipt kept with the certificate of request `n`, until its
     /// stream records that certificate or ends (P3).
     pub(crate) fn kept_receipt(&self, stream: &[u8; 64], n: u64) -> Option<Value> {
@@ -3988,6 +5552,16 @@ impl Shared {
     pub(crate) fn kept_unsent(&self, call: &WalletCall) -> bool {
         if !matches!(call.method.as_str(), "invoice" | "refusal") {
             return false;
+        }
+        if call.body.get("list").is_some() {
+            let numbers = call.numbers();
+            return !numbers.is_empty()
+                && self.deal(&call.to).is_some_and(|deal| {
+                    let state = deal.state();
+                    numbers
+                        .iter()
+                        .all(|n| state.unsent.get(n).is_some_and(|item| item.nonce.is_none()))
+                });
         }
         let Some(n) = call.body["n"].as_u64() else {
             return false;
@@ -4046,6 +5620,7 @@ impl Shared {
                 let mut state = deal.state();
                 if state.handover_signed.as_ref() == Some(&call.body) {
                     state.handover_signed = None;
+                    state.handover_sent = state.handover;
                     state.address_asked = false;
                 }
             }
@@ -4064,14 +5639,178 @@ impl Shared {
             }
         }
     }
+    /// P15: the miner signed the empty bill of this deal.
+    pub(crate) fn bill_signed(&self, stream: &[u8; 64]) {
+        if let Some(deal) = self.deal(stream) {
+            deal.state().bill_asked = false;
+        }
+    }
     pub(crate) fn unsent_failed(&self) {
         self.dirty();
+    }
+
+    /// P12: a trigger is kept durably before any socket wait. Signers
+    /// take copies, so completion and financial exposure never wait on I/O.
+    pub(crate) fn drain_delay(&self, now_ms: u64) -> Option<u64> {
+        let period = u64::from(self.program().market.as_ref()?.invoice_s) * 1000;
+        self.streams()
+            .into_iter()
+            .filter_map(|stream| {
+                let deal = self.deal(&stream)?;
+                let state = deal.state();
+                state
+                    .unsent
+                    .values()
+                    .filter(|row| row.nonce.is_none() && !row.due)
+                    .map(|row| {
+                        row.completed_ms
+                            .saturating_add(period)
+                            .saturating_sub(now_ms)
+                    })
+                    .min()
+            })
+            .min()
+    }
+
+    pub(crate) fn issue_key(&self, stream: &[u8; 64]) -> Option<([u8; 32], [u8; 32])> {
+        let deal = self.deal(stream)?;
+        Some((Sha256::digest(deal.model.as_bytes()).into(), deal.miner))
+    }
+
+    /// P12: a planned exit never guesses the outcome of an unresolved send.
+    pub(crate) fn plan_stop(&self) {
+        self.stop_planned.store(true, SeqCst);
+    }
+    pub(crate) fn drained(&self) -> bool {
+        if !self.stop_planned.load(SeqCst) {
+            return false;
+        }
+        // P15: sealed admissions without a certificate reserve exposure only.
+        // Keep them in the P10 record bound until closure or settlement.
+        let directory = self.directory();
+        let recovered = directory
+            .admissions
+            .values()
+            .map(BTreeMap::len)
+            .sum::<usize>()
+            + directory
+                .deals
+                .values()
+                .map(|d| {
+                    d.state()
+                        .pending
+                        .values()
+                        .filter(|p| p.reservation_only)
+                        .count()
+                })
+                .sum::<usize>();
+        self.records.load(SeqCst) == recovered
+    }
+
+    pub(crate) fn due_invoices(&self, now_ms: u64, drain: bool) -> Vec<Vec<WalletCall>> {
+        let drain = drain || self.stop_planned.load(SeqCst);
+        let (period, renew) = {
+            let program = self.program();
+            let Some(market) = &program.market else {
+                return Vec::new();
+            };
+            let period = market.invoice_s;
+            let renew = program.registration.as_ref().is_some_and(|r| {
+                r.expires_at.saturating_mul(1000) <= now_ms.saturating_add(u64::from(period) * 1000)
+            });
+            (period, renew)
+        };
+        let mut lists = Vec::new();
+        for stream in self.streams() {
+            let Some(deal) = self.deal(&stream) else {
+                continue;
+            };
+            let mut state = deal.state();
+            let mut rows: Vec<_> = state
+                .unsent
+                .iter()
+                .filter(|(_, r)| r.nonce.is_none())
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            rows.sort_by_key(|(_, r)| r.sequence);
+            let flush = drain
+                || renew
+                || state.closing
+                || state.draining
+                || rows.iter().any(|(_, r)| r.due);
+            let mut usable = state
+                .balance
+                .unwrap_or(u128::MAX)
+                .saturating_sub(economics::invoice_keep());
+            for (n, p) in &state.pending {
+                if state.unsent.get(n).is_none_or(|r| r.nonce.is_some()) {
+                    usable = usable.saturating_sub(p.cost);
+                }
+            }
+            let mut waiting = Vec::with_capacity(rows.len());
+            // P12: the network's limit of a message, less what stands around the rows.
+            let list = deal.rates.get().map_or(0, |rates| rates.bytes_len());
+            let room = rows_room(list);
+            let mut sizes = BTreeMap::new();
+            for (&n, row) in rows {
+                let paid = row.call.method == "invoice";
+                let route = if paid && row.cost > 0 {
+                    self.fees.payout
+                } else {
+                    0
+                };
+                let due = row.cost.saturating_sub(route);
+                let cert = calls::certificate(&row.call.body).map_or(0, |cert| cert.0.len());
+                sizes.insert(n, 8 + cert - CERT_AROUND);
+                waiting.push((n, if paid { 1 } else { 3 }, due, row.completed_ms));
+            }
+            if state.balance.is_none() {
+                usable = u128::MAX;
+            }
+            for group in due_groups(&waiting, now_ms, period, usable, flush, |n| sizes[&n], room) {
+                let mut calls = Vec::with_capacity(group.len());
+                for n in group {
+                    if let Some(item) = state.unsent.get_mut(&n) {
+                        if !item.due {
+                            item.due = true;
+                            if !self.state_refused.load(SeqCst) {
+                                self.dirty();
+                            }
+                        }
+                        calls.push(item.call.clone());
+                    }
+                }
+                lists.push(calls);
+            }
+        }
+        lists
     }
 
     /// P3: certificates kept unsent before a restart are sent again once
     /// their deal is rebuilt from the chain (P10).
     fn restore_state(&self, state: &Value) -> Result<(), SellerError> {
         let mut streams = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        // T 10.12: validate the entire snapshot before exposing even one row.
+        let mut admissions = Vec::new();
+        let restored =
+            crate::sandbox_run::Assignments::restore(state).ok_or_else(SellerError::malformed)?;
+        let mut terminal = Vec::new();
+        let mut order = BTreeSet::new();
+        let mut groups = BTreeMap::new();
+        if let Some(items) = state.get("admissions") {
+            for item in items.as_array().ok_or_else(SellerError::malformed)? {
+                let stream = decode_hex::<64>(string(item, "stream")?)?;
+                let n = number(item, "n")?;
+                let cost = amount(item, "cost")?;
+                if n == 0 || !seen.insert((stream, n)) {
+                    return Err(SellerError::malformed());
+                }
+                admissions.push((stream, n, cost));
+            }
+        }
         for item in state["unsent"]
             .as_array()
             .ok_or_else(SellerError::malformed)?
@@ -4079,7 +5818,11 @@ impl Shared {
             let stream = decode_hex::<64>(string(item, "stream")?)?;
             let n = number(item, "n")?;
             let method = string(item, "method")?;
-            if n == 0 || !matches!(method, "invoice" | "refusal") || !item["cert"].is_object() {
+            if n == 0
+                || !seen.insert((stream, n))
+                || !matches!(method, "invoice" | "refusal")
+                || !item["cert"].is_object()
+            {
                 return Err(SellerError::malformed());
             }
             let cost = amount(item, "cost")?;
@@ -4094,11 +5837,63 @@ impl Shared {
                 value: 0,
             };
             let kept = Unsent {
+                settled: item["settled"]
+                    .as_bool()
+                    .ok_or_else(SellerError::malformed)?,
+                signed: item["signed"].as_str().map(decode_hex::<64>).transpose()?,
+                sequence: number(item, "sequence")?,
+                completed_ms: number(item, "completed_ms")?,
+                due: item["due"].as_bool().ok_or_else(SellerError::malformed)?,
                 call,
                 cost,
                 receipt: None,
                 nonce,
             };
+            let original = self.issued_original(&request_context(stream, n), &item["cert"])?;
+            let method_matches = match original.status {
+                1 | 6 => method == "invoice",
+                3..=5 => method == "refusal",
+                _ => false,
+            };
+            if !method_matches
+                || !original.valid_usage()
+                || kept.sequence == 0
+                || !order.insert((stream, kept.sequence))
+                || kept.signed.is_some() != nonce.is_some()
+                || kept.settled && nonce.is_none()
+                || self.deal(&stream).is_some_and(|d| {
+                    original.model_hash != <[u8; 32]>::from(Sha256::digest(d.model.as_bytes()))
+                })
+            {
+                return Err(SellerError::malformed());
+            }
+            if let Some(nonce) = nonce {
+                let identity = (stream, original.model_hash, method, kept.signed);
+                let (bound, count) = groups.entry(nonce).or_insert((identity, 0));
+                *count += 1;
+                if identity != *bound || *count > tee_market_api::InvoiceList::MAX_ROWS {
+                    return Err(SellerError::malformed());
+                }
+            }
+            terminal.push((stream, n, kept));
+        }
+        self.assignments.replace(restored);
+        for (stream, n, cost) in admissions {
+            let mut directory = self.directory_mut();
+            if let Some(deal) = directory.deals.get(&stream) {
+                if !deal.state().recover_admission(n, cost) {
+                    continue;
+                }
+            } else {
+                directory
+                    .admissions
+                    .entry(stream)
+                    .or_default()
+                    .insert(n, cost);
+            }
+            self.records.fetch_add(1, SeqCst);
+        }
+        for (stream, n, kept) in terminal {
             self.records.fetch_add(1, SeqCst);
             let mut directory = self.directory_mut();
             match directory.deals.get(&stream) {
@@ -4131,31 +5926,24 @@ impl Shared {
             && *source != self.identities.releases
     }
 
-    fn attested(&self, report: Value, now: u64) -> Result<(), SellerError> {
+    fn attested(&self, report: Value) -> Result<(), SellerError> {
         let mut program = self.program();
-        self.attest(&mut program, report, now)
+        self.attest(&mut program, report)
     }
-    /// The miner's report for the challenge `nonce`, while it is pending at
-    /// `now`; before the first setting of the guest clock it is kept for
-    /// another try (P13).
-    pub(crate) fn attested_for(
-        &self,
-        nonce: &[u8; 32],
-        report: Value,
-        now: u64,
-    ) -> Result<(), SellerError> {
+    /// P13: before the guest clock is first set, keep the report for another try.
+    pub(crate) fn attested_for(&self, nonce: &[u8; 32], report: Value) -> Result<(), SellerError> {
         let mut program = self.program();
-        if program.clock_started && !program.pending_attestation(nonce, now) {
+        if program.clock_started && !program.pending_attestation(nonce) {
             return Ok(());
         }
-        self.attest(&mut program, report, now)
+        self.attest(&mut program, report)
     }
-    fn attest(&self, program: &mut Program, report: Value, now: u64) -> Result<(), SellerError> {
+    fn attest(&self, program: &mut Program, report: Value) -> Result<(), SellerError> {
         if !program.clock_started
             || !program
                 .challenge_nonce
                 .as_ref()
-                .is_some_and(|nonce| program.pending_attestation(nonce, now))
+                .is_some_and(|nonce| program.pending_attestation(nonce))
         {
             return Err(SellerError::not_ready());
         }
@@ -4242,7 +6030,9 @@ impl Shared {
             || desired
                 .as_ref()
                 .is_none_or(|desired| !same_terms(desired, &body))
-            || state.standing_slots().is_some_and(|slots| slots > cap)
+            || state
+                .standing_slots(program.view_block_ms)
+                .is_some_and(|slots| slots > cap)
         {
             return Ok(());
         }
@@ -4258,20 +6048,20 @@ impl Shared {
             return Ok(());
         }
         let mut offer = Map::new();
-        for name in ["prices", "provider", "context_length"] {
+        for name in ["rates", "text", "provider"] {
             offer.insert(name.into(), body[name].clone());
         }
         // P8: `offer_rent` and the money that brings the handover funds to one
         // fee for each free slot (G8, B2); the signed allocation must still be
         // exactly that increment.
         let (Some(value), Some(rent)) = (
-            self.offer_value(&program, state, free),
+            self.offer_value(&program, state, &offer["rates"], free),
             self.offer_rent(&program),
         ) else {
             return Ok(());
         };
         if self
-            .allocation(&program, value)
+            .allocation(&program, &offer["rates"], value)
             .is_none_or(|(slots, backing)| {
                 slots != body["add_slots"] || backing != body["slot_backing"]
             })
@@ -4295,13 +6085,24 @@ impl Shared {
         };
         if let Some((original, _)) = &protected {
             // W1 must carry the original protected opening in the actual native payload.
-            use tee_market_api::{codec::body_bytes, Decode, SellArgs, SendArgs};
+            use tee_market_api::{codec::body_bytes, Decode, Encode, SellArgs, SendArgs};
             let bad = SellerError::not_ready;
             let wire = call.send_body(0)?;
             let send =
                 SendArgs::from_bytes(body_bytes(&wire).map_err(|_| bad())?).map_err(|_| bad())?;
-            let native = SellArgs::from_bytes(body_bytes(&send.body).map_err(|_| bad())?)
-                .map_err(|_| bad())?;
+            // W4: the wallet writes its key and registration over the head of the payload.
+            let registration = program.registration.as_ref().and_then(|r| r.native());
+            let stamp = [
+                self.identities.wallet.to_vec(),
+                registration.ok_or_else(bad)?.to_bytes(),
+            ]
+            .concat();
+            let mut payload = body_bytes(&send.body).map_err(|_| bad())?.to_vec();
+            payload
+                .get_mut(..stamp.len())
+                .ok_or_else(bad)?
+                .copy_from_slice(&stamp);
+            let native = SellArgs::from_bytes(&payload).map_err(|_| bad())?;
             if native.protected != Some(evidence::protected_sell(original)?) {
                 return Err(bad());
             }
@@ -4316,17 +6117,19 @@ impl Shared {
             .filter(|base| !program.revalidated(provider, model, *base, now))
             .unwrap_or(signed_at);
         state.lapsed = None;
+        let configured = self
+            .pair_config(&program, model, provider)
+            .expect("eligible pair")
+            .deals;
         state.active = Some(Offer {
             miner: self.identities.miner,
             body,
             signed_at,
-            cap: self
-                .pair_config(&program, model, provider)
-                .expect("eligible pair")
-                .deals,
+            cap: configured,
             anew: std::mem::take(&mut state.anew),
             proven,
             refused: false,
+            deals: u64::from(configured).saturating_sub(cap),
         });
         state.retry_at = 0;
         Ok(())
@@ -4365,7 +6168,7 @@ impl Shared {
             "evidence": reply["evidence"],
         });
         let opened = evidence::protected_sell(&opening)?;
-        let verified = evidence::appraise_offer(&opened, profile, time)?;
+        let verified = evidence::appraise_offer(&opened, &profile, time)?;
         let register = program.registration.as_ref().ok_or_else(bad)?;
         let valid_until = register.expires_at.min(verified.valid_until);
         let expires_at = number(body, "expires_at")?;
@@ -4374,19 +6177,13 @@ impl Shared {
         {
             return Err(bad());
         }
-        let prices: [u64; 3] = serde_json::from_value(body["prices"].clone()).map_err(|_| bad())?;
         let args = tee_market_api::SellArgs {
             wallet_pubkey: self.identities.wallet,
             registration: register.native().ok_or_else(bad)?,
             offer: tee_market_api::Offer {
                 provider: provider.as_bytes().to_vec(),
-                prices: tee_market_api::Prices {
-                    input: prices[0],
-                    cached: prices[1],
-                    output: prices[2],
-                },
-                context_length: u32::try_from(number(body, "context_length")?)
-                    .map_err(|_| bad())?,
+                rates: calls::rates(string(body, "rates")?).map_err(|_| bad())?,
+                text: hex::decode(string(body, "text")?).map_err(|_| bad())?,
             },
             signed_at,
             boost_previous_signed_at: number(body, "boost_previous_signed_at")?,
@@ -4431,7 +6228,13 @@ impl Shared {
         } else {
             Vec::new()
         };
-        if started && program.config.is_some() && !program.status["owner_binding"].is_null() {
+        let replaced = program.replaced(&self.identities.miner);
+        if started
+            && !self.signer_paused.load(SeqCst)
+            && !replaced
+            && program.config.is_some()
+            && !program.status["owner_binding"].is_null()
+        {
             // P5: renew halfway between `issued_at` and `expires_at`.
             let due = program
                 .registration
@@ -4474,10 +6277,13 @@ impl Shared {
             }
         }
         let lifetime = program.market.as_ref().map(|m| m.offer_lifetime_s as u64);
-        let fee = self.handover_fee(&program);
         let deal_counts = self.open_deals();
         let no_deal = self.no_deal();
         let registered = program.registered(now);
+        let current = program.current_miner(&self.identities.miner);
+        // B §2: the last second of the chain that a claim of idle time can name.
+        let through = (program.view_block_ms.unwrap_or(0) / 1000).min(now);
+        let hour_over = no_deal.then(|| self.hour_over(through)).flatten();
         let queued_sells: BTreeSet<_> = actions
             .iter()
             .filter_map(|action| match action {
@@ -4492,23 +6298,27 @@ impl Shared {
         let mut blocked = BTreeMap::new();
         let mut reservations = self.reservations(&program);
         let pool = self.set_pool(&program, &reservations);
-        // M P8: each provider limit also bounds its own sum. After the miner
-        // lowered a limit, standing slots above it are withdrawn and their
-        // originals reconciled before they are offered again. A probe claim
-        // takes only unpromised slots, so only the pairs' own reservations
+        // M P8: the limit of the machine bounds the sum of all pairs, and each
+        // provider limit also its own sum. After the miner lowered a limit,
+        // standing slots above it are withdrawn and their originals reconciled
+        // before they are offered again. A probe claim takes only unpromised
+        // slots or the one of its deal, so only the pairs' own reservations
         // count here.
         let mut sums: BTreeMap<String, u64> = BTreeMap::new();
         for ((_, provider), pair) in &reservations.pairs {
-            let sum = sums.entry(provider.clone()).or_default();
+            let sum = sums.entry(endpoint_host(provider).to_owned()).or_default();
             *sum = sum.saturating_add(pair.reserved());
         }
         let mut excess: BTreeMap<String, u64> = sums
             .into_iter()
-            .filter_map(|(provider, sum)| {
-                let max = program.status["profiles"][&provider]["slots"]["max"].as_u64()?;
-                Some((provider, sum.saturating_sub(max)))
+            .filter_map(|(host, sum)| {
+                let max = program.quota(&host)?;
+                Some((host, sum.saturating_sub(max)))
             })
             .collect();
+        let mut local_excess = program.status["slots"]["max"]
+            .as_u64()
+            .map_or(0, |max| reservations.total.saturating_sub(max));
         let mut renewal_rechecks = BTreeSet::new();
         for (model, states) in &self.all_offers() {
             let book = self.book(model);
@@ -4563,20 +6373,26 @@ impl Shared {
                     .pairs
                     .get(&(model.clone(), provider.clone()))
                     .map_or(0, |pair| pair.standing);
-                let over_limit = match excess.get_mut(provider) {
-                    Some(excess) if *excess > 0 && standing > 0 => {
-                        *excess = excess.saturating_sub(standing);
-                        true
+                let mut provider_excess = excess.get_mut(endpoint_host(provider));
+                let over_limit = standing > 0
+                    && (local_excess > 0 || provider_excess.as_ref().is_some_and(|e| **e > 0));
+                if over_limit {
+                    local_excess = local_excess.saturating_sub(standing);
+                    if let Some(excess) = &mut provider_excess {
+                        **excess = excess.saturating_sub(standing);
                     }
-                    _ => false,
-                };
+                }
                 let eligible = desired.is_some()
                     && protected_current
                     && !lapsed
                     && !outlived
                     && !over_limit
                     && standing.saturating_add(unresolved) <= cap
-                    && !fee
+                    && !desired
+                        .as_ref()
+                        .and_then(|desired| {
+                            self.handover_fee(&program, &rates_of(&desired["rates"])?)
+                        })
                         .zip(state.stored.and_then(|stored| stored.terms))
                         .is_some_and(|(current, stored)| stored.backing != current);
                 let foreign = state
@@ -4597,7 +6413,9 @@ impl Shared {
                         .unwrap_or_default();
                     let profile = &program.status["profiles"][provider];
                     let probe = &profile["probe"][model];
-                    let reason = if program.market.is_none() {
+                    let reason = if replaced {
+                        Block::Replaced
+                    } else if program.market.is_none() {
                         Block::Market
                     } else if !program.clock_set || !program.view_serves_new_deals(mono_ms) {
                         Block::Stale
@@ -4647,13 +6465,13 @@ impl Shared {
                                 .unwrap_or(Block::Failed)
                         }
                     } else if !has_terms
-                        && program.status["profiles"][provider]["context_lengths"][model]
-                            .as_u64()
-                            .is_some_and(|actual| {
-                                config
-                                    .and_then(|pair| pair.context_length)
-                                    .is_some_and(|limit| u64::from(limit) > actual)
-                            })
+                        && config.is_some_and(|pair| {
+                            offered_length(
+                                pair,
+                                &program.status["profiles"][provider]["context_lengths"][model],
+                            )
+                            .is_none()
+                        })
                     {
                         Block::Context
                     } else if !has_terms || !protected_current {
@@ -4672,7 +6490,7 @@ impl Shared {
                         Block::Withdrawal
                     } else if state.funds.is_none() {
                         Block::Standing
-                    } else if lifetime.is_none() || fee.is_none() {
+                    } else if lifetime.is_none() {
                         Block::Market
                     } else if over_limit {
                         Block::Slots
@@ -4702,7 +6520,10 @@ impl Shared {
                     let needs =
                         state.active.is_some() && (!eligible || foreign || state.funds.is_none());
                     let initial = eligible && !state.withdrawn_at_start;
+                    // A withdrawal names the wallet and provider, so even a startup
+                    // withdrawal can remove the next machine's offer.
                     if started
+                        && current
                         && state.withdrawing.is_empty()
                         && (needs
                             || !waiting && (initial || held || state.withdraw_again.is_some()))
@@ -4726,20 +6547,70 @@ impl Shared {
                 let Some(lifetime) = lifetime else { continue };
                 let body = desired.expect("eligible offer");
                 let configured_cap = config.expect("eligible pair").deals;
-                let needs = state.active.as_ref().is_none_or(|a| {
-                    !same_terms(&a.body, &body)
-                        || a.cap != configured_cap
-                        || now.saturating_sub(a.signed_at).saturating_mul(2) >= lifetime
+                // P8: the slots that deals gave back go into the offer at once and together.
+                if let Some(active) = &mut state.active {
+                    active.deals = active.deals.max(open);
+                }
+                // T §10.10: a protected version ends no later than its evidence.
+                let evidence_end = state
+                    .evidence_end
+                    .filter(|end| *end > now && body.get("tee_profile_sha256").is_some())
+                    .unwrap_or(u64::MAX);
+                // M B1, P8: a version that would end before the horizon waits;
+                // the stored one stays until then, or until the pair loses its
+                // eligibility.
+                let expires = program
+                    .registration
+                    .as_ref()
+                    .map(|r| now.saturating_add(lifetime).min(r.expires_at))
+                    .map(|expires| expires.min(evidence_end))
+                    .filter(|expires| *expires >= state.horizon);
+                // P8: once a later registration lets the next version end later, a version is
+                // due at half of its own life, which the registration before may have cut short.
+                let outgrown = |a: &Offer| {
+                    let ends = a.body["expires_at"].as_u64().unwrap_or(u64::MAX);
+                    let half = now.saturating_sub(a.signed_at).saturating_mul(2)
+                        >= ends.saturating_sub(a.signed_at);
+                    half && expires.is_some_and(|expires| expires > ends)
+                        && program
+                            .registration
+                            .as_ref()
+                            .is_some_and(|r| r.issued_at > a.signed_at)
+                };
+                let needs = expires.is_some()
+                    && state.active.as_ref().is_none_or(|a| {
+                        !same_terms(&a.body, &body)
+                            || a.cap != configured_cap
+                            || open < a.deals && free > standing
+                            || now.saturating_sub(a.signed_at).saturating_mul(2) >= lifetime
+                            || hour_over.as_ref().is_some_and(|(m, p, signed_at)| {
+                                (m, p, *signed_at) == (model, provider, a.signed_at)
+                            })
+                            || outgrown(a)
+                    });
+                // A signature that comes after the offer's end is of no use.
+                state.pending.take_if(|pending| {
+                    !same_terms(pending, &body) || pending["expires_at"].as_u64() <= Some(now)
                 });
-                state.pending.take_if(|pending| !same_terms(pending, &body));
-                if needs && program.version_unproven(state, provider, model, now) {
+                // B §2: a version that earns gets its evidence at the same half lifetime, so that
+                // its renewal does not wait for a probe when its hour ends.
+                let earns = no_deal && state.earns == Some(true);
+                if (needs || earns) && program.version_unproven(state, provider, model, now) {
                     // Preserve existing obligations; only defer a new signed
                     // version until this pair has fresh demonstrated availability.
                     state.pending = None;
                     renewal_rechecks.insert((model.clone(), provider.clone()));
                     continue;
                 }
+                // P8, B2: from its end on, the version after an offer sells all
+                // slots, once the event view has every order before that end.
+                let ending = state
+                    .stored
+                    .and_then(|stored| stored.terms)
+                    .is_some_and(|terms| terms.expires_at <= now)
+                    && !state.ended(program.view_block_ms);
                 if needs
+                    && !ending
                     && !sell_busy
                     && state.pending.is_none()
                     && next.is_none()
@@ -4748,7 +6619,6 @@ impl Shared {
                     // P8, G10: the exact allocation and its deadline that the
                     // miner signs, with the completed idle interval of the
                     // stored version it renews (B §2).
-                    let through = (program.view_block_ms.unwrap_or(0) / 1000).min(now);
                     let earned = state
                         .active
                         .as_ref()
@@ -4766,12 +6636,9 @@ impl Shared {
                                 (0, 0)
                             }
                         });
-                    let value = self.offer_value(&program, state, free);
-                    let allocation = value.and_then(|value| self.allocation(&program, value));
-                    let expires = program
-                        .registration
-                        .as_ref()
-                        .map(|r| now.saturating_add(lifetime).min(r.expires_at));
+                    let value = self.offer_value(&program, state, &body["rates"], free);
+                    let allocation =
+                        value.and_then(|value| self.allocation(&program, &body["rates"], value));
                     // P8: the new slots are reserved before the miner signs.
                     let held = reservations
                         .pairs
@@ -4818,7 +6685,7 @@ impl Shared {
         // T §9.1: the miner gets the counts whenever they change, and `null`
         // while the event view is too stale for P8.
         if let Some(seq) = program.capacity_seq {
-            let mut body = if program.view_serves_new_deals(mono_ms) {
+            let mut body = if !replaced && program.view_serves_new_deals(mono_ms) {
                 observation(&program, &reservations, seq)
             } else {
                 json!({ "sale_capacity": null })
@@ -4850,72 +6717,96 @@ impl Shared {
                 &mut program,
                 &mut reservations,
                 &renewal_rechecks,
+                now,
+                mono_ms,
                 &mut actions,
             );
         }
         // P15: the closes are judged by the newest block's time.
         let chain = program.newest_block_ms.map(|ms| ms / 1000);
-        let configured = program.config.is_some();
-        let ending = program.ending;
-        drop(program);
         if let (true, Some(chain)) = (started, chain) {
+            let ending = program.ending;
             let deals: Vec<_> = self
                 .directory()
                 .deals
                 .iter()
-                .map(|(address, deal)| (*address, deal.clone()))
+                .map(|(address, deal)| {
+                    let state = deal.state();
+                    let due = state.handover_due() && program.routed(deal);
+                    let removed = !state.closing && program.removed(deal);
+                    (*address, deal.clone(), due, removed)
+                })
                 .collect();
-            for (address, deal) in deals {
+            drop(program);
+            for (address, deal, due, removed) in deals {
                 let mut guard = deal.state();
                 let state = &mut *guard;
-                // P15: a deal known only from a request-path read has no last
-                // funding, invoice or refusal from the event view yet. A failed
-                // deploy gets no call (B5; P3, P15, P17).
-                if !state.fee_counted || !state.exists() {
+                // A failed deploy gets no call (B5; P3, P15, P17), nor does an ended deal.
+                if !state.exists() || state.ended {
                     continue;
                 }
                 let own = deal.miner == self.identities.miner;
-                let ending = ending || !own;
-                // P2, P16: a deal handed over earlier gets the current
-                // address, but no deal of the old keys (P3) and none of a
-                // pair that the accepted `config` no longer sells.
-                if state.address_due
-                    && !state.address_asked
-                    && state.ends_at.is_none()
-                    && own
-                    && self.sells(&deal.model, &deal.provider)
-                    && configured
-                {
+                if !own && !current {
+                    continue;
+                }
+                state.end_after_drain |= ending || !own || removed;
+                let ending = state.end_after_drain;
+                // P2, P16: the first handover of a deal whose route was not
+                // usable before, or the current address of a deal handed over
+                // earlier; none of a deal of the old keys (P3).
+                let handoff = due && state.handover_due() && own;
+                let works = state.works();
+                let silent = !works && state.silent(chain);
+                state.draining = !state.closing && (ending || silent);
+                // S5, P15: a running answer never sees a silent seller. S3: a bill needs the valid
+                // registration of this miner's key.
+                let bills = own && state.handover && registered;
+                if bills && !state.bill_asked && works && state.bill_due(chain) {
+                    state.bill_asked = true;
+                    state.billed_at = chain;
+                    actions.push(Action::Bill {
+                        stream: address,
+                        last: false,
+                    });
+                }
+                let unsettled = state.pending.values().any(|p| !p.reservation_only);
+                // S5, P15: any deal without an answer ends by a close after the silence, except while
+                // a result of it can still be billed.
+                let closes = silent && !(bills && unsettled);
+                if state.draining && unsettled && !closes {
+                    continue;
+                }
+                if handoff {
                     state.address_asked = true;
                     actions.push(Action::Handover {
                         stream: address,
                         buyer_box_pubkey: deal.buyer_box,
                     });
                 }
-                let reason = match state.ends_at {
-                    Some(end) if chain > end && !state.final_close_sent => {
-                        state.final_close_sent = true;
-                        0
-                    }
-                    // P3, P17: `key_change` (S5).
-                    None if ending && !state.ending => {
-                        state.ending = true;
-                        1
-                    }
-                    None if chain > state.last_activity.saturating_add(deal.idle_s)
-                        && !state.close_sent =>
-                    {
-                        state.close_sent = true;
-                        0
-                    }
-                    _ => continue,
-                };
-                actions.push(Action::Wallet(WalletCall {
-                    to: address,
-                    method: "close".into(),
-                    body: json!({ "reason": reason }),
-                    value: 0,
-                }));
+                // P15: everything is settled, so the last bill returns the rest at once.
+                let again = |at| chain >= at + EXTERNAL_EXPIRE_S;
+                if closes && !state.close_sent {
+                    state.close_sent = true;
+                    actions.push(Action::Wallet(WalletCall {
+                        to: address,
+                        method: "close".into(),
+                        body: json!({}),
+                        value: 0,
+                    }));
+                } else if (state.closing || ending)
+                    && bills
+                    && !silent
+                    && !state.bill_asked
+                    && !unsettled
+                    && state.last_billed_at.is_none_or(again)
+                {
+                    state.bill_asked = true;
+                    state.last_billed_at = Some(chain);
+                    actions.push(Action::Bill {
+                        stream: address,
+                        last: true,
+                    });
+                }
             }
         }
         actions
@@ -4967,7 +6858,7 @@ impl Shared {
         let mut counts = BTreeMap::new();
         for deal in self.directory().deals.values() {
             let state = deal.state();
-            if state.fee_counted && state.ends_at.is_none() && !state.failed {
+            if state.holds_slot() {
                 *counts.entry(self.reservation_pair(deal)).or_default() += 1;
             }
         }
@@ -4981,7 +6872,7 @@ impl Shared {
             .filter(|deal| {
                 self.reserves_pair(deal, model, provider) && {
                     let state = deal.state();
-                    state.fee_counted && state.ends_at.is_none() && !state.failed
+                    state.holds_slot()
                 }
             })
             .count() as u64;
@@ -4999,10 +6890,15 @@ impl Shared {
                 .saturating_sub(program.counted.get(profile).copied().unwrap_or(0))
         };
         let miner: u64 = providers.iter().map(|profile| since(profile)).sum();
+        let pool: u64 = providers
+            .iter()
+            .filter(|other| endpoint_host(other) == endpoint_host(provider))
+            .map(|other| since(other))
+            .sum();
         let profile = program.status["profiles"][provider]["slots"]["free"]
             .as_u64()
             .unwrap_or(0)
-            .saturating_sub(since(provider));
+            .saturating_sub(pool);
         program.status["slots"]["free"]
             .as_u64()
             .unwrap_or(0)
@@ -5013,7 +6909,6 @@ impl Shared {
     /// P8: the distinct reservations of every pair: funded standing slots,
     /// unresolved `sell` slots, pending deploy and live deals.
     fn reservations(&self, program: &Program) -> Reservations {
-        let fee = self.handover_fee(program);
         // T section 10.9: a probe group of an earlier start may still hold slots.
         let mut all = Reservations {
             unknown: !program.probes_reconciled,
@@ -5021,7 +6916,11 @@ impl Shared {
         };
         for (model, states) in &self.all_offers() {
             for (provider, state) in lock(states).iter() {
-                let standing = state.standing_slots();
+                let fee = match &state.stored_rates {
+                    Some(rates) => self.handover_fee(program, rates),
+                    None => self.handover_fee(program, &NO_RATES),
+                };
+                let standing = state.standing_slots(program.view_block_ms);
                 all.standing_unknown |= state.stored.is_some()
                     && (standing.is_none() || standing != Some(0) && fee.is_none());
                 all.unknown |=
@@ -5054,36 +6953,59 @@ impl Shared {
                     if terms.expires_at > program.now() && terms.backing >= minimum {
                         pair.offered = pair.standing;
                         if let Some(config) = self.pair_config(program, model, provider) {
-                            let context = config.context_length.map(u64::from).or_else(|| {
+                            let context = known_length(config).map(u64::from).or_else(|| {
                                 program.status["profiles"][provider]["context_lengths"][model]
                                     .as_u64()
                             });
-                            pair.terms_mismatch = config.prices != terms.prices
-                                || Some(terms.context_length) != context;
+                            pair.terms_mismatch = context
+                                .and_then(|n| {
+                                    offered(
+                                        program,
+                                        config,
+                                        u32::try_from(n).ok()?,
+                                        model,
+                                        provider,
+                                    )
+                                })
+                                .is_none_or(|sale| state.stored_rates != Some(sale.rates));
                         }
                     }
                 }
                 pair.unresolved = signing.saturating_add(unstored);
             }
         }
+        // P8: the endpoints whose probe runs in the slot of a deal counted here.
+        let mut lent = BTreeSet::new();
         for deal in self.directory().deals.values() {
             let state = deal.state();
-            let active = state.pending.values().filter(|p| !p.submitted).count() as u64;
-            if state.fee_counted && state.ends_at.is_none() && !state.failed || active > 0 {
-                let pair = all.pairs.entry(self.reservation_pair(deal)).or_default();
+            let active = state
+                .pending
+                .values()
+                .filter(|p| !p.submitted && !p.delivered)
+                .count() as u64;
+            if state.holds_slot() || active > 0 {
+                let names = self.reservation_pair(deal);
+                if state.probed {
+                    lent.insert(names.1.clone());
+                }
+                let pair = all.pairs.entry(names).or_default();
                 pair.deals += 1;
                 pair.active += active;
             }
         }
-        // T section 10.9: a held probe claim takes its slots of C_local.
-        for (provider, claim) in &program.probe_claims {
+        // T section 10.9: a held probe claim takes its slots of C_local, also the
+        // one in the slot of a deal that ended meanwhile.
+        let claims = program.probe_claims.iter();
+        for (provider, claim) in claims.filter(|(provider, _)| !lent.contains(*provider)) {
             all.total = all.total.saturating_add(claim.slots);
-            let sum = all.providers.entry(provider.clone()).or_default();
+            let host = endpoint_host(provider).to_owned();
+            let sum = all.providers.entry(host).or_default();
             *sum = sum.saturating_add(claim.provider_slots);
         }
         for ((_, provider), pair) in &all.pairs {
             all.total = all.total.saturating_add(pair.reserved());
-            let sum = all.providers.entry(provider.clone()).or_default();
+            let host = endpoint_host(provider).to_owned();
+            let sum = all.providers.entry(host).or_default();
             *sum = sum.saturating_add(pair.reserved());
         }
         all
@@ -5093,9 +7015,12 @@ impl Shared {
         let mut pool = lock(&self.pool);
         pool.limit = slots_max(&program.status["slots"]).saturating_sub(reservations.total);
         for provider in &self.providers() {
-            let limit = slots_max(&program.status["profiles"][provider]["slots"])
-                .saturating_sub(reservations.providers.get(provider).copied().unwrap_or(0));
-            pool.providers.entry(provider.clone()).or_default().0 = limit;
+            let host = endpoint_host(provider);
+            let limit = program
+                .quota(host)
+                .unwrap_or(0)
+                .saturating_sub(reservations.providers.get(host).copied().unwrap_or(0));
+            pool.providers.entry(host.to_owned()).or_default().0 = limit;
         }
         pool.clone()
     }
@@ -5118,12 +7043,15 @@ impl Shared {
             .pairs
             .get(&(model.to_owned(), provider.to_owned()))
             .map_or(0, |pair| pair.standing.saturating_add(pair.unresolved));
+        let host = endpoint_host(provider);
         let local = slots_max(&program.status["slots"])
             .saturating_sub(reservations.total)
             .saturating_sub(pool.extra);
-        let quota = slots_max(&program.status["profiles"][provider]["slots"])
-            .saturating_sub(reservations.providers.get(provider).copied().unwrap_or(0))
-            .saturating_sub(pool.providers.get(provider).map_or(0, |p| p.1));
+        let quota = program
+            .quota(host)
+            .unwrap_or(0)
+            .saturating_sub(reservations.providers.get(host).copied().unwrap_or(0))
+            .saturating_sub(pool.providers.get(host).map_or(0, |p| p.1));
         own.saturating_add(local.min(quota))
     }
     /// The running-slot bound and the common pool of P8 for this pair.
@@ -5143,7 +7071,7 @@ impl Shared {
     fn claim_extra(&self, provider: &str) -> bool {
         let mut guard = lock(&self.pool);
         let pool = &mut *guard;
-        match pool.providers.get_mut(provider) {
+        match pool.providers.get_mut(endpoint_host(provider)) {
             Some(entry) if entry.1 < entry.0 && pool.extra < pool.limit => {
                 entry.1 += 1;
                 pool.extra += 1;
@@ -5157,7 +7085,7 @@ impl Shared {
     fn take_slots(&self, provider: &str, slots: u64) -> bool {
         let mut guard = lock(&self.pool);
         let pool = &mut *guard;
-        match pool.providers.get_mut(provider) {
+        match pool.providers.get_mut(endpoint_host(provider)) {
             Some(entry)
                 if slots <= entry.0.saturating_sub(entry.1)
                     && slots <= pool.limit.saturating_sub(pool.extra) =>
@@ -5169,6 +7097,18 @@ impl Shared {
             _ => false,
         }
     }
+    /// P8: a deal of the pair that holds its slot and runs no request.
+    fn idle_deal(&self, model: &str, provider: &str) -> Option<Arc<Deal>> {
+        let directory = self.directory();
+        let mut deals = directory.deals.values();
+        let idle = deals.find(|deal| {
+            self.reserves_pair(deal, model, provider) && {
+                let state = deal.state();
+                !state.closing && !state.failed && !state.runs()
+            }
+        });
+        idle.cloned()
+    }
     /// T section 10.9, M P8: select a usable pair from the applied config
     /// and reserve unpromised capacity before authorizing its group.
     fn claim_probes(
@@ -5176,36 +7116,30 @@ impl Shared {
         program: &mut Program,
         reservations: &mut Reservations,
         renewal_rechecks: &BTreeSet<(String, String)>,
+        now: u64,
+        mono_ms: u64,
         actions: &mut Vec<Action>,
     ) {
         let mut providers = self.providers();
-        if let Some(last) = &program.last_probe_provider {
-            let split = providers.partition_point(|provider| provider <= last);
-            providers.rotate_left(split);
-        }
+        // P8: the endpoint whose last claim is the oldest comes first, so one
+        // that is left out while its host is busy keeps its turn.
+        providers.sort_by_key(|provider| {
+            let last = program.claimed_after.get(provider);
+            last.map(|(_, read)| *read)
+        });
         for provider in &providers {
+            // P8: one group at a time in one quota pool.
+            let host = endpoint_host(provider);
+            let shares = |other: &String| endpoint_host(other) == host;
             if program.capacity_seq.is_none()
                 || program.probe_refresh_after.is_some()
-                || program.probe_claims.contains_key(provider)
+                || program.probe_claims.keys().any(shares)
                 || reservations.unknown
             {
                 continue;
             }
             let status = &program.status["profiles"][provider];
-            if status["ready"] != true {
-                continue;
-            }
-            let pairs: Vec<(&String, u64)> = program
-                .config
-                .iter()
-                .flat_map(|config| &config.models)
-                .filter_map(|(model, pairs)| Some((model, u64::from(pairs.get(provider)?.deals))))
-                .filter(|(model, _)| {
-                    status["models"]
-                        .as_array()
-                        .is_some_and(|models| models.iter().any(|id| id == model.as_str()))
-                })
-                .collect();
+            let pairs = program.listed(provider);
             let probe = |model: &String| &status["probe"][model.as_str()];
             let after = program.claimed_after.get(provider);
             let retry = after.is_none_or(|(_, read)| *read != program.status_accepted);
@@ -5216,6 +7150,19 @@ impl Shared {
                         .get(&(model.clone(), provider.clone()))
                         .is_some_and(|pair| pair.deals > 0)
             };
+            let limit = slots_max(&status["slots"]);
+            let pool = lock(&self.pool);
+            let free = pool.providers.get(host).is_some_and(|p| p.0 > p.1);
+            let full = !free || pool.limit <= pool.extra;
+            drop(pool);
+            // P8: without a free slot a pair that is not qualified has one probe
+            // in the slot of its own deal while that deal runs no request.
+            let own = |model: &String| {
+                let lends = full && !program.qualified(provider, model);
+                lends.then(|| self.idle_deal(model, provider)).flatten()
+            };
+            let failed = program.failed_trials.get(host).copied();
+            let failed = failed.filter(|failed| *failed > limit);
             // A renewal can recheck one member within the existing bound; it
             // is not a request to promote upstream concurrency. The pair
             // whose last probe is the oldest comes first, so a model that
@@ -5227,14 +7174,23 @@ impl Shared {
                     let due = if latest["ok"] == true {
                         renewal_rechecks.contains(&((*model).clone(), provider.clone()))
                     } else {
-                        latest.is_null() || !latest["at"].is_null()
+                        latest.is_null() || program.retry_due(provider, model, now)
                     };
                     retry && usable(model, *deals) && due
                 })
-                .min_by_key(|(model, _)| probe(model)["at"].as_u64())
-                .map(|(model, _)| *model);
+                .map(|(model, _)| (*model, own(model)))
+                // Without a free slot a model with no such deal waits, also one
+                // whose last probe is older.
+                .min_by_key(|(model, deal)| (full && deal.is_none(), probe(model)["at"].as_u64()))
+                // Without a free slot of its host only a higher level lets an
+                // unqualified model without such a deal have its probe. A due
+                // recheck does not hold back the trial after a failed one, which
+                // needs all the slots taken.
+                .filter(|(model, deal)| {
+                    free || deal.is_some() || probe(model)["ok"] == true && failed.is_none()
+                });
             // A higher trial of a passed pair is claimed again only once its
-            // group changed since the last claim (a renewal recheck or a
+            // group changed since the last trial (a renewal recheck or a
             // recovery) or after a config application: a deferral retries
             // at the next existing trigger, not at every status read.
             let unclaimed = |model: &String| {
@@ -5243,53 +7199,69 @@ impl Shared {
             let higher = || {
                 pairs.iter().find_map(|(model, deals)| {
                     (usable(model, *deals) && probe(model)["ok"] == true && unclaimed(model))
-                        .then_some(*model)
+                        .then_some((*model, None))
                 })
             };
-            let Some(model) = waiting.or_else(higher) else {
-                continue;
-            };
-            let ordinary_probe = waiting.is_some();
-            let is_recheck = ordinary_probe && probe(model)["ok"] == true;
             let mut guard = lock(&self.pool);
             let pool = &mut *guard;
-            let extra = pool.providers.get(provider).map_or(0, |entry| entry.1);
-            let demand = pairs
-                .iter()
+            let extra = pool.providers.get(host).map_or(0, |entry| entry.1);
+            // P8: the pool has to hold what all its endpoints sell.
+            let pooled = providers.iter().filter(|other| shares(other));
+            let demand = pooled
+                .clone()
+                .flat_map(|other| program.listed(other))
                 .map(|(_, deals)| deals)
-                .sum::<u64>()
-                .saturating_add(extra);
-            let limit = slots_max(&status["slots"]);
+                .fold(extra, u64::saturating_add);
+            // T section 10.9 "reduce/defer": half of the way to a level that failed, once every
+            // slot that the host has shown is taken.
+            let half = failed.map_or(u64::MAX, |failed| (limit + failed).div_ceil(2));
+            let raised = demand.min(half);
+            let raises = raised > limit && (failed.is_none() || !free);
+            // T 10.9: a passed pair's due higher trial comes before an ordinary probe, so a pair
+            // that always fails holds back no other.
+            // The first probe and the renewal recheck of a pair stay ahead of the trial.
+            let fresh = waiting
+                .as_ref()
+                .is_some_and(|(model, _)| probe(model)["ok"] != false);
+            let trial = (raises && !fresh).then(higher).flatten();
+            let ordinary_probe = trial.is_none();
+            let Some((model, deal)) = trial.or(waiting) else {
+                continue;
+            };
+            let is_recheck = ordinary_probe && probe(model)["ok"] == true;
+            // While another pair of the pool stays qualified, the failure of
+            // this one says nothing about the level of the pool.
+            let demonstrated = pooled.clone().any(|other| {
+                let listed = program.listed(other);
+                listed.iter().any(|(id, _)| {
+                    (other, *id) != (provider, model) && program.qualified(other, id)
+                })
+            });
             // Running ordinary work overlaps a higher trial and counts once.
             let running: u64 = reservations
                 .pairs
                 .iter()
-                .filter(|((_, pair_provider), _)| pair_provider == provider)
+                .filter(|((_, other), _)| shares(other))
                 .map(|(_, pair)| pair.active)
                 .sum();
-            let (total, running) = if is_recheck {
-                (1, 0)
-            } else if ordinary_probe {
-                if probe(model).is_null() {
-                    (1, 0)
-                } else {
-                    let total = demand.max(1).min(limit.max(1));
-                    (total, running.min(total - 1))
-                }
+            let (total, running) = if !ordinary_probe {
+                (raised, running)
+            } else if probe(model)["ok"] == false && deal.is_none() && !demonstrated {
+                let total = demand.max(1).min(limit.max(1));
+                (total, running.min(total - 1))
             } else {
-                if demand <= limit {
-                    continue;
-                }
-                (demand, running)
+                // T 10.9: one ordinary recovery probe is a group of one.
+                (1, 0)
             };
             // P8: the unused part of a limit is not a reservation. A group leaves
             // only what still-qualified pairs request within their prior
             // bounds and have not reserved yet.
             let mut requested: BTreeMap<&str, u64> = BTreeMap::new();
             for (model, pairs) in program.config.iter().flat_map(|config| &config.models) {
-                for (other, pair) in pairs {
-                    if (!ordinary_probe || other != provider) && program.qualified(other, model) {
-                        let own = &(model.clone(), other.clone());
+                for (provider, pair) in pairs {
+                    let other = endpoint_host(provider);
+                    if (!ordinary_probe || other != host) && program.qualified(provider, model) {
+                        let own = &(model.clone(), provider.clone());
                         let held = reservations.pairs.get(own).map_or(0, Reserved::reserved);
                         *requested.entry(other).or_default() +=
                             u64::from(pair.deals).saturating_sub(held);
@@ -5307,14 +7279,17 @@ impl Shared {
             // and only until its outcome; otherwise two endpoints that
             // request all of C_local would keep each other from every probe.
             let unpromised = pool.limit.saturating_sub(pool.extra);
+            let lent = u64::from(deal.is_some());
             let local = unpromised
                 .saturating_sub(offered)
                 .max(unpromised.min(u64::from(ordinary_probe)))
+                .max(lent)
                 .min(program.status["slots"]["free"].as_u64().unwrap_or(0));
             let provider_free = pool
                 .providers
-                .get(provider)
-                .map_or(0, |entry| entry.0.saturating_sub(entry.1));
+                .get(host)
+                .map_or(0, |entry| entry.0.saturating_sub(entry.1))
+                .max(lent);
             let slots = total.saturating_sub(running).min(if ordinary_probe {
                 local.min(provider_free)
             } else {
@@ -5324,19 +7299,32 @@ impl Shared {
                 continue;
             }
             let provider_slots = if ordinary_probe { slots } else { 0 };
-            if provider_slots > 0 {
-                let entry = pool.providers.get_mut(provider).expect("reserved provider");
-                entry.0 -= provider_slots;
-                let sum = reservations.providers.entry(provider.clone()).or_default();
-                *sum = sum.saturating_add(provider_slots);
+            if let Some(deal) = &deal {
+                // Its slot is counted already; a request can have come meanwhile.
+                drop(guard);
+                let mut state = deal.state();
+                if state.runs() {
+                    continue;
+                }
+                state.probed = true;
+            } else {
+                if provider_slots > 0 {
+                    let entry = pool.providers.get_mut(host).expect("reserved provider");
+                    entry.0 -= provider_slots;
+                    let sum = reservations.providers.entry(host.to_owned()).or_default();
+                    *sum = sum.saturating_add(provider_slots);
+                }
+                pool.limit -= slots;
+                drop(guard);
+                reservations.total = reservations.total.saturating_add(slots);
             }
-            pool.limit -= slots;
-            drop(guard);
-            reservations.total = reservations.total.saturating_add(slots);
-            let after = pairs
-                .iter()
-                .map(|(model, _)| probe(model)["request_id"].clone())
-                .collect();
+            // An ordinary probe is no trial of the other pairs' groups.
+            let after = if ordinary_probe {
+                after.map_or(Vec::new(), |(groups, _)| groups.clone())
+            } else {
+                let groups = pairs.iter().map(|(model, _)| &probe(model)["request_id"]);
+                groups.cloned().collect()
+            };
             let model = model.clone();
             program
                 .claimed_after
@@ -5344,36 +7332,45 @@ impl Shared {
             if !ordinary_probe {
                 program
                     .trials
-                    .insert(provider.clone(), (model.clone(), None));
+                    .insert((provider.clone(), model.clone()), running + slots);
             }
-            // A new seller process must not alias an old completed claim
-            // in a surviving miner. Polls retain the exact generated ID.
-            let id = loop {
-                let id = OsRng.next_u64();
-                if id != 0 && !program.probe_claims.values().any(|claim| claim.id == id) {
-                    break id;
-                }
-            };
-            program.last_probe_provider = Some(provider.clone());
+            let id = claim_id(&program.probe_claims);
             program.probe_claims.insert(
                 provider.clone(),
                 ProbeClaim {
                     model,
+                    deal,
                     id,
                     total,
                     slots,
                     provider_slots,
                     recheck: is_recheck,
                     due: true,
+                    claimed_ms: mono_ms,
                 },
             );
         }
+        let anew = claim_id(&program.probe_claims);
         for (provider, claim) in &mut program.probe_claims {
-            if std::mem::take(&mut claim.due) {
-                actions.push(Action::ProbeClaim {
-                    body: json!({"probe_claim":{"provider":provider,"model":claim.model,
-                        "id":claim.id,"total":claim.total,"slots":claim.slots}}),
-                });
+            if !std::mem::take(&mut claim.due) {
+                continue;
+            }
+            let body = |id| {
+                json!({"probe_claim":{"provider":provider,"model":claim.model,
+                    "id":id,"total":claim.total,"slots":claim.slots}})
+            };
+            actions.push(Action::ProbeClaim {
+                body: body(claim.id),
+            });
+            // A new claim ends a group whose provider has not answered at
+            // all, so a recovered provider is asked again. Each further one
+            // waits longer, so no provider is too slow for ever.
+            let reclaimed = program.reclaimed.entry(provider.clone()).or_default();
+            let pause = PROBE_AGAIN * reclaimed.saturating_add(1);
+            if u128::from(mono_ms.saturating_sub(claim.claimed_ms)) >= pause.as_millis() {
+                actions.push(Action::ProbeClaim { body: body(anew) });
+                claim.claimed_ms = mono_ms;
+                *reclaimed = reclaimed.saturating_add(1);
             }
         }
     }
@@ -5388,23 +7385,41 @@ impl Shared {
     /// the claim stays held.
     pub(crate) fn probe_claim_answer(&self, body: &Value, reply: &Value) {
         let claim = &body["probe_claim"];
-        if reply["probe_claim"]["done"] != true || reply["probe_claim"]["id"] != claim["id"] {
+        if reply["probe_claim"]["id"] != claim["id"] {
             return;
         }
         let mut program = self.program();
+        if reply["probe_claim"]["done"] != true {
+            // The group of a claim made anew runs in the place of the one before.
+            let provider = claim["provider"].as_str().unwrap_or_default();
+            if let (Some(held), Some(id)) =
+                (program.probe_claims.get_mut(provider), claim["id"].as_u64())
+            {
+                held.id = id;
+            }
+            return;
+        }
         let held = claim["provider"]
             .as_str()
             .and_then(|provider| program.probe_claims.get(provider))
             .is_some_and(|held| claim["id"] == held.id);
         if held {
             let provider = claim["provider"].as_str().unwrap_or_default();
-            if let Some(ended) = program
-                .probe_claims
-                .remove(provider)
-                .filter(|ended| ended.recheck)
-            {
-                program.rechecked.insert((provider.to_owned(), ended.model));
+            if let Some(ended) = program.probe_claims.remove(provider) {
+                if let Some(deal) = &ended.deal {
+                    deal.state().probed = false;
+                }
+                let pair = (provider.to_owned(), ended.model);
+                if reply["probe_claim"]["gone"] == true {
+                    program.gone.insert(pair.clone());
+                } else if reply["probe_claim"]["ok"] == true {
+                    program.gone.remove(&pair);
+                }
+                if ended.recheck {
+                    program.rechecked.insert(pair);
+                }
             }
+            program.reclaimed.remove(provider);
             // Do not start another group in this same dispatch from stale
             // qualification. The existing background view read refreshes it.
             program.probe_refresh_after = Some(program.status_read_sequence);
@@ -5416,7 +7431,7 @@ impl Shared {
             let mut guard = lock(&self.pool);
             let pool = &mut *guard;
             pool.extra = pool.extra.saturating_sub(1);
-            if let Some(entry) = pool.providers.get_mut(provider) {
+            if let Some(entry) = pool.providers.get_mut(endpoint_host(provider)) {
                 entry.1 = entry.1.saturating_sub(1);
             }
         }
@@ -5447,6 +7462,7 @@ impl Shared {
         free: u64,
     ) -> Option<Value> {
         if free == 0
+            || self.signer_paused.load(SeqCst)
             || !program.clock_set
             || program.ending
             || !program.registered(now)
@@ -5455,33 +7471,33 @@ impl Shared {
             return None;
         }
         let pair = self.pair_config(program, model, provider)?;
-        // P8, T §4: the miner's actual status: the endpoint's exact discovered
-        // model and its passed qualification; a revoked grant has no profile.
-        let status = &program.status["profiles"][provider];
-        if !status["models"]
-            .as_array()
-            .is_some_and(|models| models.iter().any(|m| m == model))
-            || !program.qualified(provider, model)
-        {
+        // P8, T §4: the miner's actual status.
+        if !program.usable(provider, model) {
             return None;
         }
+        let status = &program.status["profiles"][provider];
         // P2: the offered bound, never above a known actual limit, or the
         // actual limit; without either the pair is not offered.
-        let actual = status["context_lengths"][model]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n > 0);
-        let length = match (pair.context_length, actual) {
-            (Some(offered), Some(actual)) if offered > actual => return None,
-            (Some(offered), _) => offered,
-            (None, actual) => actual?,
-        };
+        let length = offered_length(pair, &status["context_lengths"][model])?;
+        let sale = offered(program, pair, length, model, provider)?;
+        // P7: only in the book of its pricing method.
+        if sale.rates.method() != Some(self.method(model)) {
+            return None;
+        }
+        let (rates, text) = (&sale.rates, sale.text_bytes());
+        lock(&self.texts).insert(rates.text_sha256, text.clone().into());
         let mut offer = json!({"book":hex::encode(self.book(model)),
             "wallet_pubkey":hex::encode(self.identities.wallet),
-            "prices":pair.prices,"provider":provider,"model":model,"context_length":length});
-        if let Some(profile) = evidence::selected_profile(provider, model) {
-            self.protected_time_for(program, now, mono_ms)?;
-            offer["tee_profile_sha256"] = json!(hex::encode(profile));
+            "rates":hex::encode(rates.to_bytes()),"text":hex::encode(text),
+            "provider":provider,"model":model});
+        // X6, X6.1: the claim of the exact profile that this measured release holds, at a verified
+        // time and policy, which exist only while K3 admits the release with its measurements.
+        // Without them the pair is offered as ordinary inference.
+        let claimed = release_profile(provider, model)
+            .filter(|_| self.protected_time_for(program, now, mono_ms).is_some())
+            .filter(|_| !program.evidence_refused(provider, model, now));
+        if let Some(claimed) = claimed {
+            offer["tee_profile_sha256"] = json!(hex::encode(claimed.profile.sha256()));
         }
         Some(offer)
     }
@@ -5491,20 +7507,30 @@ impl Shared {
         let _view = (call.method == "sell")
             .then(|| self.offer_view.read().unwrap_or_else(|e| e.into_inner()));
         let program = self.program();
-        if !program.clock_started {
+        if !program.clock_started || !self.still_responsible(&program, call) {
             return false;
         }
-        if call.method == "withdraw" {
+
+        if call.method == "receive"
+            && self
+                .owned_funding
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&call.to)
+        {
             return true;
         }
         match call.method.as_str() {
             // P7
-            "receive" => self
-                .book_model(&call.to)
-                .is_some_and(|model| program.lacks_book(&model)),
+            "receive" => {
+                program.books_paying.contains_key(&call.to)
+                    || self
+                        .book_model(&call.to)
+                        .is_some_and(|model| program.lacks_book(&model))
+            }
             "verify" => {
                 call.to == self.identities.verifier
-                    && program.challenge_expires_at.is_some_and(|end| now < end)
+                    && program.live_challenge()
                     && program.pending_verification.as_ref() == Some(&call.body)
             }
             // P8: a `sell` goes out only while it is its model's current
@@ -5516,31 +7542,30 @@ impl Shared {
                 (call.method != "invoice" || program.registered(now))
                     && self.deal(&call.to).is_some_and(|deal| {
                         let state = deal.state();
-                        call.body["n"].as_u64().is_some_and(|n| {
-                            state.pending.contains_key(&n) && !state.closed.contains(&n)
-                        }) && state.ends_at.is_none_or(|end| now <= end)
+                        let numbers = call.numbers();
+                        let usable =
+                            |n: &u64| state.pending.contains_key(n) && !state.closed.contains(n);
+                        let allowed = if numbers.is_empty() {
+                            call.body["n"].as_u64().as_ref().is_some_and(usable)
+                        } else {
+                            numbers.iter().all(usable)
+                        };
+                        allowed
                     })
             }
+            // P15
+            "bill" => program.registered(now) && self.deal(&call.to).is_some(),
             "handover" => {
-                self.needs_handover(&call.to)
+                self.handover_needed(&program, &call.to)
                     && self.deal(&call.to).is_some_and(|deal| {
                         deal.state().handover_signed.as_ref() == Some(&call.body)
                     })
             }
-            // P15: by the newest block's time, not by the guest clock; a
-            // `key_change` waits for no time (S5).
+            // P15: by the newest block's time, not by the guest clock.
             "close" => {
                 let chain = program.newest_block_ms.map(|ms| ms / 1000);
-                self.deal(&call.to).is_some_and(|deal| {
-                    let state = deal.state();
-                    chain.is_some_and(|chain| match state.ends_at {
-                        Some(end) => chain > end,
-                        None => {
-                            call.body["reason"] == 1
-                                || chain > state.last_activity.saturating_add(deal.idle_s)
-                        }
-                    })
-                })
+                self.deal(&call.to)
+                    .is_some_and(|deal| chain.is_some_and(|chain| deal.state().silent(chain)))
             }
             _ => true,
         }
@@ -5558,9 +7583,12 @@ impl Shared {
                 let Some(offer) = offers.get(provider) else {
                     return false;
                 };
-                let value = self.offer_value(program, offer, free);
+                let rates = &call.body["offer"]["rates"];
+                let value = self.offer_value(program, offer, rates, free);
                 !program.withdraw_waiting(&call.to, provider, offer.stored.is_some())
-                    && offer.standing_slots().is_none_or(|slots| slots <= cap)
+                    && offer
+                        .standing_slots(program.view_block_ms)
+                        .is_none_or(|slots| slots <= cap)
                     && offer.active.as_ref().is_some_and(|a| {
                         call.body["signed_at"] == a.signed_at
                             && offer.active_protection().is_none_or(|proof| {
@@ -5575,14 +7603,14 @@ impl Shared {
                         .map(|(value, rent)| rent.saturating_add(value))
                         == Some(call.value)
                     && value
-                        .and_then(|value| self.allocation(program, value))
+                        .and_then(|value| self.allocation(program, rates, value))
                         .is_some_and(|(slots, backing)| {
                             call.body["add_slots"] == slots && call.body["slot_backing"] == backing
                         })
                     && desired.is_some_and(|desired| {
                         desired["tee_profile_sha256"]
                             == call.body["protected"]["tee_profile_sha256"]
-                            && ["prices", "provider", "context_length"]
+                            && ["rates", "provider"]
                                 .iter()
                                 .all(|key| desired[*key] == call.body["offer"][*key])
                     })
@@ -5606,8 +7634,14 @@ impl Shared {
     }
     /// P8: the money that brings the offer's counted funds to one handover
     /// fee for each of `free` slots, after earlier withdrawals are reconciled.
-    fn offer_value(&self, program: &Program, offer: &OfferState, free: u64) -> Option<u128> {
-        let fee = self.handover_fee(program)?;
+    fn offer_value(
+        &self,
+        program: &Program,
+        offer: &OfferState,
+        rates: &Value,
+        free: u64,
+    ) -> Option<u128> {
+        let fee = self.handover_fee(program, &rates_of(rates)?)?;
         if !offer.withdrawn_at_start || offer.withdraw_again.is_some() {
             return None;
         }
@@ -5619,12 +7653,17 @@ impl Shared {
             return None;
         }
         let funds = offer.funds?;
+        let funds = if offer.ended(program.view_block_ms) {
+            0
+        } else {
+            funds
+        };
         Some(fee.saturating_mul(free.into()).saturating_sub(funds))
     }
     /// P8, G10: the signed slot increment and frozen per-slot backing of a
     /// `sell` that adds `value` to the offer's funds: whole handover fees.
-    fn allocation(&self, program: &Program, value: u128) -> Option<(Value, Value)> {
-        let fee = self.handover_fee(program)?;
+    fn allocation(&self, program: &Program, rates: &Value, value: u128) -> Option<(Value, Value)> {
+        let fee = self.handover_fee(program, &rates_of(rates)?)?;
         let slots = u32::try_from(value.checked_div(fee)?).ok()?;
         // A `Value` number holds at most u64: a wider backing stays its exact
         // decimal digits, which the miner request and `sell` write as the u128
@@ -5637,34 +7676,181 @@ impl Shared {
         let market = program.market.as_ref()?;
         Some(tee_market_api::book::offer_rent(market.offer_lifetime_s))
     }
-    /// G8, B5: the handover fee of a deal at the market values read last.
-    fn handover_fee(&self, program: &Program) -> Option<u128> {
-        let market = program.market.as_ref()?;
+    /// G8, B5: the handover fee of a deal with the price list `rates` at the market values
+    /// read last. `rent_per_day` covers the list of a chat model; a longer one keeps more bytes.
+    fn handover_fee(&self, program: &Program, rates: &Rates) -> Option<u128> {
+        const LIST: usize = tee_market_api::RENT_BYTES as usize - 1_300;
+        program.market.as_ref()?;
+        let more = rates.bytes_len().saturating_sub(LIST) as u128 * 86_400;
+        // G6: the deploy of the stream and the notices of its opening.
+        let opening = economics::stream_deploy_route_for_rates(rates)
+            .checked_add(economics::stream_opening_routes_for_rates(rates))?;
         economics::deal_minimum_funding(
-            self.fees.deploy,
-            self.fees.rent_per_day,
+            self.fees.deploy.checked_add(opening)?,
+            self.fees.rent_per_day.checked_add(more)?,
             self.fees.payout,
             tee_market_api::STREAM_TERMINAL_ROUTES,
-            market.closing_s,
-            market.stream_idle_s,
         )
     }
-    /// G8, S3: the stream's actual native balance less what its invoice keeps
-    /// for the close and the admitted requests not yet settled on chain; none
-    /// while the balance is unknown. Each request's cost includes its required
-    /// report route and any seller payout route.
-    fn free_money(&self, state: &DealState) -> u128 {
-        let costs = state
+    /// G8: a live admission can complete independently. Completed rows in
+    /// the same batch share the report and any nonzero payout route.
+    fn free_money(&self, rates: &Rates, covered: bool, state: &DealState) -> u128 {
+        let Some(balance) = state.balance else {
+            return 0;
+        };
+        let mut available = balance.saturating_sub(economics::invoice_keep());
+        let mut groups = BTreeMap::new();
+        for (n, p) in &state.pending {
+            let Some(row) = state.unsent.get(n) else {
+                available = available.saturating_sub(p.cost);
+                continue;
+            };
+            let paid = row.call.method == "invoice";
+            let has_pay = paid && row.cost > 0;
+            let payout = if has_pay { self.fees.payout } else { 0 };
+            available = available.saturating_sub(row.cost.saturating_sub(payout));
+            let (rows, paid) = groups.entry((row.nonce, paid)).or_insert((0, false));
+            *rows += 1;
+            if has_pay && !*paid {
+                available = available.saturating_sub(self.fees.payout);
+                *paid = true;
+            }
+        }
+        groups.values().fold(available, |free, (rows, _)| {
+            free.saturating_sub(self.fees.report(rates, *rows, covered))
+        })
+    }
+    /// S1, S4, P12. An authenticated Stream can consume a buyer refusal
+    /// before the Book publishes a report. A stale snapshot proves no absence.
+    pub(crate) fn read_settlements(&self, address: &[u8; 64]) -> bool {
+        self.deal(address).is_some_and(|deal| {
+            let state = deal.state();
+            state.balance.is_none() || !state.pending.is_empty()
+        })
+    }
+
+    pub(crate) fn finalized_account(&self, address: &[u8; 64], account: &crate::NativeAccount) {
+        let Some(deal) = self.deal(address) else {
+            return;
+        };
+        let Some(current) = crate::stream_opening::stream_state(&account.data) else {
+            return;
+        };
+        let terms = &current.terms;
+        if terms.seller.wallet.0 != self.identities.wallet_address
+            || terms.seller.miner_pubkey != deal.miner
+            || terms.buyer_pubkey != deal.buyer
+            || terms.model_hash != <[u8; 32]>::from(Sha256::digest(deal.model.as_bytes()))
+            || terms.commission_bp != deal.commission_bp
+            || deal.rates.get() != Some(&terms.seller.rates)
+        {
+            return;
+        }
+        // P10, S1: a paid request need not have an unsent certificate at restart.
+        // Recover the replay floor without treating evicted rows as payments.
+        {
+            let mut state = deal.state();
+            state.floor = state.floor.max(current.low.saturating_sub(1));
+            for n in current.closed_numbers() {
+                state.use_number(n);
+            }
+        }
+        self.finalized_window(address, current.low, &current.window, current.last_activity);
+    }
+
+    fn finalized_window(
+        &self,
+        address: &[u8; 64],
+        low: u64,
+        window: &[u8; tee_market_api::WINDOW_BYTES],
+        _at: u64,
+    ) {
+        let Some(deal) = self.deal(address) else {
+            return;
+        };
+        let numbers = deal
+            .state()
             .pending
-            .values()
-            .try_fold(0u128, |total, p| total.checked_add(p.cost));
-        match (state.balance, costs) {
-            (Some(balance), Some(costs)) => balance
-                .saturating_sub(economics::invoice_keep())
-                .saturating_sub(costs),
-            _ => 0,
+            .keys()
+            .filter(|n| {
+                let Some(i) = n.checked_sub(low).filter(|i| *i < tee_market_api::WINDOW) else {
+                    return false;
+                };
+                window[i as usize / 8] & (1 << (i % 8)) != 0
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        if !numbers.is_empty() {
+            self.finalized_rows(*address, &deal, numbers);
         }
     }
+
+    fn finalized_rows(&self, address: [u8; 64], deal: &Deal, numbers: Vec<u64>) {
+        let mut program = self.program();
+        let mut guard = deal.state();
+        let state = &mut *guard;
+        // A buyer may use one number without accepting this group.
+        // Keep the exact W1 bytes until every member settles or W1 fails.
+        let used: BTreeSet<_> = numbers.iter().copied().collect();
+        let mut rejected = Vec::new();
+        program.flights.retain(|nonce, f| {
+            // P12: a proved Closed refusal cannot execute. The earlier
+            // settlement proves the number even if it preceded the send.
+            let closed = f.refused == Some((CLOSED, Wait::UsedNumber));
+            if f.call.to != address || f.call.method != "invoice" {
+                return true;
+            }
+            let members = f.call.numbers();
+            if closed && members.iter().any(|n| used.contains(n)) {
+                rejected.push((*nonce, f.call.clone()));
+                return false;
+            }
+            !members
+                .iter()
+                .all(|n| used.contains(n) || state.closed.contains(n))
+        });
+        drop(program);
+        for n in numbers {
+            if state.closed.contains(&n) {
+                continue;
+            }
+            state.closed.insert(n);
+            state.use_number(n);
+            let held = state
+                .pending
+                .remove(&n)
+                .inspect(|pending| self.stopped(&deal.provider, pending))
+                .is_some();
+            if let Some(row) = state.unsent.get_mut(&n) {
+                row.settled = true;
+                row.receipt = None;
+                self.dirty();
+            } else if held {
+                self.dirty();
+                self.records.fetch_sub(1, SeqCst);
+            }
+        }
+        let live: BTreeSet<_> = state
+            .unsent
+            .values()
+            .filter(|row| !row.settled)
+            .filter_map(|row| row.nonce)
+            .collect();
+        let before = state.unsent.len();
+        state
+            .unsent
+            .retain(|_, row| !row.settled || row.nonce.is_some_and(|nonce| live.contains(&nonce)));
+        self.records.fetch_sub(before - state.unsent.len(), SeqCst);
+        if !state.closing {
+            state.draining = false;
+            state.close_sent = false;
+        }
+        drop(guard);
+        for (nonce, call) in rejected {
+            self.release_group(&call, nonce);
+        }
+    }
+
     /// X1: the streams of the deals that the event view keeps.
     pub(crate) fn streams(&self) -> Vec<[u8; 64]> {
         self.directory().deals.keys().copied().collect()
@@ -5734,17 +7920,40 @@ fn observation(program: &Program, reservations: &Reservations, seq: u64) -> Valu
 fn certificate_record(cert: &Value) -> Value {
     json!({"preimage":cert["preimage"],"sig":cert["sig"]})
 }
-/// T §17, M P10: the seller state holds at most this many terminal records
-/// of the largest encoded size within the 1 MiB sealed state.
-static RECORDS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    const SEALED_STATE: usize = 1 << 20;
+/// 3.1: across a cursor transition the same row can occur on both sides.
+#[derive(Default)]
+struct Seen {
+    before: BTreeSet<Vec<u8>>,
+    now: BTreeSet<Vec<u8>>,
+}
+impl Seen {
+    fn contains(&self, id: &[u8]) -> bool {
+        self.now.contains(id) || self.before.contains(id)
+    }
+    fn insert(&mut self, id: Vec<u8>) -> bool {
+        !self.before.contains(&id) && self.now.insert(id)
+    }
+}
+
+/// T §6.1: both slots must accept the state. A shorter disk
+/// or other tools can only reduce the space the miner accepts.
+pub(crate) const SEALED_STATE: usize = 1 << 20;
+
+/// M P10: one terminal record including the signature, nonce and separator.
+fn record_bytes(kinds: usize) -> usize {
+    let certificate = Tmu5::MIN_PREIMAGE_LEN + 6 * kinds;
     let call = WalletCall {
         to: [0xff; 64],
         method: "refusal".into(),
-        body: json!({"cert":{"preimage":hex::encode([0xff; 123]),"sig":hex::encode([0xff; 64])}}),
+        body: json!({"cert":{"preimage":hex::encode(vec![0xff; certificate]),"sig":hex::encode([0xff; 64])}}),
         value: 0,
     };
     let largest = Unsent {
+        settled: false,
+        signed: Some([0xff; 64]),
+        sequence: u64::MAX,
+        completed_ms: u64::MAX,
+        due: false,
         call,
         cost: u128::MAX,
         receipt: None,
@@ -5753,14 +7962,20 @@ static RECORDS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
     let record = serde_json::to_vec(&unsent_value(&[0xff; 64], u64::MAX, &largest))
         .expect("fixed record")
         .len();
-    let empty = serde_json::to_vec(&json!({"unsent":[]}))
-        .expect("fixed state")
-        .len();
-    // Each record after the first is preceded by a comma.
-    (SEALED_STATE - empty) / (record + 1)
-});
+    record + 1
+}
+/// The price list in a call.
+fn rates_of(rates: &Value) -> Option<Rates> {
+    crate::calls::rates(rates.as_str()?).ok()
+}
+/// The price list of an offer whose list is not known: that of a chat model at most.
+const NO_RATES: Rates = Rates {
+    text_sha256: [0; 32],
+    lines: Vec::new(),
+};
 fn unsent_value(stream: &[u8; 64], n: u64, unsent: &Unsent) -> Value {
     json!({"stream":hex::encode(stream),"n":n,"method":unsent.call.method,
+        "settled":unsent.settled,"signed":unsent.signed.map(hex::encode),"sequence":unsent.sequence,"completed_ms":unsent.completed_ms,"due":unsent.due,
         "cert":unsent.call.body["cert"],"cost":unsent.cost.to_string(),"nonce":unsent.nonce})
 }
 /// Where a request's signature check and a certificate's check run with no
@@ -5770,14 +7985,10 @@ fn unlocked() {}
 #[cfg(test)]
 use concurrency_tests::unlocked;
 
-/// T §17: the inference request limit, 600 s.
-const INFERENCE_LIMIT_S: u64 = 600;
-/// G5: the delivery margin, 300 s.
-const DELIVERY_MARGIN_S: u64 = 300;
 /// S1, P10: a stream contract keeps its highest paid or refused request
 /// number and the 1,023 numbers below it; the seller program admits inside
 /// that window.
-const REQUEST_WINDOW: u64 = 1024;
+pub(crate) const REQUEST_WINDOW: u64 = tee_market_api::WINDOW;
 fn use_number(used: &mut BTreeSet<u64>, floor: &mut u64, n: u64) {
     used.insert(n);
     let highest = used.last().copied().unwrap_or(n);
@@ -5807,18 +8018,13 @@ pub(crate) struct Terms {
     buyer_box: [u8; 32],
     miner: [u8; 32],
     tls: [u8; 32],
-    prices: [u64; 3],
-    length: u32,
-    closing_s: u64,
-    idle_s: u64,
+    /// B5: only an extended deploy event opens them; `tee.stream.rates` has them of an ordinary one.
+    rates: Option<Rates>,
     commission_bp: u32,
     protected_profile: Option<[u8; 32]>,
+    covered: bool,
 }
 impl Terms {
-    pub(crate) fn is_deploy(name: &str) -> bool {
-        matches!(name, "tee.stream.deployed" | "tee.stream.extended")
-    }
-
     pub(crate) fn from_event(event: &Event) -> Result<Self, SellerError> {
         if event.name == "tee.stream.deployed" {
             return Self::parse(event.source, string(&event.data, "terms")?);
@@ -5828,13 +8034,7 @@ impl Terms {
         let init =
             hex::decode(string(&event.data, S1_FIELD)?).map_err(|_| SellerError::malformed())?;
         let terms = opening.terms(&init).ok_or_else(SellerError::malformed)?;
-        let prices = terms.seller.prices;
-        if terms.seller.context_length == 0
-            || terms.closing_s == 0
-            || terms.stream_idle_s == 0
-            || terms.commission_bp > 10_000
-            || prices.cached > prices.input
-        {
+        if terms.commission_bp > 10_000 {
             return Err(SellerError::malformed());
         }
         Ok(Self {
@@ -5846,49 +8046,34 @@ impl Terms {
             buyer_box: terms.buyer_box_pubkey,
             miner: terms.seller.miner_pubkey,
             tls: terms.seller.tls_spki_sha256,
-            prices: [prices.input, prices.cached, prices.output],
-            length: terms.seller.context_length,
-            closing_s: terms.closing_s.into(),
-            idle_s: terms.stream_idle_s.into(),
+            rates: Some(terms.seller.rates),
             commission_bp: terms.commission_bp,
             protected_profile: terms.protected.map(|p| p.tee_profile_sha256),
+            covered: terms.covered.is_some(),
         })
     }
 
     fn parse(book: [u8; 64], text: &str) -> Result<Self, SellerError> {
         // M G12: a compact deploy event names the endpoint by its 32-byte
         // SHA-256 reference.
-        if text.len() != 802 || text.bytes().any(|b| b.is_ascii_uppercase()) {
+        if text.len() != 706 || text.bytes().any(|b| b.is_ascii_uppercase()) {
             return Err(SellerError::malformed());
         }
         let raw = hex::decode(text).map_err(|_| SellerError::malformed())?;
-        if raw[368] != 32 {
+        if raw[320] != 32 {
             return Err(SellerError::malformed());
         }
-        let provider: [u8; 32] = raw[369..].try_into().expect("fixed terms");
-        let mut bytes = [0; 400];
+        let provider: [u8; 32] = raw[321..].try_into().expect("fixed terms");
+        let mut bytes = [0; 352];
         bytes[..32].copy_from_slice(&book[..32]);
-        bytes[32..].copy_from_slice(&raw[..368]);
+        bytes[32..].copy_from_slice(&raw[..320]);
         let u64_at = |offset: usize| {
             u64::from_be_bytes(bytes[offset..offset + 8].try_into().expect("fixed terms"))
         };
-        let positive = |value: u64| {
-            u32::try_from(value)
-                .ok()
-                .filter(|v| *v > 0)
-                .ok_or_else(SellerError::malformed)
-        };
-        let prices = [u64_at(320), u64_at(328), u64_at(336)];
-        let length = positive(u64_at(344))?;
-        let closing_s = positive(u64_at(352))? as u64;
-        let idle_s = positive(u64_at(360))? as u64;
-        let commission_bp = u32::try_from(u64_at(368))
+        let commission_bp = u32::try_from(u64_at(320))
             .ok()
             .filter(|bp| *bp <= 10_000)
             .ok_or_else(SellerError::malformed)?;
-        if prices[1] > prices[0] {
-            return Err(SellerError::malformed());
-        }
         let field = |offset: usize| -> [u8; 32] {
             bytes[offset..offset + 32].try_into().expect("fixed terms")
         };
@@ -5901,23 +8086,41 @@ impl Terms {
             buyer_box: field(224),
             miner: field(256),
             tls: field(288),
-            prices,
-            length,
-            closing_s,
-            idle_s,
+            rates: None,
             commission_bp,
             protected_profile: None,
+            covered: false,
         })
     }
 }
 
-fn reserve(length: u32, prices: [u64; 3], max: Option<u32>) -> Result<u128, SellerError> {
-    let l = length as u128;
-    let numerator = match max {
-        None => l * prices[0].max(prices[2]) as u128,
-        Some(m) => l * prices[0] as u128 + m as u128 * prices[2].saturating_sub(prices[0]) as u128,
-    };
-    Ok(numerator.div_ceil(1_000_000))
+/// P2, G3: what a pair offers at the context `length`, the limit of its last token prices, for
+/// the operation that its probe found.
+fn offered(
+    program: &Program,
+    pair: &PricesConfig,
+    length: u32,
+    model: &str,
+    provider: &str,
+) -> Option<Sale> {
+    let probe = &program.status["profiles"][provider]["probe"][model];
+    pair.rates.sale(length, probe["operation"].as_str())
+}
+/// P2: the length that a pair offers; a pair that is not priced by tokens needs none.
+fn offered_length(pair: &PricesConfig, reported: &Value) -> Option<u32> {
+    let actual = reported
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0);
+    match (known_length(pair), actual) {
+        (Some(offered), Some(actual)) if offered > actual => None,
+        (Some(offered), _) => Some(offered),
+        (None, actual) => actual,
+    }
+}
+fn known_length(pair: &PricesConfig) -> Option<u32> {
+    let other = (!pair.rates.is_tokens()).then_some(u32::MAX);
+    pair.context_length.or(other)
 }
 pub(crate) fn request_context(address: [u8; 64], n: u64) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -5926,6 +8129,8 @@ pub(crate) fn request_context(address: [u8; 64], n: u64) -> [u8; 32] {
     hash.update(n.to_be_bytes());
     hash.finalize().into()
 }
+/// P10, G3: the `max_tokens` that bounds the request's reserve. A provider may answer up to a
+/// `max_completion_tokens` instead, so beside one there is none.
 fn max_tokens(body: &Value, length: u32) -> Result<Option<u32>, SellerError> {
     match body.get("max_tokens") {
         None => Ok(None),
@@ -5934,16 +8139,17 @@ fn max_tokens(body: &Value, length: u32) -> Result<Option<u32>, SellerError> {
                 .as_u64()
                 .filter(|m| *m <= length as u64)
                 .ok_or_else(|| SellerError::new(413, "too_large"))?;
-            Ok(Some(max as u32))
+            Ok(body["max_completion_tokens"]
+                .is_null()
+                .then_some(max as u32))
         }
     }
 }
 fn parse_market(value: &Value) -> Result<Market, SellerError> {
     let market: Market =
         serde_json::from_value(value.clone()).map_err(|_| SellerError::malformed())?;
-    if market.offer_lifetime_s == 0
-        || u64::from(market.closing_s) < INFERENCE_LIMIT_S + DELIVERY_MARGIN_S
-        || market.stream_idle_s == 0
+    if !(1..=60).contains(&market.invoice_s)
+        || market.offer_lifetime_s == 0
         || market.commission_bp > 10_000
         || market.referral_bp > 10_000
     {
@@ -5952,60 +8158,12 @@ fn parse_market(value: &Value) -> Result<Market, SellerError> {
     let _ = (market.book_keep, market.top_up);
     Ok(market)
 }
-/// M K3: a miner release of an `add`: its platform byte, id and `measurements`.
-type AddedRelease = (u8, [u8; 32], Vec<u8>);
-
-/// M K3: the miner releases of a proved `code_store.add` input linked to an
-/// event, in its `input` field (the ABI bytes of `AddArgs`: `snapshot_hash`,
-/// the module release, the miner releases with their platform byte, release
-/// id and exact `measurements`, `csp_ids`, the adapter digests); `None` for any other input, as the
-/// empty body of a continuing `add`.
-fn added_releases(data: &Value) -> Option<Vec<AddedRelease>> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn u32(&mut self) -> Option<usize> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize)
-        }
-        fn data(&mut self) -> Option<&'a [u8]> {
-            let n = self.u32()?;
-            self.take(n)
-        }
-    }
-    let input = hex::decode(data["input"].as_str()?).ok()?;
-    let mut body = Reader(&input);
-    let mut args = Reader(body.data()?);
-    if !body.0.is_empty() {
-        return None;
-    }
-    args.take(32)?;
-    args.take(32)?;
-    args.data()?;
-    let mut releases = Vec::new();
-    for _ in 0..args.u32()? {
-        let platform = args.take(1)?[0];
-        let id = args.take(32)?.try_into().ok()?;
-        releases.push((platform, id, args.data()?.to_vec()));
-    }
-    args.data()?;
-    for _ in 0..args.u32()? {
-        args.take(32)?;
-    }
-    args.0.is_empty().then_some(releases)
-}
-
-/// M K3: the platform byte of a miner release of `platform`.
-fn platform_byte(platform: &str) -> Option<u8> {
-    match platform {
-        "tdx" => Some(1),
-        "snp" => Some(2),
-        "nitro" => Some(3),
-        _ => None,
-    }
+/// M K3: the exact `measurements` of the release `id` in the admission that its
+/// `tee.release.admitted` publishes.
+fn admitted_measurements(data: &Value, id: &[u8; 32]) -> Option<Vec<u8>> {
+    let body = hex::decode(data["body"].as_str()?).ok()?;
+    let body: crate::daughter_chain::ReleaseBody = serde_json::from_slice(&body).ok()?;
+    (body.release_id == hex::encode(id)).then(|| body.measurements.get().as_bytes().to_vec())
 }
 
 /// T §10.13: the local public appraisal opening of the miner's registered
@@ -6031,7 +8189,7 @@ fn text<'a>(value: &'a Value, key: &str, subkey: &str) -> Result<&'a str, Seller
     string(&value[key], subkey)
 }
 /// G10, G12: the v2 offer fields that the miner signs and `sell` carries
-/// after `context_length`.
+/// after `provider`.
 pub(crate) const OFFER_V2_FIELDS: [&str; 5] = [
     "add_slots",
     "slot_backing",
@@ -6045,10 +8203,10 @@ fn same_terms(a: &Value, b: &Value) -> bool {
     [
         "book",
         "wallet_pubkey",
-        "prices",
+        "rates",
+        "text",
         "provider",
         "model",
-        "context_length",
         "tee_profile_sha256",
     ]
     .iter()
@@ -6061,6 +8219,23 @@ fn number(value: &Value, key: &str) -> Result<u64, SellerError> {
         .and_then(Value::as_u64)
         .ok_or_else(SellerError::malformed)
 }
+/// B6, P12: the Book authenticates the Stream. The numbers of the complete list of the report,
+/// before any of them is released.
+fn report_numbers(data: &Value) -> Result<tee_market_api::InvoiceList, SellerError> {
+    let list = report_rows(data).ok_or_else(SellerError::malformed)?;
+    if !list.valid_numbers() || !list.rows.iter().all(|row| row.valid_usage()) {
+        return Err(SellerError::malformed());
+    }
+    Ok(list)
+}
+/// B6: the list of a `tee.request.closed`, its `count` rows.
+pub fn report_rows(data: &Value) -> Option<tee_market_api::InvoiceList> {
+    let count = u16::try_from(data["count"].as_u64()?).ok()?;
+    let rows = hex::decode(data["rows"].as_str()?).ok()?;
+    let list = [&count.to_le_bytes()[..], &rows].concat();
+    tee_market_api::Decode::from_bytes(&list).ok()
+}
+
 pub(crate) fn amount(value: &Value, key: &str) -> Result<u128, SellerError> {
     let value = value.get(key).ok_or_else(SellerError::malformed)?;
     if let Some(value) = value.as_u64() {
@@ -6123,15 +8298,15 @@ pub(crate) fn provider_digest(url: &str) -> [u8; 32] {
     Sha256::digest(url.as_bytes()).into()
 }
 /// M P10, T §10.6: the fields of a buyer's request body that admission reads,
-/// `model`, `stream` and `max_tokens`, from a body that is one JSON object
+/// `model`, `stream`, `max_tokens` and `max_completion_tokens`, from a body that is one JSON object
 /// without duplicate fields at any depth. The body is checked without a
 /// parsed copy of it: only the keys of its open objects are indexed, as
 /// offsets into the body, and a key with escapes is decoded once. The index
 /// is held on the stack for objects of few keys; beyond them, each of its
 /// allocations is first reserved in `used` within `budget`, the buffer budget
 /// that holds the body, and without room the body gets the receipt-free
-/// `503 not_ready` (T §10.6). A `max_tokens` that is not an unsigned integer
-/// is kept as `null`.
+/// `503 not_ready` (T §10.6). A token limit that is neither an unsigned
+/// integer nor `null` is kept as `false`.
 fn request_head(bytes: &[u8], used: &AtomicUsize, budget: usize) -> Result<Value, SellerError> {
     use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
     use std::mem::size_of;
@@ -6277,45 +8452,43 @@ fn request_head(bytes: &[u8], used: &AtomicUsize, budget: usize) -> Result<Value
             })
         }
     }
-    /// Any JSON value without duplicate fields; `Some` for an unsigned integer.
+    /// Any JSON value without duplicate fields: an unsigned integer and `null` as they are, and
+    /// `false` for every other value.
     struct Checked<'i, 'b>(&'i mut Index<'b>);
     impl<'de, 'b: 'de> DeserializeSeed<'de> for Checked<'_, 'b> {
-        type Value = Option<u64>;
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Option<u64>, D::Error> {
+        type Value = Value;
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
             deserializer.deserialize_any(self)
         }
     }
     impl<'de, 'b: 'de> Visitor<'de> for Checked<'_, 'b> {
-        type Value = Option<u64>;
+        type Value = Value;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("a JSON value")
         }
-        fn visit_u64<E>(self, v: u64) -> Result<Option<u64>, E> {
-            Ok(Some(v))
+        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+            Ok(v.into())
         }
-        fn visit_i64<E>(self, _: i64) -> Result<Option<u64>, E> {
-            Ok(None)
+        fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+            Ok(Value::Bool(false))
         }
-        fn visit_f64<E>(self, _: f64) -> Result<Option<u64>, E> {
-            Ok(None)
+        fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+            Ok(Value::Bool(false))
         }
-        fn visit_bool<E>(self, _: bool) -> Result<Option<u64>, E> {
-            Ok(None)
+        fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+            Ok(Value::Bool(false))
         }
-        fn visit_str<E>(self, _: &str) -> Result<Option<u64>, E> {
-            Ok(None)
+        fn visit_str<E>(self, _: &str) -> Result<Value, E> {
+            Ok(Value::Bool(false))
         }
-        fn visit_unit<E>(self) -> Result<Option<u64>, E> {
-            Ok(None)
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
         }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<u64>, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
             while seq.next_element_seed(Checked(&mut *self.0))?.is_some() {}
-            Ok(None)
+            Ok(Value::Bool(false))
         }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<u64>, A::Error> {
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
             let index = self.0;
             let mut keys = Keys::new();
             while let Some(key) = map.next_key_seed(KeySeed(&mut *index))? {
@@ -6323,7 +8496,7 @@ fn request_head(bytes: &[u8], used: &AtomicUsize, budget: usize) -> Result<Value
                 keys.push(index, key)?;
             }
             keys.unique(index)?;
-            Ok(None)
+            Ok(Value::Bool(false))
         }
     }
     struct Head<'i, 'b>(&'i mut Index<'b>);
@@ -6341,6 +8514,7 @@ fn request_head(bytes: &[u8], used: &AtomicUsize, budget: usize) -> Result<Value
                     b"model" => "model",
                     b"stream" => "stream",
                     b"max_tokens" => "max_tokens",
+                    b"max_completion_tokens" => "max_completion_tokens",
                     _ => "",
                 };
                 match field {
@@ -6350,9 +8524,9 @@ fn request_head(bytes: &[u8], used: &AtomicUsize, budget: usize) -> Result<Value
                     "stream" => {
                         head.insert("stream".into(), Value::Bool(map.next_value()?));
                     }
-                    "max_tokens" => {
+                    "max_tokens" | "max_completion_tokens" => {
                         let count = map.next_value_seed(Checked(&mut *index))?;
-                        head.insert("max_tokens".into(), count.into());
+                        head.insert(field.into(), count);
                     }
                     _ => {
                         map.next_value_seed(Checked(&mut *index))?;
@@ -6384,4 +8558,153 @@ fn request_head(bytes: &[u8], used: &AtomicUsize, budget: usize) -> Result<Value
 }
 pub(crate) fn strict_json(bytes: &[u8]) -> Result<Value, SellerError> {
     seller_config::strict_json(bytes).ok_or_else(SellerError::malformed)
+}
+
+/// The network's limit of the body of a message.
+const MESSAGE: usize = tee_market_api::MAX_MESSAGE_BODY;
+/// The bytes of a certificate that an invoice row leaves out: before its times, and the signature.
+const CERT_AROUND: usize = 100 + tee_market_api::CERT_SIGNATURE_LEN;
+/// The bytes of an invoice in the wallet's `send` beside its rows: the registration, the count and
+/// the signature, and the fields of W1.
+const INVOICE_AROUND: usize = 4 + 113 + 2 + 64 + 120;
+/// The bytes of the stream's report to the book (B6) beside its rows and its rates.
+const REPORT_AROUND: usize = 4 + 32 + 16 + 4 + 2 + 64 + 32;
+
+/// The bytes that the rows of an invoice can have when the price list has `list` bytes.
+fn rows_room(list: usize) -> usize {
+    MESSAGE.saturating_sub(INVOICE_AROUND.max(REPORT_AROUND + list))
+}
+
+/// P12: (number, outcome, capped pay with commission, completion guest ms).
+/// The caller excludes assigned rows and supplies the remaining oldest first. The rows of a group,
+/// each of `size` bytes, fit into `room`.
+fn due_groups(
+    waiting: &[(u64, u8, u128, u64)],
+    now_ms: u64,
+    period_s: u32,
+    usable: u128,
+    drain: bool,
+    size: impl Fn(u64) -> usize,
+    room: usize,
+) -> Vec<Vec<u64>> {
+    let Some(first) = waiting.first() else {
+        return Vec::new();
+    };
+    let limit = tee_market_api::InvoiceList::MAX_ROWS;
+    let mut full = false;
+    let mut group = |paid: bool| {
+        let mut groups: Vec<Vec<u64>> = Vec::new();
+        let mut used = 0;
+        for &(n, status, ..) in waiting {
+            if matches!(status, 1 | 6) != paid {
+                continue;
+            }
+            match groups.last_mut() {
+                Some(group) if group.len() < limit && used + size(n) <= room => {
+                    group.push(n);
+                    used += size(n);
+                }
+                _ => {
+                    full |= !groups.is_empty();
+                    groups.push(vec![n]);
+                    used = size(n);
+                }
+            }
+        }
+        full |= groups.last().is_some_and(|group| group.len() == limit);
+        groups
+    };
+    let mut groups = group(true);
+    groups.extend(group(false));
+    let total = waiting
+        .iter()
+        .fold(0u128, |total, (_, _, due, _)| total.saturating_add(*due));
+    let deadline = first.3.saturating_add(u64::from(period_s) * 1000);
+    if !drain && now_ms < deadline && !full && total.saturating_mul(2) < usable {
+        return Vec::new();
+    }
+    groups
+}
+// M P12: 3d77e1c9 72800584 a553b6c8 c286d56c.
+#[cfg(test)]
+mod invoice_period_tests {
+    use super::*;
+    #[test]
+    fn both_queues_share_the_oldest_deadline_and_answers_lead() {
+        let waiting = [(8, 5, 0, 1000), (7, 1, 20, 60000), (1, 6, 29, 60001)];
+        assert!(due_groups(&waiting, 60999, 60, 100, false, |_| 51, MESSAGE).is_empty());
+        assert_eq!(
+            due_groups(&waiting, 61000, 60, 100, false, |_| 51, MESSAGE),
+            [vec![7, 1], vec![8]]
+        );
+        assert_eq!(
+            due_groups(&waiting, 60001, 1, 100, false, |_| 51, MESSAGE),
+            [vec![7, 1], vec![8]]
+        );
+        assert_eq!(
+            due_groups(&waiting, 60001, 60, 98, false, |_| 51, MESSAGE),
+            [vec![7, 1], vec![8]]
+        );
+        assert_eq!(
+            due_groups(&waiting, 60001, 60, 100, true, |_| 51, MESSAGE),
+            [vec![7, 1], vec![8]]
+        );
+        assert_eq!(
+            due_groups(&waiting[..1], 61000, 60, 100, false, |_| 51, MESSAGE),
+            [vec![8]]
+        );
+    }
+    #[test]
+    fn a_group_ends_before_its_rows_exceed_the_message() {
+        let waiting = [(1, 1, 1, 0), (2, 1, 1, 0), (3, 1, 1, 0), (4, 3, 0, 0)];
+        let groups = |room, drain| due_groups(&waiting, 0, 60, u128::MAX, drain, |_| 40, room);
+        assert!(groups(120, false).is_empty());
+        assert_eq!(groups(120, true), [vec![1, 2, 3], vec![4]]);
+        assert_eq!(groups(119, false), [vec![1, 2], vec![3], vec![4]]);
+    }
+    /// G12: the longer of the invoice and the report ends the rows, exactly where the contracts do.
+    #[test]
+    fn the_rows_of_an_invoice_fill_the_longer_of_the_two_messages() {
+        use tee_market_api::{InvoiceList, InvoiceRow, LineCount};
+        for kinds in [1u8, 5, 25] {
+            for lengths in [1u32, 40] {
+                let line = |kind| {
+                    (1..=lengths).map(move |up_to| tee_market_api::RateLine {
+                        up_to,
+                        ..prices::line(kind, 1)
+                    })
+                };
+                let rates = Rates {
+                    text_sha256: [0; 32],
+                    lines: (0..kinds).flat_map(line).collect(),
+                };
+                let used = (0..u16::from(kinds)).map(|line| LineCount { line, count: 1 });
+                let row = InvoiceRow {
+                    n: 1,
+                    first_token_ms: 1,
+                    generation_ms: 1,
+                    status: 1,
+                    code: 200,
+                    usage: used.collect(),
+                };
+                let count = rows_room(rates.bytes_len()) / row.bytes_len();
+                let fits = |count| {
+                    let rows = vec![row.clone(); count];
+                    InvoiceList { rows }.report_fits(&rates)
+                };
+                assert!(fits(count) && !fits(count + 1), "{kinds} {lengths}");
+            }
+        }
+    }
+    #[test]
+    fn a_full_queue_flushes_both_and_the_tail() {
+        let mut waiting = vec![(20_000, 4, 0, 0)];
+        let limit = tee_market_api::InvoiceList::MAX_ROWS;
+        waiting.extend((1..=limit as u64 + 1).map(|n| (n, 1, 1, 0)));
+        let lists = due_groups(&waiting, 0, 60, u128::MAX, false, |_| 51, MESSAGE);
+        assert_eq!(lists[0], (1..=limit as u64).collect::<Vec<_>>());
+        assert_eq!(lists[1], vec![limit as u64 + 1]);
+        assert_eq!(lists[2], vec![20_000]);
+        assert_eq!(lists.len(), 3);
+    }
 }

@@ -3,7 +3,8 @@
 //! wallet's `send` packs it (G12, W1). All events are explicit local test
 //! doubles, never market contracts.
 use super::{
-    clock_tests::{event, market_state, wallets},
+    clock_tests::{event, event_at, market_state, request, wallets},
+    policy_tests::{executable, policy_record},
     support::*,
     *,
 };
@@ -30,7 +31,10 @@ fn sell_at(s: &mut Seller, signed_at: u64) -> Option<WalletCall> {
 
 #[test]
 fn b1_the_signed_backing_covers_every_route_in_the_books_minimum() {
-    use tee_market_api::{CALLBACK_FEE, INIT_FEE, PAYOUT_FEE, RENT_BYTES, STREAM_TERMINAL_ROUTES};
+    use tee_market_api::{
+        CALLBACK_FEE, INIT_FEE, PAYOUT_FEE, RENT_BYTES, STREAM_DEPLOY_ROUTE, STREAM_OPENING_ROUTES,
+        STREAM_RENT_RESERVE_S, STREAM_TERMINAL_ROUTES,
+    };
 
     let mut s = seller();
     s.0.fees = Fees {
@@ -41,11 +45,11 @@ fn b1_the_signed_backing_covers_every_route_in_the_books_minimum() {
         work: 0,
     };
     let call = sell_at(&mut s, NOW).unwrap();
-    let market = market();
-    let seconds = market["closing_s"].as_u64().unwrap() + market["stream_idle_s"].as_u64().unwrap();
     let minimum = INIT_FEE
         + CALLBACK_FEE
-        + RENT_BYTES * u128::from(seconds)
+        + STREAM_DEPLOY_ROUTE
+        + STREAM_OPENING_ROUTES
+        + RENT_BYTES * u128::from(STREAM_RENT_RESERVE_S)
         + PAYOUT_FEE
         + STREAM_TERMINAL_ROUTES;
     let slots = call.body["add_slots"].as_u64().unwrap();
@@ -150,6 +154,7 @@ fn stored_for(s: &mut Seller, provider: &str, signed_at: u64) {
         "miner_pubkey":hex::encode(miner_key()),"provider":hex::encode(provider_digest(provider)),
         "signed_at":signed_at});
     s.observe(Event {
+        chain_order: String::new(),
         id: format!("stored-{provider}-{signed_at}").into_bytes(),
         source: BOOK,
         name: "tee.offer.stored".into(),
@@ -177,13 +182,83 @@ fn funds(s: &Seller) -> Option<u128> {
 /// A seller whose offer, signed at `NOW`, holds one fee for each of its 4
 /// free slots.
 fn offered() -> Seller {
-    let mut s = seller();
+    offer_of(seller())
+}
+fn offer_of(mut s: Seller) -> Seller {
     let x = sell_at(&mut s, NOW).unwrap();
     assert_eq!(x.value, OFFER_RENT + 4 * FEE);
     executed(&mut s, &x, SENT_MS);
     stored(&mut s, NOW);
     assert_eq!(funds(&s), Some(4 * FEE));
     s
+}
+
+/// P8: "Renew at half lifetime, or earlier at a known readiness/market/registration boundary": a
+/// version that ends with its registration is renewed at half of its own life once a later
+/// registration lets the next one end later. Without a later registration, or under one with the
+/// same end, no version would end later and none is signed.
+#[test]
+fn p8_a_version_cut_by_its_registration_is_renewed_before_it_ends() {
+    for (later, renewed) in [(Some(86_400), Some(350)), (Some(100), None), (None, None)] {
+        let mut s = seller();
+        let short = registration(NOW, NOW + 100);
+        event(&mut s, SELLER_WALLET, "tee.registration_v2", short);
+        let first = sell_at(&mut s, NOW).unwrap();
+        assert_eq!(first.body["expires_at"], NOW + 100);
+        executed(&mut s, &first, SENT_MS);
+        stored(&mut s, NOW);
+        view(&mut s, 10);
+        if let Some(end_s) = later {
+            let later = registration(NOW + 10, NOW + end_s);
+            event(&mut s, SELLER_WALLET, "tee.registration_v2", later);
+        }
+        let ends = [49, 50, 99].map(|at_s| {
+            view(&mut s, at_s);
+            let sell = sell_at(&mut s, NOW + at_s);
+            sell.map(|sell| sell.body["expires_at"].as_u64().unwrap() - NOW)
+        });
+        assert_eq!(ends, [None, renewed, None], "{later:?}");
+        assert!(withdrawal(&mut s).is_none(), "{later:?}");
+    }
+}
+
+/// P8: a slot goes back into the offer as soon as its deal's `tee.stream.closing` is seen, long
+/// before the renewal at half of the lifetime. The slots that are free together go into one
+/// version, and those that come back while its outcome is open go into the next one.
+#[test]
+fn p8_the_slots_of_closing_deals_go_back_into_the_offer_at_once() {
+    let mut s = seller();
+    // One deal is open already, so 4 slots stay for the offer.
+    let mut five = config();
+    five["models"][MODEL][PROVIDER]["deals"] = json!(5);
+    s.configure(&serde_json::to_vec(&five).unwrap()).unwrap();
+    let mut s = offer_of(s);
+    let deals = [0x71, 0x72, 0x73].map(|account| stream_address(BOOK, account));
+    for deal in deals {
+        event(&mut s, BOOK, "tee.stream.deployed", deployed(deal));
+        event(&mut s, BOOK, "tee.stream.rates", rates(&deal_fields(deal)));
+    }
+    assert_eq!(funds(&s), Some(FEE), "three of the four slots are sold");
+    assert!(sell_at(&mut s, NOW + 1).is_none(), "no slot came back");
+    let close = |s: &mut Seller, deal| {
+        let closing = json!({"requested_at":NOW + 1_200});
+        event(s, deal, "tee.stream.closing", closing);
+    };
+    close(&mut s, deals[0]);
+    close(&mut s, deals[1]);
+    let sell = sell_at(&mut s, NOW + 2).expect("both slots at once");
+    assert_eq!(sell.body["add_slots"], json!(2));
+    assert_eq!(sell.value, OFFER_RENT + 2 * FEE);
+    executed(&mut s, &sell, SENT_MS + 2_000);
+    close(&mut s, deals[2]);
+    assert!(sell_at(&mut s, NOW + 3).is_none(), "one sell at a time");
+    stored(&mut s, NOW + 2);
+    assert_eq!(funds(&s), Some(3 * FEE));
+    let next = sell_at(&mut s, NOW + 3).expect("the last slot");
+    assert_eq!(next.body["add_slots"], json!(1));
+    executed(&mut s, &next, SENT_MS + 3_000);
+    stored(&mut s, NOW + 3);
+    assert!(sell_at(&mut s, NOW + 4).is_none(), "every slot is offered");
 }
 
 /// G11: the ids are those of the books' method names, as the market
@@ -210,7 +285,7 @@ fn b13_a_historical_delisting_withdraws_nothing() {
         &mut s,
         BOOK,
         "tee.book.delisted",
-        json!({"model_hash":hash,"flags":0}),
+        json!({"model_hash":hash,"flags":0,"model_name":MODEL}),
     );
     assert!(withdrawal(&mut s).is_none(), "no listing state");
     new_prices(&mut s, 2_000_000);
@@ -233,6 +308,94 @@ fn p8_a_sell_in_flight_holds_the_next_sell_of_its_model() {
     let y = sell_at(&mut s, NOW + 1).unwrap();
     assert_eq!(y.value, OFFER_RENT);
     assert!(s.call_allowed(&y));
+}
+
+/// P8, P13, P19: the guest clock, which numbers the calls, can be ahead of the block times or behind
+/// them. The events of an offer end its own `sell` and `withdraw` all the same, so the pair is
+/// offered with new terms and, after its own `withdraw`, again.
+#[test]
+fn p8_a_pair_is_offered_again_with_the_guest_clock_off_the_block_times() {
+    for sent_ms in [SENT_MS + 1_000, SENT_MS + 30_000, SENT_MS - 1_000] {
+        for withdrawn in [false, true] {
+            let mut s = seller();
+            let sell = sell_at(&mut s, NOW).unwrap();
+            executed(&mut s, &sell, sent_ms);
+            stored(&mut s, NOW);
+            if withdrawn {
+                free(&mut s, 0);
+                let withdraw = withdrawal(&mut s).unwrap();
+                executed(&mut s, &withdraw, sent_ms + 1);
+                deleted_at(&mut s, PROVIDER, NOW);
+                free(&mut s, 4);
+            } else {
+                new_prices(&mut s, 2_000_000);
+            }
+            let next = sell_at(&mut s, NOW + 1);
+            let next = next.unwrap_or_else(|| panic!("{sent_ms} {withdrawn}: not offered"));
+            let slots = if withdrawn { 4 } else { 0 };
+            assert_eq!(next.body["add_slots"], slots, "{sent_ms}");
+            assert!(s.call_allowed(&next), "{sent_ms} {withdrawn}");
+        }
+    }
+}
+
+/// P8, P19: the deletion of an earlier version, read again, ends no later `withdraw`, also one that
+/// a guest clock behind the block times numbered: the next `sell` waits for its own deletion.
+#[test]
+fn p8_an_old_deletion_read_again_ends_no_later_withdraw() {
+    for ran in [false, true] {
+        let mut s = offered();
+        free(&mut s, 0);
+        let first = withdrawal(&mut s).unwrap();
+        executed(&mut s, &first, SENT_MS + 1);
+        deleted_at(&mut s, PROVIDER, NOW);
+        free(&mut s, 4);
+        let sell = sell_at(&mut s, NOW + 1).unwrap();
+        executed(&mut s, &sell, SENT_MS + 2);
+        stored(&mut s, NOW + 1);
+        view(&mut s, 5);
+        free(&mut s, 0);
+        let second = withdrawal(&mut s).unwrap();
+        post(&mut s, &second, SENT_MS + 3);
+        let sent = |s: &mut Seller| {
+            let data = json!({"nonce":SENT_MS + 3,"to":hex::encode(BOOK),"value":"0"});
+            event_at(s, SELLER_WALLET, "tee.wallet.sent", data, NOW + 5);
+        };
+        if ran {
+            sent(&mut s);
+        }
+        deleted_at(&mut s, PROVIDER, NOW);
+        free(&mut s, 4);
+        assert!(sell_at(&mut s, NOW + 5).is_none(), "{ran}: not deleted yet");
+        if !ran {
+            sent(&mut s);
+        }
+        let data = json!({"seller_wallet":hex::encode(SELLER_WALLET),
+            "provider":hex::encode(provider_digest(PROVIDER)),"signed_at":NOW + 1});
+        event_at(&mut s, BOOK, "tee.offer.deleted", data, NOW + 5);
+        let next = sell_at(&mut s, NOW + 5).expect("offered again");
+        assert_eq!(next.body["add_slots"], 4, "{ran}");
+    }
+}
+
+/// P8, B1: the network gives the events of an earlier version again while the next `sell` is on its
+/// way. That version has ended, so the signed one stays the only one and its pair is not sold twice.
+#[test]
+fn p8_an_ended_offer_read_again_makes_no_second_sell() {
+    let mut s = offered();
+    free(&mut s, 0);
+    let withdraw = withdrawal(&mut s).unwrap();
+    executed(&mut s, &withdraw, SENT_MS + 1);
+    deleted_at(&mut s, PROVIDER, NOW);
+    free(&mut s, 4);
+    let sell = sell_at(&mut s, NOW + 1).unwrap();
+    executed(&mut s, &sell, SENT_MS + 2);
+    stored(&mut s, NOW);
+    deleted_at(&mut s, PROVIDER, NOW);
+    stored(&mut s, NOW + 1);
+    view(&mut s, 5);
+    assert!(sell_at(&mut s, NOW + 5).is_none(), "one offer, one sell");
+    assert_eq!(funds(&s), Some(4 * FEE));
 }
 
 /// A `sell` refused with a retry status is signed anew, at the first newer
@@ -369,9 +532,9 @@ fn p8_a_sell_refused_with_a_defect_waits_for_new_terms_or_its_renewal() {
 }
 
 /// `VM_ACCOUNT_FROZEN` of the book: the same `sell` goes out again at the
-/// first newer block after the book's next event; `not_active` of a `sell`
-/// made before the registration was issued goes out again at the first newer
-/// block.
+/// first newer block after the book can pay its storage rent (P7), and an
+/// event of the book does not end that wait; `not_active` of a `sell` made
+/// before the registration was issued goes out again at the first newer block.
 #[test]
 fn p19_a_frozen_book_or_an_earlier_registration_sends_the_same_sell_again() {
     for status in [FROZEN, NOT_ACTIVE] {
@@ -380,14 +543,18 @@ fn p19_a_frozen_book_or_an_earlier_registration_sends_the_same_sell_again() {
         let y = sell_at(&mut s, NOW + 1).unwrap();
         if status == NOT_ACTIVE {
             let later = registration(NOW + 1, NOW + 86400);
-            event(&mut s, SELLER_WALLET, "tee.registration", later);
+            event(&mut s, SELLER_WALLET, "tee.registration_v2", later);
         }
         executed(&mut s, &y, SENT_MS);
         refused(&mut s, &y, status);
         if status == FROZEN {
-            view(&mut s, 1);
-            assert!(wallets(&mut s).is_empty(), "no event of the book");
             event(&mut s, BOOK, "tee.unused", json!({}));
+            view(&mut s, 1);
+            assert!(wallets(&mut s).is_empty(), "the book cannot pay");
+            assert!(s.0.account_funds(
+                &BOOK,
+                &Funds::new(tee_market_api::ACCOUNT_MINIMUM, Default::default(), b"")
+            ));
         }
         view(&mut s, 2);
         let sent: Vec<_> = wallets(&mut s).into_iter().map(|c| c.body).collect();
@@ -430,7 +597,7 @@ fn p8_a_withdraw_waits_for_no_sell_in_flight() {
 /// the next `sell` of that model.
 #[test]
 fn p8_a_refused_withdraw_holds_the_sell_and_is_made_again_after_its_wait() {
-    let statuses = [FROZEN, NOT_READY, NOT_COVERED, MALFORMED];
+    let statuses = [FROZEN, NOT_READY, MALFORMED];
     for (slots, status) in [0, 4].into_iter().flat_map(|n| statuses.map(|s| (n, s))) {
         let mut s = offered();
         free(&mut s, 0);
@@ -442,7 +609,14 @@ fn p8_a_refused_withdraw_holds_the_sell_and_is_made_again_after_its_wait() {
         view(&mut s, 1);
         assert!(withdrawal(&mut s).is_none(), "{slots}: its wait");
         assert!(sell_at(&mut s, NOW + 1).is_none(), "{slots}: its wait");
-        event(&mut s, BOOK, "tee.unused", json!({}));
+        if status == FROZEN {
+            assert!(s.0.account_funds(
+                &BOOK,
+                &Funds::new(tee_market_api::ACCOUNT_MINIMUM, Default::default(), b"")
+            ));
+        } else {
+            event(&mut s, BOOK, "tee.unused", json!({}));
+        }
         view(&mut s, 2);
         let again = withdrawal(&mut s).unwrap();
         assert!(sell_at(&mut s, NOW + 2).is_none(), "{slots}");
@@ -450,6 +624,22 @@ fn p8_a_refused_withdraw_holds_the_sell_and_is_made_again_after_its_wait() {
         deleted_at(&mut s, PROVIDER, NOW);
         let sell = sell_at(&mut s, NOW + 3).map(|c| c.value);
         assert_eq!(sell, (slots > 0).then_some(OFFER_RENT + 4 * FEE), "{slots}");
+    }
+}
+
+/// P19: a `withdraw` that the Book refused as too small has a fixed amount, so no event of the Book
+/// makes it go out again.
+#[test]
+fn p19_a_withdraw_that_was_too_small_is_not_repeated() {
+    let mut s = offered();
+    free(&mut s, 0);
+    let w = withdrawal(&mut s).unwrap();
+    executed(&mut s, &w, SENT_MS + 1000);
+    refused(&mut s, &w, NOT_COVERED);
+    for n in 1..=5 {
+        event(&mut s, BOOK, "tee.unused", json!({}));
+        view(&mut s, n);
+        assert!(withdrawal(&mut s).is_none(), "{n}");
     }
 }
 
@@ -561,9 +751,8 @@ fn p8_a_rent_only_sell_is_sent_only_while_the_count_holds_a_fee() {
     assert_eq!(z.value, OFFER_RENT + 4 * FEE);
 }
 
-/// W1, owner 2026-12-10: a wallet call attaches its method's fixed tariff
-/// once on top of the amount it carries: `VERIFIER_CALL_FEE` on `challenge`
-/// and `verify`, `BOOK_FEE` on `sell` and `withdraw`, none on `receive`.
+/// W1, G6: a wallet call attaches its method's fixed tariff and the funding of the receiver's
+/// messages once on top of the amount it carries; a `receive` attaches none.
 #[test]
 fn w1_a_call_attaches_its_tariff_once_on_top_of_its_value() {
     let shell = |method: &str, value: u128| {
@@ -578,16 +767,19 @@ fn w1_a_call_attaches_its_tariff_once_on_top_of_its_value() {
         let count = u32::from_le_bytes(body[76..80].try_into().unwrap());
         (count == 1).then(|| u128::from_le_bytes(body[84..100].try_into().unwrap()))
     };
-    let book = tee_market_api::BOOK_FEE;
+    let book = |method| tee_market_api::book_call_funding(crate::method_id(method));
     assert_eq!(shell("challenge", 0), Some(crate::VERIFIER_CALL_FEE));
-    assert_eq!(shell("verify", 0), Some(crate::VERIFIER_CALL_FEE));
-    assert_eq!(shell("tee.prepare_collateral", 0), Some(100_000_000_000));
+    let verify = crate::VERIFIER_CALL_FEE + tee_market_api::VERIFIER_REPLY_ROUTE;
+    assert_eq!(shell("verify", 0), Some(verify));
+    let prepare = tee_market_api::VERIFIER_PREPARE_VALUE;
+    assert_eq!(shell("tee.prepare_collateral", 0), Some(prepare));
+    assert!(book("market.sell") > tee_market_api::BOOK_FEE);
     assert_eq!(shell("receive", 0), None);
     assert_eq!(shell("receive", 7), Some(7));
     let sell = sell_at(&mut seller(), NOW).unwrap();
     let body = sell.send_body(1).unwrap();
     let carried = u128::from_le_bytes(body[84..100].try_into().unwrap());
-    assert_eq!(carried, OFFER_RENT + 4 * FEE + book);
+    assert_eq!(carried, OFFER_RENT + 4 * FEE + book("market.sell"));
 }
 
 /// B3, M G12: `withdraw` names the endpoint by the 32 raw bytes of its
@@ -601,11 +793,11 @@ fn b3_withdraw_names_the_endpoint_by_its_digest() {
         value: 0,
     };
     let encoded = call(PROVIDER).send_body(1).unwrap();
-    // Outer wallet envelope, address, method, the Book's tariff, fuel and body length.
+    // Outer wallet envelope, address, method, the Book's funding, fuel and body length.
     let tariff = [
         &1u32.to_le_bytes()[..],
         &2u32.to_le_bytes(),
-        &tee_market_api::BOOK_FEE.to_le_bytes(),
+        &tee_market_api::book_call_funding(crate::method_id("market.withdraw")).to_le_bytes(),
     ]
     .concat();
     assert_eq!(encoded[76..100], tariff);
@@ -644,13 +836,13 @@ fn p3_p8_a_config_takes_over_the_withdraw_made_before_it_named_the_endpoint() {
         );
         s.update_status(status(256, 4, true)).unwrap();
         let registered = registration(NOW, NOW + 86400);
-        event(&mut s, SELLER_WALLET, "tee.registration", registered);
+        event(&mut s, SELLER_WALLET, "tee.registration_v2", registered);
         let model_hash = hex::encode(Sha256::digest(MODEL.as_bytes()));
         event(
             &mut s,
             BOOK,
             "tee.book.created",
-            json!({"model_hash":model_hash,"flags":0}),
+            json!({"model_hash":model_hash,"flags":0,"model_name":MODEL}),
         );
         stored_for(&mut s, PROVIDER, NOW - 10);
         let withdraw = withdrawal(&mut s).expect("the start's withdraw");
@@ -729,8 +921,11 @@ fn p2_accepts_prices_for_two_profiles_of_one_model() {
     let (mut s, config) = two_providers();
     let bench = first_pair_sell(&mut s);
     assert_eq!(
-        bench.body["offer"]["prices"],
-        config["models"][MODEL][PROVIDER]["prices"]
+        bench.body["offer"]["rates"],
+        one_row(
+            &config["models"][MODEL][PROVIDER]["prices"],
+            CONTEXT_LENGTH.into()
+        )
     );
     assert_eq!(bench.value, OFFER_RENT + FEE);
     // P19: the other provider's `sell` does not wait for this one.
@@ -739,8 +934,11 @@ fn p2_accepts_prices_for_two_profiles_of_one_model() {
     stored(&mut s, NOW);
     assert_eq!(other.body["offer"]["provider"], SECOND_PROVIDER);
     assert_eq!(
-        other.body["offer"]["prices"],
-        config["models"][MODEL][SECOND_PROVIDER]["prices"]
+        other.body["offer"]["rates"],
+        one_row(
+            &config["models"][MODEL][SECOND_PROVIDER]["prices"],
+            CONTEXT_LENGTH.into()
+        )
     );
     assert_eq!(other.value, OFFER_RENT + 2 * FEE);
     executed(&mut s, &other, SENT_MS + 2);
@@ -1006,6 +1204,35 @@ fn b2_a_late_renewal_claims_only_through_the_stored_offer_expiry() {
     assert_eq!(boost(&renewal), (json!(NOW), json!(expires)));
 }
 
+/// M B1, B2: the Book leaves no slot of an ended offer to a later version and
+/// returns its funds, so the renewal after that end sells all slots. It waits
+/// until the event view has every order before the end; a renewal without a
+/// slot, which the Book would refuse, is not signed.
+#[test]
+fn b2_a_late_renewal_sells_all_slots_of_the_ended_offer() {
+    let mut s = idle_offered();
+    let expires = lock(&s.0.book_offers(MODEL).unwrap())[PROVIDER]
+        .active
+        .as_ref()
+        .unwrap()
+        .body["expires_at"]
+        .as_u64()
+        .unwrap();
+    let late = expires - NOW;
+    view(&mut s, late - 1);
+    probed(&mut s, late - 1);
+    let mono = s.mono();
+    let actions = s.0.tick(expires, mono);
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, Action::SignOffer { .. })));
+    view(&mut s, late);
+    let renewal = sell_at(&mut s, expires).unwrap();
+    assert_eq!(renewal.body["add_slots"], 4);
+    assert_eq!(renewal.value, OFFER_RENT + 4 * FEE);
+    assert_eq!(boost(&renewal), (json!(NOW), json!(expires)));
+}
+
 /// B §2: an open deal of the wallet, or a new deal while the offer is
 /// stored, leaves the renewal without an interval.
 #[test]
@@ -1018,6 +1245,7 @@ fn b2_a_deal_of_the_wallet_leaves_the_renewal_without_an_interval() {
     let mut s = idle_offered();
     let other = [0x77; 64];
     event(&mut s, BOOK, "tee.stream.deployed", deployed(other));
+    event(&mut s, BOOK, "tee.stream.rates", rates(&deal_fields(other)));
     event(
         &mut s,
         BOOK,
@@ -1066,7 +1294,7 @@ fn w3_g12_the_registration_digest_is_that_of_its_exact_113_bytes() {
     assert_eq!(s.0.registration_sha256(), None, "a non-canonical name");
     let mut data = registration(NOW + 1, NOW + 86_400);
     data["platform"] = json!(hex::encode("snp"));
-    event(&mut s, SELLER_WALLET, "tee.registration", data);
+    event(&mut s, SELLER_WALLET, "tee.registration_v2", data);
     let mut exact = [&miner_key()[..], &TLS[..], &[2], &[9; 32]].concat();
     exact.extend((NOW + 1).to_le_bytes());
     exact.extend((NOW + 86_400).to_le_bytes());
@@ -1101,6 +1329,12 @@ fn p8_b1_a_renewal_refused_after_an_order_took_the_final_slot() {
     );
     executed(&mut s, &renewal, SENT_MS + 152_000);
     event(&mut s, BOOK, "tee.stream.deployed", deployed(STREAM));
+    event(
+        &mut s,
+        BOOK,
+        "tee.stream.rates",
+        rates(&deal_fields(STREAM)),
+    );
     deleted_at(&mut s, PROVIDER, NOW);
     assert_eq!(funds(&s), Some(0));
     view(&mut s, 153);
@@ -1147,6 +1381,68 @@ fn p8_a_renewal_waits_for_a_probe_that_passed_after_its_signature() {
     assert!(sell_at(&mut s, NOW + 152).is_none());
     probed(&mut s, 152);
     assert!(sell_at(&mut s, NOW + 152).is_some());
+}
+
+/// M P8, T section 10.9: a paid request of the pair within the last offer
+/// lifetime (300 s) renews its offer without a probe, also one before the
+/// signature of the version that it renews. Each renewal looks at the clock
+/// again, so an older sale needs a probe first. A provider that failed after
+/// the sale is withdrawn and probed all the same.
+#[test]
+fn p8_a_sale_of_the_last_offer_lifetime_renews_without_a_probe() {
+    // The sale at +100 s, and the version signed at +152 s after it.
+    let renewed = || {
+        let mut s = seller();
+        // 5 deals are within the provider limit of 8, so no trial of a higher limit runs.
+        let mut five = config();
+        five["models"][MODEL][PROVIDER]["deals"] = json!(5);
+        s.configure(&serde_json::to_vec(&five).unwrap()).unwrap();
+        let mut s = offer_of(s);
+        s.0.capacity_applied(1, s.0.sale_capacity(1));
+        view(&mut s, 100);
+        let admission = s.admit(request(1)).unwrap();
+        let paid = Some(certificate(STREAM, 1, 1));
+        let calls = s.finish(&admission, paid, true).unwrap();
+        assert_eq!(calls[0].method, "invoice");
+        view(&mut s, 152);
+        let renewal = sell_at(&mut s, NOW + 152).expect("a sale after the signature");
+        executed(&mut s, &renewal, (NOW + 152) * 1000 + 1);
+        stored(&mut s, NOW + 152);
+        s
+    };
+    let due = |s: &mut Seller, at: u64| {
+        view(s, at);
+        let actions = s.tick();
+        let (claims, signs, _) = kinds(&actions);
+        ((claims.len(), signs), actions)
+    };
+    let mut s = renewed();
+    assert_eq!(
+        due(&mut s, 400).0,
+        (1, 0),
+        "a whole lifetime after the sale"
+    );
+    probed(&mut s, 400);
+    assert!(sell_at(&mut s, NOW + 400).is_some(), "after the probe");
+
+    let mut s = renewed();
+    let (due_now, actions) = due(&mut s, 399);
+    assert_eq!(due_now, (0, 1), "less than a lifetime after the sale");
+    let renewal = sell_from_actions(&mut s, NOW + 399, actions).unwrap();
+    executed(&mut s, &renewal, (NOW + 399) * 1000 + 1);
+    stored(&mut s, NOW + 399);
+    assert_eq!(
+        due(&mut s, 550).0,
+        (1, 0),
+        "the same sale at the next renewal"
+    );
+
+    let mut s = renewed();
+    probe_entry(&mut s, Value::Null);
+    view(&mut s, 200);
+    let (claims, signs, wallet) = kinds(&s.tick());
+    assert_eq!((claims.len(), signs), (1, 0), "a failure after the sale");
+    assert!(wallet.iter().any(|method| method == "withdraw"));
 }
 
 /// `idle_offered` with its provider limit set to `max` and the sale
@@ -1216,6 +1512,7 @@ fn p8_an_unproven_full_offer_is_withdrawn_at_its_signed_expiry_and_resold_after_
     let data = json!({"seller_wallet":hex::encode(SELLER_WALLET),
         "provider":hex::encode(provider_digest(PROVIDER)),"signed_at":NOW});
     s.observe(Event {
+        chain_order: String::new(),
         id: b"lapsed-deleted".to_vec(),
         source: BOOK,
         name: "tee.offer.deleted".into(),
@@ -1312,12 +1609,14 @@ fn p8_another_providers_claim_answer_keeps_the_pending_recheck() {
         SECOND_PROVIDER.to_owned(),
         ProbeClaim {
             model: MODEL.to_owned(),
+            deal: None,
             id: 77,
             total: 2,
             slots: 1,
             provider_slots: 0,
             recheck: false,
             due: false,
+            claimed_ms: 0,
         },
     );
     answer(&s, &claims[0], true);
@@ -1373,11 +1672,143 @@ fn p8_a_lowered_provider_limit_withdraws_the_standing_slots_above_it() {
     assert_eq!(sell.value, OFFER_RENT + 2 * FEE);
 }
 
+/// M P8 "If capacity falls below already committed amount, withdraw affected offers": the miner
+/// lowered the limit of the whole machine, and not that of the provider, below the sum of its live
+/// deal and its four standing slots. The offer is withdrawn, the deal is kept, and after the
+/// outcome the pair is offered again only within the lower limit.
+#[test]
+fn p8_a_lowered_machine_limit_withdraws_the_standing_slots_above_it() {
+    let mut s = offered();
+    let _ = s.tick();
+    let mut current = s.0.program().status.clone();
+    let deals = s.0.directory().deals.len();
+    current["slots"] = json!({"max":5,"busy":0,"free":5});
+    s.update_status(current.clone()).unwrap();
+    assert!(withdrawal(&mut s).is_none(), "one deal and four slots fit");
+    current["slots"] = json!({"max":4,"busy":0,"free":4});
+    s.update_status(current).unwrap();
+    let withdraw = withdrawal(&mut s).expect("five reservations above the machine limit 4");
+    executed(&mut s, &withdraw, SENT_MS + 1);
+    deleted_at(&mut s, PROVIDER, NOW);
+    assert_eq!(funds(&s), Some(0));
+    let actions = s.tick();
+    let closes = |a: &Action| matches!(a, Action::Wallet(call) if call.to == STREAM);
+    assert!(!actions.iter().any(closes));
+    assert_eq!(s.0.directory().deals.len(), deals);
+    let sell = sell_from_actions(&mut s, NOW + 1, actions).expect("offered again within the limit");
+    assert_eq!(sell.value, OFFER_RENT + 3 * FEE);
+}
+
+const SAME_HOST: &str = "https://bench.example/v2";
+/// A seller that wants two deals of its model at each of two endpoints and has a live deal at the
+/// first one. Its sale capacity is applied.
+fn beside(second: &str) -> Seller {
+    let mut s = Seller::new(test_seller().0.identities, test_seller().0.fees).unwrap();
+    let pair = json!({"prices":[1_000_000,250_000,2_000_000],"deals":2,
+        "context_length":CONTEXT_LENGTH});
+    let mut both = config();
+    both["models"][MODEL] = json!({ PROVIDER: pair, second: pair });
+    s.check_clock(NOW * 1000, NOW * 1000).unwrap();
+    market_state(&mut s);
+    s.configure(&serde_json::to_vec(&both).unwrap()).unwrap();
+    s.0.capacity_applied(1, Value::Null);
+    s
+}
+/// The status with `max` slots at both endpoints.
+fn both_slots(second: &str, max: u64) -> Value {
+    let mut current = status(256, 4, true);
+    current["profiles"][PROVIDER]["slots"] = json!({"max":max,"busy":0,"free":max});
+    current["profiles"][second] = current["profiles"][PROVIDER].clone();
+    current
+}
+
+/// M P8 "each provider/shared quota also bounds its own sum", "Multiple keys are not automatically
+/// independent quota pools", T section 4: the miner reports one pool of two slots with each
+/// endpoint of one host. One of them is taken by a live deal, so both endpoints together sell one
+/// slot, and the next probe group tries the level that they want together. After it passed, both
+/// sell what they want. A request that one endpoint took since the last status holds a slot of the
+/// other one too. Endpoints of different hosts have a pool each and sell at once.
+#[test]
+fn p8_the_endpoints_of_one_host_sell_the_slots_of_their_pool_once() {
+    for (second, first_sold, groups) in [(SAME_HOST, 1, vec![4]), (SECOND_PROVIDER, 3, vec![])] {
+        let mut s = beside(second);
+        s.update_status(both_slots(second, 2)).unwrap();
+        s.0.known().admissions[PROVIDER].fetch_add(1, SeqCst);
+        let free = s.0.free_slots(&s.0.program(), second, 2);
+        assert_eq!(free, if second == SAME_HOST { 1 } else { 2 }, "{second}");
+        s.update_status(both_slots(second, 2)).unwrap();
+
+        let (mut at, mut nonce, mut sold, mut claims) = (0, SENT_MS, 0, Vec::new());
+        let mut run = |s: &mut Seller| {
+            for _ in 0..8 {
+                at += 1;
+                view(s, at);
+                for action in s.tick() {
+                    match action {
+                        Action::SignOffer { model, .. } => {
+                            let reply = json!({"signed_at":NOW + at,
+                                "offer_sig":hex::encode([0x61;64])});
+                            s.signed_offer(&model, reply).unwrap();
+                        }
+                        Action::Wallet(call) if call.to == BOOK => {
+                            nonce += 1;
+                            executed(s, &call, nonce);
+                            if call.method == "sell" {
+                                sold += call.body["add_slots"].as_u64().unwrap();
+                                let provider = call.body["offer"]["provider"].as_str().unwrap();
+                                let signed_at = call.body["signed_at"].as_u64().unwrap();
+                                stored_for(s, provider, signed_at);
+                            }
+                        }
+                        Action::ProbeClaim { body } => claims.push(body),
+                        _ => {}
+                    }
+                }
+            }
+            (sold, claims.clone())
+        };
+        let (sold, claims) = run(&mut s);
+        assert_eq!(sold, first_sold, "{second}");
+        let totals: Vec<_> = claims.iter().map(|c| &c["probe_claim"]["total"]).collect();
+        assert_eq!(json!(totals), json!(groups), "{second}");
+        if let Some(claim) = claims.first() {
+            answer(&s, claim, true);
+            s.update_status(both_slots(second, 4)).unwrap();
+        }
+        assert_eq!(run(&mut s).0, 3, "{second}");
+    }
+}
+
+/// T section 10.9 "retain only still-demonstrated capacity", "one ordinary recovery probe is a
+/// group of one": while the other endpoint of the host stays qualified, a failing endpoint
+/// recovers with one probe, whose failure lowers no limit, so it takes no slot from the other one.
+/// When both fail, the group tries the whole level of the pool.
+#[test]
+fn t10_9_a_failing_endpoint_leaves_the_pool_of_its_host_as_it_is() {
+    for (failing, total) in [(vec![SAME_HOST], 1), (vec![PROVIDER, SAME_HOST], 4)] {
+        let mut s = beside(SAME_HOST);
+        let mut current = both_slots(SAME_HOST, 4);
+        for provider in &failing {
+            current["profiles"][*provider]["probe"][MODEL] = json!({
+                "request_id":hex::encode([0x42;16]),"ok":false,"at":NOW * 1000});
+        }
+        s.update_status(current).unwrap();
+        view(&mut s, 1);
+        let (claims, _, _) = kinds(&s.tick());
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0]["probe_claim"]["provider"], failing[0]);
+        assert_eq!(claims[0]["probe_claim"]["total"], total);
+    }
+}
+
 #[test]
 fn consolidated_market_changes_keep_frozen_reservations_and_orderability() {
-    use tee_market_api::{CALLBACK_FEE, INIT_FEE, PAYOUT_FEE, RENT_BYTES, STREAM_TERMINAL_ROUTES};
+    use tee_market_api::{
+        CALLBACK_FEE, INIT_FEE, PAYOUT_FEE, RENT_BYTES, STREAM_DEPLOY_ROUTE, STREAM_OPENING_ROUTES,
+        STREAM_TERMINAL_ROUTES,
+    };
 
-    for (closing, idle, expected) in [(1_200, 2_400, 4), (1_201, 3_600, 0)] {
+    for (rent_s, expected) in [(3_600, 4), (4_801, 0)] {
         let mut s = seller();
         s.0.fees = Fees {
             rent_per_day: RENT_BYTES * 86_400,
@@ -1390,26 +1821,22 @@ fn consolidated_market_changes_keep_frozen_reservations_and_orderability() {
         let backing = amount(&original.body, "slot_backing").unwrap();
         assert_eq!(
             backing,
-            INIT_FEE + CALLBACK_FEE + PAYOUT_FEE + RENT_BYTES * 4_800 + STREAM_TERMINAL_ROUTES
+            INIT_FEE
+                + CALLBACK_FEE
+                + STREAM_DEPLOY_ROUTE
+                + STREAM_OPENING_ROUTES
+                + PAYOUT_FEE
+                + RENT_BYTES * 4_800
+                + STREAM_TERMINAL_ROUTES
         );
         executed(&mut s, &original, SENT_MS);
         stored(&mut s, NOW);
-        let mut changed = market();
-        changed["closing_s"] = json!(closing);
-        changed["stream_idle_s"] = json!(idle);
-        event(
-            &mut s,
-            PARAMETERS,
-            "tee.params.market",
-            json!({"market":changed}),
-        );
+        // The fee of another program: the rent of `rent_s` instead of 4,800 s.
+        s.0.fees.rent_per_day = RENT_BYTES * 86_400 * rent_s / 4_800;
         let capacity = s.0.sale_capacity(1);
         let pair = &capacity["sale_capacity"]["models"][MODEL][PROVIDER];
         assert_eq!(pair["reserved"], 5, "four funded slots and one live deal");
-        assert_eq!(
-            pair["offered"], expected,
-            "closing_s={closing}, idle_s={idle}"
-        );
+        assert_eq!(pair["offered"], expected, "{rent_s}");
         assert!(withdrawal(&mut s).is_some());
         assert_eq!(funds(&s), Some(4 * backing));
     }
@@ -1453,12 +1880,14 @@ fn p8_a_held_probe_claim_does_not_withdraw_a_fitting_offer() {
         PROVIDER.to_owned(),
         ProbeClaim {
             model: "other".to_owned(),
+            deal: None,
             id: 78,
             total: 6,
             slots: 6,
             provider_slots: 6,
             recheck: false,
             due: false,
+            claimed_ms: 0,
         },
     );
     view(&mut s, 12);
@@ -1467,6 +1896,339 @@ fn p8_a_held_probe_claim_does_not_withdraw_a_fitting_offer() {
         !wallet.iter().any(|m| m == "withdraw"),
         "the slots of a held probe claim withdrew a standing offer that fits the limit"
     );
+}
+
+/// A pair with an admitted evidence profile.
+pub(crate) const TEE_ENDPOINT: &str = "https://inference.tinfoil.sh/v1";
+pub(crate) const TEE_MODEL: &str = "gpt-oss-120b";
+
+/// A seller whose one enabled pair has an admitted evidence profile, with or
+/// without the verified time and policy of its protected claims (X6.1, P13),
+/// and the body of the offer it asks the miner to sign.
+fn admitted_pair_offer(verified_time: bool) -> (Seller, Option<Value>) {
+    admitted_pair_offer_at(verified_time, TLS)
+}
+
+/// The same for the seller whose TLS key has `tls_spki_sha256`.
+pub(crate) fn admitted_pair_offer_at(
+    verified_time: bool,
+    tls_spki_sha256: [u8; 32],
+) -> (Seller, Option<Value>) {
+    assert!(tee_confidential_verify::release_profile(TEE_ENDPOINT, TEE_MODEL).is_some());
+    let mut identities = test_seller().0.identities;
+    identities.tls_spki_sha256 = tls_spki_sha256;
+    identities.book = books(&[(TEE_MODEL, BOOK)]);
+    let mut s = Seller::new(identities, test_seller().0.fees).unwrap();
+    s.check_clock(NOW * 1000, NOW * 1000).unwrap();
+    for (name, data) in [
+        ("tee.params.tuning", json!({"tuning":tuning()})),
+        ("tee.params.market", json!({"market":market()})),
+    ] {
+        event(&mut s, PARAMETERS, name, data);
+    }
+    let mut config = config();
+    config["models"] = json!({TEE_MODEL: {TEE_ENDPOINT: {"prices":[1_000_000,250_000,2_000_000],
+        "deals":2,"context_length":CONTEXT_LENGTH}}});
+    s.configure(&serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut local = status(256, 4, true);
+    let mut profile = local["profiles"][PROVIDER].clone();
+    profile["models"] = json!([TEE_MODEL]);
+    profile["context_lengths"] = json!({TEE_MODEL: CONTEXT_LENGTH});
+    profile["probe"] = json!({TEE_MODEL: {"ok":true,"request_id":hex::encode([7;16])}});
+    local["profiles"] = json!({TEE_ENDPOINT: profile});
+    s.update_status(local).unwrap();
+    let mut data = registration(NOW, NOW + 86_400);
+    data["platform"] = json!(hex::encode("snp"));
+    data["tls_spki_sha256"] = json!(hex::encode(tls_spki_sha256));
+    event(&mut s, SELLER_WALLET, "tee.registration_v2", data);
+    event(
+        &mut s,
+        BOOK,
+        "tee.book.created",
+        json!({"model_hash":hex::encode(Sha256::digest(TEE_MODEL.as_bytes())),"flags":0,"model_name":TEE_MODEL}),
+    );
+    withdrawn_for(&mut s, BOOK, TEE_ENDPOINT);
+    {
+        let mut program = s.0.program();
+        let measurements = b"{}".to_vec();
+        program.admitted = [json!({"release_id":hex::encode([9; 32]),
+            "measurements_sha256":hex::encode(Sha256::digest(&measurements))})]
+        .into();
+        program.measurements = [([9; 32], measurements)].into();
+    }
+    // Extensions X12: the verifier was never upgraded; the policy of its code
+    // is opened or not yet.
+    let policy =
+        br#"{"critical":false,"current":{},"effective_at":"1","previous":{},"scope":"tdx:*:*"}"#;
+    let wasm = executable(&policy_record(policy), false);
+    let code_hash = hex::encode(blake3::hash(&wasm).as_bytes());
+    event(
+        &mut s,
+        VERIFIER,
+        crate::daughter_chain::ACCOUNT_INIT,
+        json!({"selected_code_id":hex::encode([1; 32]),"code_hash":code_hash}),
+    );
+    assert!(!verified_time || s.verifier_executable(&wasm));
+    assert_eq!(
+        s.0.protected_authority(s.now(), s.mono()).is_some(),
+        verified_time
+    );
+    let body = s.tick().into_iter().find_map(|action| match action {
+        Action::SignOffer { body, .. } => Some(body),
+        _ => None,
+    });
+    (s, body)
+}
+
+/// Extensions X6, X6.1: a protected profile that cannot be claimed now
+/// disables the protected claim, never ordinary inference: the pair is
+/// offered with the ordinary v3 body.
+#[test]
+fn x6_1_a_pair_without_a_protected_claim_is_sold_as_ordinary_inference() {
+    let (mut s, body) = admitted_pair_offer(false);
+    let body = body.expect("the pair is offered");
+    assert_eq!(body.get("tee_profile_sha256"), None);
+    s.signed_offer(
+        TEE_MODEL,
+        json!({"signed_at":NOW,"offer_sig":hex::encode([0x61;64])}),
+    )
+    .unwrap();
+    let sold = s.tick().into_iter().find_map(|action| match action {
+        Action::Wallet(call) if call.method == "sell" => Some(call),
+        _ => None,
+    });
+    let sold = sold.expect("the ordinary offer is sold");
+    assert_eq!(sold.body.get("protected"), None);
+    assert!(s.call_allowed(&sold));
+}
+
+/// X6, X6.1, K3, K4: an offer claims the exact profile of the seller's own
+/// release while K3 admits that release with its own measurements, and no
+/// constant names the release; without the admission, or without the verifier's
+/// opened code selection, the pair is offered without a claim.
+#[test]
+fn x6_1_a_claim_needs_the_admission_of_the_sellers_own_release() {
+    use sandbox_records::Record as _;
+
+    let (s, body) = admitted_pair_offer(true);
+    let release = tee_confidential_verify::release_profile(TEE_ENDPOINT, TEE_MODEL).unwrap();
+    let profile = Some(json!(hex::encode(release.profile.sha256())));
+    assert_eq!(body.unwrap().get("tee_profile_sha256"), profile.as_ref());
+    let claim = |change: &dyn Fn(&mut Value)| {
+        let mut program = s.0.program();
+        let kept = program.admitted.clone();
+        program.admitted.iter_mut().for_each(change);
+        program.admitted.retain(|release| !release.is_null());
+        let terms =
+            s.0.offer_terms(&program, TEE_MODEL, TEE_ENDPOINT, NOW, s.mono(), 1);
+        program.admitted = kept;
+        let terms = terms.expect("the pair is offered");
+        terms.get("tee_profile_sha256").cloned()
+    };
+    assert_eq!(claim(&|_| {}), profile);
+    assert_eq!(
+        claim(&|release| release["retire_at"] = json!(NOW + 1)),
+        profile
+    );
+    for (case, change) in [
+        (
+            "not admitted",
+            (|release| *release = Value::Null) as fn(&mut Value),
+        ),
+        ("another release", |release| {
+            release["release_id"] = json!(hex::encode([8; 32]));
+        }),
+        ("other measurements", |release| {
+            release["measurements_sha256"] = json!(hex::encode([8; 32]));
+        }),
+        ("retired", |release| release["retire_at"] = json!(NOW)),
+    ] {
+        assert_eq!(claim(&change), None, "{case}");
+    }
+    // Neither an unopened selection nor the zero of a baseline without one.
+    let selected = s.0.program().selection.take().unwrap();
+    assert_eq!((selected.0, claim(&|_| {})), ([1; 32], None));
+    s.0.program().selection = Some((selected.0, selected.1, None));
+    assert_eq!(claim(&|_| {}), None);
+    s.0.program().selection = Some(selected);
+    assert_eq!(claim(&|_| {}), profile);
+}
+
+/// X6: a pair whose evidence shows no protected route is offered without a
+/// claim for half an offer lifetime, the time of a renewal (P8); then the
+/// claim is tried again.
+#[test]
+fn x6_a_refused_claim_is_tried_again_after_half_an_offer_lifetime() {
+    let (s, protected) = admitted_pair_offer(true);
+    let protected = protected.unwrap();
+    let claim = |now: u64| {
+        let program = s.0.program();
+        let terms =
+            s.0.offer_terms(&program, TEE_MODEL, TEE_ENDPOINT, now, s.mono(), 1);
+        terms.unwrap().get("tee_profile_sha256").cloned()
+    };
+    let profile = Some(protected["tee_profile_sha256"].clone());
+    assert_eq!(claim(NOW), profile);
+    s.0.evidence_refused(TEE_MODEL, &protected, NOW);
+    let half = market()["offer_lifetime_s"].as_u64().unwrap() / 2;
+    assert_eq!((claim(NOW), claim(NOW + half - 1)), (None, None));
+    assert_eq!(claim(NOW + half), profile);
+}
+
+/// The genuine evidence of the pair `TEE_MODEL` of `TEE_ENDPOINT`, with its challenge.
+pub(crate) fn genuine_evidence() -> Vec<u8> {
+    let nonce = "3391921916b7d120235c4e80c9be294eef9acbf0a6c9141be5e815f48194862c";
+    let fixture = |name: &str| {
+        let fixtures = "../tee-confidential-verify/tests/fixtures/tinfoil-router-v3";
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(fixtures);
+        std::fs::read(fixtures.join(name)).unwrap()
+    };
+    tee_confidential_verify::reduce_tinfoil_answers(
+        &fixture("attestation.json"),
+        &fixture("proxy.json"),
+        TEE_MODEL,
+    )
+    .and_then(|(attestation, proxy)| {
+        tee_confidential_verify::encode_tinfoil_capture(
+            &decode_hex(nonce).unwrap(),
+            &fixture("leaf.der"),
+            &attestation,
+            &proxy,
+        )
+    })
+    .unwrap()
+}
+
+/// The seller of `admitted_pair_offer_at`, on a chain whose time is `at`.
+pub(crate) fn admitted_pair_since(at: u64, tls_spki_sha256: [u8; 32]) -> Seller {
+    let (s, _) = admitted_pair_offer_at(true, tls_spki_sha256);
+    {
+        let mut program = s.0.program();
+        program.newest_block_ms = Some(at * 1000);
+        let registration = program.registration.as_mut().unwrap();
+        registration.issued_at = at;
+        registration.expires_at = at + 86_400;
+    }
+    let offers = s.0.book_offers(TEE_MODEL).unwrap();
+    lock(&offers).get_mut(TEE_ENDPOINT).unwrap().pending = None;
+    s
+}
+
+/// Extensions X6, C8: the seller takes a protected offer of its core only for
+/// the admitted profile, with evidence that it appraised itself and the
+/// miner's signature over exactly that offer.
+#[test]
+fn x6_c8_a_protected_offer_is_taken_only_as_the_core_signed_it() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use sandbox_records::Record as _;
+
+    /// The capture time of the genuine evidence.
+    const AT: u64 = 1_797_883_081;
+    let evidence = genuine_evidence();
+    let evidence_sha256: [u8; 32] = Sha256::digest(&evidence).into();
+
+    let (s, body) = admitted_pair_offer(true);
+    let mut body = body.unwrap();
+    body["expires_at"] = json!(AT + 300);
+    {
+        let mut program = s.0.program();
+        program.newest_block_ms = Some(AT * 1000);
+        let registration = program.registration.as_mut().unwrap();
+        registration.issued_at = AT;
+        registration.expires_at = AT + 86_400;
+    }
+    let taken_with = |profile: [u8; 32], key: [u8; 32], edit: &dyn Fn(&mut Value)| {
+        let mut body = body.clone();
+        body["tee_profile_sha256"] = json!(hex::encode(profile));
+        let mut preimage = b"tee-market/v5/tee-offer\0".to_vec();
+        preimage.extend(BOOK);
+        preimage.extend(WALLET);
+        preimage.extend(hex::decode(body["rates"].as_str().unwrap()).unwrap());
+        preimage.push(TEE_ENDPOINT.len() as u8);
+        preimage.extend(TEE_ENDPOINT.as_bytes());
+        preimage.extend((body["add_slots"].as_u64().unwrap() as u32).to_be_bytes());
+        preimage.extend(amount(&body, "slot_backing").unwrap().to_be_bytes());
+        for time in [AT + 300, 0, 0, AT] {
+            preimage.extend(time.to_be_bytes());
+        }
+        preimage.extend(profile);
+        preimage.extend(evidence_sha256);
+        let signature = SigningKey::from_bytes(&key).sign(&Sha256::digest(preimage));
+        let mut reply = json!({
+            "signed_at": AT,
+            "offer_sig": hex::encode(signature.to_bytes()),
+            "tee_profile_sha256": hex::encode(profile),
+            "offer_evidence_sha256": hex::encode(evidence_sha256),
+            "evidence": hex::encode(&evidence),
+        });
+        edit(&mut reply);
+        let (program, mono) = (s.0.program(), s.mono());
+        let signed =
+            s.0.signed_protected_offer(&program, TEE_MODEL, &body, &reply, AT, mono);
+        signed.map(|offer| offer.is_some())
+    };
+    let taken = |profile, key| taken_with(profile, key, &|_| ());
+    let release = tee_confidential_verify::release_profile(TEE_ENDPOINT, TEE_MODEL).unwrap();
+    let release = release.profile.sha256();
+    assert_eq!(taken(release, MINER_SEED).ok(), Some(true));
+    for (profile, key) in [(release, [0x77; 32]), ([0x5a; 32], MINER_SEED)] {
+        let refused = taken(profile, key).expect_err("refused");
+        assert_eq!((refused.status, refused.code), (503, "not_ready"));
+    }
+    // C8: the answer has exactly its five members.
+    let members = "signed_at offer_sig tee_profile_sha256 offer_evidence_sha256 evidence";
+    for member in members.split(' ') {
+        let without = |reply: &mut Value| drop(reply.as_object_mut().unwrap().remove(member));
+        assert!(
+            taken_with(release, MINER_SEED, &without).is_err(),
+            "{member}"
+        );
+    }
+    let further = |reply: &mut Value| reply["further"] = json!(1);
+    assert!(taken_with(release, MINER_SEED, &further).is_err());
+}
+
+/// Extensions X6.2, C10: a protected offer is withdrawn, and its waiting
+/// `sell` no longer goes out, once its qualification ended or its policy or
+/// registration is not the current one.
+#[test]
+fn x6_c10_a_protected_offer_ends_with_its_qualification() {
+    let edits: [fn(&mut ProtectedOffer); 4] = [
+        |_| (),
+        |offer| offer.valid_until = NOW,
+        |offer| offer.time.policy_selection = [0x5a; 32],
+        |offer| offer.registration = [0x5a; 32],
+    ];
+    for (case, edit) in edits.into_iter().enumerate() {
+        let current = case == 0;
+        let (mut s, body) = admitted_pair_offer(true);
+        // An ordinary `sell`; the edit below makes its offer a protected one.
+        s.0.evidence_refused(TEE_MODEL, &body.unwrap(), NOW);
+        s.tick();
+        s.signed_offer(
+            TEE_MODEL,
+            json!({"signed_at":NOW,"offer_sig":hex::encode([0x61;64])}),
+        )
+        .unwrap();
+        let sell = wallets(&mut s).into_iter().find(|c| c.method == "sell");
+        let sell = sell.expect("the offer is sold");
+        let (time, registration) = s.0.protected_authority(s.now(), s.mono()).unwrap();
+        let mut offer = ProtectedOffer {
+            signed_at: NOW,
+            time,
+            registration,
+            valid_until: NOW + 300,
+        };
+        edit(&mut offer);
+        lock(&s.0.book_offers(TEE_MODEL).unwrap())
+            .get_mut(TEE_ENDPOINT)
+            .unwrap()
+            .protected = Some(offer);
+        assert_eq!(s.call_allowed(&sell), current, "case {case}");
+        executed(&mut s, &sell, SENT_MS);
+        stored_for(&mut s, TEE_ENDPOINT, NOW);
+        assert_eq!(withdrawal(&mut s).is_none(), current, "case {case}");
+    }
 }
 
 /// The slots that every pair reserves together, and those of the pair of
@@ -1555,7 +2317,7 @@ fn p8_a_refused_offer_of_a_shared_endpoint_is_renewed() {
         s.configure(&serde_json::to_vec(&both).unwrap()).unwrap();
         s.update_status(shared_endpoint(0)).unwrap();
         let hash = hex::encode(Sha256::digest(SECOND_MODEL.as_bytes()));
-        let created = json!({"model_hash":hash,"flags":0});
+        let created = json!({"model_hash":hash,"flags":0,"model_name":SECOND_MODEL});
         event(&mut s, SECOND_BOOK, "tee.book.created", created);
 
         let (mut at, mut sell) = (0, second_sell(&mut s, 0));
@@ -1725,6 +2487,7 @@ fn p8_a_withdraw_that_finds_the_offer_gone_holds_back_no_renewal() {
     let data = json!({"seller_wallet":hex::encode(SELLER_WALLET),
         "provider":hex::encode(provider_digest(PROVIDER)),"signed_at":NOW});
     s.observe(Event {
+        chain_order: String::new(),
         id: b"pruned".to_vec(),
         source: BOOK,
         name: "tee.offer.deleted".into(),
@@ -1733,6 +2496,7 @@ fn p8_a_withdraw_that_finds_the_offer_gone_holds_back_no_renewal() {
     })
     .unwrap();
     wallet_sent(&mut s, SENT_MS + 302_000);
+    assert!(!s.0.program().flights.contains_key(&(SENT_MS + 302_000)));
     let sell = sell_at(&mut s, NOW + 304).expect("sold again");
     assert_eq!(sell.body["add_slots"], 4);
     executed(&mut s, &sell, SENT_MS + 304_000);
@@ -1786,10 +2550,13 @@ fn p8_a_stored_sell_ends_only_the_withdraw_that_ran_before_it() {
                 value: 0,
             },
             wallet_accepted: false,
+            made: NOW,
             executed,
             refused,
+            refusal_order: String::new(),
+            restored: false,
             unresolved: false,
-            withdraws_stored: true,
+            withdrawal: Some(Withdrawal::Stored(NOW)),
         };
         let sell = json!({"offer":{"provider":PROVIDER},"signed_at":NOW + 5});
         let mut program = s.0.program();
@@ -1860,6 +2627,107 @@ fn p8_only_the_outcome_of_a_sell_frees_its_slots() {
     assert_eq!(sell_at(&mut s, NOW).unwrap().body["add_slots"], 4);
 }
 
+/// X6: a pair is confidential only by its evidence; a claim in the configuration is refused and the accepted
+/// configuration stays.
+#[test]
+fn x6_a_config_cannot_claim_that_a_pair_runs_in_a_tee() {
+    let mut s = seller();
+    let mut changed = config();
+    changed["models"][MODEL][PROVIDER]["prices"] = json!([1, 1, 1]);
+    let mut claimed = changed.clone();
+    claimed["models"][MODEL][PROVIDER]["tee"] = json!(true);
+    assert!(s.configure(&serde_json::to_vec(&claimed).unwrap()).is_err());
+    assert_eq!(
+        sell_at(&mut s, NOW).unwrap().body["offer"]["rates"],
+        one_row(
+            &config()["models"][MODEL][PROVIDER]["prices"],
+            CONTEXT_LENGTH.into()
+        )
+    );
+    s.configure(&serde_json::to_vec(&changed).unwrap()).unwrap();
+}
+
+#[path = "offer_rule_tests.rs"]
+mod rule_tests;
+
+#[test]
+fn replacing_the_offer_does_not_double_the_live_deals_reserve() {
+    let baseline = offered().admit(request(1)).unwrap().cost;
+    assert!(baseline > 0);
+    let mut s = offered();
+    let mut capacity = status(256, 4, true);
+    capacity["profiles"][PROVIDER]["context_lengths"][MODEL] = json!(2 * CONTEXT_LENGTH);
+    s.update_status(capacity).unwrap();
+    let mut next = config();
+    let pair = &mut next["models"][MODEL][PROVIDER];
+    pair["context_length"] = json!(2 * CONTEXT_LENGTH);
+    s.configure(&serde_json::to_vec(&next).unwrap()).unwrap();
+    let renewal = sell_at(&mut s, NOW + 1).unwrap();
+    assert_eq!(
+        renewal.body["offer"]["rates"],
+        one_row(
+            &next["models"][MODEL][PROVIDER]["prices"],
+            (2 * CONTEXT_LENGTH).into()
+        )
+    );
+    executed(&mut s, &renewal, SENT_MS + 1000);
+    stored(&mut s, NOW + 1);
+    let admission = s.admit(request(1)).unwrap();
+    assert_eq!(admission.cost, baseline);
+}
+
+#[test]
+fn six_promises_shrink_to_three_without_losing_either_invoice() {
+    let mut s = seller();
+    let mut configured = config();
+    configured["models"][MODEL][PROVIDER]["deals"] = json!(7);
+    s.configure(&serde_json::to_vec(&configured).unwrap())
+        .unwrap();
+    let mut first = status(256, 6, true);
+    first["profiles"][PROVIDER]["slots"] = json!({"max":7,"busy":1,"free":6});
+    s.update_status(first).unwrap();
+    let signed = sell_at(&mut s, NOW).unwrap();
+    assert_eq!(signed.body["add_slots"], 6);
+    executed(&mut s, &signed, SENT_MS);
+    stored(&mut s, NOW);
+    let next = stream_address(BOOK, 0x71);
+    event(&mut s, BOOK, "tee.stream.deployed", deployed(next));
+    event(&mut s, BOOK, "tee.stream.rates", rates(&deal_fields(next)));
+    event(&mut s, next, "tee.stream.funded", json!({"amount":1000}));
+    s.stream_balance(next, Some(keep() + 1000));
+    event(&mut s, next, "tee.stream.handover", handover());
+    let first = s.admit(request(1)).unwrap();
+    let second = s
+        .admit(BuyerRequest {
+            deal: hex::encode(next),
+            sig: signature(next),
+            ..request(1)
+        })
+        .unwrap();
+    let mut lowered = status(256, 1, true);
+    lowered["profiles"][PROVIDER]["slots"] = json!({"max":3,"busy":2,"free":1});
+    s.update_status(lowered).unwrap();
+    let actions = s.tick();
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a,Action::Wallet(c) if c.method=="withdraw")));
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a,Action::Wallet(c) if c.method=="sell" || c.method=="close")));
+    let over = s.admit(request(2)).unwrap_err();
+    assert_eq!((over.status, over.code), (429, "busy"));
+    for admission in [first, second] {
+        let cert = certificate(admission.deal, 1, 1);
+        let sent = s.finish(&admission, Some(cert.clone()), true).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].method.as_str(), sent[0].to),
+            ("invoice", admission.deal)
+        );
+        assert_eq!(sent[0].body["cert"], cert);
+    }
+}
+
 /// P3, P8, T §9.1: discovery can precede the first config of a new miner.
 /// A failed close leaves the previous key's open deal in the same slot.
 #[test]
@@ -1871,7 +2739,7 @@ fn p3_p8_a_new_miner_counts_a_deal_read_before_config() {
         &mut s,
         BOOK,
         "tee.book.created",
-        json!({"model_hash":model_hash,"flags":0}),
+        json!({"model_hash":model_hash,"flags":0,"model_name":MODEL}),
     );
 
     let mut fields = deal_fields(STREAM);
@@ -1911,7 +2779,7 @@ fn p8_unknown_endpoint_survives_removal_and_restart() {
             &mut s,
             BOOK,
             "tee.book.created",
-            json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0}),
+            json!({"model_hash":hex::encode(Sha256::digest(MODEL.as_bytes())),"flags":0,"model_name":MODEL}),
         );
         for stream in [STREAM, [0x67; 64]] {
             let mut fields = deal_fields(stream);
@@ -1939,5 +2807,223 @@ fn p8_unknown_endpoint_survives_removal_and_restart() {
                 assert_eq!(pairs[other]["reserved"], 0);
             }
         }
+    }
+}
+
+#[test]
+fn past_deals_and_a_frozen_book_leave_exactly_one_reconciled_sale() {
+    let mut s = seller();
+    let mut five = config();
+    five["models"][MODEL][PROVIDER]["deals"] = json!(5);
+    s.configure(&serde_json::to_vec(&five).unwrap()).unwrap();
+    let mut s = offer_of(s);
+    let older = stream_address(BOOK, 0x71);
+    let active = stream_address(BOOK, 0x72);
+    for deal in [older, active] {
+        event(&mut s, BOOK, "tee.stream.deployed", deployed(deal));
+        event(&mut s, BOOK, "tee.stream.rates", rates(&deal_fields(deal)));
+    }
+    assert_eq!(funds(&s), Some(2 * FEE));
+    assert_eq!(
+        reserved(&s, MODEL),
+        (5, 2, 0),
+        "the three current deals still count"
+    );
+    assert!(sell_at(&mut s, NOW + 1).is_none());
+    let closing = json!({"requested_at":NOW + 1200});
+    event(&mut s, older, "tee.stream.closing", closing);
+    let ended = json!({
+        "stream": hex::encode(older),
+        "seller_wallet": hex::encode(SELLER_WALLET),
+        "handover": true
+    });
+    event(&mut s, BOOK, "tee.stream.ended", ended);
+    let back = sell_at(&mut s, NOW + 2).expect("one eligible slot came back");
+    assert_eq!(back.body["add_slots"], json!(1));
+    assert_eq!(back.value, OFFER_RENT + FEE);
+    executed(&mut s, &back, SENT_MS + 2000);
+    refused(&mut s, &back, FROZEN);
+    view(&mut s, 3);
+    assert!(wallets(&mut s).is_empty());
+    let recovered = Funds::new(tee_market_api::ACCOUNT_MINIMUM, Default::default(), b"");
+    assert!(s.0.account_funds(&BOOK, &recovered));
+    view(&mut s, 4);
+    let calls = wallets(&mut s);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body, back.body);
+    assert_eq!(calls[0].value, back.value);
+    assert_eq!(calls[0].to, BOOK);
+}
+
+#[test]
+fn the_unresolved_sell_survives_expiry_until_its_book_event() {
+    let mut s = seller();
+    let sale = sell_at(&mut s, NOW).unwrap();
+    executed(&mut s, &sale, SENT_MS);
+    view_ms(&mut s, SENT_MS + 300_001);
+    assert_eq!(
+        funds(&s),
+        Some(0),
+        "wallet inclusion alone cannot credit the Book"
+    );
+    assert_eq!(reserved(&s, MODEL), (5, 0, 4), "the Book has not answered");
+    assert!(sell_at(&mut s, NOW + 301).is_none());
+    stored(&mut s, NOW);
+    assert_eq!(funds(&s), Some(4 * FEE));
+}
+
+#[test]
+fn quiet_blocks_read_each_book_only_when_storage_is_due() {
+    let mut s = offered();
+    let mut reads = 0;
+    for at in 0..300 {
+        view(&mut s, at);
+        reads += s.0.due_accounts(&[]).len();
+    }
+    assert_eq!(reads, 1);
+    view(&mut s, 300);
+    assert_eq!(s.0.due_accounts(&[]), [BOOK]);
+    deleted_at(&mut s, PROVIDER, NOW);
+    assert_eq!(s.0.due_accounts(&[]), [BOOK]);
+    assert!(s.0.due_accounts(&[]).is_empty());
+    // G8: a read without an answer does not wait for the next time, nor does an account of the
+    // wallet to which the wallet sent a call.
+    let service = [0x5e; 64];
+    let mut due = s.0.due_accounts(&[service]);
+    assert_eq!(due, [service]);
+    s.0.account_unread(&service);
+    due = s.0.due_accounts(&[service]);
+    assert_eq!(due, [service]);
+    assert!(s.0.due_accounts(&[service]).is_empty());
+    let sent = json!({"nonce":1,"to":hex::encode(service),"value":"1"});
+    s.observe(Event {
+        chain_order: String::new(),
+        id: b"sent-to-the-service".to_vec(),
+        source: s.0.identities.wallet_address,
+        name: "tee.wallet.sent".into(),
+        data: sent,
+        block_time: NOW,
+    })
+    .unwrap();
+    assert_eq!(s.0.due_accounts(&[service]), [service]);
+}
+
+/// P10: the lag of the view counts from the read of its newest block, also when the events took
+/// longer to read.
+#[test]
+fn the_lag_of_a_view_counts_from_the_read_of_its_newest_block() {
+    let s = offered();
+    s.1 .1.store(500_000, std::sync::atomic::Ordering::SeqCst);
+    let ms = s.0.program().view_block_ms.unwrap() + 1_000;
+    let age = std::time::Duration::from_secs(120);
+    let read = s.0.apply_read_update(ms, Vec::new(), &s.1, age);
+    read.unwrap();
+    assert_eq!(s.0.program().view_fresh_ms, Some(380_000));
+}
+
+/// W1, P8: the owner client can overtake an offer even in the block of its issue.
+#[test]
+fn an_overtaken_sell_is_replaced_once_before_expiry() {
+    let mut s = seller();
+    let offer = sell_at(&mut s, NOW).unwrap();
+    post(&mut s, &offer, SENT_MS);
+    wallet_sent(&mut s, SENT_MS + 1);
+    view(&mut s, 1);
+    probed(&mut s, 1);
+    let replacement = sell_at(&mut s, NOW + 1).unwrap();
+    assert_eq!((replacement.to, replacement.value), (offer.to, offer.value));
+    post(&mut s, &replacement, SENT_MS + 2);
+    wallet_sent(&mut s, SENT_MS + 2);
+    view(&mut s, 2);
+    probed(&mut s, 2);
+    assert!(sell_at(&mut s, NOW + 2).is_none());
+}
+
+/// P8, P19: a lost `sell` is made again each time that the chain shows that it never ran; while its
+/// outcome is unknown, or once it ran, no other goes out.
+#[test]
+fn p8_a_lost_sell_is_made_again_after_each_proof_that_it_never_ran() {
+    let mut s = seller();
+    let first = sell_at(&mut s, NOW).unwrap();
+    let (mut x, mut nonce) = (first.clone(), SENT_MS);
+    for loss in 0..4 {
+        post(&mut s, &x, nonce);
+        let ran = loss == 3;
+        if ran {
+            wallet_sent(&mut s, nonce);
+        }
+        let at = crate::expire_at(nonce) + 1 - NOW;
+        view(&mut s, at);
+        probed(&mut s, at);
+        assert!(sell_at(&mut s, NOW + at).is_none(), "{loss}");
+        let asked = (!ran).then_some((nonce, BOOK));
+        assert_eq!(s.0.unresolved_calls(), Vec::from_iter(asked), "{loss}");
+        if ran {
+            break;
+        }
+        s.0.never_ran(nonce);
+        view(&mut s, at + 1);
+        probed(&mut s, at + 1);
+        x = sell_at(&mut s, NOW + at + 1).unwrap();
+        assert_eq!((x.to, x.value), (first.to, first.value), "{loss}");
+        nonce = (NOW + at + 1) * 1000;
+    }
+}
+
+/// P8, P19: so is a lost `withdraw`.
+#[test]
+fn p8_a_lost_withdraw_is_made_again_after_each_proof_that_it_never_ran() {
+    let mut s = offered();
+    free(&mut s, 0);
+    let first = withdrawal(&mut s).unwrap();
+    let (mut x, mut nonce) = (first.clone(), SENT_MS + 1);
+    for loss in 0..4 {
+        post(&mut s, &x, nonce);
+        let ran = loss == 3;
+        if ran {
+            wallet_sent(&mut s, nonce);
+        }
+        let at = crate::expire_at(nonce) + 1 - NOW;
+        view(&mut s, at);
+        assert!(withdrawal(&mut s).is_none(), "{loss}");
+        let asked = (!ran).then_some((nonce, BOOK));
+        assert_eq!(s.0.unresolved_calls(), Vec::from_iter(asked), "{loss}");
+        if ran {
+            break;
+        }
+        s.0.never_ran(nonce);
+        view(&mut s, at + 1);
+        x = withdrawal(&mut s).unwrap();
+        assert_eq!((x.to, &x.body), (first.to, &first.body), "{loss}");
+        nonce = (NOW + at + 1) * 1000;
+    }
+}
+
+/// G6: an offer or a `withdraw` that ran out of its reserve goes out once, with the fixed amount.
+/// The seller goes on selling its other pairs.
+#[test]
+fn w1_an_offer_out_of_fuel_is_not_sent_again_and_the_others_go_on() {
+    let (mut s, _) = two_providers();
+    let first = first_pair_sell(&mut s);
+    executed(&mut s, &first, SENT_MS + 1);
+    refused(&mut s, &first, 31);
+    view(&mut s, 1);
+    let other = sell_at(&mut s, NOW + 1).unwrap();
+    assert_eq!(other.body["offer"]["provider"], SECOND_PROVIDER);
+    executed(&mut s, &other, SENT_MS + 2);
+    stored_for(&mut s, SECOND_PROVIDER, NOW + 1);
+    for i in 2..=3 {
+        view(&mut s, i);
+        assert!(sell_at(&mut s, NOW + i).is_none(), "{i}");
+    }
+
+    let mut s = offered();
+    free(&mut s, 0);
+    let first = withdrawal(&mut s).unwrap();
+    executed(&mut s, &first, SENT_MS + 1000);
+    refused(&mut s, &first, 31);
+    for i in 1..=3 {
+        view(&mut s, i);
+        assert!(withdrawal(&mut s).is_none(), "{i}");
     }
 }

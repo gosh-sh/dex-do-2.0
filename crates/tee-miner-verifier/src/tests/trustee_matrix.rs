@@ -426,3 +426,41 @@ fn both_genuine_v3_captures_reject_signed_byte_and_signature_storage_mutations()
         }
     }
 }
+
+/// T section 20.3: the core requires a nonempty `CSP_ID` in the VLEK certificate itself.
+#[test]
+fn a_vlek_without_a_csp_id_is_refused() {
+    use der::Encode;
+    let report = authenticated_vlek_signature();
+    let genuine = X509Certificate::from_der(VLEK).unwrap();
+    let check = |certificate: &X509Certificate| {
+        crate::snp::check_certificate_report_binding(
+            certificate,
+            &report,
+            SnpProduct::Milan,
+            SnpKeyType::Vlek,
+        )
+    };
+    assert_eq!(check(&genuine), Ok(()));
+    let csp_id = der::oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.3704.1.5");
+    let changed = |change: &dyn Fn(&mut Vec<x509_cert::ext::Extension>, usize)| {
+        let mut certificate = genuine.clone();
+        let extensions = certificate.tbs_certificate.extensions.as_mut().unwrap();
+        let at = extensions.iter().position(|e| e.extn_id == csp_id).unwrap();
+        change(extensions, at);
+        certificate
+    };
+    let value = |bytes: &[u8]| der::asn1::OctetString::new(bytes).unwrap();
+    let another = der::asn1::Ia5StringRef::new("another").unwrap();
+    let named = changed(&|e, i| e[i].extn_value = value(&another.to_der().unwrap()));
+    assert_eq!(check(&named), Ok(()));
+    let absent = changed(&|e, i| {
+        e.remove(i);
+    });
+    // The IA5String of no characters.
+    let empty = changed(&|e, i| e[i].extn_value = value(&[0x16, 0]));
+    let no_string = changed(&|e, i| e[i].extn_value = value(&[]));
+    for certificate in [absent, empty, no_string] {
+        assert_eq!(code(check(&certificate)), 8);
+    }
+}

@@ -211,9 +211,9 @@ impl Reply {
     /// Takes the whole Chat Completions answer into the object.
     fn finish(&mut self, chat: &Value) {
         let (choice, mut output) = (&chat["choices"][0], Vec::new());
-        let text = choice["message"]["content"].as_str().unwrap_or_default();
+        let text = tee_buyer::text(&choice["message"]);
         if !text.is_empty() {
-            output.push(self.message("completed", json!([part(text)])));
+            output.push(self.message("completed", json!([part(&text)])));
         }
         for (index, call) in openai::calls(choice).enumerate() {
             let mut item = json!({"type": "function_call", "id": format!("fc_{}_{index}", self.id),

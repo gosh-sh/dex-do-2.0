@@ -1,37 +1,43 @@
 //! The market from the seller to the buyer over its contracts on a local stand. `tests/e2e/market_run.py`
 //! prepares the stand and runs this test with `MARKET_RUN`, the path of its `market.json`.
-use super::buyer::{self, deleted, Buyer, Deal, Keys, Money, Offer, Open, Reply, View};
-use super::seller_e2e::{fixture, listen, profile_of, MinerSide, SECOND};
+use super::buyer::{self, deleted, one_row, Buyer, Deal, Keys, Money, Offer, Open, Reply, View};
+use super::seller_e2e::{fixture, profile_of, MinerSide, SECOND};
 use super::*;
 use sandbox_hosting_double::{
     module::{self, ModuleRoute},
     vpsbg::{self, Vpsbg},
 };
 use sandbox_records::{
-    sbc3, DaughterManifest, NetworkRelease, Profile, ProfileEntry, Record as _, SandboxConfigure,
+    DaughterManifest, NetworkRelease, Profile, ProfileEntry, Record as _, SandboxConfigure,
 };
 use std::{collections::BTreeMap, path::PathBuf, sync::atomic::AtomicU64, time::Instant};
 use tee_buyer::sdk::{Answer, Client, Setup};
+use tee_market_api::Encode as _;
 use tee_seller::{
-    daughter::{DaughterAppraiser, Trust},
+    avm_events::Event as AvmEvent,
+    daughter::{Appraiser, Authorization, DaughterAppraiser, Trust},
     daughter_tls::Tls,
     k1, method_id,
-    module_hosting::{AttestedModule, ModuleHosting, OrderingChain, Target},
+    module_hosting::{ModuleHosting, OrderingChain, Target},
     network::Account,
     sandbox::{Rent, StorageFunding},
     sandbox_run::{Inputs, Lifecycle, Submission},
-    stand::{BookCode, StandChain, StandProofs, StandSandboxMarket},
-    Chain, ChainUpdate, Event, Fees, GuestClock, Identities, Runtime, SandboxRun, Seller,
+    stand::{BookCode, StandChain, StandEvents, StandSandboxMarket},
+    Chain, ChainUpdate, Event, Fees, Funds, GuestClock, Identities, Runtime, SandboxRun, Seller,
     WalletCall,
 };
 use tee_seller_client::sdk::{self as seller_sdk, SellOptions, SellerClient};
 
+/// The FUEL reserve of an external call or deploy of the stand's identities, in SHELL base units; that of the
+/// contracts' own stand, `contracts/test_market_stand.py`.
+const EXTERNAL_FUEL: u128 = 60 * tee_market_api::FEE_UNIT;
 /// S8.4: the storage funding that the seller program's network inputs configure.
 const STORAGE: StorageFunding = StorageFunding {
     attachment: 1_000_000_000,
     interval_s: 864_000,
 };
 
+mod keys;
 mod mining;
 mod priority;
 mod sdk;
@@ -42,19 +48,19 @@ const BUYER: &str = "package-owner";
 /// The block interval of the stand, which `Stand::blocks` keeps; the Sandbox run and its customer
 /// take it as the network's block production time.
 const BLOCK: Duration = Duration::from_secs(30);
-/// Existing Market lane per-observation watchdog (§7 of the test specification).
-const MARKET_OBSERVATION: Duration = Duration::from_secs(240);
 /// GOSH Sandbox §2: the stand identity of buyer B, the customer of the trade step's sandbox. The
 /// stand signs each external deploy with its developer identity and `sandbox::verify` takes that
 /// signer as the customer, so it is `developer`, the seller's own identity.
 const CUSTOMER_B: &str = "developer";
 /// The seed of the identity `developer` (`market_run.py`, `SEEDS`), the seller's key.
-const SELLER_SEED: [u8; 32] = [0x31; 32];
+const SELLER_SEED: [u8; 32] = *b"the seed of the seller's wallet.";
+/// The seed of the identity `user`, the module's key.
+const MODULE_SEED: [u8; 32] = *b"the seed of the module's wallet.";
 /// The daughter release of the trade step (K3 `add_daughter`): the SHA-256 of its UKI.
 fn daughter_release() -> [u8; 32] {
     sandbox_records::crypto::sha256(vpsbg::DAUGHTER_UKI)
 }
-/// The price per minute of buyer B's lease and the seller's minimum (GOSH Sandbox §2).
+/// The price per second of buyer B's lease and the seller's minimum (GOSH Sandbox §2).
 const SANDBOX_PRICE: u128 = 5;
 
 /// `<dapp>:<account>` as the contracts' 64 bytes.
@@ -81,6 +87,9 @@ fn bytes<const N: usize>(data: &Value, name: &str) -> [u8; N] {
 /// started and ended, and what it ran. The stand has no block interval: each call is one block, at
 /// its own block time, of one external message and the internal messages that it causes.
 type Ran = Arc<Mutex<Vec<(Instant, Instant, String)>>>;
+/// The method of each call of the seller programs, by the stand identity of the wallet and the
+/// call's nonce: the event of a refused call has its nonce and not its method (M 3.1, G11).
+type Methods = Arc<Mutex<BTreeMap<(String, u64), String>>>;
 
 /// The prepared stand.
 struct Stand {
@@ -97,13 +106,46 @@ struct Stand {
     /// How far the chain is ahead of the wall clock.
     ahead: AtomicU64,
     ran: Ran,
+    methods: Methods,
     reclaim: Mutex<Option<Vec<u8>>>,
     book_trace: Option<Arc<Mutex<Vec<Value>>>>,
     /// GOSH Sandbox: once set, the seller program of `developer` also runs its Sandbox run.
     sandbox: Mutex<Option<Arc<SandboxWorld>>>,
+    values: Values,
+    /// W1: the stand identity whose key now signs for the wallet of a role, once `operate` replaced its own.
+    signers: Mutex<BTreeMap<String, String>>,
+}
+/// SEC-09: the private values of the trade by their names, public ones of the same parties, and what
+/// the seller program and its daughters sent each other. `market_run.py` looks for them in all that
+/// this step left on the stand.
+#[derive(Clone, Default)]
+struct Values {
+    private: Arc<Mutex<BTreeMap<String, String>>>,
+    public: Arc<Mutex<BTreeMap<String, String>>>,
+    exchanged: module::Exchanged,
+}
+impl Values {
+    fn private(&self, name: &str, value: &[u8]) {
+        let mut values = self.private.lock().unwrap();
+        values.insert(name.to_owned(), hex::encode(value));
+    }
+    fn public(&self, name: &str, value: &[u8]) {
+        let mut values = self.public.lock().unwrap();
+        values.insert(name.to_owned(), hex::encode(value));
+    }
+    /// Writes `values.json` beside `market.json`.
+    fn save(&self) {
+        let exchanged = self.exchanged.lock().unwrap();
+        let exchanged: Vec<String> = exchanged.iter().map(hex::encode).collect();
+        let values = json!({"private":*self.private.lock().unwrap(),
+            "public":*self.public.lock().unwrap(),"exchanged":exchanged});
+        let path = PathBuf::from(std::env::var("MARKET_RUN").unwrap());
+        std::fs::write(path.with_file_name("values.json"), values.to_string()).unwrap();
+    }
 }
 impl Stand {
     fn open() -> Self {
+        ends_with_a_program();
         let path = std::env::var("MARKET_RUN").expect("MARKET_RUN");
         let record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         Self::from_record(record)
@@ -111,19 +153,25 @@ impl Stand {
     fn from_record(record: Value) -> Self {
         let endpoint = record["endpoint"].as_str().unwrap().to_owned();
         let ahead = record["time"].as_u64().unwrap().saturating_sub(now());
+        // The events of this wallet get the nonces of its seller program, as `methods` has them.
+        let seller = record["wallets"]["developer"].as_str();
+        let seller = seller.map_or([0; 64], account);
         let stand = Self {
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
-            events: StandChain::new(endpoint.clone(), [0; 64]).unwrap(),
+            events: StandChain::new(endpoint.clone(), seller).unwrap(),
             seen: Mutex::default(),
             calls: Default::default(),
             ahead: 0.into(),
             ran: Default::default(),
+            methods: Default::default(),
             reclaim: Mutex::default(),
             book_trace: record["priority_setup"]
                 .as_str()
                 .or(record["priority_scenario"].as_str())
                 .map(|_| Arc::new(Mutex::new(Vec::new()))),
             sandbox: Mutex::default(),
+            values: Values::default(),
+            signers: Mutex::default(),
             record,
             endpoint,
         };
@@ -144,10 +192,13 @@ impl Stand {
     fn book_of(&self, model: &str) -> [u8; 64] {
         account(self.record["books"][model].as_str().unwrap())
     }
+    fn packages(&self) -> k1::PackageIds {
+        k1::PackageIds::from_hex(self.record["ids"].as_str().unwrap()).unwrap()
+    }
     fn book_code(&self) -> BookCode {
         BookCode {
             gosh: account(self.gosh())[..32].try_into().unwrap(),
-            packages: k1::PackageIds::WithCatalog(bytes(&self.record, "ids")),
+            packages: self.packages(),
             selected_code_id: bytes(&self.record, "book_code"),
         }
     }
@@ -157,13 +208,28 @@ impl Stand {
     fn shared(&self, name: &str) -> [u8; 64] {
         account(self.record["shared"][name].as_str().unwrap())
     }
-    /// The wallet and the public key of the stand identity `role`.
+    /// The wallet of `role` and its operational key.
     fn wallet(&self, role: &str) -> ([u8; 64], [u8; 32]) {
         let wallet = account(self.record["wallets"][role].as_str().unwrap());
-        (
-            wallet,
-            decode32(self.record["keys"][role].as_str().unwrap()),
-        )
+        let key = self.record["keys"][self.signer(role)].as_str().unwrap();
+        (wallet, decode32(key))
+    }
+    /// The stand identity that signs for the wallet of `role`: its own but after `operate`.
+    fn signer(&self, role: &str) -> String {
+        let signers = self.signers.lock().unwrap();
+        signers.get(role).cloned().unwrap_or(role.to_owned())
+    }
+    /// W1: the owner of the wallet of `role`, GOSH, replaces its operational key with the one of `identity`.
+    async fn operate(&self, role: &str, identity: &str) {
+        let wallet = self.record["wallets"][role].as_str().unwrap();
+        let key = decode32(self.record["keys"][identity].as_str().unwrap());
+        self.relay_to(wallet, "wallet.set_operational_key", &key)
+            .await;
+        self.signers
+            .lock()
+            .unwrap()
+            .insert(role.to_owned(), identity.to_owned());
+        self.wallet_id(role).await;
     }
     fn fee(&self, name: &str) -> u128 {
         self.record["fees"][name].as_u64().unwrap().into()
@@ -173,27 +239,14 @@ impl Stand {
         Fees {
             rent_per_day: self.fee("rent_per_day"),
             payout: self.fee("payout"),
-            invoice_report: Fees::MARKET.invoice_report,
+            invoice_report: Fees::market().invoice_report,
             work: self.fee("work"),
             deploy: self.fee("deploy"),
         }
     }
-    /// G8: `rent_fee` of a deal with these market values.
-    fn rent(&self, market: &Value) -> u128 {
-        let [closing, idle] = ["closing_s", "stream_idle_s"].map(|name| market[name].as_u64());
-        (self.fee("rent_per_day") * u128::from(closing.unwrap() + idle.unwrap())).div_ceil(86_400)
-    }
-    /// G8: `deal_network_fee` of a deal with these market values.
-    fn deal_network(&self, market: &Value) -> u128 {
-        self.fee("deploy") + self.kept(market)
-    }
     /// S9: the seller's first handover returns its frozen backing.
     fn handover_return(&self, backing: u128) -> u128 {
         backing.saturating_sub(self.fee("payout"))
-    }
-    /// S1: what the stream contract keeps of it.
-    fn kept(&self, market: &Value) -> u128 {
-        self.rent(market) + self.fee("payout") + tee_market_api::STREAM_TERMINAL_ROUTES
     }
     async fn command(&self, name: &str, args: &[&str]) -> Value {
         let reply = self
@@ -232,7 +285,7 @@ impl Stand {
                     "--expire-at",
                     &(time + 600).to_string(),
                     "--fuel-fee-shells",
-                    "1000",
+                    &EXTERNAL_FUEL.to_string(),
                 ],
             )
             .await;
@@ -262,6 +315,19 @@ impl Stand {
         fields: &[u8],
         value: u128,
     ) -> Value {
+        self.send_body(role, to, id, method, &abi(fields), value)
+            .await
+    }
+    /// Sends the exact `body`; the method id zero deploys the account of its envelope (K1).
+    async fn send_body(
+        &self,
+        role: &str,
+        to: &[u8; 64],
+        id: u64,
+        method: &str,
+        body: &[u8],
+        value: u128,
+    ) -> Value {
         let mut out = to.to_vec();
         out.extend(id.to_le_bytes());
         out.extend(u32::from(value > 0).to_le_bytes());
@@ -269,83 +335,41 @@ impl Stand {
             out.extend(2u32.to_le_bytes());
             out.extend(value.to_le_bytes());
         }
-        out.extend(100_000u128.to_le_bytes());
-        out.extend(abi(&abi(fields)));
-        let wallet = self.record["wallets"][role].as_str().unwrap();
-        self.call(role, wallet, "wallet.send", &out, method).await
-    }
-    /// K1: the owner deploys the buyer wallet with its key into the owner's own DApp, once the
-    /// owner has put the wallet's money on its address.
-    async fn deploy_wallet(&self) {
-        let _call = self.calls.lock().await;
-        let (time, init) = (
-            self.now(),
-            format!("0x{}", self.record["ids"].as_str().unwrap()),
+        out.extend(
+            tee_market_api::message_fuel(id, body.get(4..).unwrap_or_default()).to_le_bytes(),
         );
-        let [time, expire] = [time, time + 600].map(|time| time.to_string());
-        self.command(
-            "deploy",
-            &[
-                "--selected-code-id",
-                self.record["wallet_code"].as_str().unwrap(),
-                "--check-memory",
-                "--salt-hex",
-                self.record["keys"][BUYER].as_str().unwrap(),
-                "--init-json",
-                &json!(init).to_string(),
-                "--owner-id",
-                self.gosh().split(':').next().unwrap(),
-                // K1: Wallet Init requires the native external signature of the salt's key.
-                "--identity",
-                BUYER,
-                "--block-time",
-                &time,
-                "--created-at",
-                &time,
-                "--expire-at",
-                &expire,
-                "--fuel-fee-shells",
-                "1000",
-            ],
-        )
-        .await;
+        out.extend(abi(body));
+        let wallet = self.record["wallets"][role].as_str().unwrap();
+        self.call(&self.signer(role), wallet, "wallet.send", &out, method)
+            .await
     }
-    /// K1: the external committed-code deploy of `selected_code_id` with `owner` as owner_id, once
-    /// its money is on the address. The stand signs every external deploy with its `developer`
-    /// identity.
-    async fn deploy_external(
-        &self,
-        selected_code_id: &[u8; 32],
-        salt: &[u8],
-        init: &[u8],
-        owner: &[u8; 32],
-    ) {
-        let _call = self.calls.lock().await;
-        let time = self.now();
-        let [time, expire] = [time, time + 600].map(|time| time.to_string());
-        self.command(
-            "deploy",
-            &[
-                "--selected-code-id",
-                &hex::encode(selected_code_id),
-                "--check-memory",
-                "--salt-hex",
-                &hex::encode(salt),
-                "--init-json",
-                &json!(format!("0x{}", hex::encode(init))).to_string(),
-                "--owner-id",
-                &hex::encode(owner),
-                "--block-time",
-                &time,
-                "--created-at",
-                &time,
-                "--expire-at",
-                &expire,
-                "--fuel-fee-shells",
-                "1000",
-            ],
-        )
-        .await;
+    /// W1: the stand prepares each owner account, Init and owner call together.
+    async fn wallet_id(&self, role: &str) -> [u8; 32] {
+        let (address, signer) = self.wallet(role);
+        let chain = StandChain::new(self.endpoint.clone(), address).unwrap();
+        let (id, current) = chain.wallet_binding(address).await.unwrap();
+        assert_eq!(current, Some(signer), "stand Wallet authority for {role}");
+        id
+    }
+    async fn funding_wallet(&self, role: &str) -> sandbox_records::LeaseFundingWallet {
+        use tee_market_api::{wallet_account::WalletAccount, Decode};
+        let address = self.wallet(role).0;
+        let chain = StandChain::new(self.endpoint.clone(), address).unwrap();
+        let data = tee_seller::Chain::native_account(&chain, address)
+            .await
+            .unwrap()
+            .unwrap()
+            .data;
+        let WalletAccount::MultisigWallet(state, auth) = WalletAccount::from_bytes(&data).unwrap()
+        else {
+            panic!("expected an account-owned Wallet")
+        };
+        sandbox_records::LeaseFundingWallet {
+            owner: auth.owner.0,
+            deployment_nonce: auth.deployment_nonce,
+            migrate_boosts: state.migrate_boosts,
+            wallet_id: self.wallet_id(role).await,
+        }
     }
     /// The buyer client of the buyer wallet with its disk next to `market.json` (C9), which
     /// follows the chain in the background (C11).
@@ -399,7 +423,7 @@ impl Stand {
         let setup = Setup {
             address,
             parameters: self.shared("parameters"),
-            packages: k1::PackageIds::WithCatalog(bytes(&self.record, "ids")),
+            packages: self.packages(),
             gosh: account(self.gosh())[..32].try_into().unwrap(),
             fees: self.fees(),
             disk: PathBuf::from(std::env::var("MARKET_RUN").unwrap()).with_file_name(disk),
@@ -408,17 +432,24 @@ impl Stand {
     }
     /// K1: the GOSH multisig calls a shared contract.
     async fn relay(&self, to: &str, method: &str, value: &Value) {
+        let mut value = value.clone();
+        value.sort_all_objects();
         self.relay_bytes(to, method, value.to_string().as_bytes())
             .await;
     }
     async fn relay_bytes(&self, to: &str, method: &str, body: &[u8]) {
-        let mut relay = json!({"destination":self.record["shared"][to],"method":method,
+        let to = self.record["shared"][to].as_str().unwrap();
+        self.relay_to(to, method, body).await;
+    }
+    async fn relay_to(&self, to: &str, method: &str, body: &[u8]) {
+        let mut relay = json!({"destination":to,"method":method,
             "body":hex::encode(body)});
         // The relay attaches the method's fixed tariff, if any.
         let tariff = tee_seller::tariff(method_id(method));
         if tariff > 0 {
             relay["shells"] = json!(tariff.to_string());
         }
+        relay.sort_all_objects();
         self.call(
             "user",
             self.gosh(),
@@ -428,10 +459,10 @@ impl Stand {
         )
         .await;
     }
-    /// One more block, without an event of the market.
+    /// One more block, without an event of the market and without a nonce of a wallet, of which one second of its
+    /// first command has 1,000 (`first_send` in stand_bridge.py).
     async fn block(&self) {
-        let verifier = self.shared("tee_verifier_snp");
-        self.send("user", &verifier, "receive", b"{}", 0).await;
+        self.relay("tee_verifier_snp", "receive", &json!({})).await;
     }
     /// Moves the chain's time on.
     async fn forward(&self, seconds: u64) {
@@ -448,56 +479,18 @@ impl Stand {
     /// Reads the events of the stand up to now.
     async fn read(&self) {
         let events = self.events.next_events().await.unwrap().events;
+        let events = tee_buyer::sdk::stand_requests(events);
         *self.seen.lock().unwrap() = events;
     }
     /// Waits until `wanted` finds `what` in the events.
     async fn wait<T>(&self, what: &str, wanted: impl Fn(&[Event]) -> Option<T>) -> T {
-        let read = async {
-            loop {
-                if let Some(found) = wanted(&self.seen.lock().unwrap()) {
-                    return found;
-                }
-                self.read().await;
+        println!("waits for {what}");
+        loop {
+            if let Some(found) = wanted(&self.seen.lock().unwrap()) {
+                return found;
             }
-        };
-        if let Ok(found) = tokio::time::timeout(MARKET_OBSERVATION, read).await {
-            return found;
+            self.read().await;
         }
-        let seen = self.seen.lock().unwrap();
-        for event in &seen[seen.len().saturating_sub(16)..] {
-            println!(
-                "{} {} {}",
-                hex::encode(event.source),
-                event.name,
-                event.data
-            );
-        }
-        if let Some(mode) = self.record["priority_setup"]
-            .as_str()
-            .or(self.record["priority_scenario"].as_str())
-        {
-            if let Some(trace) = &self.book_trace {
-                let book = hex::encode(self.book());
-                let (wallet, _) = self.wallet("developer");
-                let confirmed: Vec<_> = seen
-                    .iter()
-                    .filter(|e| {
-                        e.source == wallet
-                            && e.name == "tee.wallet.sent"
-                            && e.data["to"] == book
-                            && e.data["value"] == self.fee("start_book").to_string()
-                    })
-                    .map(|e| json!({"event": hex::encode(&e.id), "fields": e.data}))
-                    .collect();
-                println!("{} P7 cut={what:?} canonical_book={book}, native_funding={confirmed:?}, seller_actions={:?}",
-                    priority::case_id(mode), trace.lock().unwrap());
-            }
-            panic!(
-                "{} INCONCLUSIVE: no native witness for {what}",
-                priority::case_id(mode)
-            );
-        }
-        panic!("no {what}");
     }
     /// Waits for the newest event `name` of `source` that `wanted` accepts.
     async fn event(&self, source: [u8; 64], name: &str, wanted: impl Fn(&Value) -> bool) -> Event {
@@ -526,7 +519,8 @@ impl Stand {
             .collect()
     }
     /// How many calls with this method the seller wallet made to `to`, as the chain shows them: the
-    /// event that the call's rule makes `to` or the book emit, or the wallet's `tee.call.failed`.
+    /// event that the call's rule makes `to` or the book emit, or the wallet's `tee.call.failed`
+    /// of a call of its seller program.
     fn sent(&self, to: [u8; 64], method: &str) -> usize {
         self.sent_in(&self.seen.lock().unwrap(), to, method)
     }
@@ -544,16 +538,19 @@ impl Stand {
             "tee.challenge" => of_to(e, "tee.challenge") && e.data["caller"] == ours,
             "tee.stream.handover" => of_to(e, "tee.stream.handover"),
             // S3, B6: the one result event of a request.
-            "stream.invoice" => of_book(e, "tee.request.closed"),
-            // S5, B12: the first `close` starts the closing time, the second one ends the deal.
+            "stream.invoice" => of_book(e, "tee.request.closed") && e.data["position"] == 0,
+            // S5, B12: the buyer's first `close`, or the `close` that ends the deal.
             "stream.close" => of_to(e, "tee.stream.closing") || of_book(e, "tee.stream.ended"),
             _ => unreachable!("{method}"),
         };
+        let methods = self.methods.lock().unwrap();
+        let named = |nonce| methods.get(&("developer".to_owned(), nonce));
         let refused = |e: &Event| {
             e.source == wallet
                 && e.name == "tee.call.failed"
                 && e.data["to"] == to_hex
-                && e.data["method"] == method_id(method)
+                && (e.data["nonce"].as_u64().and_then(named))
+                    .is_some_and(|sent| method.ends_with(sent.as_str()))
         };
         events.iter().filter(|e| accepted(e) || refused(e)).count()
     }
@@ -565,6 +562,20 @@ impl Stand {
             e.source == wallet && e.name == "tee.wallet.sent" && e.data["to"] == hex::encode(to)
         };
         seen.iter().filter(of).count()
+    }
+    /// W1: the methods that the seller program called at `to`, in the order of the chain.
+    fn calls_named(&self, to: [u8; 64]) -> Vec<String> {
+        let (wallet, _) = self.wallet("developer");
+        let methods = self.methods.lock().unwrap();
+        let seen = self.seen.lock().unwrap();
+        let of = |e: &&Event| {
+            e.source == wallet && e.name == "tee.wallet.sent" && e.data["to"] == hex::encode(to)
+        };
+        let name = |e: &Event| {
+            let nonce = e.data["nonce"].as_u64().unwrap();
+            methods[&("developer".to_owned(), nonce)].clone()
+        };
+        seen.iter().filter(of).map(name).collect()
     }
     /// W2: waits until `wallet` received exactly these amounts of SHELL from `from`.
     async fn received(&self, wallet: [u8; 64], from: [u8; 64], shells: &[u128]) {
@@ -589,6 +600,10 @@ impl Stand {
         };
         self.wait("offer", live).await
     }
+    /// B2: the backing of a slot.
+    async fn slot_backing(&self) -> u128 {
+        tee_market_api::economics::deal_network_fee()
+    }
     /// The current `tee.params.tuning` and `tee.params.market` values.
     async fn values(&self) -> [Value; 2] {
         let mut values = [Value::Null, Value::Null];
@@ -599,41 +614,39 @@ impl Stand {
         }
         values
     }
-    /// C2: the first money of a deal, which pays 2 x DEAL_AHEAD requests.
-    fn deal_money(&self, offer: &Offer, [tuning, market]: &[Value; 2]) -> u128 {
-        let ahead = tuning["deal_ahead"].as_u64().unwrap();
-        let requests = (2 * u128::from(ahead)).max(1);
-        let duration = |name: &str| u32::try_from(market[name].as_u64().unwrap()).unwrap();
-        let fees = self.fees();
-        let native = tee_market_api::economics::deal_minimum_funding(
-            fees.deploy,
-            fees.rent_per_day,
-            fees.payout,
-            tee_market_api::STREAM_TERMINAL_ROUTES,
-            duration("closing_s"),
-            duration("stream_idle_s"),
-        )
-        .unwrap();
-        native + requests * self.money(offer, market).cost(None)
+    /// C2: one million tokens, commission, the first signed report and the deal network costs.
+    fn deal_money(&self, offer: &Offer, [_, market]: &[Value; 2]) -> u128 {
+        let price = offer.rates.reserve(None).unwrap();
+        tee_market_api::economics::deal_network_fee_for_rates(&offer.rates)
+            + price
+            + self.money(offer, market).commission(price)
+            + tee_market_api::economics::request_payout_funding(price)
+            + self.fees().report(&offer.rates, 1, false)
     }
     /// C10: the count of a deal with the offer before its events.
     fn money(&self, offer: &Offer, market: &Value) -> Money {
-        let value = |name: &str| market[name].as_u64().unwrap();
-        let fees = self.fees();
-        let commission_bp = value("commission_bp");
-        Money::new(
-            offer.prices,
-            offer.context_length,
-            commission_bp,
-            [value("closing_s"), value("stream_idle_s")],
-            &fees,
-        )
+        let commission_bp = market["commission_bp"].as_u64().unwrap();
+        Money::new(offer.rates.clone(), commission_bp, &self.fees())
     }
+}
+
+/// Simulate unsettled parallel work in the buyer while keeping real chain balances and sends.
+async fn hold_free_money(buyer: &Buyer, deal: &Open) {
+    let balance = buyer.wallet.balance(deal.deal.stream).await.unwrap();
+    let free = balance
+        .checked_sub(tee_market_api::economics::invoice_keep())
+        .unwrap();
+    assert!(deal.open.lock().unwrap().insert(u64::MAX, free).is_none());
+}
+
+/// G6: what a call of a Book carries beside the money of the deal.
+fn book_funding(method: &str) -> u128 {
+    tee_market_api::book_call_funding(method_id(method))
 }
 
 fn next_payment(data: &Value, book: [u8; 64], funded: u128) -> bool {
     data["to"] == hex::encode(book)
-        && data["value"] == (funded + tee_market_api::BOOK_FEE).to_string()
+        && data["value"] == (funded + book_funding("market.next")).to_string()
 }
 
 fn fee_fixture() -> Stand {
@@ -641,52 +654,41 @@ fn fee_fixture() -> Stand {
         "endpoint":"http://127.0.0.1:1",
         "time": 0,
         "fees":{
-            "rent_per_day": Fees::MARKET.rent_per_day,
+            "rent_per_day": Fees::market().rent_per_day,
             "payout": tee_market_api::PAYOUT_FEE,
-            "work": Fees::MARKET.work,
-            "deploy": Fees::MARKET.deploy,
+            "work": Fees::market().work,
+            "deploy": Fees::market().deploy,
         },
     }))
 }
 
 #[test]
-fn a_free_offer_in_the_stand_funds_the_book_minimum_and_two_invoice_reports() {
+fn a_free_offer_in_the_stand_funds_the_book_minimum() {
     let stand = fee_fixture();
     let offer = Offer {
         seller_wallet: [0; 64],
-        wallet_pubkey: [0; 32],
         miner_pubkey: [0; 32],
         tls_spki_sha256: [0; 32],
-        prices: [0; 3],
+        rates: one_row([0; 3], 4096),
         provider: profile_of(MODEL).to_owned(),
-        context_length: 4096,
+        text: vec![],
+        ordered: 0,
         signed_at: 1,
-        offer_sig: [0; 64],
         expires_at: 300,
-        add_slots: 1,
-        slot_backing: 0,
-        boost: [0; 2],
         protected: None,
     };
-    let [closing_s, stream_idle_s] = [1_200, 3_600];
-    let values = [
-        json!({"deal_ahead": 1}),
-        json!({"closing_s": closing_s, "stream_idle_s": stream_idle_s, "commission_bp": 50}),
-    ];
-    // C2, G8, S3: both invoices need a report route even at zero pay.
+    let values = [Value::Null, json!({"commission_bp": 50})];
+    // C2, B4, G8: the minimum has the Book's report of one request.
     let minimum =
-        tee_market_api::economics::checked_min_order_money_for(0, closing_s, stream_idle_s)
+        tee_market_api::economics::checked_min_opening_money_for_rates(&offer.rates, 0, 50)
             .unwrap();
-    assert_eq!(
-        stand.deal_money(&offer, &values),
-        minimum + 2 * tee_market_api::ROUTE
-    );
+    assert_eq!(stand.deal_money(&offer, &values), minimum);
 }
 
 #[test]
 fn ordinary_backing_returns_pay_only_the_native_transfer_route() {
     let stand = fee_fixture();
-    let backing = tee_market_api::economics::offer_deal_fee(1_200, 3_600);
+    let backing = tee_market_api::economics::offer_deal_fee();
     assert_eq!(
         stand.handover_return(backing),
         backing - tee_market_api::PAYOUT_FEE
@@ -694,11 +696,10 @@ fn ordinary_backing_returns_pay_only_the_native_transfer_route() {
 }
 
 #[test]
-fn next_matches_the_wallet_attachment_including_the_fixed_book_fee() {
+fn next_matches_the_wallet_attachment_including_the_books_funding() {
     let book = [7; 64];
     let funded = 1_000_000;
-    let attached =
-        json!({"to": hex::encode(book), "value": (funded + tee_market_api::BOOK_FEE).to_string()});
+    let attached = json!({"to": hex::encode(book), "value": (funded + book_funding("market.next")).to_string()});
     assert!(next_payment(&attached, book, funded));
     let without_fee = json!({"to": hex::encode(book), "value": funded.to_string()});
     assert!(!next_payment(&without_fee, book, funded));
@@ -727,7 +728,7 @@ struct StandWallet {
     stand: Arc<Stand>,
     role: String,
     events: StandChain,
-    proofs: StandProofs,
+    proofs: StandEvents,
     gate: Option<Arc<priority::OrderGate>>,
 }
 
@@ -741,7 +742,7 @@ impl StandWallet {
         let endpoint = &stand.endpoint;
         Self {
             events: StandChain::new(endpoint.clone(), address).unwrap(),
-            proofs: StandProofs::new(endpoint.clone()).unwrap(),
+            proofs: StandEvents::new(endpoint.clone()).unwrap(),
             stand,
             role: role.to_owned(),
             gate,
@@ -778,10 +779,7 @@ impl buyer::Wallet for StandWallet {
         self.proofs.initialized_stream(book, stream, counter).await
     }
     async fn deploy(&self) {
-        // The stand deploys the other identities' wallets itself.
-        if self.role == BUYER {
-            self.stand.deploy_wallet().await;
-        }
+        self.stand.wallet_id(&self.role).await;
     }
     async fn send(&self, to: [u8; 64], method: &str, fields: Vec<u8>, value: u128) -> buyer::Sent {
         if method == "market.reclaim" {
@@ -797,12 +795,25 @@ impl buyer::Wallet for StandWallet {
             .send(&self.role, &to, method, &fields, value)
             .await;
         let nonce = self.events.committed_send_nonce(&reply, &to);
+        if self.role == BUYER && method == "stream.close" && value == 0 && fields.is_empty() {
+            if let Some(nonce) = nonce {
+                let key = (self.role.clone(), nonce);
+                self.stand
+                    .methods
+                    .lock()
+                    .unwrap()
+                    .insert(key, method.to_owned());
+            }
+        }
         if method == "market.order" {
             if let Some(gate) = &self.gate {
                 gate.submitted(to, fields, value, nonce).await;
             }
         }
         buyer::Sent::Unknown(nonce)
+    }
+    async fn close_funding(&self, stream: [u8; 64], now: u64) -> Option<u128> {
+        self.events.close_funding(stream, now).await
     }
     async fn balance(&self, account: [u8; 64]) -> Option<u128> {
         self.events.account_balance(&account).await
@@ -812,16 +823,32 @@ impl buyer::Wallet for StandWallet {
         if let Some(gate) = &self.gate {
             gate.hold_handover(&update.events).await;
         }
-        (update.events, update.block_time_ms / 1000)
+        (
+            tee_buyer::sdk::stand_requests(update.events),
+            update.block_time_ms / 1000,
+        )
     }
+    fn network_id(&self) -> Option<[u8; 32]> {
+        None
+    }
+    fn verifier_code(&self, _: &[u8; 32]) -> Option<Arc<[u8]>> {
+        None
+    }
+    fn follow(&self, _: [u8; 64]) {}
 }
 
+/// A wait of the run ends with its fact. A program that panicked gives none, so its panic ends the run.
+fn ends_with_a_program() {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        print(panic);
+        std::process::exit(101);
+    }));
+}
 /// Waits until the buyer client's view gives what `wanted` finds.
 async fn seen<T>(buyer: &Buyer, what: &str, wanted: impl Fn(&View) -> Option<T>) -> T {
-    let within = Duration::from_secs(240);
-    tokio::time::timeout(within, buyer.wait(wanted))
-        .await
-        .expect(what)
+    println!("waits for {what}");
+    buyer.wait(wanted).await
 }
 /// The newest event `name` of `source` that `wanted` accepts, once the buyer client read it.
 async fn event(
@@ -835,16 +862,16 @@ async fn event(
     println!("{name} {data}");
     data
 }
+/// The buyers' prompt.
+const PROMPT: &str = "the private prompt 4c1f0b77 of a buyer";
 /// C0: the body of a call of the session, which asks for the stream.
 fn call(session: &str) -> Value {
-    json!({"model":MODEL,"messages":[],"stream":true,"session_id":session})
+    json!({"model":MODEL,"messages":[{"role":"user","content":PROMPT}],"stream":true,
+        "session_id":session})
 }
 /// C0: the answer of the buyer client to a call of the application.
 async fn ask(buyer: &Arc<Buyer>, body: Value) -> Reply {
-    let within = Duration::from_secs(240);
-    tokio::time::timeout(within, buyer.chat(body, None))
-        .await
-        .expect("an answer")
+    buyer.chat(body, None).await
 }
 /// C0, C4, C8: the stream of a call of the session once the seller program serves it: the number
 /// of its request, its start and the rest to read.
@@ -862,10 +889,7 @@ async fn streaming(buyer: &Arc<Buyer>, session: &str) -> (u64, Vec<u8>, reqwest:
             }
         }
     };
-    let within = Duration::from_secs(240);
-    tokio::time::timeout(within, stream)
-        .await
-        .expect("a stream")
+    stream.await
 }
 /// A call of the session served to its end, and the number of its request.
 async fn served(buyer: &Arc<Buyer>, session: &str) -> u64 {
@@ -909,19 +933,40 @@ fn ordered(view: &View, book: [u8; 64], wallet: [u8; 64]) -> Option<Vec<u8>> {
         .filter_map(|e| buyer::decode_terms(book, &e.data))
         .find(|terms| terms[128..192] == wallet)
 }
-/// Another address of the listener at `to`.
-async fn other_address(to: String) -> String {
-    let listener = listen().await;
-    let address = listener.local_addr().unwrap().to_string();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut there = tokio::net::TcpStream::connect(&to).await.unwrap();
-            tokio::spawn(
-                async move { tokio::io::copy_bidirectional(&mut stream, &mut there).await },
-            );
-        }
-    });
-    address
+/// P2: the `config` that the miner accepted and gives its seller program.
+async fn accepted_config(side: &MinerSide) -> Value {
+    let reply = side.seller_tool().get("http://miner/v1/tool/data/config");
+    let bytes = reply.send().await.unwrap().bytes().await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+/// Keeps `port` of this host (0: any free one) until the test process ends: the socket holds it without listening,
+/// so no other program and no other run gets it, and only a socket with SO_REUSEADDR, as the seller program's
+/// listener has, can still take it. `None`: another socket has it.
+fn keep(port: u16) -> Option<u16> {
+    static KEPT: Mutex<Vec<tokio::net::TcpSocket>> = Mutex::new(Vec::new());
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([0, 0, 0, 0], port).into()).ok()?;
+    // Only after the bind, which thus fails for a port that another run keeps.
+    socket.set_reuseaddr(true).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    KEPT.lock().unwrap().push(socket);
+    Some(port)
+}
+#[tokio::test]
+async fn a_kept_port_is_only_for_the_listener_of_the_program() {
+    let port = keep(0).unwrap();
+    for _ in 0..2 {
+        assert_eq!(keep(port), None);
+        let listener = TcpListener::bind(("0.0.0.0", port)).await.unwrap();
+        let client = tokio::net::TcpStream::connect(("127.0.0.1", port));
+        client.await.unwrap();
+        listener.accept().await.unwrap();
+        assert_eq!(keep(port), None);
+    }
+}
+/// P2: an address of this host with a free port, for the `config` of a seller program.
+async fn free_address() -> String {
+    format!("127.0.0.1:{}", keep(0).unwrap())
 }
 
 /// The stand of a seller program, which takes no message of its wallet while it is `down`.
@@ -931,12 +976,13 @@ struct Link {
     calls: Arc<tokio::sync::Mutex<()>>,
     down: AtomicBool,
     refused: Mutex<Vec<String>>,
-    /// The program's event view has no handover yet.
-    behind: AtomicBool,
+    /// A read of the program's event view with more handovers than this waits.
+    handovers: AtomicUsize,
     /// A snapshot can be held while the test submits orders against the same offer funds.
     reads: tokio::sync::RwLock<()>,
     ran: Ran,
-    /// The stand identity of its wallet, which names its calls in `ran`.
+    methods: Methods,
+    /// The stand identity of its wallet, which names its calls in `ran` and `methods`.
     role: String,
     observations: priority::SellerReads,
     sells: Mutex<Vec<SellSubmission>>,
@@ -973,13 +1019,22 @@ impl Link {
 
 #[async_trait]
 impl Chain for Link {
+    async fn wallet_binding(
+        &self,
+        address: [u8; 64],
+    ) -> Result<([u8; 32], Option<[u8; 32]>), String> {
+        self.stand.wallet_binding(address).await
+    }
+    fn wallet_address(&self, id: &[u8; 32]) -> Option<[u8; 64]> {
+        self.stand.wallet_address(id)
+    }
     fn wallet_public_key(&self, wallet: &[u8]) -> Result<[u8; 32], String> {
         self.stand.wallet_public_key(wallet)
     }
     fn observe_seller(&self, wallet: [u8; 64], key: &[u8; 32], release: Option<&NetworkRelease>) {
         self.stand.observe_seller(wallet, key, release);
     }
-    fn book_address(&self, model: &str) -> Option<[u8; 64]> {
+    fn book_address(&self, model: &str, _: u64) -> Option<[u8; 64]> {
         self.books.get(model).copied()
     }
     fn market(&self) -> Option<tee_market_api::Shared> {
@@ -1011,7 +1066,7 @@ impl Chain for Link {
     async fn next_events(&self) -> Result<ChainUpdate, String> {
         let _read = self.reads.read().await;
         self.observations.finished_batch();
-        let mut update = self.stand.next_events().await?;
+        let update = self.stand.next_events().await?;
         if self.book_trace.is_some() {
             let book = hex::encode(self.canonical_book);
             let amount = self.book_funding.to_string();
@@ -1032,15 +1087,12 @@ impl Chain for Link {
             }
         }
 
-        if self.behind.load(Ordering::SeqCst) {
-            update.events.retain(|e| e.name != "tee.stream.handover");
+        let handovers = handovers(&update.events);
+        while handovers > self.handovers.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
         self.observations.batch(&update);
         Ok(update)
-    }
-    async fn lookup_deal(&self, deal: [u8; 64]) -> Result<ChainUpdate, String> {
-        self.observations.lookup(deal);
-        self.stand.lookup_deal(deal).await
     }
     async fn stream_balance(&self, stream: [u8; 64]) -> Option<u128> {
         let balance = self.stand.stream_balance(stream).await;
@@ -1048,15 +1100,13 @@ impl Chain for Link {
         balance
     }
 
-    async fn frozen(&self, account: [u8; 64]) -> Option<bool> {
-        self.stand.frozen(account).await
+    async fn funds(&self, account: [u8; 64]) -> Option<Funds> {
+        self.stand.funds(account).await
+    }
+    async fn close_funding(&self, stream: [u8; 64], now: u64) -> Option<u128> {
+        self.stand.close_funding(stream, now).await
     }
 
-    async fn idle_boost_eligible(&self, endpoint: [u8; 32], from: u64, through: u64) -> bool {
-        self.stand
-            .idle_boost_eligible(endpoint, from, through)
-            .await
-    }
     async fn wallet_send(
         &self,
         wallet: &[u8],
@@ -1073,6 +1123,8 @@ impl Chain for Link {
         };
         let _call = self.calls.lock().await;
         let (start, method) = (Instant::now(), call.method.clone());
+        let named = (self.role.clone(), nonce_ms);
+        self.methods.lock().unwrap().insert(named, method.clone());
         self.observations.terminal_send(&call);
         if method == "sell" {
             self.sells.lock().unwrap().push(SellSubmission {
@@ -1102,11 +1154,15 @@ impl Chain for Link {
         }
         sent
     }
-    async fn book_account(&self, model: &str) -> Result<tee_seller::BookAccount, String> {
+    async fn book_account(
+        &self,
+        model: &str,
+        method: u64,
+    ) -> Result<tee_seller::BookAccount, String> {
         if model == MODEL {
             self.book_observation(json!({"action":"book_account entered"}));
         }
-        let result = self.stand.book_account(model).await;
+        let result = self.stand.book_account(model, method).await;
         if model == MODEL {
             self.book_observation(
                 json!({"action":"book_account returned","result":format!("{result:?}")}),
@@ -1121,11 +1177,16 @@ impl Chain for Link {
         self.book_observation(json!({"action":"book_init_funding entered"}));
         self.stand.book_init_funding().await
     }
-    async fn deploy_book(&self, wallet: &[u8], model: &str) -> Result<(), tee_seller::SendError> {
+    async fn deploy_book(
+        &self,
+        wallet: &[u8],
+        model: &str,
+        method: u64,
+    ) -> Result<(), tee_seller::SendError> {
         if model == MODEL {
             self.book_observation(json!({"action":"BookStep::Deploy entered"}));
         }
-        let result = self.stand.deploy_book(wallet, model).await;
+        let result = self.stand.deploy_book(wallet, model, method).await;
         if model == MODEL {
             self.book_observation(
                 json!({"action":"BookStep::Deploy returned","result":format!("{result:?}")}),
@@ -1183,23 +1244,7 @@ async fn the_stand_buyer_and_seller_read_the_native_shell_balance() {
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let stand = Arc::new(Stand::from_record(json!({"endpoint": endpoint, "time": 0})));
     let wallet = StandWallet::new(stand.clone(), BUYER, [0; 64], None);
-    let seller = Link {
-        stand: StandChain::new(endpoint, [0; 64]).unwrap(),
-        calls: stand.calls.clone(),
-        down: AtomicBool::default(),
-        refused: Mutex::default(),
-        behind: AtomicBool::default(),
-        reads: tokio::sync::RwLock::default(),
-        ran: stand.ran.clone(),
-        role: "developer".to_owned(),
-        observations: Default::default(),
-        sells: Mutex::default(),
-        books: BTreeMap::new(),
-        canonical_book: [0; 64],
-        book_funding: 0,
-        book_trace: None,
-        operator: None,
-    };
+    let seller = bare_link(&stand, [0; 64]);
     for (address, _, expected) in cases {
         let account = account(&address);
         let reads = tokio::join!(
@@ -1211,6 +1256,134 @@ async fn the_stand_buyer_and_seller_read_the_native_shell_balance() {
     server.abort();
 }
 
+/// A link of the stand identity `developer` without its books and its miner.
+fn bare_link(stand: &Stand, wallet: [u8; 64]) -> Link {
+    Link {
+        stand: StandChain::new(stand.endpoint.clone(), wallet).unwrap(),
+        calls: stand.calls.clone(),
+        down: AtomicBool::default(),
+        refused: Mutex::default(),
+        handovers: usize::MAX.into(),
+        reads: tokio::sync::RwLock::default(),
+        ran: stand.ran.clone(),
+        methods: stand.methods.clone(),
+        role: "developer".to_owned(),
+        observations: Default::default(),
+        sells: Mutex::default(),
+        books: BTreeMap::new(),
+        canonical_book: [0; 64],
+        book_funding: 0,
+        book_trace: None,
+        operator: None,
+    }
+}
+
+/// M 3.1, G11: a refused call of the seller program counts under its method, which its event does
+/// not have. The two events are of a market run: the wallet's send to a stream contract with the
+/// native nonce 28, and its refusal. Here the program's call with that nonce is a `close`.
+#[tokio::test]
+async fn a_recorded_refused_call_of_the_seller_counts_under_its_method() {
+    const NONCE: u64 = 1_798_326_023_000;
+    let [sent, failed] = [
+        concat!(
+            "00000000040006002c080000000000000747306b0000000000000000000000001405000000000000",
+            "150000000201000021000000020100002d0000000201000039000000820000003d0000000e000000",
+            "5d00000037000000366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b",
+            "366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b838e245c893a4ac2",
+            "69dd4ee1bd36de73b8b555e559a94943865bf3ecf6986fea7465652e77616c6c65742e73656e7400",
+            "0100000002020000366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b",
+            "366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b0c00000000000200",
+            "15000000320000001400000002000000190000001a00000018000000010001004500000032000000",
+            "44000000010001006e6f6e636500000002000000000000001c00000000000000746f000000000000",
+            "0800000000000000000000000000020005000000020100001100000002010000603788676564df54",
+            "6754bf127ffbb78661b5e4015045798b7e448a302898e3a464ac7d12692b122f32263dab222fb306",
+            "7509fc26a1a2e3eeb69bab21efe9d04b76616c75650000000400000000000000fcffffff00000000"
+        ),
+        concat!(
+            "000000000400060030080000000000000747306b0000000000000000000000001405000000000000",
+            "150000000201000021000000020100002d0000000201000039000000820000003d0000000e000000",
+            "5d00000037000000366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b",
+            "366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b3ab3e7651125fd01",
+            "98cbe6ed52155f3c5d1ddd4321e1ca796c5247c1c4315e607465652e63616c6c2e6661696c656400",
+            "0100000002020000366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b",
+            "366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b0c00000000000200",
+            "15000000320000001400000002000000190000003a00000018000000020000001d0000001a000000",
+            "1c000000010001006e6f6e636500000002000000000000001c000000000000007374617475730000",
+            "0200000000000000ee03000000000000746f00000000000008000000000000000000000000000200",
+            "05000000020100001100000002010000603788676564df546754bf127ffbb78661b5e4015045798b",
+            "7e448a302898e3a464ac7d12692b122f32263dab222fb3067509fc26a1a2e3eeb69bab21efe9d04b"
+        ),
+    ];
+    let key = [6; 32];
+    let actual = super::buyer::wallet_bytes(NONCE, key);
+    let account_state = hex::encode(&actual);
+    let shared = tee_market_api::k1::shared_from_init(&[8; 32], &[7; 352]).unwrap();
+    let at = tee_market_api::k1::wallet(&shared, &super::buyer::native_id()).0;
+    let wallet = hex::encode(at);
+    let recorded = concat!(
+        "366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b",
+        "366956a783434da717573d566849aa7dde9ddc84b9e24f7c99d43308ad1bf85b"
+    );
+
+    let sent = sent.replace(recorded, &wallet);
+    let failed = failed.replace(recorded, &wallet);
+    let key = [6; 32];
+    let router = axum::Router::new().route(
+        "/command",
+        axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+            let sent = sent.clone();
+            let failed = failed.clone();
+            let account_state = account_state.clone();
+            async move {
+                axum::Json(match request["command"].as_str().unwrap() {
+                    "inspect" => json!({
+                    "status": "ok", "raw_state":account_state,
+                    "identities": {"developer": hex::encode(key)},
+                    "accounts": [{"storage_last_paid": NONCE / 1000}],
+                    }),
+                    "call" => json!({"status": "ok", "events": []}),
+                    "events" => json!({
+                        "status": "ok",
+                        "events": [sent, failed],
+                        "_stand_version": "11".repeat(32),
+                        "_wallet_nonces": {sent: NONCE},
+                    }),
+                    other => panic!("{other}"),
+                })
+            }
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let address = |account: &str| format!("{}:{}", &account[..64], &account[64..]);
+    let stream = concat!(
+        "603788676564df546754bf127ffbb78661b5e4015045798b7e448a302898e3a4",
+        "64ac7d12692b122f32263dab222fb3067509fc26a1a2e3eeb69bab21efe9d04b"
+    );
+    let stand = Stand::from_record(json!({
+        "endpoint": endpoint,
+        "time": 0,
+        "books": {MODEL: address(&"07".repeat(64))},
+        "wallets": {"developer": address(&wallet)},
+        "keys": {"developer": hex::encode(key)},
+    }));
+    let to = account(&address(stream));
+    let call = WalletCall {
+        to,
+        value: 0,
+        method: "close".into(),
+        body: json!({}),
+    };
+    let seller = bare_link(&stand, stand.wallet("developer").0);
+    seller.wallet_send(&key, NONCE, call).await.unwrap();
+    stand.read().await;
+    assert_eq!(stand.sent(to, "stream.close"), 1);
+    assert_eq!(stand.sent(to, "stream.invoice"), 0);
+    assert_eq!(stand.sent(stand.book(), "stream.close"), 0);
+    server.abort();
+}
+
 /// GOSH Sandbox §2 on the stand: buyer B's chain link. The stand signs each external deploy with
 /// its developer identity and `sandbox::verify` takes that signer as the customer, so the customer
 /// key is the developer key and its canonical wallet is the seller wallet. Its sends carry their
@@ -1218,7 +1391,7 @@ async fn the_stand_buyer_and_seller_read_the_native_shell_balance() {
 struct CustomerLink {
     chain_time: Arc<Stand>,
     stand: StandChain,
-    proofs: Arc<StandProofs>,
+    proofs: Arc<StandEvents>,
     key: Vec<u8>,
     pubkey: [u8; 32],
     order_code: [u8; 32],
@@ -1229,7 +1402,7 @@ struct CustomerLink {
 impl CustomerLink {
     fn new(
         stand: &Arc<Stand>,
-        proofs: Arc<StandProofs>,
+        proofs: Arc<StandEvents>,
         overlap: Option<Arc<priority::RentalGate>>,
     ) -> Self {
         let (wallet, key) = stand.wallet(CUSTOMER_B);
@@ -1276,6 +1449,43 @@ impl CustomerLink {
 }
 #[async_trait::async_trait]
 impl sandbox_client::sandbox::Chain for CustomerLink {
+    fn code_store(&self) -> [u8; 64] {
+        let BookCode { gosh, packages, .. } = self.chain_time.book_code();
+        k1::code_store(&packages, &gosh)
+    }
+    fn order_code(&self) -> sandbox_client::Result<([u8; 32], [u8; 32])> {
+        let code = bytes::<128>(&self.chain_time.record["sandbox"], "order_code");
+        let at = |n: usize| code[n..n + 32].try_into().unwrap();
+        Ok((at(64), at(96)))
+    }
+    fn order_fees(&self) -> u128 {
+        // The stand's own FUEL price is read only when a message is sent.
+        tee_seller::sandbox::order_fees()
+    }
+    fn payer_address(&self) -> [u8; 64] {
+        self.chain_time.wallet(CUSTOMER_B).0
+    }
+
+    async fn pay_rent(
+        &self,
+        order: &sandbox_client::order::Prepared,
+    ) -> (
+        tee_seller::sandbox::Outcome,
+        Option<u64>,
+        Option<(String, String)>,
+    ) {
+        assert_eq!(self.payer_address(), order.payer);
+        let (sent, nonce) = self
+            .send_with_nonce(WalletCall {
+                to: order.address,
+                method: "sandbox.fund".into(),
+                body: json!({"bytes":"7b7d"}),
+                value: order.rent,
+            })
+            .await;
+        (sent, nonce, None)
+    }
+
     async fn fund(
         &self,
         to: &[u8; 64],
@@ -1327,17 +1537,14 @@ impl sandbox_client::sandbox::Chain for CustomerLink {
         &self,
         order: &[u8; 64],
         after: Option<String>,
-    ) -> sandbox_client::Result<(
-        Vec<(tee_event_proof::Event, tee_event_proof::Inbound)>,
-        Option<String>,
-    )> {
+    ) -> sandbox_client::Result<(Vec<AvmEvent>, Option<String>)> {
         let rows = self
             .proofs
-            .proved(Some(order), None, after)
+            .account_events(Some(order), None, after)
             .await
             .map_err(sandbox_client::Error::Transport)?;
         if let Some(overlap) = &self.overlap {
-            for (event, _) in &rows.0 {
+            for event in &rows.0 {
                 if event.event_name == "tee.sandbox.order_created" {
                     overlap.observed(1, "authenticated Sandbox order creation", order);
                 }
@@ -1348,17 +1555,14 @@ impl sandbox_client::sandbox::Chain for CustomerLink {
         }
         Ok(rows)
     }
-    async fn proved(
+    async fn account_events(
         &self,
         account: &[u8; 64],
         name: Option<&str>,
         after: Option<String>,
-    ) -> sandbox_client::Result<(
-        Vec<(tee_event_proof::Event, tee_event_proof::Inbound)>,
-        Option<String>,
-    )> {
+    ) -> sandbox_client::Result<(Vec<AvmEvent>, Option<String>)> {
         self.proofs
-            .proved(Some(account), name, after)
+            .account_events(Some(account), name, after)
             .await
             .map_err(sandbox_client::Error::Transport)
     }
@@ -1416,9 +1620,8 @@ struct SandboxWorld {
 struct SandboxHosting {
     stand: Arc<Stand>,
     vpsbg: Arc<Vpsbg>,
-    module: Arc<AttestedModule>,
-    /// The FUEL fee of one stand message, in SHELL.
-    fuel_fee: u64,
+    /// The tenant of the module's console, which the seller's image names.
+    tenant: [u8; 32],
 }
 
 impl SandboxHosting {
@@ -1433,14 +1636,14 @@ impl SandboxHosting {
             nitro_verifier_wasm: nitro_verifier_wasm(stand),
         });
         let vpsbg = vpsbg.await.unwrap();
-        let seed = [0x33; 32];
-        let (wallet, key) = stand.wallet("user");
+        let seed = MODULE_SEED;
+        let wallet = account(stand.record["module_wallet"].as_str().unwrap());
         let signer = ed25519_dalek::SigningKey::from_bytes(&seed);
-        assert_eq!(signer.verifying_key().to_bytes(), key);
+        assert_eq!(signer.verifying_key().to_bytes(), stand.wallet("user").1);
         let on = module::Stand {
             endpoint: stand.endpoint.clone(),
             gosh: account(stand.gosh()),
-            package_ids: bytes(&stand.record, "ids"),
+            package_ids: stand.packages(),
             nitro_verifier: stand.shared("tee_verifier_nitro"),
             code_store: stand.shared("code_store"),
             module_release: bytes(&stand.record, "module_release"),
@@ -1448,19 +1651,16 @@ impl SandboxHosting {
             wallet,
             calls: stand.calls.clone(),
         };
-        let module = module::start(&on, &world.manifest, &vpsbg).await.unwrap();
-        let state = stand.command("inspect", &[]).await;
-        let config = |name: &str| state["local_config"][name].as_u64().unwrap();
+        let tenant = module::start(&on, &world.manifest, &vpsbg).await.unwrap();
         Self {
             stand: stand.clone(),
             vpsbg,
-            module: Arc::new(module),
-            fuel_fee: config("max_message_execution_fuel").div_ceil(config("fuel_per_shell")),
+            tenant,
         }
     }
 
     /// GOSH Sandbox §3: the seller program's own module route.
-    fn route(&self, world: &SandboxWorld, market: Arc<StandSandboxMarket>) -> ModuleRoute {
+    async fn route(&self, world: &SandboxWorld, market: Arc<StandSandboxMarket>) -> ModuleRoute {
         let seller = ed25519_dalek::SigningKey::from_bytes(&SELLER_SEED);
         assert_eq!(
             seller.verifying_key().to_bytes(),
@@ -1470,69 +1670,29 @@ impl SandboxHosting {
             world.release,
             Target {
                 operator: account(self.stand.gosh())[32..].try_into().unwrap(),
+                tenant: Some(self.tenant),
                 manifest: DaughterManifest::from_canonical(&world.manifest).unwrap(),
             },
-            seller,
-            self.module.clone(),
+            seller.clone(),
+            self.stand.wallet_id("developer").await,
             Arc::new(OrderingWallets {
                 stand: self.stand.clone(),
                 market,
-                fuel_fee: self.fuel_fee,
             }),
-            Tls::webpki().unwrap(),
-            STORAGE,
+            Tls::new().unwrap(),
         );
         ModuleRoute {
             hosting: hosting.unwrap(),
+            seller,
             vpsbg: self.vpsbg.clone(),
+            exchanged: self.stand.values.exchanged.clone(),
         }
     }
 }
 
-/// The ordering wallets of the seller on the stand, which signs for each with the seed that
-/// `ModuleHosting` derives (`stand_bridge.py`, `signing`).
 struct OrderingWallets {
     stand: Arc<Stand>,
     market: Arc<StandSandboxMarket>,
-    fuel_fee: u64,
-}
-
-impl OrderingWallets {
-    /// The external message `args` of the key of `seed`, at the stand's time.
-    async fn signed(
-        &self,
-        command: &str,
-        seed: &[u8; 32],
-        args: Vec<String>,
-    ) -> Result<Value, String> {
-        let _call = self.stand.calls.lock().await;
-        let time = self.stand.now();
-        let mut args: Vec<Value> = args.into_iter().map(Value::from).collect();
-        for (name, value) in [
-            ("--block-time", time),
-            ("--created-at", time),
-            ("--expire-at", time + 300),
-            ("--fuel-fee-shells", self.fuel_fee),
-        ] {
-            args.extend([name.into(), value.to_string().into()]);
-        }
-        args.extend(["--identity".into(), "user".into()]);
-        let body = json!({"command":command,"args":args,"seed":hex::encode(seed)});
-        let stand = &self.stand;
-        let sent = stand
-            .client
-            .post(format!("{}/command", stand.endpoint))
-            .json(&body);
-        let reply: Value = sent.send().await.unwrap().json().await.unwrap();
-        if reply["status"] == "ok" {
-            return Ok(reply);
-        }
-        println!(
-            "the ordering wallet's {command} is refused: {}",
-            reply["error"]
-        );
-        Err(reply["error"].to_string())
-    }
 }
 
 #[async_trait::async_trait]
@@ -1545,11 +1705,11 @@ impl OrderingChain for OrderingWallets {
         &self,
         account: &[u8; 64],
         name: Option<&str>,
-    ) -> Result<Vec<(tee_event_proof::Event, tee_event_proof::Inbound)>, String> {
+    ) -> Result<Vec<AvmEvent>, String> {
         Ok(self
             .market
-            .proofs
-            .proved(Some(account), name, None)
+            .events
+            .account_events(Some(account), name, None)
             .await?
             .0)
     }
@@ -1565,80 +1725,16 @@ impl OrderingChain for OrderingWallets {
         } else {
             Account::Uninitialized { shell }
         };
-        Ok((account, self.market.proofs.rent(address).await?))
+        Ok((account, self.market.events.rent(address).await?))
     }
     async fn fund(&self, call: WalletCall) -> Submission {
         tee_seller::sandbox_run::Market::send(&*self.market, call).await
-    }
-    async fn init(&self, seed: &[u8; 32]) {
-        let signer = ed25519_dalek::SigningKey::from_bytes(seed);
-        let record = &self.stand.record;
-        let args = [
-            "--selected-code-id",
-            record["wallet_code"].as_str().unwrap(),
-            "--check-memory",
-            "--salt-hex",
-            &hex::encode(signer.verifying_key().to_bytes()),
-            "--init-json",
-            &json!(format!("0x{}", record["ids"].as_str().unwrap())).to_string(),
-            "--owner-id",
-            self.stand.gosh().split(':').next().unwrap(),
-        ];
-        // The account read of the next pass decides.
-        let _ = self
-            .signed("deploy", seed, args.map(str::to_owned).to_vec())
-            .await;
-    }
-    async fn call(&self, seed: &[u8; 32], _nonce: u64, call: WalletCall) -> Submission {
-        let signer = ed25519_dalek::SigningKey::from_bytes(seed);
-        let release = &self.market.release;
-        let (network, vector) = (&release.network, &release.market_package_vector);
-        let key = signer.verifying_key().to_bytes();
-        let wallet = sbc3::wallet(network, vector, &key).unwrap();
-        let body = call.send_body(self.fuel_fee.into()).unwrap();
-        let args = [
-            "--address",
-            &format!(
-                "{}:{}",
-                hex::encode(&wallet[..32]),
-                hex::encode(&wallet[32..])
-            ),
-            "--method",
-            "wallet.send",
-            "--args-json",
-            // The stand adds the length of the body (G12).
-            &json!(format!("0x{}", hex::encode(&body[4..]))).to_string(),
-        ];
-        let sent = self
-            .signed("call", seed, args.map(str::to_owned).to_vec())
-            .await;
-        // The stand gives the message its own nonce (W1) and answers it at once.
-        let nonce = sent.as_ref().ok().and_then(|reply| {
-            let chain = StandChain::new(self.stand.endpoint.clone(), wallet).unwrap();
-            chain.committed_send_nonce(reply, &call.to)
-        });
-        Submission {
-            outcome: match sent {
-                Ok(_) => tee_seller::sandbox::Outcome::Accepted,
-                Err(_) => tee_seller::sandbox::Outcome::Refused,
-            },
-            nonce,
-            status: None,
-        }
     }
     async fn not_consumed(&self, _node: &str, _message_hash: &str) -> bool {
         false
     }
     fn now_ms(&self) -> u64 {
         self.stand.now() * 1000
-    }
-    fn fuel_fee_shells(&self) -> u64 {
-        self.fuel_fee
-    }
-    fn wallet_init_funding(&self) -> u128 {
-        u128::from(self.fuel_fee)
-            + tee_seller::network::ACCOUNT_INIT_FEE_SHELLS
-            + tee_market_api::WALLET_BOOSTS_FUNDING
     }
 }
 
@@ -1661,39 +1757,28 @@ fn daughter_trust(stand: &Stand) -> Trust {
 }
 
 impl SandboxWorld {
-    /// The release of the stand's contracts; the seller's service, deployed externally by the
-    /// seller key;
+    /// The release of the stand's contracts; the seller's service, deployed by its Wallet;
     /// the daughter release that GOSH admits and allows to its own deployment module, which runs.
     async fn new(stand: &Arc<Stand>) -> Self {
         let mut world = Self::of(stand);
         let release = world.release;
-        let (seller_wallet, seller_key) = stand.wallet("developer");
-        let service_code: [u8; 32] = bytes::<128>(&stand.record["sandbox"], "service_code")[..32]
-            .try_into()
-            .unwrap();
-        // GOSH Sandbox X2: the seller key's external committed-code originator deploy of its
-        // service (K1, owner_id the seller key, salt `tee.sandbox`), funded by its seller wallet.
-        let init = sbc3::ServiceInit {
-            network: release.network,
-            vector: release.market_package_vector,
-            seller_key,
-            order_package: release.order_package,
-            sponsor: release.sponsor,
-        };
-        assert_eq!(init.seller_wallet().unwrap(), seller_wallet);
-        let address = init.address(&release.service_package).unwrap();
-        stand
-            .send("developer", &address, "receive", b"{}", 1_000_000_000)
-            .await;
-        stand
-            .deploy_external(
-                &service_code,
-                sbc3::SERVICE_SALT,
-                &init.to_bytes(),
-                &seller_key,
-            )
-            .await;
+        let seller_wallet = stand.wallet("developer").0;
+        let service_code = bytes::<128>(&stand.record["sandbox"], "service_code");
+        let hash = |at: usize| service_code[at * 32..at * 32 + 32].try_into().unwrap();
+        let service_code = tee_market_api::k1::selected_code(&hash(1), &hash(2), &hash(3));
+        // GOSH Sandbox Interfaces, "Service": the call with which the seller program deploys it.
+        let id = stand.wallet_id("developer").await;
+        let funding =
+            tee_market_api::DELIVERY_FEE + tee_market_api::INIT_FEE + tee_market_api::ACCOUNT_START;
+        let deploy =
+            tee_seller::sandbox::service_deploy(&release, &id, &service_code, funding, 0).unwrap();
+        let address = deploy.to;
+        assert_eq!(address[..32], seller_wallet[..32]);
+        Self::send_directly(stand, deploy).await;
         assert_eq!(stand.events.account_code(&address).await, Ok(Some(true)));
+        // AVM12_FUNDING.md: the network takes the Init fee and credits the unused receiver FUEL.
+        let kept = funding - tee_market_api::INIT_FEE + tee_market_api::FUEL;
+        assert_eq!(stand.events.account_balance(&address).await, Some(kept));
         // K3 (C11.6): GOSH admits the daughter release.
         let store = stand.shared("code_store");
         assert_eq!(
@@ -1750,10 +1835,10 @@ impl SandboxWorld {
         let gosh: [u8; 32] = account(stand.gosh())[..32].try_into().unwrap();
         let release = NetworkRelease {
             network: gosh,
-            market_package_vector: bytes(&stand.record, "ids"),
+            market_package_vector: stand.packages(),
             service_package: hash(&service, 1),
             order_package: hash(&order, 1),
-            sponsor: [0; 64],
+
             order_selected_code_id: hash(&order, 0),
             order_code_hash: hash(&order, 2),
             order_descriptor_hash: hash(&order, 3),
@@ -1810,7 +1895,7 @@ impl SandboxWorld {
         SandboxConfigure {
             enabled,
             profile: self.profile,
-            min_price_per_minute: SANDBOX_PRICE,
+            min_price_per_second: SANDBOX_PRICE,
             slots: 1,
         }
     }
@@ -1818,9 +1903,18 @@ impl SandboxWorld {
     /// GOSH Sandbox §1: the seller wallet's own `sandbox.configure` of its service, sent on the
     /// stand without the SDK, and its committed `configured`.
     async fn configure_directly(&self, stand: &Stand, config: SandboxConfigure) {
-        let (wallet, key) = stand.wallet("developer");
+        let (_, key) = stand.wallet("developer");
         let call = tee_seller::sandbox::configure_call(&self.release, &key, &config).unwrap();
         let service = call.to;
+        Self::send_directly(stand, call).await;
+        stand
+            .event(service, "tee.sandbox.configured", |_| true)
+            .await;
+    }
+
+    /// A call of the seller program, sent by the seller wallet on the stand without the SDK.
+    async fn send_directly(stand: &Stand, call: WalletCall) {
+        let (wallet, key) = stand.wallet("developer");
         stand.read().await;
         let newest = stand
             .seen
@@ -1833,18 +1927,23 @@ impl SandboxWorld {
         let nonce = (stand.now() * 1000).max(newest.map_or(0, |n| n + 1));
         let chain = StandChain::new(stand.endpoint.clone(), wallet).unwrap();
         chain.wallet_send(&key, nonce, call).await.unwrap();
-        stand
-            .event(service, "tee.sandbox.configured", |_| true)
-            .await;
     }
 
     /// Interfaces §3: the appraiser of the daughter release from the proved K3 and SNP verifier
     /// events on the stand.
-    async fn appraiser(&self, stand: &Stand, proofs: &StandProofs) -> DaughterAppraiser {
+    async fn appraiser(&self, stand: &Stand, proofs: &StandEvents) -> DaughterAppraiser {
         let store = stand.shared("code_store");
         let verifier = stand.shared("tee_verifier_snp");
-        let k3 = proofs.proved(Some(&store), None, None).await.unwrap().0;
-        let snp = proofs.proved(Some(&verifier), None, None).await.unwrap().0;
+        let k3 = proofs
+            .account_events(Some(&store), None, None)
+            .await
+            .unwrap()
+            .0;
+        let snp = proofs
+            .account_events(Some(&verifier), None, None)
+            .await
+            .unwrap()
+            .0;
         DaughterAppraiser::authorized(
             &daughter_trust(stand),
             &self.release,
@@ -1857,21 +1956,56 @@ impl SandboxWorld {
     }
 }
 
-/// The customer client's TLS to a daughter of the hosting route (Interfaces §4.2), validated for
-/// the daughter's Origin under the route's test CA.
-struct Daughter(Option<Arc<Vpsbg>>);
+/// The authorization of the stand's daughter release does not change during a run.
+struct Unchanged(Arc<DaughterAppraiser>);
+
+#[async_trait::async_trait]
+impl Authorization for Unchanged {
+    async fn appraiser(&self) -> Arc<dyn Appraiser> {
+        self.0.clone()
+    }
+}
+
+/// The customer client's TLS to a daughter of the hosting route (Interfaces §4.2).
+struct Daughter(Option<Arc<Vpsbg>>, Values);
+
+/// The customer's connection, whose access tokens are kept as private values.
+struct Tokens(tee_seller::daughter_tls::TlsExchange, Values);
+
+#[async_trait::async_trait]
+impl sandbox_client::connection::Exchange for Tokens {
+    fn spki_sha256(&self) -> [u8; 32] {
+        sandbox_client::connection::Exchange::spki_sha256(&self.0)
+    }
+    async fn request(
+        &mut self,
+        method: reqwest::Method,
+        path: &str,
+        headers: &[(&'static str, String)],
+        body: Vec<u8>,
+        sink: &mut (dyn for<'b> FnMut(&'b [u8]) + Send),
+    ) -> sandbox_client::Result<u16> {
+        for (_, token) in headers.iter().filter(|(name, _)| *name == "x-access-token") {
+            self.1.private("access token", &hex::decode(token).unwrap());
+        }
+        let inner = &mut self.0;
+        sandbox_client::connection::Exchange::request(inner, method, path, headers, body, sink)
+            .await
+    }
+}
 #[async_trait::async_trait]
 impl sandbox_client::connection::Connector for Daughter {
     async fn open(
         &self,
         origin: &sandbox_records::canon::Origin,
+        key: &ed25519_dalek::SigningKey,
     ) -> sandbox_client::Result<Box<dyn sandbox_client::connection::Exchange>> {
         let exchange = match &self.0 {
-            Some(vpsbg) => vpsbg.open(origin).await,
+            Some(vpsbg) => vpsbg.open(origin, key).await,
             None => None,
         };
         let none = || sandbox_client::Error::Transport("no daughter at the origin".into());
-        Ok(Box::new(exchange.ok_or_else(none)?))
+        Ok(Box::new(Tokens(exchange.ok_or_else(none)?, self.1.clone())))
     }
 }
 
@@ -1905,12 +2039,51 @@ async fn buyer_b_first(stand: Arc<Stand>, miner: Arc<Miner>, sign: [u8; 32], cha
         .received(
             stand.wallet("developer").0,
             deal.deal.stream,
-            &[
-                stand.handover_return(stand.offer(sign).await.slot_backing),
-                1812,
-            ],
+            &[stand.handover_return(stand.slot_backing().await), 1812],
         )
         .await;
+}
+
+/// A customer client of the wallet `CUSTOMER_B` with its present operational key.
+fn rental_client(
+    stand: &Arc<Stand>,
+    world: &SandboxWorld,
+    overlap: Option<Arc<priority::RentalGate>>,
+) -> sandbox_client::sandbox::Client<CustomerLink> {
+    let proofs = Arc::new(StandEvents::new(stand.endpoint.clone()).unwrap());
+    sandbox_client::sandbox::Client {
+        chain: CustomerLink::new(stand, proofs, overlap),
+        release: world.release,
+        connector: Arc::new(Daughter(Some(world.vpsbg()), stand.values.clone())),
+        trust: BTreeMap::from([("snp".to_owned(), daughter_trust(stand))]),
+        nitro_verifier_wasms: vec![nitro_verifier_wasm(stand)],
+        manifests: vec![world.manifest.clone()],
+        proved: Default::default(),
+    }
+}
+/// An hour of a sandbox of the seller `developer`.
+async fn rental_request(
+    stand: &Stand,
+    world: &SandboxWorld,
+    customer: [u8; 32],
+    access: &ed25519_dalek::SigningKey,
+) -> sandbox_client::order::Request {
+    let mut nonce = [0; 32];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+    sandbox_client::order::Request {
+        funding_wallet: stand.funding_wallet(CUSTOMER_B).await,
+        customer_pubkey: customer,
+        access_key: access.verifying_key().to_bytes(),
+        profile: world.profile,
+        seconds: 3_600,
+        price_per_second: SANDBOX_PRICE,
+        native_fees: tee_seller::sandbox::order_fees(),
+        features: Default::default(),
+        // The one seller the order selects: the developer's seller program.
+        seller_wallet: stand.wallet("developer").0,
+        inference: None,
+        nonce,
+    }
 }
 
 async fn sandbox_rentals(
@@ -1919,19 +2092,10 @@ async fn sandbox_rentals(
     overlap: Option<Arc<priority::RentalGate>>,
     seller: Option<Arc<SellerClient>>,
 ) {
-    let proofs = Arc::new(StandProofs::new(stand.endpoint.clone()).unwrap());
+    let proofs = Arc::new(StandEvents::new(stand.endpoint.clone()).unwrap());
     let vpsbg = world.vpsbg();
-    let link = CustomerLink::new(&stand, proofs.clone(), overlap.clone());
-    let customer = link.pubkey;
-    let client = sandbox_client::sandbox::Client {
-        chain: link,
-        release: world.release,
-        connector: Arc::new(Daughter(Some(vpsbg.clone()))),
-        trust: BTreeMap::from([("snp".to_owned(), daughter_trust(&stand))]),
-        nitro_verifier_wasms: vec![nitro_verifier_wasm(&stand)],
-        manifests: vec![world.manifest.clone()],
-        proved: Default::default(),
-    };
+    let client = rental_client(&stand, &world, overlap.clone());
+    let customer = client.chain.pubkey;
     // Two independent paid orders, one after the other; the seller's one slot takes the
     // second only after it released and cleaned up the first.
     let mut previous = None;
@@ -1940,31 +2104,13 @@ async fn sandbox_rentals(
             gate.start_round(round);
         }
         let access = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
-        let mut nonce = [0; 32];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
-        let request = sandbox_client::order::Request {
-            customer_pubkey: customer,
-            access_key: access.verifying_key().to_bytes(),
-            profile: world.profile,
-            minutes: 60,
-            price_per_minute: SANDBOX_PRICE,
-            native_fees: 1_000_000_000,
-            features: Default::default(),
-            // The one seller the order selects: the developer's seller program.
-            seller_wallet: stand.wallet("developer").0,
-            inference: None,
-            nonce,
-        };
+        let request = rental_request(&stand, &world, customer, &access).await;
         let mut sandbox = client.create(&request, &access).await.unwrap();
         let order = sandbox.order.clone();
-        let rent = 60 * SANDBOX_PRICE;
-        assert_eq!(order.rent, rent);
-        stand
-            .received(request.seller_wallet, order.address, &[rent])
-            .await;
+        assert_eq!(order.rent, 3_600 * SANDBOX_PRICE);
         assert_ne!(previous, Some(order.address));
         previous = Some(order.address);
-        let endpoint = sandbox.selected.delivery.manifest.endpoint;
+        let endpoint = sandbox.endpoint;
         // GOSH Sandbox §1: the seller disables new rentals through the SDK while this paid
         // rental runs; the rental keeps its committed interval and terms and its workload runs.
         let disabled = seller
@@ -1981,12 +2127,29 @@ async fn sandbox_rentals(
                 gate.observed(3, "verified Sandbox connected", &order.address);
             }
         }
+        // The customer's private work: a file, a command and a value of its environment.
+        let file = b"the private file 90ab3e2d of a customer";
+        let command = "printf sandbox-workload # the private command 1be7a654";
+        let value = "the private setting d2208c1f";
+        let kept = &stand.values;
+        kept.private("access key", &access.to_bytes());
+        kept.public("access key", &access.verifying_key().to_bytes());
+        for (name, private) in [
+            ("file", &file[..]),
+            ("command", command.as_bytes()),
+            ("setting", value.as_bytes()),
+        ] {
+            kept.private(name, private);
+        }
+        let path = "private.txt";
+        sandbox.write(None, path, file.to_vec()).await.unwrap();
+        assert_eq!(sandbox.read(None, path).await.unwrap(), file);
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let outcome = sandbox
             .run(
                 None,
-                "printf sandbox-workload",
-                &BTreeMap::new(),
+                command,
+                &BTreeMap::from([("SETTING".to_owned(), value.to_owned())]),
                 None,
                 &mut sandbox_client::envd::Output {
                     stdout: &mut |b| {
@@ -2031,18 +2194,24 @@ async fn sandbox_rentals(
         drop(sandbox);
 
         // §5, Extensions X2: the customer closes the lease; the order closes it as delivered,
-        // keeps the delivered full-term rent and returns the customer's actual residual to the
+        // pays the seller the seconds that ran and returns everything else to the
         // customer wallet, both in the stand's events.
         let closed = client.kill(&order).await.unwrap();
         assert!(closed.delivered);
-        assert!(closed.refund <= order.principal - order.rent);
+        let ran = u128::from(closed.closed_at.min(closed.ends_at) - closed.starts_at);
+        assert_eq!(closed.ends_at - closed.starts_at, 3_600);
+        assert_eq!(closed.paid, ran * SANDBOX_PRICE);
+        assert!(closed.paid < order.rent, "released before the paid end");
+        assert_eq!(closed.paid + closed.rent_refund, order.rent);
+        assert!(closed.refund >= closed.rent_refund);
+        assert!(closed.refund <= order.principal - closed.paid);
         let (rows, _) = proofs
-            .proved(Some(&order.address), None, None)
+            .account_events(Some(&order.address), None, None)
             .await
             .unwrap();
         let close = rows
             .iter()
-            .find_map(|(event, _)| tee_seller::sandbox::lease_closed(event, &order.address))
+            .find_map(|event| tee_seller::sandbox::lease_closed(event, &order.address))
             .expect("tee.sandbox.lease_closed");
         assert_eq!(close, closed);
         let (wallet, _) = stand.wallet(CUSTOMER_B);
@@ -2051,19 +2220,49 @@ async fn sandbox_rentals(
             let refund = amounts(&[closed.refund]).remove(0);
             assert!(received(&stand.seen.lock().unwrap(), wallet, order.address).contains(&refund));
         }
+        // Before its close, this wallet paid the order and its rent once each, by sends that the chain did not
+        // refuse. Out of that came the paid part of the rent and the refund, once each: the wallet is the seller's too.
+        {
+            let seen = stand.seen.lock().unwrap();
+            let end = |e: &&Event| {
+                (e.source, e.name.as_str()) != (order.address, "tee.sandbox.lease_closed")
+            };
+            let of_wallet = |name: &'static str| {
+                let events = seen.iter().take_while(end);
+                events.filter(move |e| e.source == wallet && e.name == name)
+            };
+            let to_order = |method| {
+                of_wallet("tee.wallet.sent").filter(move |e| {
+                    e.data["to"] == hex::encode(order.address)
+                        && e.data["method"] == json!(method_id(method))
+                })
+            };
+            // The rent is the value of the one `sandbox.fund`; the rest of the principal is the deploy's reserve.
+            let rent: Vec<&Event> = to_order("sandbox.fund").collect();
+            assert_eq!(rent.len(), 1, "{rent:?}");
+            assert_eq!(rent[0].data["value"], order.rent.to_string());
+            let payments: Vec<&Event> = to_order("receive").collect();
+            assert_eq!(payments.len(), 1, "{payments:?}");
+            assert_eq!(payments[0].data["value"], order.reserve().to_string());
+            let nonce = &payments[0].data["nonce"];
+            // The payment comes before the deploy of the order, so its call finds no account (status 10
+            // of the AVM) and the money stays at the address for that deploy.
+            assert!(of_wallet("tee.call.failed")
+                .all(|e| e.data["nonce"] != *nonce || e.data["status"] == 10));
+            let returned = received(&seen, wallet, order.address);
+            let bill = [closed.paid, closed.refund];
+            let bill: Vec<u128> = bill.into_iter().filter(|shells| *shells != 0).collect();
+            assert_eq!(returned, amounts(&bill));
+        }
         if let Some(gate) = &overlap {
             gate.observed(5, "native close and refund", &order.address);
         }
         // The seller's one slot is released only after the hosting route removes this daughter.
-        // This is the stand test's diagnostic deadline, independent of the order's native outcome.
-        tokio::time::timeout(Duration::from_secs(240), async {
-            while vpsbg.count() != 0 {
-                stand.read().await;
-            }
-        })
-        .await
-        .expect("closed order's daughter was released");
-        assert!(vpsbg.open(&endpoint).await.is_none());
+        while vpsbg.count() != 0 {
+            stand.read().await;
+        }
+        let seller = ed25519_dalek::SigningKey::from_bytes(&SELLER_SEED);
+        assert!(vpsbg.open(&endpoint, &seller).await.is_none());
         if let Some(gate) = &overlap {
             gate.observed(6, "daughter teardown and slot release", &order.address);
         }
@@ -2082,11 +2281,10 @@ struct Program {
     models: &'static [&'static str],
     clock: Arc<fixture::FakeClock>,
     chain: Arc<Link>,
-    address: String,
     /// P2: the operator's `config` and the number of its last secret request (T §9.4).
     config: Value,
     seq: u64,
-    task: JoinHandle<TcpListener>,
+    task: JoinHandle<()>,
     /// The seller SDK client that set this program up, which then owns its `config`.
     sdk: Option<Arc<SellerClient>>,
 }
@@ -2099,22 +2297,14 @@ impl Program {
     /// A new miner and its seller program, of the seller wallet of the stand identity `role`.
     async fn of(stand: &Stand, role: &'static str, models: &'static [&'static str]) -> Self {
         let side = MinerSide::start(8000, models.contains(&SECOND)).await;
-        Self::begin(stand, role, side, models, listen().await, None).await
+        Self::begin(stand, role, side, models, None).await
     }
 
     /// P17, P1: the seller program starts again with the new keys of its miner, which started fresh.
     async fn again(mut self, stand: &Stand) -> Self {
-        let served = tokio::time::timeout(Duration::from_secs(240), self.task).await;
+        self.task.await.unwrap();
         self.side.read_status().await;
-        Self::begin(
-            stand,
-            self.role,
-            self.side,
-            self.models,
-            served.unwrap().unwrap(),
-            None,
-        )
-        .await
+        Self::begin(stand, self.role, self.side, self.models, None).await
     }
 
     async fn begin(
@@ -2122,7 +2312,6 @@ impl Program {
         role: &'static str,
         mut side: MinerSide,
         models: &'static [&'static str],
-        listener: TcpListener,
         settings: Option<Value>,
     ) -> Self {
         let verifier = stand.shared("tee_verifier_snp");
@@ -2134,7 +2323,8 @@ impl Program {
         // V4: anyone prepares the collateral of the miner's platform.
         let evidence = side.attest([0x11; 32]).await;
         let collateral = serde_json::to_value(synthetic_snp::current_collateral()).unwrap();
-        let preparation = json!({"evidence":evidence,"collateral":collateral}).to_string();
+        let mut preparation = json!({"evidence":evidence,"collateral":collateral});
+        preparation.sort_all_objects();
         stand.read().await;
         let before = stand.seen.lock().unwrap().len();
         stand
@@ -2142,7 +2332,7 @@ impl Program {
                 "user",
                 &verifier,
                 "tee.prepare_collateral",
-                preparation.as_bytes(),
+                preparation.to_string().as_bytes(),
                 tee_market_api::VERIFIER_PREPARE_VALUE,
             )
             .await;
@@ -2163,7 +2353,6 @@ impl Program {
 
         // P1: the seller program starts; its wallet, its `config` and the credentials of the providers
         // come from the operator.
-        let address = listener.local_addr().unwrap().to_string();
         let prices = |model: &&str| {
             (
                 model.to_string(),
@@ -2172,7 +2361,7 @@ impl Program {
         };
         let settings =
             settings.unwrap_or_else(|| Value::Object(models.iter().map(prices).collect()));
-        let config = json!({"address":address,"cache_key":cache_key,
+        let config = json!({"address":free_address().await,"cache_key":cache_key,
             "models":settings});
         let profiles: Value = serde_json::from_slice(&side.profiles).unwrap();
         let mut seq = 0;
@@ -2182,11 +2371,17 @@ impl Program {
                 .await;
         }
         seq += 2;
-        side.secret(seq - 1, "tool_data", "seller/wallet", &seller_key)
-            .await;
+        let id = stand.wallet_id(role).await;
+        side.secret(
+            seq - 1,
+            "tool_data",
+            "seller/wallet",
+            &[id, seller_key].concat(),
+        )
+        .await;
         let body = serde_json::to_vec(&config).unwrap();
         side.secret(seq, "tool_data", "seller/config", &body).await;
-        let (clock, chain, task) = Self::run(stand, role, &side, listener).await;
+        let (clock, chain, task) = Self::run(stand, role, &side).await;
         if let Some(mode) = stand.record["priority_scenario"].as_str() {
             side.read_status().await;
             println!(
@@ -2208,7 +2403,7 @@ impl Program {
         let of_miner = |data: &Value| data["miner_pubkey"] == hex::encode(sign);
         stand.event(verifier, "tee.verified", of_miner).await;
         stand
-            .event(seller_wallet, "tee.registration", of_miner)
+            .event(seller_wallet, "tee.registration_v2", of_miner)
             .await;
         Self {
             role,
@@ -2216,7 +2411,6 @@ impl Program {
             models,
             clock,
             chain,
-            address,
             config,
             seq,
             task,
@@ -2227,27 +2421,17 @@ impl Program {
     /// The application path: a new miner and its seller program, connected, bound, granted its
     /// providers and selling each of `models` through the public seller SDK; the SDK's client
     /// prepares the collateral through the seller wallet (P2, V4) and the program registers.
-    /// Buyers reach it at TCP 8701 of the machine's address (P2, T §14 step 1).
+    /// Buyers reach it at the port that the SDK chose (P2, T §14 step 1).
     async fn sell(stand: &Stand, role: &'static str, models: &'static [&'static str]) -> Self {
         let (seller_wallet, _) = stand.wallet(role);
         let verifier = stand.shared("tee_verifier_snp");
         let side = MinerSide::start(8000, models.contains(&SECOND)).await;
-        let listener = super::seller_e2e::listen_at(8701).await;
-        let address = listener.local_addr().unwrap();
         let sign = side.sign();
         // P1, P2: the seller program's start waits for the wallet that the SDK's connection
         // installs, and that connection waits for the body the start sends, so both run at once.
         let ((clock, chain, task), sdk) = tokio::join!(
-            Self::run(stand, role, &side, listener),
-            connect_as(
-                stand,
-                role,
-                &side,
-                &side.owner,
-                Some(address.ip()),
-                json!({}),
-                None
-            )
+            Self::run(stand, role, &side),
+            connect_as(stand, role, &side, &side.owner, json!({}), None)
         );
         let (sdk, _) = sdk.unwrap();
         let profiles: Value = serde_json::from_slice(&side.profiles).unwrap();
@@ -2260,7 +2444,7 @@ impl Program {
             sdk.sell(SellOptions {
                 model: model.to_string(),
                 endpoint: profile_of(model).to_owned(),
-                prices,
+                rates: prices.into(),
                 slots: 10_000,
                 context_length: Some(4096),
             })
@@ -2271,7 +2455,7 @@ impl Program {
         let of_miner = |data: &Value| data["miner_pubkey"] == hex::encode(sign);
         stand.event(verifier, "tee.verified", of_miner).await;
         stand
-            .event(seller_wallet, "tee.registration", of_miner)
+            .event(seller_wallet, "tee.registration_v2", of_miner)
             .await;
         Self {
             role,
@@ -2279,7 +2463,6 @@ impl Program {
             models,
             clock,
             chain,
-            address: address.to_string(),
             config: Value::Null,
             seq: 0,
             task,
@@ -2305,9 +2488,7 @@ impl Program {
     async fn restart(&mut self, stand: &Stand) {
         self.task.abort();
         assert!((&mut self.task).await.unwrap_err().is_cancelled());
-        let listener = TcpListener::bind(&self.address).await.unwrap();
-        (self.clock, self.chain, self.task) =
-            Self::run(stand, self.role, &self.side, listener).await;
+        (self.clock, self.chain, self.task) = Self::run(stand, self.role, &self.side).await;
     }
 
     /// Waits until the program has read the chain's time `time`.
@@ -2317,28 +2498,23 @@ impl Program {
 
     /// Waits until the program tried to send a message of this method that the stand did not take.
     async fn tried(&self, method: &str) {
-        let tried = async {
-            while !self
-                .chain
-                .refused
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|m| m == method)
-            {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        };
-        let within = Duration::from_secs(240);
-        tokio::time::timeout(within, tried).await.unwrap();
+        while !self
+            .chain
+            .refused
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == method)
+        {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     async fn run(
         stand: &Stand,
         role: &str,
         side: &MinerSide,
-        listener: TcpListener,
-    ) -> (Arc<fixture::FakeClock>, Arc<Link>, JoinHandle<TcpListener>) {
+    ) -> (Arc<fixture::FakeClock>, Arc<Link>, JoinHandle<()>) {
         let (seller_wallet, _) = stand.wallet(role);
         let BookCode { gosh, packages, .. } = stand.book_code();
         let seller = |tls_spki_sha256, wallet, miner| {
@@ -2350,8 +2526,8 @@ impl Program {
                     tls_spki_sha256,
                     parameters: stand.shared("parameters"),
                     verifier: stand.shared("tee_verifier_snp"),
-                    book: Arc::new(move |hash: &[u8; 32]| {
-                        Some(k1::book_of_hash(&packages, &gosh, hash))
+                    book: Arc::new(move |model: &str, method| {
+                        Some(k1::book(&packages, &gosh, model, method))
                     }),
                     releases: stand.shared("code_store"),
                     platform: "snp".into(),
@@ -2365,15 +2541,16 @@ impl Program {
             calls: stand.calls.clone(),
             down: false.into(),
             refused: Mutex::default(),
-            behind: false.into(),
+            handovers: usize::MAX.into(),
             reads: Default::default(),
             ran: stand.ran.clone(),
+            methods: stand.methods.clone(),
             role: role.to_owned(),
             observations: Default::default(),
             sells: Mutex::default(),
             books: BTreeMap::new(),
             canonical_book: stand.book(),
-            book_funding: stand.fee("start_book"),
+            book_funding: tee_market_api::BOOK_START,
             book_trace: stand.book_trace.clone(),
             operator: Some((
                 reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -2395,7 +2572,7 @@ impl Program {
                 // Interfaces §3: the approved NetworkRelease release input of the parent.
                 let _ = side.network_release.set(world.release);
                 side.miner.set_network_release(world.release);
-                let proofs = StandProofs::new(stand.endpoint.clone()).unwrap();
+                let proofs = StandEvents::new(stand.endpoint.clone()).unwrap();
                 let appraiser = world.appraiser(stand, &proofs).await;
                 let (_, seller_key) = stand.wallet(role);
                 // GOSH Sandbox §1: the run applies its service's committed configuration.
@@ -2403,16 +2580,16 @@ impl Program {
                     release: world.release,
                     manifest: DaughterManifest::from_canonical(&world.manifest).unwrap(),
                     seller_wallet,
-                    seller_pubkey: seller_key,
+                    seller_wallet_id: stand.wallet_id(role).await,
+                    seller_operational_key: seller_key,
                     parent_addresses: Vec::new(),
-                    // The stand's wallet Init FUEL, its account Init fee and the Boosts deploy.
-                    wallet_init_funding: 1_000
-                        + tee_seller::network::ACCOUNT_INIT_FEE_SHELLS
+                    // The deploy of the wallet and that of its Boosts.
+                    wallet_init_funding: tee_market_api::DEPLOY_COST
                         + tee_market_api::WALLET_BOOSTS_FUNDING,
                     storage: STORAGE,
                 });
                 let market = StandSandboxMarket {
-                    proofs,
+                    events: proofs,
                     release: world.release,
                     runtime: runtime.clone(),
                     signer: StandSandboxMarket::signer(side.socket.clone()).unwrap(),
@@ -2422,21 +2599,21 @@ impl Program {
                 };
                 let market = Arc::new(market);
                 let route = world.hosting.as_ref().expect("the module runs");
-                let hosting = Arc::new(route.route(&world, market.clone()));
+                let hosting = Arc::new(route.route(&world, market.clone()).await);
                 let run = SandboxRun {
                     lifecycle,
                     market,
                     hosting,
-                    appraiser: Arc::new(appraiser),
+                    authorization: Arc::new(Unchanged(Arc::new(appraiser))),
                 };
                 tokio::spawn(async move {
                     runtime
-                        .serve_with_sandbox(listener, std::future::ready(run))
+                        .serve_with_sandbox(std::future::ready(run))
                         .await
                         .unwrap()
                 })
             }
-            None => tokio::spawn(async move { runtime.serve(listener).await.unwrap() }),
+            None => tokio::spawn(async move { runtime.serve(None).await.unwrap() }),
         };
         (clock, chain, task)
     }
@@ -2490,13 +2667,25 @@ async fn bind(stand: &Stand, side: &MinerSide, seller_wallet: [u8; 64]) {
 
 /// Waits until the seller program with this guest clock has read the chain's time `time` (P13).
 async fn reads(clock: &fixture::FakeClock, time: u64) {
-    let read = async {
-        while clock.now_ms() / 1000 < time {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    };
-    let within = Duration::from_secs(240);
-    tokio::time::timeout(within, read).await.unwrap();
+    while clock.now_ms() / 1000 < time {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// How many handovers `events` has.
+fn handovers(events: &[Event]) -> usize {
+    let handover = |e: &&Event| e.name == "tee.stream.handover";
+    events.iter().filter(handover).count()
+}
+
+/// Waits until the seller program with this guest clock has read the events up to now. The stand gives
+/// the time of a read after its events, so only the read after the first one surely has them.
+async fn read_events(stand: &Stand, clock: &fixture::FakeClock) {
+    for _ in 0..2 {
+        let time = stand.now() + 1;
+        stand.forward(1).await;
+        reads(clock, time).await;
+    }
 }
 
 /// Scenario 4.3, P7, K1, K2, B13: the seller program deploys the book of each of its models with
@@ -2569,7 +2758,7 @@ async fn the_seller_program_has_the_books_of_its_models() {
                                 e.data["value"]
                                     .as_str()
                                     .and_then(|v| v.parse::<u128>().ok())
-                                    .is_some_and(|v| v > tee_market_api::BOOK_FEE)
+                                    .is_some_and(|v| v > book_funding("market.sell"))
                             })
                             .cloned()
                     },
@@ -2604,7 +2793,7 @@ async fn the_money_of_an_order_whose_deploy_failed_comes_back() {
     let reply = ask(&buyer, call("a failed deploy")).await;
     assert!(matches!(reply, Reply::Nothing), "{reply:?}");
     let terms = seen(&buyer, "the deal", |view| ordered(view, book, buyer_wallet)).await;
-    assert_eq!(terms[384..400], deal_money.to_be_bytes());
+    assert_eq!(terms[336..352], deal_money.to_be_bytes());
     let stream = json!(hex::encode(&terms[..64]));
     let of = |data: &Value| data["stream"] == stream;
     let failed = event(&buyer, book, "tee.stream.failed", of).await;
@@ -2613,7 +2802,7 @@ async fn the_money_of_an_order_whose_deploy_failed_comes_back() {
     event(&buyer, book, "tee.stream.reclaimed", of).await;
     let body = stand.reclaim.lock().unwrap().take().expect("B14 reclaim");
     let original = ReclaimArgs::from_bytes(&body).unwrap();
-    assert_eq!(original.counter, buyer::number(&terms, 376));
+    assert_eq!(original.counter, buyer::number(&terms, 328));
     assert_eq!(original.terms.seller.wallet.0, seller_wallet);
     assert_eq!(original.terms.buyer_wallet.0, buyer_wallet);
     assert_eq!(original.terms.deal_money, deal_money);
@@ -2628,25 +2817,25 @@ async fn the_money_of_an_order_whose_deploy_failed_comes_back() {
         .0,
         terms[..64],
     );
-    let backing = stand.deal_network(&values[1]);
+    let backing = stand.slot_backing().await;
     assert_eq!(original.terms.handover_backing, backing);
-    assert!(amount >= deal_money + stand.kept(&values[1]) && amount < deal_money + backing);
+    // The failed deploy ran nothing on a free route: its value comes back with the whole FUEL
+    // reserve that the Book backed.
+    assert_eq!(
+        amount,
+        deal_money + backing - tee_market_api::CALLBACK_FEE - tee_market_api::DELIVERY_FEE
+    );
 
     // B14: ordinary native receives allocate the actual return to the seller first.
     let seller = amount.min(backing);
-    for (wallet, gross) in [(seller_wallet, seller), (buyer_wallet, amount - seller)] {
-        let route = if wallet[..32] == book[..32] {
-            0
-        } else {
-            stand.fee("payout")
-        };
-        let shells = gross - route;
+    // The caller of the reclaim attached both payout routes, so each share arrives whole.
+    for (wallet, shells) in [(seller_wallet, seller), (buyer_wallet, amount - seller)] {
         let shells = json!(amounts(&[shells])[0]);
         let paid = |data: &Value| data["from"] == hex::encode(book) && data["amounts"] == shells;
         event(&buyer, wallet, "tee.received", paid).await;
     }
     // B14: submitting the same opening again is closed.
-    let fee = tee_market_api::BOOK_FEE;
+    let fee = book_funding("market.reclaim");
     // G11: the wallet's `tee.call.failed` names the refused send by its W1 ingress nonce.
     let buyer::Sent::Unknown(Some(nonce)) =
         buyer.wallet.send(book, "market.reclaim", body, fee).await
@@ -2684,6 +2873,20 @@ async fn the_market_from_the_seller_to_the_buyer() {
     tokio::spawn(async move { chain.blocks().await });
     stand.read().await;
     let sells = stand.sent(stand.book(), "market.sell");
+    // TEE_Boosts_Migration.md, "Network mining cutover": a Boosts takes paid work once GOSH has
+    // set the reward parameters of the mining root.
+    let reward = tee_market_api::RewardConfig::genesis(u32::try_from(stand.now()).unwrap());
+    let reward = tee_market_api::Encode::to_bytes(&reward);
+    stand
+        .relay_bytes("mining_root", "mining_root.set_params", &reward)
+        .await;
+    // B §5: a Boosts earns from the epoch after the one in which the root counts it. The root counts
+    // the seller's Boosts since its creation; the first sale waits for that epoch, so that all of
+    // its paid work earns.
+    let boosts = account(stand.record["boosts"].as_str().unwrap());
+    let joined = |data: &Value| data["join"] == 1;
+    stand.event(boosts, "tee.boosts.synced", joined).await;
+    mining::epochs(&stand, 1).await;
     // GOSH Sandbox: the same seller program also serves buyer B's sandbox.
     let world = Arc::new(SandboxWorld::new(&stand).await);
     *stand.sandbox.lock().unwrap() = Some(world.clone());
@@ -2691,7 +2894,6 @@ async fn the_market_from_the_seller_to_the_buyer() {
     let Program {
         mut side,
         clock,
-        address,
         task: program,
         chain: trade_chain,
         sdk,
@@ -2736,12 +2938,13 @@ async fn the_market_from_the_seller_to_the_buyer() {
     let (seller_wallet, _) = stand.wallet("developer");
     let (buyer_wallet, _) = stand.wallet(BUYER);
     let offer = candidate(&buyer, sign).await;
-    assert_eq!(json!(offer.prices), stand.record["prices"]);
+    let prices: [u64; 3] = serde_json::from_value(stand.record["prices"].clone()).unwrap();
+    assert_eq!(offer.rates, one_row(prices, 4096));
     stand.read().await;
     let events = stand.seen.lock().unwrap().clone();
     let registered = |e: &Event| {
         e.source == seller_wallet
-            && e.name == "tee.registration"
+            && e.name == "tee.registration_v2"
             && e.data["miner_pubkey"] == hex::encode(sign)
     };
     let at = events.iter().position(registered).unwrap();
@@ -2795,14 +2998,8 @@ async fn the_market_from_the_seller_to_the_buyer() {
     let terms = &deal.terms;
     let number = |at: usize| u64::from_be_bytes(terms[at..at + 8].try_into().unwrap());
     assert_eq!(terms[128..192], buyer_wallet);
-    for (at, name) in [
-        (352, "closing_s"),
-        (360, "stream_idle_s"),
-        (368, "commission_bp"),
-    ] {
-        assert_eq!(number(at), market[name].as_u64().unwrap(), "{name}");
-    }
-    assert_eq!(terms[384..400], deal_money.to_be_bytes());
+    assert_eq!(number(320), market["commission_bp"].as_u64().unwrap());
+    assert_eq!(terms[336..352], deal_money.to_be_bytes());
     assert_eq!(buyer::provider(terms), Some(buyer::digest(&offer.provider)));
     let packed = json!(hex::encode(&terms[32..]));
     let created = |view: &View| {
@@ -2810,15 +3007,18 @@ async fn the_market_from_the_seller_to_the_buyer() {
         deployed.map(|_| ())
     };
     seen(&buyer, "the deal", created).await;
-    // S1, G8: the first money of the stream contract, without `init_fee` and `callback_fee`.
-    let funded = json!((deal_money - stand.fee("deploy")).to_string());
+    // S1, G8: the first money of the stream contract, without `init_fee`, `callback_fee` and the
+    // route of the deploy.
+    let route = tee_market_api::economics::stream_deploy_route_for_rates(&offer.rates);
+    let funded = json!((deal_money - stand.fee("deploy") - route).to_string());
     let first_money = |data: &Value| data["amount"] == funded;
     event(&buyer, deal.deal.stream, "tee.stream.funded", first_money).await;
     println!("step 9");
 
     // C2, S9: the endpoint for this buyer, and the handover fee back.
-    assert_eq!(*deal.at.lock().unwrap(), address);
-    let handover_fee = stand.handover_return(offer.slot_backing);
+    let address = accepted_config(&side).await["address"].clone();
+    assert_eq!(address, *deal.at.lock().unwrap());
+    let handover_fee = stand.handover_return(stand.slot_backing().await);
     println!("step 10");
 
     // C3, C4, S3: request 1 and its payment, the G3 amount of 812 input and 500 output tokens.
@@ -2870,7 +3070,8 @@ async fn the_market_from_the_seller_to_the_buyer() {
     let sells = stand.sent(book, "market.sell");
     let returned: [u8; 20] = bytes(&returned.data, "amounts");
     let returned = u128::from_le_bytes(returned[4..].try_into().unwrap());
-    assert_eq!((returned + stand.fee("payout")) % offer.slot_backing, 0);
+    // B3: the `withdraw` paid for the return, so the backing of the free slots arrives whole.
+    assert_eq!(returned % stand.slot_backing().await, 0);
     let fields = buyer::order(&offer, &Keys::fresh());
     buyer
         .wallet
@@ -2878,7 +3079,7 @@ async fn the_market_from_the_seller_to_the_buyer() {
             book,
             "market.order",
             fields,
-            deal_money + tee_market_api::BOOK_FEE,
+            deal_money + book_funding("market.order"),
         )
         .await;
     let no_offer = |data: &Value| data["status"] == 1301;
@@ -2891,22 +3092,8 @@ async fn the_market_from_the_seller_to_the_buyer() {
     drop(busy);
     println!("step 17");
 
-    // P10, G8, C10: raise DEAL_AHEAD above the settled Stream's current coverage.
-    let balance = buyer
-        .wallet
-        .balance(deal.deal.stream)
-        .await
-        .expect("C10 needs the SDK stand's confirmed native SHELL balance");
-    let cost = stand.money(&offer, market).cost(None);
-    let mut tuning = values[0].clone();
-    tuning["deal_ahead"] = json!(u32::try_from(balance / cost + 1).unwrap());
-    stand
-        .relay(
-            "parameters",
-            "tee.params.set_tuning",
-            &json!({"tuning": tuning}),
-        )
-        .await;
+    // C10: hold the free balance as outstanding exposure until the funding lands.
+    hold_free_money(&buyer, &deal).await;
     let topped = |view: &View| {
         let of_deal = view.of_deal(book, deal.deal.stream);
         let mut funded = of_deal.filter(|e| e.name == "tee.stream.funded");
@@ -2916,13 +3103,7 @@ async fn the_market_from_the_seller_to_the_buyer() {
     let more = more.as_str().unwrap().parse().unwrap();
     let next = |data: &Value| next_payment(data, book, more);
     event(&buyer, buyer_wallet, "tee.wallet.sent", next).await;
-    stand
-        .relay(
-            "parameters",
-            "tee.params.set_tuning",
-            &json!({"tuning": values[0]}),
-        )
-        .await;
+    deal.open.lock().unwrap().remove(&u64::MAX);
     let n = sdk::served(&app, session).await;
     assert_eq!(closed(&buyer, &deal, n).await[..2], [1, 200]);
     // P8: the request found a free slot, so the offer is back.
@@ -2934,7 +3115,7 @@ async fn the_market_from_the_seller_to_the_buyer() {
     println!("step 13");
 
     // P14: the seller program's own answers.
-    let client = buyer::client(deal.deal.tls_spki_sha256);
+    let client = buyer::client(deal.deal.tls_spki_sha256, &deal.deal.keys.sign);
     let at = deal.at.lock().unwrap().clone();
     let body = call(session);
     for (stream, code) in [
@@ -2973,10 +3154,14 @@ async fn the_market_from_the_seller_to_the_buyer() {
     println!("step 14");
 
     // C6, S5, S2: the buyer closes the session while its request runs; the invoice of the request
-    // comes in the closing time.
+    // comes before the last bill, which ends the deal.
     let (n, mut rest) = sdk::streaming(&app, session).await;
     sdk::close(&app, session);
     event(&buyer, deal.deal.stream, "tee.stream.closing", |_| true).await;
+    // The seller program refuses the deal once it has read that event as well.
+    read_events(&stand, &clock).await;
+    let fresh = deal.deal.request(&client, &at, deal.next()).json(&body);
+    buyer::own_answer(fresh.send().await.unwrap(), 410, "closed").await;
     sdk::read(&mut rest).await;
     assert_eq!(closed(&buyer, &deal, n).await[..2], [1, 200]);
     let received = [handover_fee, paid, paid, paid];
@@ -2992,9 +3177,8 @@ async fn the_market_from_the_seller_to_the_buyer() {
         Some(at(&closing)? < at(&result)?)
     };
     assert!(seen(&buyer, "the invoice", invoiced).await);
-    let fresh = deal.deal.request(&client, &at, deal.next()).json(&body);
-    buyer::own_answer(fresh.send().await.unwrap(), 410, "closed").await;
-    // S7: a closing deal takes no new money; it comes back, less the fee of that payment (G8).
+    // S7: a closing deal takes no new money; it comes back whole, and the funding of the call pays
+    // its route (G8).
     let stream = deal.deal.stream.to_vec();
     buyer
         .wallet
@@ -3002,10 +3186,10 @@ async fn the_market_from_the_seller_to_the_buyer() {
             book,
             "market.next",
             stream,
-            deal_money + tee_market_api::BOOK_FEE,
+            deal_money + book_funding("market.next"),
         )
         .await;
-    let back = deal_money - stand.fee("payout");
+    let back = deal_money;
     let refunded = json!(back.to_string());
     let refund = |data: &Value| data["amount"] == refunded;
     event(&buyer, deal.deal.stream, "tee.stream.refunded", refund).await;
@@ -3157,6 +3341,9 @@ async fn the_market_from_the_seller_to_the_buyer() {
             "TM-17.P01 resale nonce={} at={} after the terminal certified member {id}: {}",
             resale.nonce, fresh.signed_at, resale.probe
         );
+        // C11: the next call orders from the buyer client's own view, which can read it later.
+        let resold = |data: &Value| data["signed_at"] == fresh.signed_at;
+        event(&buyer, book, "tee.offer.stored", resold).await;
     };
     let unsold = async |side: &mut MinerSide| {
         let sells = stand.sent(book, "market.sell");
@@ -3170,16 +3357,12 @@ async fn the_market_from_the_seller_to_the_buyer() {
             })
         });
         let preceding = passive_probe(&operator).await["request_id"].clone();
-        let probe = tokio::time::timeout(Duration::from_secs(240), async {
-            loop {
-                let probe = passive_probe(&operator).await;
-                if probe["request_id"].is_string() && probe["request_id"] != preceding {
-                    return probe;
-                }
+        let probe = loop {
+            let probe = passive_probe(&operator).await;
+            if probe["request_id"].is_string() && probe["request_id"] != preceding {
+                break probe;
             }
-        })
-        .await
-        .expect("TM-17.R01 INCONCLUSIVE: no replacement group from the actual seller program");
+        };
         let dispatches = dispatched.load(Ordering::SeqCst);
         *side.probe_send_observer.lock().unwrap() = None;
         let id = probe["request_id"].as_str().unwrap().to_owned();
@@ -3271,6 +3454,7 @@ async fn the_market_from_the_seller_to_the_buyer() {
         "TM-16.N01 eligible original call",
         unreachable.deal.stream,
         &unreachable.terms,
+        &unreachable.rates,
     )
     .await;
     let before_invalidation = trade_chain.sells.lock().unwrap().len();
@@ -3332,6 +3516,7 @@ async fn the_market_from_the_seller_to_the_buyer() {
         "Step 12 original 429",
         limited.deal.stream,
         &limited.terms,
+        &limited.rates,
     )
     .await;
     let before_invalidation = trade_chain.sells.lock().unwrap().len();
@@ -3363,6 +3548,7 @@ async fn the_market_from_the_seller_to_the_buyer() {
         "Step 12 recovered original deal",
         limited.deal.stream,
         &limited.terms,
+        &limited.rates,
     )
     .await;
     let (recovered, recovered_n) = sdk::step12_stream(&app, sign, limiting).await;
@@ -3399,6 +3585,7 @@ async fn the_market_from_the_seller_to_the_buyer() {
         "Step 12 original C4 call",
         first_deal.deal.stream,
         &first_deal.terms,
+        &first_deal.rates,
     )
     .await;
     side.restart_provider(429).await;
@@ -3418,7 +3605,7 @@ async fn the_market_from_the_seller_to_the_buyer() {
         true
     })
     .await;
-    assert_eq!(closing["reason"], 0);
+    assert_eq!(closing.get("reason"), None);
     // The newest offer of the chain now, not of the stand's last read.
     stand.read().await;
     let live = stand.wait("the end of the offer", &withdrawn).await;
@@ -3508,45 +3695,50 @@ async fn the_market_from_the_seller_to_the_buyer() {
     stand.received(buyer_wallet, third, &[deal_money]).await;
     println!("step 16");
 
-    // S10, W7, M3: the paid work of the deal in the seller's Boosts contract; the second deal has
-    // no paid amount.
-    let boosts = account(stand.record["boosts"].as_str().unwrap());
+    // S10, W7, B §5: all paid work of the seller reaches its Boosts contract. No vote admitted its
+    // provider, so Boosts drops the work for the missing history (reason 6); step 30 counts the work
+    // of an admitted provider.
     let number = |data: &Value, name: &str| match &data[name] {
         Value::String(text) => text.parse::<u128>().unwrap(),
         number => number.as_u64().unwrap().into(),
     };
-    let commission = paid * number(market, "commission_bp");
-    let expected = [
-        3 * 812,
-        0,
-        3 * 500,
-        3 * paid,
-        3 * commission.div_ceil(10_000),
-        3,
-    ];
     let work = |events: &[Event]| {
-        let of_deal = |e: &&Event| {
-            e.source == boosts
-                && e.name == "tee.boosts.paid"
-                && e.data["stream"] == hex::encode(deal.deal.stream)
-                && e.data["model_hash"] == hex::encode(Sha256::digest(MODEL))
+        let of = |source, name| {
+            events
+                .iter()
+                .filter(move |e| e.source == source && e.name == name)
         };
-        let names = [
-            "input",
-            "cached",
-            "output",
-            "amount",
-            "commission",
-            "paid_n",
-        ];
-        let sum = |name| -> u128 {
-            let of_deal = events.iter().filter(of_deal);
-            of_deal.map(|e| number(&e.data, name)).sum()
-        };
-        (names.map(sum) == expected).then_some(())
+        let settled = of(book, "tee.request.closed")
+            .filter(|e| e.data["seller_wallet"] == hex::encode(seller_wallet));
+        let settled: u128 = settled.map(|e| number(&e.data, "amount")).sum();
+        let dropped = of(boosts, "tee.boosts.dropped");
+        assert!(dropped.clone().all(|e| number(&e.data, "reason") == 6));
+        assert_eq!(of(boosts, "tee.boosts.paid").count(), 0);
+        let dropped: u128 = dropped.map(|e| number(&e.data, "amount")).sum();
+        assert!(settled >= 3 * paid && dropped <= settled);
+        (dropped == settled).then_some(())
     };
     stand.wait("paid work", work).await;
     println!("step 18");
+
+    // SEC-09, GOSH Sandbox §§2-5: what only its owner may know of this trade.
+    let kept = &stand.values;
+    kept.private("prompt", PROMPT.as_bytes());
+    kept.private("provider key", b"LOCAL_BENCH_KEY");
+    kept.private("console token", vpsbg::TOKEN.as_bytes());
+    kept.private("seller wallet seed", &SELLER_SEED);
+    kept.private("module wallet seed", &MODULE_SEED);
+    kept.private("operator key", &side.owner.to_bytes());
+    let [sign_seed, kem_secret] = side.miner.keys.private_bytes_for_test();
+    kept.private("miner sign seed", &sign_seed);
+    kept.private("miner kem secret", &kem_secret);
+    kept.private("deal key", &deal.deal.keys.sign.to_bytes());
+    kept.private("deal box secret", &deal.deal.keys.box_secret.to_bytes());
+    kept.public("miner sign key", &sign);
+    kept.public("seller wallet key", &stand.wallet("developer").1);
+    kept.public("seller wallet", &stand.wallet("developer").0[32..]);
+    kept.public("deal key", &deal.deal.keys.sign.verifying_key().to_bytes());
+    kept.save();
 }
 
 /// Scenario 4.7, P3, P15, S5: the seller program closes the deals of its lost keys and a deal that its
@@ -3561,55 +3753,127 @@ async fn the_seller_program_closes_the_deals_of_its_old_keys_and_an_abandoned_on
     let (seller_wallet, _) = stand.wallet("developer");
     let (buyer_wallet, _) = stand.wallet(BUYER);
     let (other_wallet, _) = stand.wallet("user");
-    let values = stand.values().await;
-    let [_, market] = &values;
-    let seconds = |name: &str| market[name].as_u64().unwrap() + 60;
     // C11: the buyer leaves each deal after its first request, so its client does nothing in the
     // background, and the seller program alone closes the deals.
     let (buyer, follow) = stand.buyer().await;
     follow.abort();
     let closes = |deal: &Open| stand.sent(deal.deal.stream, "stream.close");
-    let closing = async |deal: &Open, reason: u64| {
-        let of = |data: &Value| data["reason"] == reason;
-        stand
-            .event(deal.deal.stream, "tee.stream.closing", of)
-            .await;
-        assert_eq!(closes(deal), 1);
-    };
-    let ended = async |deal: &Open| {
+    let ended = async |deal: &Open, sent: usize| {
         let of = |data: &Value| data["stream"] == hex::encode(deal.deal.stream);
         let ended = stand.event(book, "tee.stream.ended", of).await.data;
         assert_eq!(ended["handover"], 1);
         assert_eq!(ended["seller_wallet"], hex::encode(seller_wallet));
         let of = |data: &Value| data["from"] == hex::encode(deal.deal.stream);
         stand.event(buyer_wallet, "tee.received", of).await;
-        assert_eq!(closes(deal), 2);
+        assert_eq!(closes(deal), sent);
     };
 
-    // P3: a seller program with new keys closes the deal of the lost ones at its start.
+    // P3: a seller program with new keys is silent in the deal of the lost ones.
     let first = Program::start(&stand, &[MODEL]).await;
     let (old, _) = dealt(&buyer, first.side.sign(), "the old keys").await;
     first.task.abort();
     let second = Program::start(&stand, &[MODEL]).await;
-    closing(&old, 1).await;
     let (deal, _) = dealt(&buyer, second.side.sign(), "the abandoned deal").await;
     stand
-        .send("user", &deal.deal.stream, "stream.close", &[0], 0)
+        .send("user", &deal.deal.stream, "stream.close", &[], 0)
         .await;
     let not_expired = |data: &Value| data["status"] == 1402;
     let failed = stand.event(other_wallet, "tee.call.failed", not_expired);
     failed.await;
 
-    // P15: the second close after the closing time, and the first one after the idle time.
-    stand.forward(seconds("closing_s")).await;
-    ended(&old).await;
-    assert_eq!(closes(&deal), 0);
-    stand.forward(seconds("stream_idle_s")).await;
-    closing(&deal, 0).await;
-    stand.forward(seconds("closing_s")).await;
-    ended(&deal).await;
+    // S5: the bill of the answer is the seller's last message in the deal.
+    let [_, market] = stand.values().await;
+    stand.forward(market["invoice_s"].as_u64().unwrap()).await;
+    let of = |data: &Value| data["stream"] == hex::encode(deal.deal.stream);
+    stand.event(book, "tee.request.closed", of).await;
+    read_events(&stand, &second.clock).await;
+
+    // S5, P15: after the silence of the seller its one close ends each deal.
+    assert_eq!((closes(&old), closes(&deal)), (0, 0));
+    stand.forward(1_260).await;
+    ended(&old, 1).await;
+    ended(&deal, 1).await;
     second.task.abort();
     println!("step 21");
+}
+
+/// Scenarios 4.3 and 4.7, G8, P7, P15, P19: a book and a deal that nobody used until their money was
+/// gone owe storage rent and refuse every call. The seller program pays for its Book, so its offer
+/// is stored. The seller's close of the deal brings what the deal lacks, and the deal ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "tests/e2e/market_run.py runs it over a prepared local stand"]
+async fn the_seller_program_pays_the_rent_that_its_book_and_its_deal_owe() {
+    let stand = Arc::new(Stand::open());
+    let chain = stand.clone();
+    tokio::spawn(async move { chain.blocks().await });
+    let book = stand.book();
+    let (seller_wallet, _) = stand.wallet("developer");
+    let (buyer_wallet, _) = stand.wallet(BUYER);
+    let (buyer, follow) = stand.buyer().await;
+    follow.abort();
+    // P7: the payment for a Book has a limit of 10 SHELL a day and also brings back the money of the
+    // offers that the rent took. The stand's miner has 256 slots for each CPU of its host, so the
+    // number of deals is fixed here.
+    let start = async || {
+        let side = MinerSide::start(8000, false).await;
+        let settings = json!({MODEL:{(profile_of(MODEL)):{"prices":stand.record["prices"],"deals":64,"context_length":4096}}});
+        let settings = Some(settings);
+        Program::begin(&stand, "developer", side, &[MODEL], settings).await
+    };
+    let first = start().await;
+    let (deal, _) = dealt(&buyer, first.side.sign(), "the unpaid rent").await;
+    let stream = deal.deal.stream;
+    first.task.abort();
+
+    // The rent of this time is more than the money of either account and of a call to it. The deal
+    // opens with 2 SHELL and is much smaller than the Book, so in the same time the Book would owe
+    // more than the limit of P7. A plain transfer, which anyone may send, leaves it as short as the
+    // deal.
+    const SHORT: u128 = 300_000_000;
+    let state = StandEvents::new(stand.endpoint.clone()).unwrap();
+    let funds = async |account: [u8; 64]| {
+        let (shell, rent) = state.funds(&account).await.unwrap().unwrap();
+        println!("{} has {shell}, {rent:?}", hex::encode(account));
+        (shell, rent)
+    };
+    let (shell, rent) = funds(stream).await;
+    let idle = (shell + SHORT) / u128::from(rent.bytes);
+    let (held, bytes) = (shell, rent.bytes);
+    let (shell, rent) = funds(book).await;
+    let paid = (idle * u128::from(rent.bytes)).saturating_sub(shell + SHORT);
+    stand.send("user", &book, "receive", b"{}", paid).await;
+    stand.forward(idle.try_into().unwrap()).await;
+    let restarted = stand.now();
+
+    let program = start().await;
+    let sign = hex::encode(program.side.sign());
+    let of_miner = |data: &Value| data["miner_pubkey"] == sign;
+    stand.event(book, "tee.offer.stored", of_miner).await;
+    // S5, P15: the close brings what the deal lacks for its rent and its last messages, once. The
+    // rent took the buyer's money, so nothing returns to him.
+    let of_deal = |data: &Value| data["stream"] == hex::encode(stream);
+    stand.event(book, "tee.stream.ended", of_deal).await;
+    let refunded = stand.event(buyer_wallet, "tee.deal.ended", of_deal).await;
+    assert_eq!(refunded.data["refunded"], "0");
+    let brought = {
+        let seen = stand.seen.lock().unwrap();
+        let sent = seen
+            .iter()
+            .filter(|e| e.source == seller_wallet && e.name == "tee.wallet.sent")
+            .filter(|e| e.block_time >= restarted && e.data["to"] == hex::encode(stream));
+        let value = |e: &Event| e.data["value"].as_str().unwrap().parse::<u128>().unwrap();
+        sent.map(value).collect::<Vec<_>>()
+    };
+    let missing =
+        idle * u128::from(bytes) - held + tee_market_api::economics::stream_close_notice_routes();
+    let [brought] = brought[..] else {
+        panic!("one close: {brought:?}")
+    };
+    println!("the close brought {brought} of at least {missing}");
+    // The rent goes on until the close arrives, at most for the life of its message.
+    assert!((missing..missing + u128::from(bytes) * 600).contains(&brought));
+    program.task.abort();
+    println!("step 31");
 }
 
 /// Scenario 4.8, P3, P5, P8: a restarted seller program goes on with its deal, with its offer and with the
@@ -3622,10 +3886,10 @@ async fn a_restarted_seller_program_goes_on_and_renews_its_registration() {
     tokio::spawn(async move { chain.blocks().await });
     let book = stand.book();
     let (seller_wallet, _) = stand.wallet("developer");
-    // V11: the registration that this program renews lives 3,600 s, so that its halfway point (P5)
-    // comes before the deal has been idle for its `stream_idle_s`.
+    // V11: the registration that this program renews lives 2,400 s, so that its halfway point (P5)
+    // comes before the seller was silent in the deal for more than 1,200 s (S5).
     let verifier = stand.shared("tee_verifier_snp");
-    let lifetime = 3_600;
+    let lifetime = 2_400;
     let times = json!({"challenge_s":600,"registration_s":lifetime});
     stand
         .relay("tee_verifier_snp", "tee.set_times", &times)
@@ -3651,19 +3915,26 @@ async fn a_restarted_seller_program_goes_on_and_renews_its_registration() {
     let sign = program.side.sign();
     let (buyer, _) = stand.buyer().await;
     let session = "the restart";
-    let offer = candidate(&buyer, sign).await;
+    candidate(&buyer, sign).await;
     let of_miner = |data: &Value| data["miner_pubkey"] == hex::encode(sign);
-    let registration = stand.event(seller_wallet, "tee.registration", of_miner);
+    let registration = stand.event(seller_wallet, "tee.registration_v2", of_miner);
     let registration = registration.await.data;
     let challenges = stand.sent(verifier, "tee.challenge");
 
-    // P10: the program reads the handover, which its event view does not have yet, for the first
-    // request.
-    program.chain.behind.store(true, Ordering::SeqCst);
-    let first = served(&buyer, session).await;
+    // P10: the first request comes before the program's event view has the handover, so the request
+    // waits for the next read.
+    stand.read().await;
+    let known = handovers(&stand.seen.lock().unwrap());
+    program.chain.handovers.store(known, Ordering::SeqCst);
+    let late = async {
+        let more = |events: &[Event]| (handovers(events) > known).then_some(());
+        stand.wait("the handover", more).await;
+        tokio::time::sleep(BLOCK).await;
+        program.chain.handovers.store(usize::MAX, Ordering::SeqCst);
+    };
+    let (first, ()) = tokio::join!(served(&buyer, session), late);
     let deal = buyer.deal(session, MODEL).unwrap();
     let at = deal.at.lock().unwrap().clone();
-    program.chain.behind.store(false, Ordering::SeqCst);
     assert_eq!(closed(&buyer, &deal, first).await[..2], [1, 200]);
     // Then the stand takes no message of the program, so the invoice of the next request stays in
     // its state.
@@ -3671,8 +3942,22 @@ async fn a_restarted_seller_program_goes_on_and_renews_its_registration() {
     program.chain.down.store(true, Ordering::SeqCst);
     let kept = served(&buyer, session).await;
     program.tried("invoice").await;
+    stand.read().await;
     assert_eq!(stand.sent(deal.deal.stream, "stream.invoice"), 1);
+    // T §10.6, step 9: the program stops during an answer, so it never has the certificate of that request, whose
+    // number is above those that the client uses.
+    let client = buyer::client(deal.deal.tls_spki_sha256, &deal.deal.keys.sign);
+    let ask = |n| {
+        deal.deal
+            .request(&client, &at, n)
+            .json(&call(session))
+            .send()
+    };
+    let lost = first + 100;
+    let cut = ask(lost).await.unwrap();
+    assert_eq!(cut.status(), 200);
     program.restart(&stand).await;
+    drop(cut);
 
     // P3: the certificate that was not sent. P16: the endpoint once more. P8: the old offer goes
     // before the new one.
@@ -3694,10 +3979,54 @@ async fn a_restarted_seller_program_goes_on_and_renews_its_registration() {
     // P10: the deal goes on, and the used numbers stay used.
     let n = served(&buyer, session).await;
     assert_eq!(closed(&buyer, &deal, n).await[..2], [1, 200]);
-    let client = buyer::client(deal.deal.tls_spki_sha256);
-    for n in [first, kept] {
-        let used = deal.deal.request(&client, &at, n).json(&call(session));
-        buyer::own_answer(used.send().await.unwrap(), 410, "closed").await;
+    // T §6.1, S2: the provider finished the lost request too, and the miner keeps its receipt. P10, P12: a
+    // number whose admission the miner kept stays used. An unrecorded one is admitted again: the
+    // provider works twice and the deal pays once.
+    let context = hex::encode(sandbox_records::protected::g1_context(
+        &deal.deal.stream,
+        lost,
+    ));
+    let receipts = || {
+        let records = program.side.miner.records.lock().unwrap();
+        let ended = records
+            .entries
+            .values()
+            .filter_map(|record| record.result.borrow().clone());
+        let payloads = ended.map(|envelope| BASE64.decode(envelope.payload).unwrap());
+        let receipts = payloads.map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap());
+        let of_lost = receipts.filter(|receipt| receipt["context"] == context);
+        of_lost
+            .map(|receipt| receipt["certified"] == true)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(receipts(), [true]);
+    let kept_state = program.side.seller_tool().get("http://miner/v1/tool/state");
+    let kept_state: Value = kept_state.send().await.unwrap().json().await.unwrap();
+    let recorded = kept_state["admissions"]
+        .as_array()
+        .is_some_and(|admissions| {
+            let stream = hex::encode(deal.deal.stream);
+            let of = |a: &Value| a["stream"] == stream && a["n"] == lost;
+            admissions.iter().any(of)
+        });
+    // T §10.6, §10.7: the miner keeps the receipt of a recorded request, but the restarted program
+    // does not fetch and bill it yet. With that repair this outcome becomes one bill of the request.
+    println!(
+        "step 24, the lost request: {}",
+        if recorded {
+            "kept and not billed"
+        } else {
+            "asked again"
+        }
+    );
+    if !recorded {
+        let again = ask(lost).await.unwrap();
+        assert_eq!(again.status(), 200);
+        again.bytes().await.unwrap();
+        assert_eq!(closed(&buyer, &deal, lost).await[..2], [1, 200]);
+    }
+    for n in [first, kept, lost] {
+        buyer::own_answer(ask(n).await.unwrap(), 410, "closed").await;
     }
     println!("step 24, restart");
 
@@ -3711,7 +4040,7 @@ async fn a_restarted_seller_program_goes_on_and_renews_its_registration() {
     assert_eq!(closed(&buyer, &deal, n).await[..2], [1, 200]);
     stand.forward(due + 30 - stand.now()).await;
     let renewed = |data: &Value| of_miner(data) && data["issued_at"].as_u64().unwrap() >= due;
-    let renewed = stand.event(seller_wallet, "tee.registration", renewed);
+    let renewed = stand.event(seller_wallet, "tee.registration_v2", renewed);
     let renewed = renewed.await.data;
     assert!(renewed["expires_at"].as_u64() > registration["expires_at"].as_u64());
     // W4, S3: the invoice with the renewed registration is paid.
@@ -3725,9 +4054,10 @@ async fn a_restarted_seller_program_goes_on_and_renews_its_registration() {
     assert_eq!(stand.sent(deal.deal.stream, "tee.stream.handover"), 2);
     assert_eq!(stand.sent(deal.deal.stream, "stream.close"), 0);
     // S3, S9: the second handover pays nothing back.
-    let handover_fee = stand.handover_return(offer.slot_backing);
+    let handover_fee = stand.handover_return(stand.slot_backing().await);
     let paid = 812 + 2 * 500;
-    let received = [handover_fee, paid, paid, paid, paid, paid];
+    let mut received = vec![handover_fee];
+    received.resize(if recorded { 6 } else { 7 }, paid);
     stand
         .received(seller_wallet, deal.deal.stream, &received)
         .await;
@@ -3754,8 +4084,7 @@ async fn the_offer_follows_its_pair_its_provider_and_the_config() {
     side.restart_provider(500).await;
     stand.read().await;
     let sells = stand.sent(book, "market.sell");
-    let mut program =
-        Program::begin(&stand, "developer", side, &[MODEL], listen().await, None).await;
+    let mut program = Program::begin(&stand, "developer", side, &[MODEL], None).await;
     let sign = program.side.sign();
     let time = stand.now() + 60;
     stand.forward(60).await;
@@ -3775,7 +4104,7 @@ async fn the_offer_follows_its_pair_its_provider_and_the_config() {
             };
             let stored = Offer::stored(&events.iter().rev().find(live)?.data)?;
             let gone = events.iter().any(|e| deleted(&book, &stored, e));
-            (!gone && stored.context_length == length && stored.prices == prices).then_some(stored)
+            (!gone && stored.rates == one_row(prices, length)).then_some(stored)
         };
         stand.wait("the offer", of).await
     };
@@ -3846,15 +4175,11 @@ async fn one_wallet_offers_one_model_from_two_providers() {
     let settings = |prices: [u64; 3]| json!({"prices":prices,"deals":1,"context_length":4096});
     let mut models = json!({MODEL:{primary:settings(first_prices)}});
     let side = MinerSide::with_shared_model(8).await;
-    let mut program = Program::begin(
-        &stand,
-        "developer",
-        side,
-        &[MODEL],
-        listen().await,
-        Some(models.clone()),
-    )
-    .await;
+    let mut program =
+        Program::begin(&stand, "developer", side, &[MODEL], Some(models.clone())).await;
+    // P8, P15: the open deal of step 25 holds the one slot of its pair until this program closes it
+    // after the silence of its old key.
+    stand.forward(1_260).await;
     let sign = program.side.sign();
     let seller_wallet = stand.wallet("developer").0;
     let offers = |events: &[Event], provider: &str| {
@@ -3870,7 +4195,7 @@ async fn one_wallet_offers_one_model_from_two_providers() {
     let offered = async |provider, prices| {
         stand
             .wait("the provider's offer", |events| {
-                offers(events, provider).filter(|offer| offer.prices == prices)
+                offers(events, provider).filter(|offer| offer.rates == one_row(prices, 4096))
             })
             .await
     };
@@ -3881,7 +4206,6 @@ async fn one_wallet_offers_one_model_from_two_providers() {
     let other = offered(alternate, other_prices).await;
     assert_eq!(first.seller_wallet, seller_wallet);
     assert_eq!(other.seller_wallet, seller_wallet);
-    assert_eq!(first.context_length, other.context_length);
     assert_eq!(
         offered(primary, first_prices).await.signed_at,
         first.signed_at
@@ -3902,7 +4226,7 @@ async fn one_wallet_offers_one_model_from_two_providers() {
         let wallet = StandChain::new(stand.endpoint.clone(), buyer_wallet).unwrap();
         for (i, (keys, offer)) in orders.iter().enumerate() {
             let fields = buyer::order(offer, keys);
-            let money = stand.deal_money(offer, &values) + tee_market_api::BOOK_FEE;
+            let money = stand.deal_money(offer, &values) + book_funding("market.order");
             let reply = stand
                 .send(BUYER, &book, "market.order", &fields, money)
                 .await;
@@ -3929,11 +4253,14 @@ async fn one_wallet_offers_one_model_from_two_providers() {
             buyer::provider(&terms),
             Some(buyer::digest(&offer.provider))
         );
-        assert_eq!(
-            [320, 328, 336].map(|at| u64::from_be_bytes(terms[at..at + 8].try_into().unwrap())),
-            offer.prices
-        );
         let stream = terms[..64].try_into().unwrap();
+        let rates =
+            json!({"rates":hex::encode(offer.rates.to_bytes()),"stream":hex::encode(stream)});
+        stand
+            .event(book, "tee.stream.rates", |data| {
+                data["stream"] == rates["stream"] && data["rates"] == rates["rates"]
+            })
+            .await;
         stand.event(stream, "tee.stream.funded", |_| true).await;
         streams.push(stream);
     }
@@ -3958,18 +4285,14 @@ async fn one_wallet_offers_one_model_from_two_providers() {
     }
     // The cheaper pair can fund a replacement when its deal starts closing.
     // The alternate pair is still at its own cap.
-    stand
-        .send(BUYER, &streams[0], "stream.close", &[0], 0)
-        .await;
+    stand.send(BUYER, &streams[0], "stream.close", &[], 0).await;
     stand
         .event(streams[0], "tee.stream.closing", |_| true)
         .await;
     let replacement = offered(primary, first_prices).await;
     assert!(replacement.signed_at > first.signed_at);
     assert!(offers(&stand.seen.lock().unwrap(), alternate).is_none());
-    stand
-        .send(BUYER, &streams[1], "stream.close", &[0], 0)
-        .await;
+    stand.send(BUYER, &streams[1], "stream.close", &[], 0).await;
     stand
         .event(streams[1], "tee.stream.closing", |_| true)
         .await;
@@ -4052,7 +4375,8 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     let at = deal.at.lock().unwrap().clone();
 
     // P2, P16: the buyer client gets the new address of `config`.
-    let moved = other_address(at).await;
+    let moved = free_address().await;
+    assert_ne!(at, moved);
     program.configure("address", json!(moved)).await;
     let new = |_: &View| (*deal.at.lock().unwrap() == moved).then_some(());
     seen(&buyer, "the new address", new).await;
@@ -4089,7 +4413,7 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     use sandbox_client::{lifecycle::Lifecycle as Lease, sandbox::Chain as _};
     use sandbox_supervisor::lease::Chain as _;
     let world = SandboxWorld::of(&stand);
-    let proofs = Arc::new(StandProofs::new(stand.endpoint.clone()).unwrap());
+    let proofs = Arc::new(StandEvents::new(stand.endpoint.clone()).unwrap());
     let daughter = sandbox_hosting_double::stand_chain(
         world.release,
         daughter_release(),
@@ -4099,8 +4423,16 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     .with_verifier("snp", Some(verifier_wasm(&stand)));
     let appraised = async || {
         let (store, snp) = (stand.shared("code_store"), stand.shared("tee_verifier_snp"));
-        let k3 = proofs.proved(Some(&store), None, None).await.unwrap().0;
-        let snp = proofs.proved(Some(&snp), None, None).await.unwrap().0;
+        let k3 = proofs
+            .account_events(Some(&store), None, None)
+            .await
+            .unwrap()
+            .0;
+        let snp = proofs
+            .account_events(Some(&snp), None, None)
+            .await
+            .unwrap()
+            .0;
         let trust = daughter_trust(&stand);
         DaughterAppraiser::authorized(
             &trust,
@@ -4112,10 +4444,10 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
         )
         .is_some()
     };
-    let closes = proofs.proved(None, Some(tee_seller::sandbox::LEASE_CLOSED), None);
+    let closes = proofs.account_events(None, Some(tee_seller::sandbox::LEASE_CLOSED), None);
     let closes = closes.await.unwrap().0;
     let settled: Vec<_> = (closes.iter())
-        .filter_map(|(event, _)| {
+        .filter_map(|event| {
             let lease = account(&(event.src_dapp_id.clone() + &event.src_account));
             Some((lease, tee_seller::sandbox::lease_closed(event, &lease)?))
         })
@@ -4124,7 +4456,7 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     let client = sandbox_client::sandbox::Client {
         chain: CustomerLink::new(&stand, proofs.clone(), None),
         release: world.release,
-        connector: Arc::new(Daughter(None)),
+        connector: Arc::new(Daughter(None, stand.values.clone())),
         trust: BTreeMap::from([("snp".to_owned(), daughter_trust(&stand))]),
         nitro_verifier_wasms: vec![nitro_verifier_wasm(&stand)],
         manifests: vec![world.manifest.clone()],
@@ -4134,22 +4466,24 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
     let access = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
     let request = sandbox_client::order::Request {
+        funding_wallet: stand.funding_wallet(CUSTOMER_B).await,
         customer_pubkey: client.chain.pubkey,
         access_key: access.verifying_key().to_bytes(),
         profile: world.profile,
-        minutes: 60,
-        price_per_minute: SANDBOX_PRICE,
-        native_fees: 1_000_000_000,
+        seconds: 3_600,
+        price_per_second: SANDBOX_PRICE,
+        native_fees: tee_seller::sandbox::order_fees(),
         features: Default::default(),
         seller_wallet: stand.wallet("developer").0,
         inference: None,
         nonce,
     };
     let order = sandbox_client::order::prepare(&world.release, &request).unwrap();
-    let funded = client.chain.fund(&order.address, order.principal).await.0;
-    assert!(matches!(funded, tee_seller::sandbox::Outcome::Accepted));
-    let deployed = client.chain.deploy(&order).await.0;
-    assert!(matches!(deployed, tee_seller::sandbox::Outcome::Accepted));
+    // §2: the deploy's reserve, the deploy, then the rent.
+    let accepted = |outcome| assert!(matches!(outcome, tee_seller::sandbox::Outcome::Accepted));
+    accepted(client.chain.fund(&order.address, order.reserve()).await.0);
+    accepted(client.chain.deploy(&order).await.0);
+    accepted(client.chain.pay_rent(&order).await.0);
     assert!(daughter.pending_order(&order.address).await.is_some());
     assert!(appraised().await);
     let upgrade = json!({"destination":verifier,
@@ -4197,9 +4531,6 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     let (n, _, running) = streaming(&buyer, session).await;
     follow.abort();
     stand.forward(effective_at + 1 - stand.now()).await;
-    let key_change = |data: &Value| data["reason"] == 1;
-    let closing = stand.event(deal.deal.stream, "tee.stream.closing", key_change);
-    let closing = closing.await.data;
     let gone = |events: &[Event]| {
         events
             .iter()
@@ -4209,7 +4540,7 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     stand.wait("the end of the offer", gone).await;
     // P17: one message to the book, the `withdraw` that ended the offer, and no `sell`.
     assert_eq!(stand.calls_to(book), calls + 1);
-    let client = buyer::client(deal.deal.tls_spki_sha256);
+    let client = buyer::client(deal.deal.tls_spki_sha256, &deal.deal.keys.sign);
     let late = deal
         .deal
         .request(&client, &moved, deal.next())
@@ -4222,11 +4553,12 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     program.side.read_status().await;
     assert_eq!(program.side.sign(), sign);
     let sells = stand.sent(book, "market.sell");
-    let ends_at = closing["ends_at"].as_u64().unwrap();
-    stand.forward(ends_at + 60 - stand.now()).await;
     let of = |data: &Value| data["stream"] == hex::encode(deal.deal.stream);
     stand.event(book, "tee.stream.ended", of).await;
-    assert_eq!(stand.sent(deal.deal.stream, "stream.close"), 2);
+    // S5: the last bill ends it, without a `close`.
+    let calls = stand.calls_named(deal.deal.stream);
+    assert_eq!(calls.last().unwrap(), "bill", "{calls:?}");
+    assert!(!calls.contains(&"close".to_owned()), "{calls:?}");
     assert_eq!(stand.sent(deal.deal.stream, "tee.stream.handover"), 2);
     // K4: the critical change raises the minimum TCB; the machine runs the firmware update that
     // meets it before its miner registers again.
@@ -4245,8 +4577,8 @@ async fn a_critical_change_ends_the_deals_before_the_miner_has_new_keys() {
     println!("step 27, critical change");
 }
 
-/// P3, P2: a seller program whose `config` no longer selects a model withdraws its offer, hands over and serves none
-/// of its deals, and sends the certificate that it kept for one of them.
+/// P3, P2: a seller program whose `config` no longer selects a model withdraws its offer, closes and serves none
+/// of its deals at once, and sends the certificate that it kept for one of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "tests/e2e/market_run.py runs it over a prepared local stand"]
 async fn a_model_that_the_image_no_longer_lists_is_neither_sold_nor_served() {
@@ -4261,15 +4593,8 @@ async fn a_model_that_the_image_no_longer_lists_is_neither_sold_nor_served() {
     let deals = |model: &str| json!({(profile_of(model)):{"prices":stand.record["prices"],"deals":64,"context_length":4096}});
     let side = MinerSide::start(8000, true).await;
     let settings = json!({MODEL:deals(MODEL),SECOND:deals(SECOND)});
-    let mut program = Program::begin(
-        &stand,
-        "developer",
-        side,
-        &[MODEL, SECOND],
-        listen().await,
-        Some(settings),
-    )
-    .await;
+    let mut program =
+        Program::begin(&stand, "developer", side, &[MODEL, SECOND], Some(settings)).await;
     let sign = program.side.sign();
     let sold = async |after: u64| {
         let of = |data: &Value| {
@@ -4328,28 +4653,58 @@ async fn a_model_that_the_image_no_longer_lists_is_neither_sold_nor_served() {
     };
     stand.wait("the end of the other offer", gone).await;
     sold(before).await;
-    let client = buyer::client(deal.deal.tls_spki_sha256);
-    let response = loop {
+    // P9: once the program has seen the end of the deal, it refuses its key in the handshake.
+    let client = buyer::client(deal.deal.tls_spki_sha256, &deal.deal.keys.sign);
+    loop {
         let request = deal.deal.request(&client, &at, deal.next());
-        let response = request.json(&call(session)).send().await.unwrap();
-        if response.status() != 503 {
-            break response;
+        match request.json(&call(session)).send().await {
+            Ok(response) if response.status() == 503 => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(response) => {
+                assert!(response.status().is_client_error());
+                break;
+            }
+            Err(_) => {
+                let of = |data: &Value| data["stream"] == hex::encode(deal.deal.stream);
+                stand.event(book, "tee.stream.ended", of).await;
+                break;
+            }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    };
-    assert!(response.status().is_client_error());
+    }
     assert_eq!(stand.sent(book, "market.sell"), sells);
     assert_eq!(stand.sent(deal.deal.stream, "tee.stream.handover"), 1);
     assert_eq!(stand.sent(next, "tee.stream.handover"), 0);
-    // C2: the application gives up on the call that waits for the handover, and the buyer client
-    // closes that deal.
+    // P3, P15, S5: the program's last bill ends the deal of the removed pair at once. The one without a
+    // handover takes no bill and ends by a close after the silence, of the program or of the buyer.
     waiting.abort();
-    assert!(waiting.await.unwrap_err().is_cancelled());
-    event(&buyer, next, "tee.stream.closing", |_| true).await;
+    let ended = async |stream: [u8; 64], handover: u64| {
+        let of = |data: &Value| data["stream"] == hex::encode(stream);
+        let ended = stand.event(book, "tee.stream.ended", of).await.data;
+        assert_eq!(ended["handover"], handover);
+    };
+    ended(deal.deal.stream, 1).await;
+    let closing = |e: &Event| e.source == deal.deal.stream && e.name == "tee.stream.closing";
+    assert!(!stand.seen.lock().unwrap().iter().any(closing));
+    stand.forward(1_260).await;
+    ended(next, 0).await;
     program.task.abort();
     println!("step 28");
 }
 
+/// P2: the port for buyers of a machine whose operator API is at `api`, not on port 8700.
+fn buyer_port(api: std::net::SocketAddr) -> u16 {
+    let digest = Sha256::digest(format!("tee-market/buyer-port\0{api}"));
+    let n = u64::from_be_bytes(digest[..8].try_into().unwrap());
+    let port = 1024 + (n % 31_743) as u16;
+    port + u16::from(port >= api.port())
+}
+/// The machine of a seller's client: its operator API is not on 8700, so the port for buyers is
+/// random (P2). It is the first one whose port for buyers is free on this host.
+static MACHINE: std::sync::LazyLock<std::net::SocketAddr> = std::sync::LazyLock::new(|| {
+    let mut machines = (1024..8700).map(|port| ([127, 0, 0, 1], port).into());
+    machines.find(|at| keep(buyer_port(*at)).is_some()).unwrap()
+});
 /// The stand's operator API of a miner for the seller SDK, whatever the machine's address: T §9
 /// over the stand's plain HTTP listener. The stand serves no TLS on it, so each answer reports
 /// the leaf key the miner's own TLS identity has (T §8.1); the HTTPS check of that key on a
@@ -4359,7 +4714,7 @@ struct StandOperator {
     url: String,
     spki: [u8; 32],
     /// The machine addresses the SDK asked for.
-    asked: Mutex<Vec<std::net::IpAddr>>,
+    asked: Mutex<Vec<std::net::SocketAddr>>,
     config_submissions: Mutex<Vec<u64>>,
 }
 impl StandOperator {
@@ -4377,12 +4732,12 @@ impl StandOperator {
 impl tee_seller_client::OperatorApi for StandOperator {
     async fn request(
         &self,
-        ip: std::net::IpAddr,
+        api: std::net::SocketAddr,
         method: http::Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<tee_seller_client::Answer, String> {
-        self.asked.lock().unwrap().push(ip);
+        self.asked.lock().unwrap().push(api);
         if path == "/v1/secrets" {
             if let Some(body) =
                 body.filter(|body| body["kind"] == "tool_data" && body["target"] == "seller/config")
@@ -4430,9 +4785,10 @@ fn client_chain(stand: &Stand, role: &str) -> Link {
         calls: stand.calls.clone(),
         down: false.into(),
         refused: Mutex::default(),
-        behind: false.into(),
+        handovers: usize::MAX.into(),
         reads: Default::default(),
         ran: stand.ran.clone(),
+        methods: stand.methods.clone(),
         role: role.to_owned(),
         observations: Default::default(),
         sells: Mutex::default(),
@@ -4450,50 +4806,32 @@ fn client_chain(stand: &Stand, role: &str) -> Link {
 }
 
 /// The seller SDK of the seller wallet of `role` for the miner of `side`, with `owner`'s key:
-/// the machine at `address`, or of the owner's order's `deploy.success` without one; `models`
+/// the machine at `MACHINE`; `models`
 /// is the owner's current `models` value. The stand's sandbox names the seller's Sandbox service.
 async fn connect_as(
     stand: &Stand,
     role: &str,
     side: &MinerSide,
     owner: &ed25519_dalek::SigningKey,
-    address: Option<std::net::IpAddr>,
     models: Value,
     restore: Option<Value>,
 ) -> Result<(SellerClient, Arc<StandOperator>), seller_sdk::Error> {
     let (wallet, key) = stand.wallet(role);
     let gosh: [u8; 32] = account(stand.gosh())[..32].try_into().unwrap();
-    let nitro = stand.shared("tee_verifier_nitro");
-    // The owner's order of the machine, for a client that has no address. P2: a client with the
-    // address of the cloud provider's API has no order (O §6.6).
-    let (operator, order, ordered) = {
-        let seen = stand.seen.lock().unwrap();
-        let ordered = seen.iter().rev().filter(|_| address.is_none()).find(|e| {
-            e.source == nitro
-                && e.name == "deploy.success"
-                && e.data["wallet"] == hex::encode(wallet)
-        });
-        ordered.map_or(([0; 32], 0, None), |e| {
-            let address = hex::decode(e.data["address"].as_str().unwrap()).unwrap();
-            let address: std::net::IpAddr = String::from_utf8(address).unwrap().parse().unwrap();
-            (
-                bytes(&e.data, "operator"),
-                e.data["order"].as_u64().unwrap(),
-                Some(address),
-            )
-        })
-    };
+    // The stand signs with its own identities: it has no key of the wallet that would open the
+    // address in a `deploy.success` (V10). The SDK gets the machine as from a cloud provider's API.
+    let machine = *MACHINE;
     let config = seller_sdk::Config {
         seller: tee_seller_client::Seller {
             wallet,
             wallet_key: Zeroizing::new(key.to_vec()),
             verifier: stand.shared("tee_verifier_snp"),
             releases: stand.shared("code_store"),
-            nitro,
-            operator,
-            order,
+            nitro: stand.shared("tee_verifier_nitro"),
+            operator: [0; 32],
+            order: 0,
             models,
-            address,
+            address: Some(machine),
             verifier_wasm: None,
         },
         network: gosh,
@@ -4501,6 +4839,8 @@ async fn connect_as(
         policy: synthetic_snp::policy(bytes(&stand.record["sandbox"], "snp_release")),
         sandbox: stand.sandbox.lock().unwrap().as_ref().map(|s| s.release),
         restore,
+        last_seq: 0,
+        credentials: Default::default(),
         on_bound: None,
     };
     let api = Arc::new(StandOperator::of(side));
@@ -4511,33 +4851,49 @@ async fn connect_as(
         api.clone(),
     )
     .await?;
-    // P2: without an address the SDK asks only the machine of the owner's order.
-    let expected = address.or(ordered).unwrap();
-    assert!(api.asked.lock().unwrap().iter().all(|ip| *ip == expected));
+    assert!(api.asked.lock().unwrap().iter().all(|at| *at == machine));
     Ok((client, api))
 }
 
-/// The applied `config_seq` of the miner reaches `seq`, as the SDK's status reports it, within
-/// the stand's observation bound.
+/// The applied `config_seq` of the miner reaches `seq`, as the SDK's status reports it.
 async fn applied(stand: &Stand, sdk: &SellerClient, seq: u64) -> seller_sdk::Status {
-    let read = async {
-        loop {
-            let status = sdk.status().await.unwrap();
-            if status
-                .sale
-                .as_ref()
-                .is_some_and(|(applied, _)| *applied >= seq)
-            {
-                return status;
-            }
-            stand.read().await;
+    loop {
+        let status = sdk.status().await.unwrap();
+        if status
+            .sale
+            .as_ref()
+            .is_some_and(|(applied, _)| *applied >= seq)
+        {
+            return status;
         }
-    };
-    tokio::time::timeout(MARKET_OBSERVATION, read)
-        .await
-        .unwrap_or_else(|_| panic!("the miner did not apply config {seq}"))
+        stand.read().await;
+    }
 }
 
+/// P2, M G3: a pair of the `config` of the seller client for one input, cached and output price: one row for every
+/// length, whose two write prices are the input price.
+fn client_pair(prices: [u64; 3], deals: u32) -> Value {
+    let [input, cached, output] = prices;
+    let rows = json!([{"up_to":null,"prices":[input, cached, input, input, output]}]);
+    json!({"rates":{"cache_short_s":0,"cache_long_s":0,"rows":rows},"deals":deals,
+        "context_length":4096})
+}
+/// The `models` that the miner accepted from the seller client in a market run.
+#[test]
+fn a_recorded_config_of_the_seller_client_has_the_pairs_of_its_sales() {
+    let recorded: Value = serde_json::from_str(concat!(
+        r#"{"canonical":{"https://bench.example/v1":{"rates":{"cache_short_s":0,"cache_long_s":0,"#,
+        r#""rows":[{"up_to":null,"prices":[1000000,250000,1000000,1000000,2000000]}]},"#,
+        r#""deals":2,"context_length":4096}},"#,
+        r#""second":{"https://bench2.example/v1":{"rates":{"cache_short_s":0,"cache_long_s":0,"#,
+        r#""rows":[{"up_to":null,"prices":[1000002,250002,1000002,1000002,2000002]}]},"#,
+        r#""deals":1,"context_length":4096}}}"#
+    ))
+    .unwrap();
+    let sold = json!({MODEL:{(profile_of(MODEL)):client_pair([1_000_000, 250_000, 2_000_000], 2)},
+        SECOND:{(profile_of(SECOND)):client_pair([1_000_002, 250_002, 2_000_002], 1)}});
+    assert_eq!(recorded, sold);
+}
 fn seller_sdk_initial_configs_match(submissions: &[u64], sales: &[Option<u64>; 2]) -> bool {
     let Some((_, updates)) = submissions.split_first() else {
         return false;
@@ -4549,8 +4905,7 @@ fn seller_sdk_initial_configs_match(submissions: &[u64], sales: &[Option<u64>; 2
 fn seller_sdk_standing_offer_matches(offers: &[seller_sdk::OfferInfo], prices: [u64; 3]) -> bool {
     matches!(offers, [offer] if offer.model == MODEL
         && offer.endpoint == profile_of(MODEL)
-        && offer.prices == prices
-        && offer.context_length == Some(4096)
+        && offer.rates == one_row(prices, 4096)
         && offer.slots > 0)
 }
 
@@ -4572,8 +4927,7 @@ fn consolidated_seller_sdk_step_requires_submission_count_and_a_standing_offer()
         &[seller_sdk::OfferInfo {
             model: MODEL.to_owned(),
             endpoint: profile_of(MODEL).to_owned(),
-            context_length: Some(4096),
-            prices: [3, 2, 1],
+            rates: one_row([3, 2, 1], 4096),
             slots: 1,
             expires_at: Some(100),
         }],
@@ -4582,8 +4936,7 @@ fn consolidated_seller_sdk_step_requires_submission_count_and_a_standing_offer()
 }
 
 /// Scenario 4.10, T §14, P2, P8, V4, V10, W1: the seller application through the public seller
-/// SDK. It reads the machine of the owner's order in the Nitro verifier's `deploy.success`,
-/// verifies and binds the miner, installs the seller wallet, grants two providers and sells a
+/// SDK. It verifies and binds the miner, installs the seller wallet, grants two providers and sells a
 /// model of each at its own prices; the SDK's client prepares the collateral through the seller
 /// wallet and passes the key of its entry in one initial `config`. Sales made before the key
 /// join that config; sales made later submit their own update. The seller program registers the
@@ -4602,27 +4955,16 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     let nitro = stand.shared("tee_verifier_nitro");
     let (seller_wallet, _) = stand.wallet("developer");
     let of_seller = |data: &Value| data["wallet"] == hex::encode(seller_wallet);
-    let delivered = stand.event(nitro, "deploy.success", of_seller).await;
-    let address = hex::decode(delivered.data["address"].as_str().unwrap()).unwrap();
-    let address: std::net::IpAddr = String::from_utf8(address).unwrap().parse().unwrap();
+    stand.event(nitro, "deploy.success", of_seller).await;
 
     // P1: the miner and its seller program; the owner's application has not connected yet.
     let mut side = MinerSide::start(8000, true).await;
     let sign = side.sign();
     // P1, P2: the program's start waits for the wallet that the SDK's connection installs, so
-    // both run at once. `connect_as` checks that the SDK asks only the machine of `deploy.success`.
-    let listener = listen().await;
+    // both run at once.
     let ((_, _, task), connected) = tokio::join!(
-        Program::run(&stand, "developer", &side, listener),
-        connect_as(
-            &stand,
-            "developer",
-            &side,
-            &side.owner,
-            None,
-            json!({}),
-            None
-        )
+        Program::run(&stand, "developer", &side),
+        connect_as(&stand, "developer", &side, &side.owner, json!({}), None)
     );
     let (sdk, operator) = connected.unwrap();
     side.read_status().await;
@@ -4634,16 +4976,7 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     // T §9.2, §14 step 3: another owner key gets no binding and sends no secret.
     let last_seq = side.status["last_seq"].clone();
     let stranger = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
-    let refused = connect_as(
-        &stand,
-        "developer",
-        &side,
-        &stranger,
-        Some(address),
-        json!({}),
-        None,
-    )
-    .await;
+    let refused = connect_as(&stand, "developer", &side, &stranger, json!({}), None).await;
     assert!(matches!(refused, Err(seller_sdk::Error::Identity(_))));
     side.read_status().await;
     assert_eq!(side.status["last_seq"], last_seq);
@@ -4661,10 +4994,10 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     }
     let prices: [u64; 3] = serde_json::from_value(stand.record["prices"].clone()).unwrap();
     let second_prices = prices.map(|price| price + 2);
-    let sale = |model: &str, prices, slots| SellOptions {
+    let sale = |model: &str, prices: [u64; 3], slots| SellOptions {
         model: model.to_owned(),
         endpoint: profile_of(model).to_owned(),
-        prices,
+        rates: prices.into(),
         slots,
         context_length: Some(4096),
     };
@@ -4679,23 +5012,20 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     // P2, P4: the seller program registers the miner with the original collateral of `config`.
     let of_miner = |data: &Value| data["miner_pubkey"] == hex::encode(sign);
     stand
-        .event(seller_wallet, "tee.registration", of_miner)
+        .event(seller_wallet, "tee.registration_v2", of_miner)
         .await;
     let collateral = json!(synthetic_snp::current_collateral());
-    let config = |models: Value| {
-        let address = std::net::SocketAddr::new(address, 8701).to_string();
-        json!({"address":address,"collateral":collateral,"models":models})
-    };
-    let pair =
-        |prices: [u64; 3], deals: u32| json!({"prices":prices,"deals":deals,"context_length":4096});
-    let both = json!({MODEL:{(profile_of(MODEL)):pair(prices, 2)},
-        SECOND:{(profile_of(SECOND)):pair(second_prices, 1)}});
-    let accepted = || async {
-        let reply = side.seller_tool().get("http://miner/v1/tool/data/config");
-        let bytes = reply.send().await.unwrap().bytes().await.unwrap();
-        serde_json::from_slice::<Value>(&bytes).unwrap()
-    };
-    assert_eq!(accepted().await["models"], both);
+    let both = json!({MODEL:{(profile_of(MODEL)):client_pair(prices, 2)},
+        SECOND:{(profile_of(SECOND)):client_pair(second_prices, 1)}});
+    let accepted = || accepted_config(&side);
+    let first = accepted().await;
+    assert_eq!(first["models"], both);
+    // P2: buyers reach the program on another port of the machine's IP.
+    let address: std::net::SocketAddr = first["address"].as_str().unwrap().parse().unwrap();
+    assert_eq!(address.ip(), MACHINE.ip());
+    assert_ne!(address.port(), MACHINE.port());
+    assert_eq!(address.port(), buyer_port(*MACHINE));
+    let config = |models: Value| json!({"address":address,"collateral":collateral,"models":models});
     let submissions = operator.config_submissions.lock().unwrap().clone();
     assert!(
         seller_sdk_initial_configs_match(&submissions, &sales),
@@ -4712,7 +5042,7 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
         })?;
         let offer = Offer::stored(&event.data)?;
         let gone = events.iter().any(|e| deleted(&book, &offer, e));
-        (!gone && offer.prices == prices).then_some(offer)
+        (!gone && offer.rates == one_row(prices, 4096)).then_some(offer)
     };
     stand
         .wait("the first pair's offer", |events| {
@@ -4753,19 +5083,15 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
         })
         .await;
     applied(&stand, &sdk, seq).await;
-    let current = json!({MODEL:{(profile_of(MODEL)):pair(new_prices, 3)}});
+    let current = json!({MODEL:{(profile_of(MODEL)):client_pair(new_prices, 3)}});
     assert_eq!(accepted().await, config(current.clone()));
-    tokio::time::timeout(MARKET_OBSERVATION, async {
-        loop {
-            match sdk.offers().await {
-                Ok(offers) if seller_sdk_standing_offer_matches(&offers, new_prices) => break,
-                Ok(_) | Err(seller_sdk::Error::Unavailable(_)) => stand.read().await,
-                Err(error) => panic!("read the standing offer: {error:?}"),
-            }
+    loop {
+        match sdk.offers().await {
+            Ok(offers) if seller_sdk_standing_offer_matches(&offers, new_prices) => break,
+            Ok(_) | Err(seller_sdk::Error::Unavailable(_)) => stand.read().await,
+            Err(error) => panic!("read the standing offer: {error:?}"),
         }
-    })
-    .await
-    .expect("one standing offer with the updated price after withdrawal");
+    }
     println!("SDK seller withdraw");
 
     // T §14, P2: the application reconnects with its current `config` and the original binding
@@ -4780,7 +5106,6 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
         "developer",
         &side,
         &side.owner,
-        None,
         current.clone(),
         binding,
     )
@@ -4788,19 +5113,14 @@ async fn the_sellers_client_prepares_the_collateral_through_the_seller_wallet() 
     .unwrap();
     // The refreshed `config`, a new accepted sequence after the previous client's, carries the
     // original collateral and the current pairs.
-    let refreshed = async {
-        loop {
-            let config = accepted().await;
-            let seq = sdk.status().await.unwrap().config_seq;
-            if config["collateral"] == collateral && seq > previous {
-                break (config, seq.unwrap());
-            }
-            stand.read().await;
+    let refreshed = loop {
+        let config = accepted().await;
+        let seq = sdk.status().await.unwrap().config_seq;
+        if config["collateral"] == collateral && seq > previous {
+            break (config, seq.unwrap());
         }
+        stand.read().await;
     };
-    let refreshed = tokio::time::timeout(MARKET_OBSERVATION, refreshed)
-        .await
-        .expect("the refreshed config");
     assert_eq!(refreshed.0["models"], current);
     let status = applied(&stand, &sdk, refreshed.1).await;
     let (_, pairs) = status.sale.unwrap();

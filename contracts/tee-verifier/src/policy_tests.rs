@@ -154,7 +154,16 @@ fn leb(mut value: usize, out: &mut Vec<u8>) {
 fn check_opening(wasm: &[u8]) {
     let hash = *blake3::hash(wasm).as_bytes();
     let opening = reader::policy_opening(wasm, &hash).expect("one canonical K4 record");
-    assert_eq!(opening.scope, "snp:Genoa:*");
+    assert_eq!(
+        opening.scope,
+        if cfg!(feature = "snp") {
+            "snp:Genoa:*"
+        } else if cfg!(feature = "tdx") {
+            "tdx:*:*"
+        } else {
+            "nitro:*:*"
+        }
+    );
     assert_eq!(opening.effective_at, 1_850_000_000);
     assert!(opening.critical);
     assert_eq!(
@@ -172,6 +181,94 @@ fn check_opening(wasm: &[u8]) {
     assert_eq!(
         serde_json::to_vec(&opening.current).unwrap(),
         in_force(opening.effective_at).unwrap()
+    );
+}
+
+/// K4: the product in a scope is written as the core reads it from the certificate, a processor name
+/// for snp and the FMSPC in 12 lowercase hex digits for tdx, and it is always `*` for nitro.
+#[test]
+fn k4_every_scope_names_its_product_as_the_core_reads_it() {
+    use tee_miner_verifier::{HardwareIdentity, SnpProduct};
+    let snp = [SnpProduct::Milan, SnpProduct::Genoa, SnpProduct::Turin].map(|p| format!("{p:?}"));
+    assert_eq!(snp, ["Milan", "Genoa", "Turin"]);
+    let tdx = HardwareIdentity::Tdx {
+        ppid: [0; 16],
+        fmspc: [0x00, 0xa0, 0x65, 0x51, 0, 0],
+    };
+    assert_eq!(serde_json::to_value(tdx).unwrap()["fmspc"], "00a065510000");
+    for (scope, _, _) in changes().unwrap() {
+        let parts: Vec<_> = scope.split(':').collect();
+        let [platform, product, hosting] = parts[..] else {
+            panic!("{scope}")
+        };
+        let named = match platform {
+            "snp" => snp.iter().any(|name| name == product),
+            "tdx" => {
+                let digit = |byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+                product.len() == 12 && product.bytes().all(digit)
+            }
+            "nitro" => false,
+            _ => panic!("{scope}"),
+        };
+        assert!(named || product == "*", "{scope}");
+        assert!(!hosting.is_empty(), "{scope}");
+    }
+}
+
+#[cfg(feature = "snp")]
+use tee_miner_verifier as verifier;
+#[cfg(feature = "snp")]
+#[allow(dead_code)]
+#[path = "../../../tests/tee-verifier/fixtures/synthetic-https-v2/snp.rs"]
+mod synthetic;
+
+/// T section 20.1: the SNP contract takes the evidence of dstack as well as the measured UKI. The
+/// release is the compose hash of the measured launch, under its admitted image alone. The test policy
+/// records no guest POLICY and so admits no dstack report (section 20.2): here it records this one's.
+#[cfg(feature = "snp")]
+#[test]
+fn v5_an_admitted_dstack_snp_report_gives_its_compose_hash() {
+    use serde_json::{json, Value};
+    let read = |text| serde_json::from_str::<Value>(text).unwrap();
+    let launch = read(include_str!(
+        "../../../tests/tee-verifier/fixtures/dstack/snp_v3_launch_reference.json"
+    ));
+    let bindings = read(include_str!(
+        "../../../tests/tee-verifier/fixtures/synthetic-https-v2/manifest_v2_vectors.json"
+    ));
+    let manifest = bindings["cases"][0]["manifest"].as_str().unwrap();
+    let dstack = synthetic::ReportCase::DstackReleaseRejected;
+    let evidence = synthetic::evidence([7; 32], manifest.into(), dstack);
+    let mut policy = crate::fixed_policy(synthetic::NOW).unwrap();
+    policy.snp.platforms[0].guest_policy = Some(131_072);
+    let release_under = |image: &Value| {
+        let admit = json!({"release_id":launch["compose_hash"],"csp_ids":[],"module":false,
+            "measurements":{"os_images":[{"kind":"snp","os_image_hash":image}],"uki":[]}});
+        let admit = crate::wire::admit(&admit).unwrap();
+        let packages = [0x31; tee_market_api::k1::IDS_LEN];
+        let mut state = crate::State::new(crate::Address::from_bytes([0x21; 64]), &packages);
+        state.admitted.put(admit.release, &admit.entry).unwrap();
+        let stored = state.chunks().unwrap().bytes();
+        let state = crate::State::decode(&stored).unwrap();
+        verifier::verify_attestation_with_release_lookup(
+            &evidence,
+            &synthetic::collateral(),
+            &policy,
+            &verifier::VerificationContext {
+                now_seconds: synthetic::NOW,
+                expected_nonce: [7; 32],
+            },
+            &mut |key| crate::release_policy(&state, &policy, synthetic::NOW, key),
+        )
+        .map(|(tee, _)| json!(hex::encode(tee.release_id)))
+    };
+    assert_eq!(
+        release_under(&launch["os_image_hash"]),
+        Ok(launch["compose_hash"].clone())
+    );
+    assert_eq!(
+        release_under(&json!("42".repeat(32))),
+        Err(verifier::VerifyError::ReleaseRejected)
     );
 }
 

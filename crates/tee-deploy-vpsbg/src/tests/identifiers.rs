@@ -30,7 +30,7 @@ async fn identifiers_that_are_not_exact_positive_integers_reach_no_console() {
         failed(Vpsbg.delete_machine(&net, &session, id).await);
         failed(
             console
-                .select(id, IMAGE_ID, IP, crate::Inspections::NOW)
+                .select(id, IMAGE_ID, IP, std::time::Duration::ZERO)
                 .await,
         );
     }
@@ -38,7 +38,7 @@ async fn identifiers_that_are_not_exact_positive_integers_reach_no_console() {
         failed(Vpsbg.delete_image(&net, &session, id).await);
         failed(
             console
-                .select(SERVER_ID, id, IP, crate::Inspections::NOW)
+                .select(SERVER_ID, id, IP, std::time::Duration::ZERO)
                 .await,
         );
     }

@@ -22,9 +22,8 @@ pub const OPERATOR: AccountAddress = AccountAddress {
 pub const STORE: AccountAddress = AccountAddress {
     dapp_id: DAPP,
     account_id: [
-        0x18, 0x68, 0x2a, 0x52, 0x27, 0xa0, 0x99, 0x60, 0xf2, 0x4f, 0xb6, 0x86, 0xf8, 0xb1, 0xf3,
-        0xf6, 0x75, 0x5d, 0xce, 0xfb, 0x04, 0x5b, 0x4b, 0x8c, 0xe6, 0x6d, 0xb4, 0x8c, 0x37, 0x0d,
-        0x82, 0x3d,
+        17, 103, 26, 59, 193, 201, 221, 50, 12, 63, 171, 80, 150, 80, 228, 118, 146, 43, 245, 148,
+        128, 46, 116, 69, 196, 30, 150, 235, 253, 246, 44, 117,
     ],
 };
 pub const WALLET: AccountAddress = AccountAddress {
@@ -58,8 +57,8 @@ pub fn abi(bytes: &[u8]) -> Vec<u8> {
     [(bytes.len() as u32).to_le_bytes().as_slice(), bytes].concat()
 }
 
-/// K1: the ten package ids, the init data.
-pub fn package_ids() -> [u8; 320] {
+/// K1: the eleven package ids, the init data.
+pub fn package_ids() -> [u8; 352] {
     std::array::from_fn(|i| 1 + (i / 32) as u8)
 }
 
@@ -190,7 +189,7 @@ impl Fixture {
     pub fn new() -> Self {
         Self {
             state: state(&invoke(&deployment(), true)),
-            balance: 10_000,
+            balance: 10_000 + tee_market_api::MINER_ORDER_REFUND_FUNDING - 2,
             now: 1000,
         }
     }
@@ -246,7 +245,7 @@ impl Fixture {
     pub fn ready() -> Self {
         let mut f = Self::new();
         assert_eq!(
-            f.hosting(r#"[{"number":7,"name":"dummy","price":100}]"#)
+            f.hosting(r#"[{"name":"dummy","number":7,"price":100}]"#)
                 .status_code,
             0
         );
@@ -279,8 +278,13 @@ pub fn refused(output: &MessageOutput, status: u32) {
 pub fn event(output: &MessageOutput, name: &str, mut fields: Vec<EventField>) {
     assert_eq!(output.status_code, 0);
     assert!(output.callback_result_body.is_empty());
-    assert_eq!(output.event_intents.len(), 1);
-    let event = &output.event_intents[0];
+    let matches: Vec<_> = output
+        .event_intents
+        .iter()
+        .filter(|e| e.event_name == name)
+        .collect();
+    assert_eq!(matches.len(), 1);
+    let event = matches[0];
     assert_eq!(event.kind, EventKind::External);
     assert_eq!(event.event_name, name);
     assert_eq!(event.input_index, 0);

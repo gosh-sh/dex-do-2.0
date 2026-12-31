@@ -2,7 +2,7 @@
 //! finished builds:
 //!
 //! ```sh
-//! cargo run --example release -- network NETWORK_JSON ORDER_CODE SERVICE_CODE OUTPUT [PUBLISHED]
+//! cargo run --example release -- network NETWORK_JSON ORDER_CODE SERVICE_CODE OUTPUT [PUBLISHED [ARTIFACTS]]
 //! cargo run --example release -- manifest INPUTS_JSON OUTPUT_DIR
 //! ```
 //!
@@ -66,27 +66,42 @@ fn object(path: impl AsRef<Path>) -> Result<Value> {
 }
 
 /// The code identities of the build in `directory` (K2).
-fn code(directory: &Path) -> Result<StreamCode> {
+fn code(directory: &Path, published: Option<&Value>, contract: &str) -> Result<StreamCode> {
     if directory.join("NOT-FOR-DEPLOYMENT").exists() {
         return Err(format!("{}: a test build", directory.display()));
     }
     let hash = |name| Ok::<_, String>(blake3(&read(directory.join(name))?));
-    Ok(k1::child_code(
-        &hash("contract.wasm")?,
-        &hash("contract.descriptor")?,
-    ))
-}
+    let wasm = hash("contract.wasm")?;
+    let descriptor = hash("contract.descriptor")?;
+    let Some(published) = published else {
+        return Ok(k1::child_code(&wasm, &descriptor));
+    };
 
-/// `code` is the code that the list `published` names `contract`.
-fn check_published(published: &Value, contract: &str, code: &StreamCode) -> Result<()> {
     let entry = published["contracts"]
         .as_array()
         .and_then(|list| list.iter().find(|entry| entry["name"] == contract))
         .ok_or_else(|| format!("{contract} is not published"))?;
-    if bytes::<32>(entry, "package_id")? != code.package_id
-        || bytes::<32>(entry, "selected_code_id")? != code.selected_code_id
-    {
+    let package = bytes::<32>(entry, "package_id")?;
+    let code = k1::selected_code(&package, &wasm, &descriptor);
+    if bytes::<32>(entry, "selected_code_id")? != code.selected_code_id {
         return Err(format!("the build of {contract} is not the published code"));
+    }
+    Ok(code)
+}
+
+/// K4: verify both upgrade preimages against the actual child builds before publication.
+fn owner_codes(published: &Value, artifacts: &Path) -> Result<()> {
+    for name in ["wallet", "boosts"] {
+        let version = code(&artifacts.join(name), Some(published), name)?;
+        let entry = published["contracts"]
+            .as_array()
+            .and_then(|list| list.iter().find(|entry| entry["name"] == name))
+            .ok_or_else(|| format!("{name} is not published"))?;
+        if bytes::<32>(entry, "code_hash")? != version.wasm_hash
+            || bytes::<32>(entry, "descriptor_hash")? != version.descriptor_hash
+        {
+            return Err(format!("{name}: the upgrade hashes differ from the build"));
+        }
     }
     Ok(())
 }
@@ -97,17 +112,16 @@ pub fn network(
     service: &Path,
     published: Option<&Value>,
 ) -> Result<NetworkRelease> {
-    let (order, service) = (code(order)?, code(service)?);
-    if let Some(published) = published {
-        check_published(published, "sandbox-order", &order)?;
-        check_published(published, "sandbox-service", &service)?;
-    }
+    let order = code(order, published, "sandbox-order")?;
+    let service = code(service, published, "sandbox-service")?;
     Ok(NetworkRelease {
         network: bytes(network, "gosh")?,
-        market_package_vector: bytes::<{ sbc3::VECTOR_LEN }>(network, "packages")?,
+        market_package_vector: network["packages"]
+            .as_str()
+            .and_then(sbc3::Vector::from_hex)
+            .ok_or("packages: invalid K1 constructor")?,
         service_package: service.package_id,
         order_package: order.package_id,
-        sponsor: [0; 64],
         order_selected_code_id: order.selected_code_id,
         order_code_hash: order.wasm_hash,
         order_descriptor_hash: order.descriptor_hash,
@@ -239,8 +253,12 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["network", facts, order, service, output, published @ ..] if published.len() < 2 => {
+        ["network", facts, order, service, output, published @ ..] if published.len() <= 2 => {
+            let published_args = published;
             let published = published.first().map(object).transpose()?;
+            if let (Some(list), Some(path)) = (&published, published_args.get(1)) {
+                owner_codes(list, path.as_ref())?;
+            }
             let release = network(
                 &object(facts)?,
                 order.as_ref(),

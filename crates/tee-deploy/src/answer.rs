@@ -63,7 +63,8 @@ pub enum AnswerBody {
     Success {
         certificate: DeployCert,
         machine_id: String,
-        address: String,
+        /// The address box of the server for the ordering wallet, empty when that wallet has no key.
+        address: Vec<u8>,
         image_id: String,
     },
     Failure {
@@ -129,7 +130,7 @@ pub fn encode(answer: &Answer) -> Result<Vec<u8>, String> {
                     .map_err(|_| "invalid deployment certificate signature")?,
             );
             push_string(&mut bytes, machine_id)?;
-            push_string(&mut bytes, address)?;
+            push_field(&mut bytes, address)?;
             push_string(&mut bytes, image_id)?;
         }
         AnswerBody::Failure {
@@ -153,10 +154,13 @@ pub fn encode(answer: &Answer) -> Result<Vec<u8>, String> {
 }
 
 fn push_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), String> {
-    let length =
-        u8::try_from(value.len()).map_err(|_| "deployment identifier exceeds 255 bytes")?;
+    push_field(bytes, value.as_bytes())
+}
+
+fn push_field(bytes: &mut Vec<u8>, value: &[u8]) -> Result<(), String> {
+    let length = u8::try_from(value.len()).map_err(|_| "deployment field exceeds 255 bytes")?;
     bytes.push(length);
-    bytes.extend_from_slice(value.as_bytes());
+    bytes.extend_from_slice(value);
     Ok(())
 }
 
@@ -193,7 +197,7 @@ pub fn decode(bytes: &[u8]) -> Result<Answer, String> {
                 sig: hex::encode(reader.take(64)?),
             },
             machine_id: reader.string()?,
-            address: reader.string()?,
+            address: reader.field()?.to_vec(),
             image_id: reader.string()?,
         },
         1 => {
@@ -251,9 +255,13 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
 
-    fn string(&mut self) -> Result<String, String> {
+    fn field(&mut self) -> Result<&'a [u8], String> {
         let length = usize::from(self.byte()?);
-        String::from_utf8(self.take(length)?.to_vec())
+        self.take(length)
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        String::from_utf8(self.field()?.to_vec())
             .map_err(|_| "invalid deployment identifier UTF-8".to_owned())
     }
 }

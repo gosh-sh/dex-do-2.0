@@ -116,6 +116,31 @@ fn version_and_unknown_fields_fail_closed_before_verification() {
     );
 }
 
+/// Technical specification section 20.1: no part of the submitter's input declares a TCB level.
+#[test]
+fn a_self_declared_tcb_level_is_malformed() {
+    for pointer in [
+        "",
+        "/submission",
+        "/submission/evidence",
+        "/submission/collateral",
+        "/submission/collateral/data",
+    ] {
+        for (member, claim) in [
+            ("tcb_status", json!("UpToDate")),
+            ("tcb", json!({"tcb_status":"UpToDate","snp":255})),
+        ] {
+            let mut changed = call();
+            changed.pointer_mut(pointer).unwrap()[member] = claim;
+            assert_eq!(
+                error_code(decode_call(&serde_json::to_vec(&changed).unwrap())),
+                1,
+                "{pointer} {member}"
+            );
+        }
+    }
+}
+
 #[test]
 fn fixed_bytes_and_binary_fields_use_exact_hex_and_padded_base64() {
     for nonce in [

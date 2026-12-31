@@ -11,40 +11,24 @@ use tee_market_api::mamaboard::{series_class, series_of, MAX_LEVEL};
 use tee_market_api::status;
 use tee_market_api::{
     event, evidence, k1, method, platform, Address, BoostsCounts, BoostsPaidArgs, DealEndedArgs,
-    DealOpenedArgs, Decode, DecodeError, Encode, Hash, ModuleRegistration, OfferNotice, OrderArgs,
-    PaidArgs, PaidDeployment, PendingDeployment, PublicKey, Reader, Registration, SellArgs,
-    SendArgs, Shared, WalletState, WithdrawArgs, BOOSTS_ROOT_FUNDING, CALLBACK_FEE, DEAL_BUYER,
-    DEAL_SELLER, MINING_FUEL, MODULE_REGISTRATION_LEN, REGISTRATION_LEN, ROLE_WALLET,
-    SHELL_CURRENCY_ID,
+    DealOpenedArgs, Decode, Encode, Hash, ModuleRegistration, OfferNotice, OrderArgs, PaidArgs,
+    PaidDeployment, PendingDeployment, PublicKey, Reader, Registration, SellArgs, SendArgs, Shared,
+    WalletState, WithdrawArgs, BOOSTS_PAID_ATTACHMENT, CALLBACK_FEE, DEAL_BUYER, DEAL_SELLER,
+    MINING_FUEL, MODULE_REGISTRATION_LEN, REGISTRATION_LEN, SHELL_CURRENCY_ID,
 };
 
 /// AVM event ID of `tee.params.market`.
 const MARKET_EVENT_CLASS: u64 = 0x0fdd_0f8e_b92c_016d;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Account {
-    Wallet(Box<WalletState>),
-}
+/// Standard AVM SDK wallet.receive; its body is ignored.
+const WALLET_RECEIVE: u64 = 0x545c8dab459b5349;
+/// Dedicated non-key K2 package publication salt.
+const WALLET_PUBLICATION_SALT: &[u8] = b"wallet.publication";
 
-impl Encode for Account {
-    fn encode(&self, out: &mut Vec<u8>) {
-        match self {
-            Account::Wallet(w) => {
-                ROLE_WALLET.encode(out);
-                w.encode(out);
-            }
-        }
-    }
-}
-
-impl Decode for Account {
-    fn decode(r: &mut Reader<'_>) -> core::result::Result<Self, DecodeError> {
-        match r.get::<u8>()? {
-            ROLE_WALLET => Ok(Account::Wallet(Box::new(r.get()?))),
-            _ => Err(DecodeError::Invalid),
-        }
-    }
-}
+pub use tee_market_api::wallet_account::WalletAccount as Account;
+use tee_market_api::wallet_account::{
+    self, Authority, MultisigAuthority, OPERATIONAL_NONCE_FUTURE_S,
+};
 
 struct WalletInit {
     shared: Shared,
@@ -62,14 +46,32 @@ fn wallet_init(deploy: &avm_contract_sdk::DeployInput<'_>) -> Option<WalletInit>
 /// K1: the Boosts code this wallet deploys, the BLAKE3 of the Boosts'
 /// `contract.wasm` and `contract.descriptor`. `.github/market-contracts.sh
 /// build` fails when the built Boosts differs from these literals.
+#[cfg(feature = "provider-eligibility-prototype")]
 pub const BOOSTS_WASM_HASH: [u8; 32] =
-    k1::hex32("3495bdffa4a15bf3efe7ff7eff4824a81b9401e1367cfd8bfdd4b275d2c2d478");
+    k1::hex32("662a3248b20153a27bac1898e6549c8788a26caf20e08937ee4b3c7682aea75f");
+#[cfg(feature = "provider-eligibility-prototype")]
 pub const BOOSTS_DESCRIPTOR_HASH: [u8; 32] =
-    k1::hex32("8e718f010c0816d3123975ae573485fb4141b96709e9311b621618ac99259864");
+    k1::hex32("676627ebf55e1a3513e517a9f6a5f164426a1be722c4c98a9df39581ca9377b3");
 
+#[cfg(not(feature = "provider-eligibility-prototype"))]
+pub const BOOSTS_WASM_HASH: [u8; 32] =
+    k1::hex32("1e3591e3b379d0b37faf7659656ae05c6ab0781ef10ce10a59bd1fd8e8380403");
+#[cfg(not(feature = "provider-eligibility-prototype"))]
+pub const BOOSTS_DESCRIPTOR_HASH: [u8; 32] =
+    k1::hex32("676627ebf55e1a3513e517a9f6a5f164426a1be722c4c98a9df39581ca9377b3");
 /// The Boosts code of `BOOSTS_WASM_HASH` and `BOOSTS_DESCRIPTOR_HASH`.
 pub fn boosts_code() -> tee_market_api::StreamCode {
     k1::child_code(&BOOSTS_WASM_HASH, &BOOSTS_DESCRIPTOR_HASH)
+}
+
+/// The version selected in this Wallet's immutable K1 Boosts package.
+/// New wallets on an updated market use the same package as existing wallets.
+fn boosts_code_for(shared: &Shared) -> tee_market_api::StreamCode {
+    k1::child_code_in_package(
+        &shared.ids.packages.boosts,
+        &BOOSTS_WASM_HASH,
+        &BOOSTS_DESCRIPTOR_HASH,
+    )
 }
 
 pub struct Wallet;
@@ -84,74 +86,224 @@ impl Contract for Wallet {
     }
 }
 
+// The SDK validates the complete ACDP envelope in input.deploy(). This
+// explicit new selector accepts only the registered selected-code envelope
+// with canonical signed metadata, outside the immutable 352/388-byte K1 preimage.
+fn multisig_constructor(input: &MessageInput<'_>) -> Result<(bool, Authority)> {
+    let body = input.message.body();
+    if body.get(4..6) != Some(&[0, 0]) {
+        return Err(status::MALFORMED);
+    }
+    let len = u16::from_le_bytes(
+        body.get(284..286)
+            .ok_or(status::MALFORMED)?
+            .try_into()
+            .map_err(|_| status::MALFORMED)?,
+    ) as usize;
+    let metadata = body
+        .get(body.len().checked_sub(len).ok_or(status::MALFORMED)?..)
+        .ok_or(status::MALFORMED)?;
+    let fields = decode_event_fields(metadata).map_err(|_| status::MALFORMED)?;
+    let [EventField {
+        name: nonce_name,
+        value: EventValue::Data(nonce),
+    }, EventField {
+        name: migrate_name,
+        value: EventValue::U64(migrate),
+    }, EventField {
+        name: owner_name,
+        value: EventValue::Address(owner),
+    }] = fields.as_slice()
+    else {
+        return Err(status::MALFORMED);
+    };
+    if nonce_name != "deployment_nonce"
+        || migrate_name != "migrate_boosts"
+        || owner_name != "wallet_owner"
+        || *migrate > 1
+        || metadata
+            != common::event_fields(&[
+                ("deployment_nonce", EventValue::Data(nonce.clone())),
+                ("migrate_boosts", EventValue::U64(*migrate)),
+                ("wallet_owner", EventValue::Address(*owner)),
+            ])
+    {
+        return Err(status::MALFORMED);
+    }
+    let deployment_nonce = nonce.as_slice().try_into().map_err(|_| status::MALFORMED)?;
+    Ok((
+        *migrate != 0,
+        Authority::Multisig(MultisigAuthority {
+            owner: addr(*owner),
+            deployment_nonce,
+            operational_key: [0; 32],
+            registration_current: false,
+            key_generation: 0,
+            module_current: false,
+        }),
+    ))
+}
+
+fn check_operational_key(key: &PublicKey) -> Result<()> {
+    if *key == [0; 32]
+        || ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| !key.is_weak())
+    {
+        Ok(())
+    } else {
+        Err(status::MALFORMED)
+    }
+}
+
+fn owner_call(input: &MessageInput<'_>, auth: MultisigAuthority) -> Result<()> {
+    if let (CanonicalMessage::Internal(message), Caller::Internal(caller)) =
+        (input.message, input.caller)
+    {
+        if message.source == caller
+            && addr(caller) == auth.owner
+            && auth.owner != addr(input.destination)
+            && !input.message.is_callback()
+        {
+            return Ok(());
+        }
+    }
+    Err(status::UNAUTHORIZED)
+}
+
+fn operational_key_event(out: &mut Out, wallet: Address, w: &WalletState, auth: MultisigAuthority) {
+    let fields = [
+        (
+            "deployment_nonce",
+            EventValue::Data(auth.deployment_nonce.to_vec()),
+        ),
+        ("generation", EventValue::U64(auth.key_generation)),
+        (
+            "migrate_boosts",
+            EventValue::U64(u64::from(w.migrate_boosts)),
+        ),
+        (
+            "operational_key",
+            EventValue::Data(auth.operational_key.to_vec()),
+        ),
+        ("owner", EventValue::Address(avm(auth.owner))),
+        ("version", EventValue::U64(1)),
+        ("wallet_id", EventValue::Data(w.key.to_vec())),
+    ];
+    out.event(wallet_account::OPERATIONAL_KEY_EVENT, &[wallet], &fields);
+    out.events.push(EventIntent {
+        input_index: 0,
+        kind: EventKind::Internal,
+        event_class: wallet_account::OPERATIONAL_KEY_EVENT_CLASS,
+        event_name: wallet_account::OPERATIONAL_KEY_EVENT.into(),
+        topics: vec![wallet.0.to_vec()],
+        fields_binary: common::event_fields(&fields),
+    });
+}
+
 fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
     common::shell_only(input.message.extra())?;
     if !input.state.is_empty() {
         return Err(status::MALFORMED);
     }
     let deploy = input.deploy().map_err(|_| status::MALFORMED)?;
-    let migrate_boosts = match input.message.method_id() {
-        0 => false,
-        method::INIT_WITH_MIGRATION => true,
-        _ => return Err(status::MALFORMED),
-    };
-    // K1: the key holder deploys its wallet by an external message signed
-    // with the key of the salt. Its unused copy (K2, line 14) is an ordinary
-    // wallet outside its K1 place.
-    let account = {
-        let WalletInit { shared, key } = wallet_init(&deploy).ok_or(status::MALFORMED)?;
-        // K1: the Boosts' address (from `ids`) and its deploy (this code's
-        // literals) name one package.
-        if shared.ids.packages.boosts != boosts_code().package_id {
+    // K2 package publication uses the stock external constructor. The unused
+    // copy is inert: no native signer, Boosts deployment or business state.
+    if input.message.method_id() == 0 {
+        let shared =
+            common::k1::shared(deploy.init_data(), deploy.owner_id()).ok_or(status::MALFORMED)?;
+        let (CanonicalMessage::External(message), Caller::External(caller)) =
+            (input.message, input.caller)
+        else {
+            return Err(status::UNAUTHORIZED);
+        };
+        // SDK deploy() validated the ACDP framing, including actual inline
+        // code length. K2 publication is never a selected-code business Init.
+        let code_len = u32::from_le_bytes(input.message.body()[272..276].try_into().unwrap());
+        let publication = k1::account_id(
+            &deploy.package_id(),
+            &deploy.owner_id(),
+            WALLET_PUBLICATION_SALT,
+            deploy.init_data(),
+        );
+        if addr(input.destination) != Address::new(publication, publication)
+            || deploy.salt() != WALLET_PUBLICATION_SALT
+            || code_len == 0
+            || deploy.package_id() != shared.ids.packages.wallet
+            || shared.ids.packages.boosts == [0; 32]
+            || caller != message.pubkey
+        {
             return Err(status::MALFORMED);
         }
-        // The native signer must control the Wallet because Init permanently
-        // chooses the mode of its sole Boosts.
-        if input.caller != Caller::External(key) {
-            return Err(status::UNAUTHORIZED);
-        }
-        {
-            Account::Wallet(Box::new(WalletState {
-                shared,
-                key,
-                nonce: 0,
-                registration: None,
-                machine: None,
-                proven_hw: None,
-                module: None,
-                boosts_at: now(input),
-                boosts_portions: [0; 3],
-                boosts_epoch: 0,
-                boosts_offers: 0,
-                boosts_deals: 0,
-                boosts_counts_due: false,
-                boosts_purchase_receipts: 0,
-                pending_deployment: None,
-                paid_deployment: None,
-                migrate_boosts,
-            }))
-        }
+        return Ok(Out::new().finish_raw(vec![tee_market_api::ROLE_PUBLICATION]));
+    }
+    if input.message.method_id() != method::WALLET_INIT_MULTISIG {
+        return Err(status::MALFORMED);
+    }
+    let (migrate_boosts, authority) = multisig_constructor(input)?;
+    let Authority::Multisig(auth) = authority else {
+        return Err(status::MALFORMED);
     };
+    let WalletInit { shared, key } = wallet_init(&deploy).ok_or(status::MALFORMED)?;
+    if shared.ids.packages.boosts == [0; 32] {
+        return Err(status::MALFORMED);
+    }
+    // New account-owned Wallet: external deployment preserves the K1 own-DApp
+    // identity. The owner, nonce and mode are committed by salt, independent
+    // of the external submitter who funds the inert initial key slot.
+    let (CanonicalMessage::External(message), Caller::External(caller)) =
+        (input.message, input.caller)
+    else {
+        return Err(status::UNAUTHORIZED);
+    };
+    if caller != message.pubkey
+        || key == [0; 32]
+        || key
+            != wallet_account::multisig_identity(auth.owner, &auth.deployment_nonce, migrate_boosts)
+        || deploy.package_id() != shared.ids.packages.wallet
+        || addr(input.destination) != k1::wallet(&shared, &key)
+        || !wallet_account::valid_owner(auth.owner, addr(input.destination))
+    {
+        return Err(status::MALFORMED);
+    }
+    let account = Account::from_parts(
+        Box::new(WalletState {
+            shared,
+            key,
+            nonce: 0,
+            registration: None,
+            machine: None,
+            proven_hw: None,
+            module: None,
+            boosts_at: now(input),
+            boosts_portions: [0; 3],
+            boosts_epoch: 0,
+            boosts_offers: 0,
+            boosts_deals: 0,
+            boosts_counts_due: false,
+            boosts_purchase_receipts: 0,
+            pending_deployment: None,
+            paid_deployment: None,
+            migrate_boosts,
+        }),
+        authority,
+    );
     let mut out = Out::new();
-    let Account::Wallet(w) = &account;
+    let w = account.wallet();
     let wallet = addr(input.destination);
     out.send_with_fuel(
         k1::boosts(&w.shared, &wallet),
         k1::wallet_deploy_method(w.migrate_boosts),
         common::shell(tee_market_api::BOOSTS_DEPLOY_FUNDING),
-        k1::deploy_envelope(
-            &boosts_code(),
-            &wallet.account_id(),
-            &k1::boosts_salt(),
-            &k1::boosts_init(&w.shared),
-        ),
-        MINING_FUEL,
+        boosts_deploy_body(w, wallet),
+        tee_market_api::BOOSTS_INIT_FUEL,
     );
     out.event(
-        event::WALLET_CREATED,
+        event::WALLET_CREATED_V2,
         &[wallet],
-        &[("pubkey", EventValue::Data(w.key.to_vec()))],
+        &[("wallet_id", EventValue::Data(w.key.to_vec()))],
     );
+    if let Authority::Multisig(auth) = authority {
+        operational_key_event(&mut out, wallet, w, auth);
+    }
     let mut output = out.finish(&account);
     if w.migrate_boosts {
         output
@@ -159,6 +311,22 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
             .push(boost_key_read(&w.shared, 0));
     }
     Ok(output)
+}
+
+/// M W1: public Wallet key in the native deploy metadata, outside the K1
+/// address preimage. This selected-code ACDP envelope has no inline code or
+/// owner signature; the metadata is its final canonical event-field list.
+fn boosts_deploy_body(w: &WalletState, wallet: Address) -> Vec<u8> {
+    let mut body = k1::deploy_envelope(
+        &boosts_code_for(&w.shared),
+        &wallet.account_id(),
+        &k1::boosts_salt(),
+        &k1::boosts_init(&w.shared),
+    );
+    let metadata = common::event_fields(&[("wallet_key", EventValue::Data(w.key.to_vec()))]);
+    body[284..286].copy_from_slice(&(metadata.len() as u16).to_le_bytes());
+    body.extend_from_slice(&metadata);
+    body
 }
 
 fn boost_key_read(shared: &Shared, outbound_index: u32) -> EventReadEntry {
@@ -172,13 +340,23 @@ fn boost_key_read(shared: &Shared, outbound_index: u32) -> EventReadEntry {
 }
 
 fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
+    if input.state == [tee_market_api::ROLE_PUBLICATION] {
+        return Err(status::MALFORMED);
+    }
     if input.message.is_callback() {
         return Ok(callback(input));
     }
     if input.message.is_deploy() {
         return Err(status::MALFORMED);
     }
-    let Account::Wallet(mut w) = Account::from_bytes(input.state).map_err(|_| status::MALFORMED)?;
+    let (mut w, mut authority) = Account::from_bytes(input.state)
+        .map_err(|_| status::MALFORMED)?
+        .into_parts();
+    if let (Authority::Multisig(auth), Caller::External(caller)) = (authority, input.caller) {
+        if authority.operational_key(w.key) != Some(caller) || auth.operational_key == [0; 32] {
+            return Err(status::UNAUTHORIZED);
+        }
+    }
     let mut out = Out::new();
     let mut outbound_read = None;
     match input.message.method_id() {
@@ -186,27 +364,44 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
             common::empty_json(input.message.body())?;
             received(input, &mut out)
         }
-        method::WALLET_SEND => outbound_read = send(input, &mut w, &mut out)?,
-        // K4/W1: the owner key's signed native upgrade. AVM checks ingress
-        // replay and keeps the selected code within this wallet's package.
-        method::CODE_UPGRADE => {
-            let CanonicalMessage::External(m) = input.message else {
+        WALLET_RECEIVE => received(input, &mut out),
+        method::WALLET_SEND => {
+            outbound_read = send(input, &mut w, authority, &mut out)?;
+        }
+        method::WALLET_SET_OPERATIONAL_KEY => {
+            let Authority::Multisig(mut auth) = authority else {
                 return Err(status::UNAUTHORIZED);
             };
-            if input.caller != Caller::External(w.key) {
-                return Err(status::UNAUTHORIZED);
+            owner_call(input, auth)?;
+            common::shell_only(input.message.extra())?;
+            let key: PublicKey = args(input.message.body())?;
+            check_operational_key(&key)?;
+            if auth.operational_key != key {
+                auth.key_generation = auth.key_generation.checked_add(1).ok_or(status::FULL)?;
+                auth.operational_key = key;
+                // Existing valid registrations and all accepted obligations
+                // survive key changes. Fresh evidence still binds the active key.
+                auth.registration_current = false;
+                auth.module_current = false;
+                operational_key_event(&mut out, addr(input.destination), &w, auth);
             }
+            return Ok(out.finish(&Account::MultisigWallet(w, auth)));
+        }
+        // A working key has the same existing code-selection authority.
+        // The immutable owner has no additional upgrade privilege.
+        method::CODE_UPGRADE => {
+            let nonce = operational_command(input, &w, authority)?;
             let intent = common::code_upgrade_intent(input)?;
-            w.nonce = m.nonce;
-            let mut output = out.finish(&Account::Wallet(w));
+            w.nonce = nonce;
+            let mut output = out.finish(&Account::from_parts(w, authority));
             output.code_upgrade_intent = Some(intent);
             return Ok(output);
         }
-        method::TEE_VERIFIED => verified(input, &mut w, &mut out)?,
+        method::TEE_VERIFIED => verified(input, &mut w, &mut authority, &mut out)?,
         method::WALLET_OFFER_ON | method::WALLET_OFFER_OFF => {
             common::shell_only(input.message.extra())?;
             let a: OfferNotice = args(input.message.body())?;
-            if a.flags != 0 {
+            if a.flags > 7 || common::crypto::sha256(a.model_name.as_bytes()) != a.model_hash {
                 return Err(status::MALFORMED);
             }
             if input.message.method_id() == method::WALLET_OFFER_OFF
@@ -215,7 +410,7 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
                 return Err(status::MALFORMED);
             }
             if internal_caller(input, status::UNAUTHORIZED)?
-                != k1::book(&w.shared, &a.model_hash, a.flags)
+                != k1::book(&w.shared, &a.model_name, a.flags)
             {
                 return Err(status::UNAUTHORIZED);
             }
@@ -237,7 +432,10 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
         }
         method::WALLET_DEAL_OPENED => {
             let a: DealOpenedArgs = args(input.message.body())?;
-            deal_stream(input, &w, a.role, &a.model_hash)?;
+            if a.rates.method() != Some(a.flags) {
+                return Err(status::MALFORMED);
+            }
+            deal_stream(input, &w, a.role, &a.model_hash, &a.model_name, a.flags)?;
             // Owner rule: only the seller's own offers and deals count for Boosts.
             if a.role == DEAL_SELLER {
                 w.boosts_deals = w.boosts_deals.saturating_add(1);
@@ -246,7 +444,7 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
         }
         method::WALLET_DEAL_ENDED => {
             let a: DealEndedArgs = args(input.message.body())?;
-            let stream = deal_stream(input, &w, a.role, &a.model_hash)?;
+            let stream = deal_stream(input, &w, a.role, &a.model_hash, &a.model_name, a.flags)?;
             if a.opened && a.role == DEAL_SELLER {
                 w.boosts_deals = w.boosts_deals.saturating_sub(1);
                 count_boosts(input, &mut w, &mut out, None);
@@ -262,8 +460,26 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
         }
         method::WALLET_PAID => {
             common::shell_only(input.message.extra())?;
+            #[cfg(not(feature = "provider-eligibility-prototype"))]
             let a: PaidArgs = args(input.message.body())?;
-            let stream = deal_stream(input, &w, DEAL_SELLER, &a.model_hash)?;
+            #[cfg(feature = "provider-eligibility-prototype")]
+            let (a, minutes) = match args::<tee_market_api::provider_minutes::PaidPacket<PaidArgs>>(
+                input.message.body(),
+            )? {
+                tee_market_api::provider_minutes::PaidPacket::Legacy(report) => (report, None),
+                tee_market_api::provider_minutes::PaidPacket::Minutes(packet) => (
+                    packet.report,
+                    Some((packet.covered_through, packet.minutes)),
+                ),
+            };
+            let stream = deal_stream(
+                input,
+                &w,
+                DEAL_SELLER,
+                &a.model_hash,
+                &a.model_name,
+                a.flags,
+            )?;
             let t = a.totals;
             if t.amount == 0 || t.paid_n == 0 {
                 return Err(status::MALFORMED);
@@ -271,12 +487,16 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
             // The stream's paid carries no money.  The wallet supplies all
             // Boosts rent and onward-message funding from its own balance;
             // an underfunded delivery is dropped immediately, never queued.
-            let delivery = BoostsPaidArgs {
-                stream,
-                model_hash: a.model_hash,
-                wallet_key: w.key,
-                totals: t,
-                provider_id: a.provider_id,
+            let delivery = BoostsDelivery {
+                report: BoostsPaidArgs {
+                    stream,
+                    model_hash: a.model_hash,
+                    wallet_key: w.key,
+                    totals: t,
+                    provider_id: a.provider_id,
+                },
+                #[cfg(feature = "provider-eligibility-prototype")]
+                minutes,
             };
             let _ = fund_boosts(
                 input,
@@ -304,9 +524,147 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
         }
         _ => return Err(status::MALFORMED),
     }
-    let mut output = out.finish(&Account::Wallet(w));
+    let ready_reads: Vec<_> = out
+        .outbound
+        .iter()
+        .enumerate()
+        .filter(|(_, send)| send.method_id == method::BOOSTS_PAID)
+        .map(|(index, _)| EventReadEntry {
+            outbound_index: index as u32,
+            reads: vec![InternalEventReadRequest {
+                source: avm(k1::mining_root(&w.shared)),
+                event_class: tee_market_api::ROOT_REWARD_READY_CLASS,
+            }],
+        })
+        .collect();
+    // Only the opt-in local provider prototype declares the relevant
+    // authority on the existing work and idle-counter messages. The
+    // authenticated Stream/Book paths already supply the provider; no new
+    // message, storage or app funding is introduced. Idle uses a separate
+    // original time-window proof and canonical Root code cutoff.
+    #[cfg(feature = "provider-eligibility-prototype")]
+    let ready_reads = {
+        use tee_market_api::provider_admission::PROVIDER_ELIGIBILITY_PACKAGE;
+        let root = k1::mining_root(&w.shared);
+        let mut entries = ready_reads;
+        for entry in &mut entries {
+            // Generated by fund_boosts above, not a separate caller-supplied
+            // provider hint: bind the read to the exact outgoing paid body.
+            use tee_market_api::provider_minutes::PaidPacket;
+            let paid = match args::<PaidPacket<BoostsPaidArgs>>(
+                &out.outbound[entry.outbound_index as usize].body,
+            )? {
+                // No authenticated minute bounds, so the new staged mining
+                // gate will reject this legacy report. Do not fetch a proof
+                // that could not certify its missing interval.
+                PaidPacket::Legacy(_) => continue,
+                PaidPacket::Minutes(packet) => packet.report,
+            };
+            let provider =
+                k1::provider_eligibility(&root, &PROVIDER_ELIGIBILITY_PACKAGE, &paid.provider_id);
+            entry.reads.push(InternalEventReadRequest {
+                source: avm(provider),
+                event_class: tee_market_api::provider_admission::EVENT_CLASS,
+            });
+            entry
+                .reads
+                .sort_by_key(|r| (r.source.dapp_id, r.source.account_id, r.event_class));
+            entry
+                .reads
+                .dedup_by_key(|r| (r.source.dapp_id, r.source.account_id, r.event_class));
+        }
+        for (index, send) in out.outbound.iter().enumerate() {
+            if send.method_id != method::BOOSTS_COUNTS {
+                continue;
+            }
+            // Generated by fund_boosts from the actual authenticated Book
+            // notice. Counts without an earned interval need no provider read.
+            let counts: BoostsCounts = args(&send.body)?;
+            if counts.endpoint == [0; 32] || counts.earned_to <= counts.earned_from {
+                continue;
+            }
+            let provider =
+                k1::provider_eligibility(&root, &PROVIDER_ELIGIBILITY_PACKAGE, &counts.endpoint);
+            let mut reads = vec![
+                InternalEventReadRequest {
+                    source: avm(provider),
+                    event_class: tee_market_api::provider_admission::EVENT_CLASS,
+                },
+                InternalEventReadRequest {
+                    source: avm(root),
+                    event_class: tee_market_api::provider_code_approval::EVENT_CLASS,
+                },
+            ];
+            reads.sort_by_key(|r| (r.source.dapp_id, r.source.account_id, r.event_class));
+            entries.push(EventReadEntry {
+                outbound_index: index as u32,
+                reads,
+            });
+        }
+        entries.sort_by_key(|entry| entry.outbound_index);
+        entries
+    };
+    let root = k1::mining_root(&w.shared);
+    let boosts = k1::boosts(&w.shared, &addr(input.destination));
+    let mut output = out.finish(&Account::from_parts(w, authority));
     output.outbound_event_reads.extend(outbound_read);
+    output.outbound_event_reads.extend(ready_reads);
+    attach_prepared_root_reads(&mut output, root, boosts);
     Ok(output)
+}
+
+/// Optional native Root proofs travel with existing requests: canonical
+/// Boosts operations that can roll and explicit proposal finalization.
+/// Missing preparation keeps the full fallback; missing locked supply cannot
+/// close a proposal early. The pinned runtime allows 128 reads per message.
+fn attach_prepared_root_reads(output: &mut MessageOutput, root: Address, boosts: Address) {
+    const MAX_NATIVE_EVENT_READS: usize = 128;
+    for (index, send) in output.outbound_intents.iter().enumerate() {
+        let event_class = if send.destination == avm(boosts)
+            && matches!(
+                send.method_id,
+                method::BOOSTS_COUNTS
+                    | method::BOOSTS_PAID
+                    | method::BOOSTS_BUY
+                    | method::BOOSTS_GET_REWARD
+                    | method::BOOSTS_WITHDRAW
+                    | method::BOOSTS_VOTE
+                    | method::BOOSTS_VOTE_RECLAIM
+            ) {
+            tee_market_api::ROOT_EPOCH_PREPARED_CLASS
+        } else if send.method_id == method::MINING_VOTE_FINALIZE
+            && send.destination.dapp_id == root.dapp_id()
+        {
+            tee_market_api::ROOT_TOTAL_LOCKED_CLASS
+        } else {
+            continue;
+        };
+        let request = InternalEventReadRequest {
+            source: avm(root),
+            event_class,
+        };
+        if let Some(entry) = output
+            .outbound_event_reads
+            .iter_mut()
+            .find(|e| e.outbound_index == index as u32)
+        {
+            if entry.reads.len() >= MAX_NATIVE_EVENT_READS || entry.reads.contains(&request) {
+                continue;
+            }
+            entry.reads.push(request);
+            entry
+                .reads
+                .sort_by_key(|r| (r.source.dapp_id, r.source.account_id, r.event_class));
+        } else {
+            output.outbound_event_reads.push(EventReadEntry {
+                outbound_index: index as u32,
+                reads: vec![request],
+            });
+        }
+    }
+    output
+        .outbound_event_reads
+        .sort_by_key(|entry| entry.outbound_index);
 }
 
 /// Marks the wallet's counts for its Boosts and sends them as soon as the
@@ -383,6 +741,30 @@ fn balance(input: &MessageInput<'_>) -> u128 {
     common::amount_of(input.extra, SHELL_CURRENCY_ID)
 }
 
+/// The feature-only minute envelope is preserved from the actual
+/// authenticated Stream body; no Wallet-computed timestamps or new sends.
+struct BoostsDelivery {
+    report: BoostsPaidArgs,
+    #[cfg(feature = "provider-eligibility-prototype")]
+    minutes: Option<(u32, tee_market_api::provider_minutes::MinuteBuckets)>,
+}
+impl BoostsDelivery {
+    fn body(self) -> Vec<u8> {
+        #[cfg(feature = "provider-eligibility-prototype")]
+        if let Some((covered_through, minutes)) = self.minutes {
+            // The input packet decoder checked exact totals. Every relevant
+            // field is unchanged in the forwarded report.
+            return tee_market_api::provider_minutes::PaidMinutes {
+                report: self.report,
+                covered_through,
+                minutes,
+            }
+            .to_body();
+        }
+        self.report.to_body()
+    }
+}
+
 /// Funds accrued rent on the first actual Boosts message. If counts are due,
 /// they precede the delivery/command and carry the rent; otherwise that real
 /// operation carries it. The returned amount is added to an owner command.
@@ -398,7 +780,7 @@ fn fund_boosts(
     out: &mut Out,
     keep: u128,
     reach: Reach,
-    delivery: Option<BoostsPaidArgs>,
+    delivery: Option<BoostsDelivery>,
     earned: Option<(u64, u64, Hash)>,
 ) -> Option<u128> {
     if reach == Reach::None && delivery.is_none() && !w.boosts_counts_due && earned.is_none() {
@@ -409,27 +791,30 @@ fn fund_boosts(
     let now = now(input);
     let spare = balance(input).saturating_sub(keep);
     let delivered = if delivery.is_some() {
-        BOOSTS_ROOT_FUNDING
+        BOOSTS_PAID_ATTACHMENT
     } else {
         0
     };
     // G6: the fixed funding of each Boosts message this call may send, also
     // within the wallet's DApp: the counts and the work delivery.
-    let routes = tee_market_api::MINING_ROUTE
-        * (u128::from(w.boosts_counts_due || earned.is_some()) + u128::from(delivery.is_some()));
+    let routes = tee_market_api::BOOSTS_CREDIT_ROUTE
+        * u128::from(w.boosts_counts_due || earned.is_some())
+        + tee_market_api::BOOSTS_PAID_ROUTE * u128::from(delivery.is_some());
     let owed = boosts_rate(w).saturating_mul(now.saturating_sub(w.boosts_at).into());
-    // B §5: the wallet funds an idle interval's trip to the root and back when
-    // its balance also covers that; otherwise the counts still go and Boosts
-    // asks the root from its own balance if it can.
+    // Fresh provider mode clips and credits idle time inside Boosts itself.
+    // Only the legacy proof path has the old Root idle roundtrip.
+    #[cfg(feature = "provider-eligibility-prototype")]
+    let idle = tee_market_api::BOOSTS_PROVIDER_IDLE_FUNDING;
+    #[cfg(not(feature = "provider-eligibility-prototype"))]
     let idle = match earned {
         Some((_, _, endpoint))
             if endpoint != [0; 32]
                 && spare
-                    >= (delivered + routes).saturating_add(owed).saturating_add(
-                        tee_market_api::BOOSTS_ROUTE + tee_market_api::ROOT_REPLY,
-                    ) =>
+                    >= (delivered + routes)
+                        .saturating_add(owed)
+                        .saturating_add(tee_market_api::BOOSTS_IDLE_FUNDING) =>
         {
-            tee_market_api::BOOSTS_ROUTE + tee_market_api::ROOT_REPLY
+            tee_market_api::BOOSTS_IDLE_FUNDING
         }
         _ => 0,
     };
@@ -461,8 +846,8 @@ fn fund_boosts(
                 event::WALLET_BOOSTS_DROPPED,
                 &[wallet],
                 &[
-                    ("amount", EventValue::U128(d.totals.amount)),
-                    ("stream", EventValue::Address(avm(d.stream))),
+                    ("amount", EventValue::U128(d.report.totals.amount)),
+                    ("stream", EventValue::Address(avm(d.report.stream))),
                 ],
             );
         }
@@ -488,7 +873,7 @@ fn fund_boosts(
                 Vec::new()
             },
             c.to_body(),
-            MINING_FUEL,
+            tee_market_api::BOOSTS_CREDIT_FUEL,
         );
         rent = 0;
     }
@@ -497,8 +882,8 @@ fn fund_boosts(
             boosts,
             method::BOOSTS_PAID,
             common::shell(delivered + rent),
-            d.to_body(),
-            MINING_FUEL,
+            d.body(),
+            tee_market_api::BOOSTS_PAID_FUEL,
         );
         rent = 0;
     }
@@ -546,34 +931,73 @@ fn received(input: &MessageInput<'_>, out: &mut Out) {
 /// W1: AVM owns ingress replay for the wallet address and the signing key.
 /// Use the admitted nonce for event and callback correlation. The existing
 /// state field still exposes the last executed owner command to readers.
-fn send(
+fn operational_command(
     input: &MessageInput<'_>,
-    w: &mut WalletState,
-    out: &mut Out,
-) -> Result<Option<EventReadEntry>> {
+    w: &WalletState,
+    authority: Authority,
+) -> Result<u64> {
     let unauthorized = status::UNAUTHORIZED;
     let CanonicalMessage::External(m) = input.message else {
         return Err(unauthorized);
     };
-    if input.caller != Caller::External(w.key) {
+    let key = authority.operational_key(w.key).ok_or(unauthorized)?;
+    if input.caller != Caller::External(key) {
         return Err(unauthorized);
     }
-    let SendArgs { to, value, .. } = args(input.message.body())?;
+    // Native replay is per admitted signer. Across key rotations keep one
+    // monotonic last command nonce, so an old in-flight callback cannot
+    // collide with the new signer's command.
+    if matches!(authority, Authority::Multisig(_)) {
+        if m.nonce <= w.nonce {
+            return Err(unauthorized);
+        }
+        // W1 first-party clients sign a millisecond nonce and its own
+        // created_at second, with a 300s expiry. Bound a former operator's
+        // future nonce obstruction to that existing window using VM time.
+        if m.nonce / 1000 != u64::from(m.created_at)
+            || u64::from(m.created_at) > now(input).saturating_add(OPERATIONAL_NONCE_FUTURE_S)
+        {
+            return Err(status::MALFORMED);
+        }
+    }
+    Ok(m.nonce)
+}
+
+fn send(
+    input: &MessageInput<'_>,
+    w: &mut WalletState,
+    authority: Authority,
+    out: &mut Out,
+) -> Result<Option<EventReadEntry>> {
+    let nonce = operational_command(input, w, authority)?;
+    if input.message.body().len() > tee_market_api::MAX_MESSAGE_BODY {
+        return Err(status::MALFORMED);
+    }
+    let SendArgs {
+        to,
+        value,
+        method,
+        body,
+        ..
+    } = args(input.message.body())?;
+    let body_sha256 = common::crypto::sha256(&body);
     let value = value
         .iter()
         .filter(|v| v.currency_id == SHELL_CURRENCY_ID)
         .fold(0u128, |s, v| s.saturating_add(v.amount));
-    let outbound_read = execute(input, w, out)?;
+    let outbound_read = execute(input, w, authority, out)?;
     out.event(
         event::WALLET_SENT,
         &[addr(input.destination)],
         &[
-            ("nonce", EventValue::U64(m.nonce)),
+            ("body_sha256", EventValue::Data(body_sha256.to_vec())),
+            ("method", EventValue::U64(method)),
+            ("nonce", EventValue::U64(nonce)),
             ("to", EventValue::Address(avm(to))),
             ("value", EventValue::U128(value)),
         ],
     );
-    w.nonce = m.nonce;
+    w.nonce = nonce;
     Ok(outbound_read)
 }
 
@@ -598,13 +1022,14 @@ fn callback(input: &MessageInput<'_>) -> MessageOutput {
             if header.status_code != 0 {
                 call_failed(&mut out, me, m.method_id, header.status_code, from);
             }
-            if let Ok(Account::Wallet(mut w)) = Account::from_bytes(input.state) {
+            if let Ok(account) = Account::from_bytes(input.state) {
+                let (mut w, authority) = account.into_parts();
                 if let Some(mut pending) = w.pending_deployment.filter(|p| {
                     p.nonce == m.method_id && p.destination == from && p.order.is_none()
                 }) {
                     if header.status_code != 0 {
                         w.pending_deployment = None;
-                        return out.finish(&Account::Wallet(w));
+                        return out.finish(&Account::from_parts(w, authority));
                     }
                     if let Some(order) = m
                         .body
@@ -618,9 +1043,9 @@ fn callback(input: &MessageInput<'_>) -> MessageOutput {
                         pending.conflict &= pending.early.is_some();
                         w.pending_deployment = Some(pending);
                         if let Some(result) = pending.early.filter(|_| !pending.conflict) {
-                            accept_deployment(&mut w, &mut out, me, (result, false));
+                            accept_deployment(&mut w, &mut out, me, result);
                         }
-                        return out.finish(&Account::Wallet(w));
+                        return out.finish(&Account::from_parts(w, authority));
                     }
                 }
             }
@@ -637,20 +1062,124 @@ fn callback(input: &MessageInput<'_>) -> MessageOutput {
 /// `expected_w1_nonce` must equal the authenticated ingress nonce of this
 /// signed `send`.
 fn order_args(body: &[u8], ingress_nonce: u64) -> Result<()> {
-    let args = OrderArgs::from_body(body).map_err(|_| status::MALFORMED)?;
-    if args
-        .covered
-        .is_some_and(|covered| covered.expected_w1_nonce != ingress_nonce)
-    {
+    let covered = OrderArgs::from_body(body)
+        .map_err(|_| status::MALFORMED)?
+        .covered;
+    if covered.is_some_and(|covered| covered.expected_w1_nonce != ingress_nonce) {
         return Err(status::UNAUTHORIZED);
     }
     Ok(())
+}
+
+/// R2/R7: only the exact daughter order shape is independent of the wallet's
+/// ordinary W6 machine purchase. MinerOrder authenticates the signed purchase.
+fn daughter_purchase(body: &[u8]) -> Option<()> {
+    let v = common::json::abi(body)?;
+    let [authorization, profile, lease, init_hash, nonce, lease_owner, generation, module, ordering, provider, name, release, seller, service, binding, tenant] =
+        v.fields([
+            "authorization",
+            "hosting_profile_sha256",
+            "lease",
+            "lease_init_hash",
+            "lease_nonce",
+            "lease_owner",
+            "module_generation",
+            "module_release_id",
+            "ordering_pubkey",
+            "provider",
+            "provider_name",
+            "release_id",
+            "seller_pubkey",
+            "service",
+            "service_binding",
+            "tenant_sha256",
+        ])?;
+    authorization.hex::<64>()?;
+    lease.hex::<64>()?;
+    service.hex::<64>()?;
+    for field in [
+        profile,
+        init_hash,
+        nonce,
+        lease_owner,
+        module,
+        ordering,
+        release,
+        seller,
+        tenant,
+    ] {
+        field.hex::<32>()?;
+    }
+    generation.num()?;
+    u16::try_from(provider.num()?).ok()?;
+    let name = name.str()?;
+    if !name.is_ascii() || name.len() > 16 {
+        return None;
+    }
+    let [order_package, service_package] = binding.fields(["order_package", "service_package"])?;
+    order_package.hex::<32>()?;
+    service_package.hex::<32>()?;
+    Some(())
+}
+
+/// V2 daughter routing recognizes exact structured wire. Recipient alone verifies its signed terms and current authority.
+fn daughter_purchase_v2(body: &[u8]) -> Option<(Hash, Hash, u64)> {
+    let v = common::json::abi(body)?;
+    let [authorization, profile, lease, init_hash, nonce, lease_owner, module_generation, module, ordering, provider, name, release, seller, service, binding, tenant, version, generation] =
+        v.fields([
+            "authorization",
+            "hosting_profile_sha256",
+            "lease",
+            "lease_init_hash",
+            "lease_nonce",
+            "lease_owner",
+            "module_generation",
+            "module_release_id",
+            "ordering_wallet_id",
+            "provider",
+            "provider_name",
+            "release_id",
+            "seller_wallet_id",
+            "service",
+            "service_binding",
+            "tenant_sha256",
+            "version",
+            "seller_generation",
+        ])?;
+    if version.num()? != 2 || generation.num()? == 0 {
+        return None;
+    }
+    authorization.hex::<64>()?;
+    lease.hex::<64>()?;
+    service.hex::<64>()?;
+    for field in [
+        profile,
+        init_hash,
+        nonce,
+        lease_owner,
+        module,
+        release,
+        tenant,
+    ] {
+        field.hex::<32>()?;
+    }
+    module_generation.num()?;
+    u16::try_from(provider.num()?).ok()?;
+    let name = name.str()?;
+    if !name.is_ascii() || name.len() > 16 {
+        return None;
+    }
+    let [order_package, service_package] = binding.fields(["order_package", "service_package"])?;
+    order_package.hex::<32>()?;
+    service_package.hex::<32>()?;
+    Some((seller.hex()?, ordering.hex()?, generation.num()?))
 }
 
 /// The effects of an authenticated `send`.
 fn execute(
     input: &MessageInput<'_>,
     w: &mut WalletState,
+    authority: Authority,
     out: &mut Out,
 ) -> Result<Option<EventReadEntry>> {
     let unauthorized = status::UNAUTHORIZED;
@@ -682,7 +1211,41 @@ fn execute(
         .filter(|v| v.currency_id == SHELL_CURRENCY_ID)
         .try_fold(0u128, |s, v| s.checked_add(v.amount))
         .ok_or(status::MALFORMED)?;
-    if method == method::MINER_ORDER {
+    let daughter_v2 = if method == method::MINER_ORDER {
+        daughter_purchase_v2(&body)
+    } else {
+        None
+    };
+    if let Some((_, ordering, _)) = daughter_v2 {
+        if ordering != w.key {
+            return Err(status::UNAUTHORIZED);
+        }
+    }
+    let mut authority_read = daughter_v2.map(|(seller, _, _)| seller);
+    if method == method::VERIFIER_VERIFY
+        && to == k1::verifier(&w.shared, platform::NITRO).ok_or(status::MALFORMED)?
+    {
+        if let Some(v) = common::json::abi(&body) {
+            if let common::json::Kind::Obj(fields) = v.kind {
+                if let Some((_, reference)) = fields
+                    .iter()
+                    .find(|(k, _)| k.as_slice() == b"module_wallet")
+                {
+                    let [id, generation, signature] = reference
+                        .fields(["wallet_id", "generation", "signature"])
+                        .ok_or(status::MALFORMED)?;
+                    let id = id.hex::<32>().ok_or(status::MALFORMED)?;
+                    signature.hex::<64>().ok_or(status::MALFORMED)?;
+                    if generation.num().filter(|x| *x > 0).is_none() || id == [0; 32] {
+                        return Err(status::MALFORMED);
+                    }
+                    authority_read = Some(id);
+                }
+            }
+        }
+    }
+    if method == method::MINER_ORDER && daughter_purchase(&body).is_none() && daughter_v2.is_none()
+    {
         if w.pending_deployment.is_some() {
             return Err(unauthorized);
         }
@@ -810,7 +1373,9 @@ fn execute(
         let key_len = if method == method::MARKET_SELL { 32 } else { 0 };
         // The target call is itself one G12 ABI bytes value. Preserve its
         // four-byte outer length while replacing the wallet-authenticated
-        // registration fields inside it.
+        // registration fields inside it. In #13 the exact signed list and
+        // signature follow the stamp unchanged. The destination validates its
+        // own invoice format; Wallet must also forward Sandbox delivery bodies.
         let raw_len = body
             .get(..4)
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
@@ -829,14 +1394,57 @@ fn execute(
             args::<SellArgs>(&body)?;
         }
     }
-    // W4 (design record 87): the module's wallet writes its stored registration over
-    // the first 72 bytes of every `tee.deploy_answer`, whatever the caller put
-    // there; the Nitro verifier trusts them only because this wallet sent them.
+    // The Nitro verifier retired new V1 deploy-answer forwarding. Keeping
+    // historical Wallet records does not authorize creation of new V1 work.
+    // Refuse before an outbound intent or operational nonce can be committed.
     if method == method::TEE_DEPLOY_ANSWER {
+        return Err(status::NOT_READY);
+    }
+    if method == method::TEE_DEPLOY_ANSWER_V2 {
+        let Authority::Multisig(auth) = authority else {
+            return Err(status::UNAUTHORIZED);
+        };
+        if to != k1::verifier(&w.shared, platform::NITRO).ok_or(status::MALFORMED)? {
+            return Err(status::NOT_READY);
+        }
+        let payload = body
+            .get(tee_market_api::MODULE_REGISTRATION_V2_LEN..)
+            .ok_or(status::MALFORMED)?;
+        let v = common::json::abi(payload).ok_or(status::MALFORMED)?;
+        let historical = if let Some([answer, answer_sig, relay, receipt_id, relay_sig]) =
+            v.fields(["answer", "answer_sig", "relay", "receipt_id", "relay_sig"])
+        {
+            // Classification is not authorization. The Nitro verifier alone
+            // checks its retained pending receipt and both signed contexts.
+            if answer.str().is_none_or(|a| a.is_empty())
+                || answer_sig.hex::<64>().is_none()
+                || receipt_id.hex::<32>().is_none()
+                || relay_sig.hex::<64>().is_none()
+                || !matches!(relay.str(), Some(b"certify" | b"record" | b"dispose"))
+            {
+                return Err(status::MALFORMED);
+            }
+            true
+        } else {
+            let [answer, signature] = v
+                .fields(["answer", "answer_sig"])
+                .ok_or(status::MALFORMED)?;
+            if answer.str().is_none_or(|a| a.is_empty()) || signature.hex::<64>().is_none() {
+                return Err(status::MALFORMED);
+            }
+            false
+        };
         let module = w.module.ok_or(status::NOT_ACTIVE)?;
-        body.get_mut(..MODULE_REGISTRATION_LEN)
-            .ok_or(status::MALFORMED)?
-            .copy_from_slice(&module.to_bytes());
+        if !auth.module_current && !historical {
+            return Err(status::NOT_ACTIVE);
+        }
+        let stamp = body
+            .get_mut(..tee_market_api::MODULE_REGISTRATION_V2_LEN)
+            .ok_or(status::MALFORMED)?;
+        stamp[..MODULE_REGISTRATION_LEN].copy_from_slice(&module.to_bytes());
+        stamp[MODULE_REGISTRATION_LEN..MODULE_REGISTRATION_LEN + 32].copy_from_slice(&w.key);
+        stamp[MODULE_REGISTRATION_LEN + 32..].copy_from_slice(&auth.key_generation.to_le_bytes());
+        authority_read = Some(w.key);
     }
     // Owner decision of 24.11.2026: `order` goes as the key holder signed it;
     // the book takes the buyer's wallet from the sender.
@@ -849,21 +1457,22 @@ fn execute(
     // G11: the ingress-nonce callback reports an order result or returns an
     // unused reserve for a purchase or a send signed with a reserve.
     let callback = matches!(method, method::MINER_ORDER | method::BOOSTS_BUY) || fuel != 0;
-    // G6: these market calls always propose a fixed receiver reserve. AVM
-    // resolves the actual route. Other signed sends carry the owner's fuel.
+    // G6: preserve a valid explicit owner-funded reserve on ordinary
+    // Boosts commands that may roll the work epoch. The existing minimum
+    // still applies; AVM checks affordability and the actual route.
     let fuel = match method {
         method::BOOSTS_BUY
         | method::BOOSTS_GET_REWARD
-        | method::BOOSTS_PROPOSE
         | method::BOOSTS_VOTE
         | method::BOOSTS_VOTE_RECLAIM
-        | method::BOOSTS_WITHDRAW
+        | method::BOOSTS_WITHDRAW => fuel.max(MINING_FUEL),
+        method::BOOSTS_PROPOSE
         | method::BOOSTS_MIGRATION_CHECK_KEY
         | method::BOOSTS_MIGRATION_SET
         | method::BOOSTS_MIGRATION_FUND
         | method::BOOSTS_MIGRATION_CANCEL
-        | method::MINING_VOTE_FINALIZE
-        | method::BOOK_ELIGIBILITY_SYNC => MINING_FUEL,
+        | method::MINING_VOTE_FINALIZE => MINING_FUEL,
+        method::BOOK_ELIGIBILITY_SYNC => tee_market_api::BOOK_ELIGIBILITY_SYNC_FUEL,
         _ => fuel,
     };
     // W5: AVM alone checks affordability and commits the signed send.
@@ -872,6 +1481,9 @@ fn execute(
     let boosts_keep = || {
         attached
             .saturating_add(fuel)
+            // Preserve the owner's own possible paid route before allocating
+            // any separate Boosts payment. AVM still selects the actual fee.
+            .saturating_add(tee_market_api::DELIVERY_FEE)
             .saturating_add(if callback { CALLBACK_FEE } else { 0 })
     };
     let mut boosts_rent = 0;
@@ -922,11 +1534,22 @@ fn execute(
             ),
         }
     }
+    // Only the canonical owner Wallet stamps its own Boosts command. The W1
+    // event has already committed the digest of the *signed* original body.
+    if to == boosts && tee_market_api::nonce_stamped_boosts_command(method) {
+        body.extend_from_slice(&ingress_nonce.to_le_bytes());
+    }
     let outbound_index = out.outbound.len() as u32;
     if callback {
         out.send_with_handler(to, method, value, body, fuel, ingress_nonce);
     } else {
         out.send_with_fuel(to, method, value, body, fuel);
+    }
+    if let Some(wallet_id) = authority_read {
+        return Ok(Some(EventReadEntry {
+            outbound_index,
+            reads: vec![common::wallet_authority::request(&w.shared, &wallet_id)],
+        }));
     }
     if method == method::BOOSTS_MIGRATION_CHECK_KEY {
         return Ok(Some(boost_key_read(&w.shared, outbound_index)));
@@ -1014,29 +1637,55 @@ fn deal_stream(
     w: &WalletState,
     role: u8,
     model_hash: &Hash,
+    model_name: &tee_market_api::ModelName,
+    flags: u64,
 ) -> Result<Address> {
     let unauthorized = status::UNAUTHORIZED;
     let caller = internal_caller(input, unauthorized)?;
     if role != DEAL_BUYER && role != DEAL_SELLER {
         return Err(status::MALFORMED);
     }
-    // N2: only books with flags 0; a stream's messages carry no flags.
-    let book = k1::book(&w.shared, model_hash, 0);
+    // The physical Book includes its pricing method in the K1 salt.
+    if flags > 7 || common::crypto::sha256(model_name.as_bytes()) != *model_hash {
+        return Err(unauthorized);
+    }
+    let book = k1::book(&w.shared, model_name, flags);
     if caller.dapp_id() != book.dapp_id() || caller == book {
         return Err(unauthorized);
     }
     Ok(caller)
 }
 
-/// W6: the checked answer and whether it is a TDA2 mode 1 recheck of a delivered daughter.
-fn deploy_answer(
-    body: &[u8],
-    wallet: Address,
-    success: bool,
-) -> Option<Option<(PaidDeployment, bool)>> {
+/// The verifier emits a sorted plain-hex leading "answer" field. Decode its
+/// bytes directly from the ABI body, then use the same strict JSON parser
+/// on the remaining object with an empty answer placeholder. Every field
+/// name/order, remaining value and trailing byte is still validated. Forms
+/// with whitespace or JSON escapes retain the original generic decoder.
+fn deploy_answer_json(body: &[u8]) -> Option<(common::json::Value, Option<Vec<u8>>)> {
+    let len = u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize;
+    let raw = body.get(4..).filter(|r| r.len() == len)?;
+    if let Some(tail) = raw.strip_prefix(b"{\"answer\":\"") {
+        if let Some(end) = tail.iter().position(|&b| b == b'"') {
+            if let Some(signed) = common::json::hex_vec(&tail[..end]) {
+                let suffix = &tail[end + 1..];
+                let prefix = b"{\"answer\":\"\"";
+                let mut remaining = Vec::with_capacity(prefix.len() + suffix.len());
+                remaining.extend_from_slice(prefix);
+                remaining.extend_from_slice(suffix);
+                let value = common::json::parse_ordered(&remaining)?;
+                return Some((value, Some(signed)));
+            }
+        }
+    }
+    Some((common::json::abi(body)?, None))
+}
+
+/// W6: validate the forwarded answer; only TDA1 success associates an ordinary machine.
+/// TDA2 delivery/recheck is authoritative through Nitro/K3/R7, not the Wallet's W6 state.
+fn deploy_answer(body: &[u8], wallet: Address, success: bool) -> Option<Option<PaidDeployment>> {
     use common::json::{Kind, Value};
 
-    let value = common::json::abi(body)?;
+    let (value, plain_answer) = deploy_answer_json(body)?;
     let Kind::Obj(fields) = &value.kind else {
         return None;
     };
@@ -1049,13 +1698,20 @@ fn deploy_answer(
     let operator = get(b"operator")?.hex()?;
     let order = get(b"order")?.num()?;
     let key = get(b"module_pubkey")?.hex::<32>()?;
-    let signed = common::json::hex_vec(get(b"answer")?.str()?)?;
+    let signed = match plain_answer {
+        Some(signed) => signed,
+        None => common::json::hex_vec(get(b"answer")?.str()?)?,
+    };
     get(b"answer_sig")?.hex::<64>()?;
     // TDA2 inserts the daughter fields (order contract, provider, release, generation,
     // mode, original answer, Boot) after `attempt`; its mode is 0 delivery or 1 recheck.
     let (daughter, recheck) = match signed.get(..4)? {
         b"TDA1" => (0, false),
-        b"TDA2" => (171, *signed.get(250)? == 1),
+        b"TDA2" if order != 0 => match *signed.get(250)? {
+            0 => (171, false),
+            1 => (171, true),
+            _ => return None,
+        },
         _ => return None,
     };
     if signed.get(4..36)? != key
@@ -1092,35 +1748,33 @@ fn deploy_answer(
     {
         return None;
     }
-    Some(Some((
-        PaidDeployment {
-            operator,
-            order,
-            provider: cert.provider,
-            machine_id_sha256: cert.machine_id_sha256,
-            deployed_at: cert.deployed_at,
-            hw_identity,
-            nitro_epoch: get(b"nitro_epoch")?.num()?,
-        },
-        recheck,
-    )))
+    let result = PaidDeployment {
+        operator,
+        order,
+        provider: cert.provider,
+        machine_id_sha256: cert.machine_id_sha256,
+        deployed_at: cert.deployed_at,
+        hw_identity,
+        nitro_epoch: get(b"nitro_epoch")?.num()?,
+    };
+    // A daughter order (generally a higher counter on the very same wallet/operator)
+    // cannot replace an ordinary early success while its R2 callback is in transit.
+    Some((daughter == 0).then_some(result))
 }
 
 fn accept_deployment(
     w: &mut WalletState,
     out: &mut Out,
     wallet: Address,
-    (mut result, recheck): (PaidDeployment, bool),
+    mut result: PaidDeployment,
 ) {
-    // A miner recheck (order 0) or a daughter recheck (TDA2 mode 1, the original order)
-    // updates the original paid deployment of the same identity, without a new order.
-    if result.order == 0 || recheck {
+    // An ordinary miner recheck (order 0) updates its original paid deployment.
+    if result.order == 0 {
         let Some(last) = w.paid_deployment else {
             return;
         };
-        if (recheck && result.order != last.order)
-            || (result.operator, result.provider, result.machine_id_sha256)
-                != (last.operator, last.provider, last.machine_id_sha256)
+        if (result.operator, result.provider, result.machine_id_sha256)
+            != (last.operator, last.provider, last.machine_id_sha256)
             || result.deployed_at <= last.deployed_at
             || result.nitro_epoch < last.nitro_epoch
         {
@@ -1187,6 +1841,7 @@ fn accept_deployment(
 fn module_verified(
     input: &MessageInput<'_>,
     w: &mut WalletState,
+    authority: &mut Authority,
     out: &mut Out,
     caller: Address,
     v: &common::wire::Verified,
@@ -1196,10 +1851,26 @@ fn module_verified(
     }
     let b = &v.binding;
     let owner = b.owner_contract;
+    let key = match (&mut *authority, v.module_wallet) {
+        // Preexisting key-derived modules retain their original direct
+        // operator submission. Fresh owner-mode modules submit themselves:
+        // the immutable full owner, who selected the current key, is operator.
+        (Authority::Single, None) if v.submitter == owner => w.key,
+        (Authority::Multisig(auth), Some(reference))
+            if reference.wallet_id == w.key
+                && reference.generation == auth.key_generation
+                && auth.key_generation != 0
+                && auth.operational_key != [0; 32]
+                && v.submitter == addr(input.destination)
+                && owner == auth.owner =>
+        {
+            auth.operational_key
+        }
+        _ => return Err(status::BAD_BINDING),
+    };
     let digest = sha256(&b.preimage());
-    if v.tee.miner_pubkey != w.key
-        || b.miner_pubkey != w.key
-        || v.submitter != owner
+    if v.tee.miner_pubkey != key
+        || b.miner_pubkey != key
         || owner.dapp_id() != owner.account_id()
         || v.binding_hash != digest
         || b.network != w.shared.gosh
@@ -1213,6 +1884,22 @@ fn module_verified(
         nitro_epoch: v.nitro_epoch,
     };
     w.module = Some(m);
+    if let Authority::Multisig(auth) = authority {
+        auth.module_current = true;
+        out.event(
+            "tee.module.active_v2",
+            &[addr(input.destination)],
+            &[
+                ("generation", EventValue::U64(auth.key_generation)),
+                ("module_pubkey", EventValue::Data(key.to_vec())),
+                ("nitro_epoch", EventValue::U64(m.nitro_epoch)),
+                ("operator", EventValue::Data(m.operator.to_vec())),
+                ("release_id", EventValue::Data(m.release_id.to_vec())),
+                ("wallet_id", EventValue::Data(w.key.to_vec())),
+            ],
+        );
+        return Ok(());
+    }
     out.event(
         event::MODULE_ACTIVE,
         &[addr(input.destination)],
@@ -1226,7 +1913,12 @@ fn module_verified(
     Ok(())
 }
 
-fn verified(input: &MessageInput<'_>, w: &mut WalletState, out: &mut Out) -> Result<()> {
+fn verified(
+    input: &MessageInput<'_>,
+    w: &mut WalletState,
+    authority: &mut Authority,
+    out: &mut Out,
+) -> Result<()> {
     let unauthorized = status::UNAUTHORIZED;
     let caller = internal_caller(input, unauthorized)?;
     if ![platform::SNP, platform::TDX, platform::NITRO]
@@ -1240,7 +1932,7 @@ fn verified(input: &MessageInput<'_>, w: &mut WalletState, out: &mut Out) -> Res
         return Err(status::MALFORMED);
     }
     if v.evidence == evidence::MODULE {
-        return module_verified(input, w, out, caller, &v);
+        return module_verified(input, w, authority, out, caller, &v);
     }
     let me = addr(input.destination);
     let b = &v.binding;
@@ -1255,8 +1947,17 @@ fn verified(input: &MessageInput<'_>, w: &mut WalletState, out: &mut Out) -> Res
         return Err(status::BAD_BINDING);
     }
     let attested = v.tee.platform == platform::TDX || v.tee.platform == platform::SNP;
-    if attested && (v.tee.wallet_ed25519 != Some(w.key) || v.tee.tls_spki_sha256.is_none()) {
+    let signer = authority.operational_key(w.key).ok_or(status::NOT_READY)?;
+    if attested && (v.tee.wallet_ed25519 != Some(signer) || v.tee.tls_spki_sha256.is_none()) {
         return Err(status::BAD_MANIFEST);
+    }
+    if !attested
+        && matches!(authority, Authority::Multisig(_))
+        && (b.owner_pubkey != signer || !verify_strict(&signer, &digest, &b.owner_sig))
+    {
+        // Nitro has no wallet_ed25519 manifest binding. Require the exact
+        // current operational key's signature before a new approval.
+        return Err(status::BAD_BINDING);
     }
     // W3 (design record 87): `vlek`, or `none` for the machine a deployment answer
     // named (`machine`, W6) or a `none` registration proved (`proven_hw`),
@@ -1276,11 +1977,19 @@ fn verified(input: &MessageInput<'_>, w: &mut WalletState, out: &mut Out) -> Res
         expires_at: v.expires_at,
     };
     w.registration = Some(r);
+    if let Authority::Multisig(auth) = authority {
+        auth.registration_current = true;
+    }
     if attested {
         w.proven_hw = if matched { seen } else { None };
     }
+    let (registration_event, identity_field) = if matches!(authority, Authority::Multisig(_)) {
+        (event::REGISTRATION_V2, "wallet_id")
+    } else {
+        (event::REGISTRATION, "wallet_pubkey")
+    };
     out.event(
-        event::REGISTRATION,
+        registration_event,
         &[me],
         &[
             ("expires_at", EventValue::U64(r.expires_at)),
@@ -1299,7 +2008,7 @@ fn verified(input: &MessageInput<'_>, w: &mut WalletState, out: &mut Out) -> Res
                 "tls_spki_sha256",
                 EventValue::Data(r.tls_spki_sha256.to_vec()),
             ),
-            ("wallet_pubkey", EventValue::Data(w.key.to_vec())),
+            (identity_field, EventValue::Data(w.key.to_vec())),
         ],
     );
     Ok(())

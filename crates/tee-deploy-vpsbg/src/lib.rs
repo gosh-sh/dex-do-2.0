@@ -17,48 +17,66 @@ use sha2::{Digest, Sha256};
 use std::sync::{Mutex, MutexGuard};
 use std::{collections::BTreeSet, fmt, net::IpAddr, time::Duration};
 use tee_miner_provider_api::{
-    daughter_locator, select_public_ip, ConsolePlugin, ConsoleResources, DeployFailure,
+    daughter_locator, room::Room, select_public_ip, ConsolePlugin, ConsoleResources, DeployFailure,
     DeployProgress, DeployStep, KeyOrigin, Machine, OrderLabel, Origins, PluginError, Profile,
     Request, Session,
 };
 use zeroize::Zeroizing;
 
+// A plugin call may return to the order worker for its next inspection. Keep the
+// console's instruction with that future, even when several queues share a thread.
+tokio::task_local! {
+    static RETRY_AFTER: std::cell::Cell<Option<tokio::time::Instant>>;
+}
+
+pub async fn with_retry_after<T>(work: impl std::future::Future<Output = T>) -> T {
+    RETRY_AFTER.scope(std::cell::Cell::new(None), work).await
+}
+
+pub fn take_retry_after() -> Duration {
+    RETRY_AFTER
+        .try_with(|after| after.take())
+        .ok()
+        .flatten()
+        .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
+        .unwrap_or_default()
+}
+
 const API_ORIGIN: &str = "https://api.vpsbg.eu";
-/// The waits of a console inspection loop: the first inspection after the
-/// request, then the interval between inspections.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Inspections {
-    first: Duration,
-    every: Duration,
-}
-
-impl Inspections {
-    /// Technical sections 22 and 22.2: an order, a Measured Boot selection and
-    /// a stop are first inspected 90 s after their request and then every five
-    /// minutes, with no bound of their own.
-    #[cfg_attr(all(feature = "test-fast-inspection", not(test)), allow(dead_code))]
-    const CANON: Self = Self {
-        first: Duration::from_secs(90),
-        every: Duration::from_secs(300),
-    };
-    #[cfg(test)]
-    const NOW: Self = Self {
-        first: Duration::ZERO,
-        every: Duration::ZERO,
-    };
-}
-
-/// The schedule of every console inspection wait.
+/// The pause between two questions to the console (technical section 22). It only spaces the
+/// questions; no number of them and no time decides anything.
+type Inspections = Duration;
+const SECOND: Duration = Duration::from_secs(1);
 #[cfg(not(feature = "test-fast-inspection"))]
-const INSPECTIONS: Inspections = Inspections::CANON;
+const INSPECTIONS: Inspections = SECOND;
 /// Only the tests of the deployment module enable this feature, through their
-/// dev-dependency, so that a real-clock test does not wait minutes for the
-/// console; a release never does.
+/// dev-dependency; a release never does.
 #[cfg(feature = "test-fast-inspection")]
-const INSPECTIONS: Inspections = Inspections {
-    first: Duration::from_millis(1),
-    every: Duration::from_millis(1),
-};
+const INSPECTIONS: Inspections = Duration::from_millis(1);
+
+/// Why the console is asked again, for the status of the order.
+const NO_ANSWER: &str = "the provider does not answer";
+const LOCKED: &str = "the provider keeps the machine locked";
+const WORKING: &str = "the provider has not finished its last change";
+
+/// What the console did with one change of a server, as far as its answers show.
+#[derive(Default)]
+struct Seen {
+    answered: bool,
+    accepted: bool,
+    refusal: Option<PluginError>,
+    /// The server was locked after the change was sent.
+    locked: bool,
+}
+
+/// What an unlocked server shows of one change.
+enum Effect {
+    Shown,
+    Working,
+    Missing,
+    Failed(PluginError),
+}
+
 const IMAGE_BASENAME: &str = "miner.efi";
 
 /// The compiled VPSBG console plugin; it has no mutable global state.
@@ -171,12 +189,21 @@ impl ConsolePlugin for Vpsbg {
         machine_id: &str,
     ) -> Result<(), PluginError> {
         let console = Console::new(net, session)?;
-        let server = console.inspect(machine_id).await?;
+        // `Timeout`: the console did not answer, which refuses no machine.
+        let server = console.inspect(machine_id).await.map_err(|error| {
+            if error.is_unanswered() {
+                PluginError::Timeout
+            } else {
+                error
+            }
+        })?;
+        if !provisioned(&server)? {
+            // The order is still in progress. Keep the machine for the next inspection.
+            return Err(PluginError::Timeout);
+        }
         check_snp(&server)?;
         if lock_state(&server)? {
-            return Err(invalid_response(
-                "API server is still busy; it cannot be reused",
-            ));
+            return Err(PluginError::locked());
         }
         select_public_ip(addresses(&server)?)
             .ok_or_else(|| invalid_response("API server has no eligible public IP address"))?;
@@ -261,15 +288,20 @@ impl ConsolePlugin for Vpsbg {
         path.query_pairs_mut()
             .append_pair("reason", "Failed deployment cleanup")
             .append_pair("hostname", hostname);
-        console
-            .request(
-                Method::DELETE,
-                path.as_str()[API_ORIGIN.len()..].to_owned(),
-                Vec::new(),
-                None,
-                &[204],
-            )
-            .await?;
+        let deletion = console.request(
+            Method::DELETE,
+            path.as_str()[API_ORIGIN.len()..].to_owned(),
+            Vec::new(),
+            None,
+            &[204],
+        );
+        let look = || async {
+            match console.inspect(machine_id).await {
+                Err(PluginError::Provider(404)) => Ok(Some(Value::Null)),
+                server => Ok(server_absent(&server?).then_some(Value::Null)),
+            }
+        };
+        console.or_seen(deletion, look).await?;
         match console.inspect(machine_id).await {
             Err(PluginError::Provider(404)) => Ok(()),
             Ok(server) if server_absent(&server) => Ok(()),
@@ -308,15 +340,7 @@ impl ConsolePlugin for Vpsbg {
                 "requested image is ambiguous or attached; deletion was not sent",
             ));
         }
-        console
-            .request(
-                Method::DELETE,
-                format!("/v1/measured-boot-images/{image_id}"),
-                Vec::new(),
-                None,
-                &[204],
-            )
-            .await?;
+        console.send_image_deletion(image_id).await?;
         if console.image_present(image_id).await.map_err(unconfirmed)? {
             return Err(invalid_response("API image deletion is not yet confirmed"));
         }
@@ -350,6 +374,10 @@ impl ConsolePlugin for Vpsbg {
             address,
             running,
             image_id,
+            launch_sha256: match server["startup_script"]["exists"].as_bool() {
+                Some(true) => Some(launch_sha256(&server)?),
+                _ => None,
+            },
         })
     }
 
@@ -443,7 +471,7 @@ impl Vpsbg {
         image: &[u8],
         plan: &Value,
     ) -> Result<Machine, DeployFailure> {
-        self.deploy_on_schedule_for_test(net, session, image, plan, Inspections::NOW)
+        self.deploy_on_schedule_for_test(net, session, image, plan, Duration::ZERO)
             .await
     }
 
@@ -493,13 +521,10 @@ impl Vpsbg {
             };
             let existing = existing_server(plan)?;
             let server = if let Some(server_id) = existing {
-                let server = console.inspect(&server_id.to_string()).await?;
+                let server_id = server_id.to_string();
+                let read = || console.inspect(&server_id);
+                let server = console.unlocked(wait, read).await?;
                 check_snp(&server)?;
-                if lock_state(&server)? {
-                    return Err(invalid_response(
-                        "API server is locked; deployment was refused",
-                    ));
-                }
                 server
             } else {
                 let plan = if plan.as_object().is_some_and(Map::is_empty) {
@@ -521,19 +546,11 @@ impl Vpsbg {
             };
             let server_id = positive_id(&server["id"])
                 .ok_or_else(|| invalid_response("API server record has no positive server ID"))?;
-            let daughter = label.as_ref().and_then(|(hostname, order)| {
-                order
-                    .daughter_locator
-                    .as_ref()
-                    .map(|locator| (*hostname, locator))
-            });
-            if let Some((hostname, _)) = daughter {
+            if let Some((hostname, _)) = &label {
                 if console.pinned_server() != Some(server_id)
-                    && server["hostname"].as_str() != Some(hostname)
+                    && server["hostname"].as_str() != Some(*hostname)
                 {
-                    return Err(invalid_response(
-                        "API daughter server has another order label",
-                    ));
+                    return Err(invalid_response("API server has another order label"));
                 }
             }
             let address = select_public_ip(addresses(&server)?)
@@ -543,44 +560,38 @@ impl Vpsbg {
             console.set_step(DeployStep::Upload);
             console.set_machine(server_id);
             // Inspection and restart keep the disk. Only deployment can reinstall it.
-            if existing.is_some() && daughter.is_none() {
+            let launch = label.as_ref().map(|(hostname, label)| {
+                // The order label of an ordered server; a pinned one keeps its own name.
+                let name = server["hostname"].as_str().unwrap_or(hostname);
+                let data = daughter_locator::envelope(&label.locator, server_id, label.port);
+                (name, data)
+            });
+            if existing.is_some() {
+                let seed = launch.as_ref().map(|(name, data)| (*name, data.as_str()));
                 console
-                    .reinstall(server_id, parse_ip(&address)?, None, wait)
+                    .reinstall(server_id, parse_ip(&address)?, seed, wait)
                     .await?;
             }
-            let basename = label.as_ref().map_or_else(
-                || IMAGE_BASENAME.to_owned(),
-                |(_, label)| order_image_name(label.digest),
-            );
-            // Free slots take the ordinary path, even if the listing is down.
-            let receipt = match console.upload_bytes(image, &basename, &digest).await {
-                Err(PluginError::Provider(422))
-                    if label.is_some() && console.pinned_server() == Some(server_id) =>
-                {
-                    if !console.reclaim_order_images().await.unwrap_or(false) {
-                        return Err(PluginError::Provider(422));
-                    }
-                    console.check_deployment()?;
-                    console.upload_bytes(image, &basename, &digest).await?
-                }
-                result => result?,
+            let mut repeated = None;
+            let receipt = if let Some((_, label)) = &label {
+                let name = order_image_name(label.digest);
+                let (receipt, twice) = console
+                    .upload_order_image(image, &name, &digest, wait)
+                    .await?;
+                repeated = twice.then_some(name);
+                receipt
+            } else {
+                console.upload_bytes(image, IMAGE_BASENAME, &digest).await?
             };
             let image_id = positive_id(&receipt["id"])
                 .ok_or_else(|| invalid_response("API upload response has no positive image ID"))?;
             console.check_deployment()?;
             console.set_step(DeployStep::Start);
-            if let Some((hostname, locator)) = daughter {
+            // On a purchased machine the launch data can only be made after allocation:
+            // the daughter locator includes the provider-assigned server ID.
+            if let (None, Some((name, data))) = (existing, launch) {
                 console
-                    .reinstall(
-                        server_id,
-                        parse_ip(&address)?,
-                        // The order label of an ordered server; a pinned one keeps its own name.
-                        Some((
-                            server["hostname"].as_str().unwrap_or(hostname),
-                            &daughter_locator::envelope(locator, server_id),
-                        )),
-                        wait,
-                    )
+                    .reinstall(server_id, parse_ip(&address)?, Some((name, &data)), wait)
                     .await?;
             }
             console.check_deployment()?;
@@ -592,11 +603,15 @@ impl Vpsbg {
                     wait,
                 )
                 .await?;
+            if let Some(name) = repeated {
+                console.delete_duplicates(&name, image_id).await;
+            }
             Ok(Machine {
                 machine_id: server_id.to_string(),
                 address,
                 running: true,
                 image_id: Some(image_id.to_string()),
+                launch_sha256: None,
             })
         }
         .await;
@@ -610,6 +625,16 @@ impl Vpsbg {
             }
         })
     }
+}
+
+/// The SHA-256 of the launch data that the console reports of `server`.
+fn launch_sha256(server: &Value) -> Result<[u8; 32], PluginError> {
+    let mut digest = [0; 32];
+    server["startup_script"]["sha256"]
+        .as_str()
+        .and_then(|text| hex::decode_to_slice(text, &mut digest).ok())
+        .ok_or_else(|| invalid_response("API launch data have no SHA-256"))?;
+    Ok(digest)
 }
 
 // Callers validate the canonical label through order_hostname before using it.
@@ -646,11 +671,19 @@ fn order_hostname(label: &str) -> Result<String, PluginError> {
     String::from_utf8(name.to_vec()).map_err(|_| bad_request("order label is invalid"))
 }
 
+#[derive(Default)]
+struct Spacing {
+    elapsed: Duration,
+    retry_after: Duration,
+}
+
 struct Console<'a> {
     net: &'a Origins,
     credential: &'a Credential,
     progress: Mutex<Progress>,
     observer: Option<&'a dyn DeployProgress>,
+    /// The `Retry-After` of the last refused request.
+    spacing: Mutex<Spacing>,
 }
 
 /// The step a deployment reached and the IDs the console named for it, for
@@ -672,6 +705,7 @@ impl<'a> Console<'a> {
             net,
             credential,
             observer: None,
+            spacing: Mutex::default(),
             progress: Mutex::new(Progress {
                 step: DeployStep::Request,
                 server_id: None,
@@ -704,15 +738,71 @@ impl<'a> Console<'a> {
         Ok(())
     }
 
-    fn accepted(&self) {
-        if let Some(observer) = self.observer {
-            observer.accepted();
+    /// Sends `call` again while its error says `again`, until the deployment ends. A call without
+    /// a deployment returns the error to its caller.
+    async fn repeated<T, F>(
+        &self,
+        wait: Inspections,
+        again: fn(&PluginError) -> bool,
+        call: impl Fn() -> F,
+    ) -> Result<T, PluginError>
+    where
+        F: std::future::Future<Output = Result<T, PluginError>>,
+    {
+        loop {
+            match call().await {
+                Err(error) if self.observer.is_some() && again(&error) => {}
+                result => return result,
+            }
+            self.pause(NO_ANSWER, wait).await;
+            self.check_deployment()?;
         }
     }
 
+    /// A read of a deployment: no answer tells nothing, so the read goes again.
+    async fn answered<T, F>(
+        &self,
+        wait: Inspections,
+        read: impl Fn() -> F,
+    ) -> Result<T, PluginError>
+    where
+        F: std::future::Future<Output = Result<T, PluginError>>,
+    {
+        self.repeated(wait, PluginError::is_unanswered, read).await
+    }
+
+    /// Asks again after a pause, at least the one that the console named.
+    async fn pause(&self, reason: &'static str, wait: Inspections) {
+        if let Some(observer) = self.observer {
+            observer.waiting(Some(reason));
+        }
+        self.delay(wait).await;
+    }
+
+    fn spacing(&self) -> MutexGuard<'_, Spacing> {
+        self.spacing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    async fn delay(&self, step: Duration) {
+        let (next, after) = {
+            let spacing = self.spacing();
+            (spacing.elapsed.saturating_add(step), spacing.retry_after)
+        };
+        // An answer may cancel this sleep. Only a completed pause advances the series.
+        tokio::time::sleep(next.max(after)).await;
+        *self.spacing() = Spacing {
+            elapsed: next,
+            ..Spacing::default()
+        };
+    }
+
     fn settled(&self) {
+        *self.spacing() = Spacing::default();
         if let Some(observer) = self.observer {
             observer.finished();
+            observer.waiting(None);
         }
     }
 
@@ -753,6 +843,42 @@ impl<'a> Console<'a> {
             }
         }
         Ok(present)
+    }
+
+    /// Leaves `request` open for as long as the console takes. Meanwhile `look` reads whether its
+    /// effect is there; then nobody needs the answer any more. Until then the answer or a broken
+    /// connection decides.
+    async fn or_seen<T, L>(
+        &self,
+        request: impl std::future::Future<Output = Result<T, PluginError>>,
+        look: impl Fn() -> L,
+    ) -> Result<T, PluginError>
+    where
+        L: std::future::Future<Output = Result<Option<T>, PluginError>>,
+    {
+        tokio::pin!(request);
+        loop {
+            tokio::select! {
+                biased;
+                answer = &mut request => return answer,
+                () = self.delay(SECOND) => {}
+            }
+            if let Some(observer) = self.observer {
+                observer.waiting(Some(NO_ANSWER));
+            }
+            tokio::select! {
+                biased;
+                answer = &mut request => return answer,
+                seen = look() => match seen {
+                    Ok(Some(seen)) => {
+                        self.settled();
+                        return Ok(seen);
+                    }
+                    Err(error) if !error.is_unanswered() => return Err(error),
+                    _ => {}
+                }
+            }
+        }
     }
 
     async fn request(
@@ -805,14 +931,14 @@ impl<'a> Console<'a> {
         }
         #[cfg(feature = "test-purchase-guard")]
         let guard_target = (method.clone(), path.clone());
-        if let Some(observer) = self.observer {
+        let changes = method != Method::GET;
+        // A full account refuses an upload as invalid too, and gets a free place later.
+        let fixed = method != Method::DELETE && path != "/v1/measured-boot-images";
+        if let Some(observer) = self.observer.filter(|_| changes) {
             if observer.finish_requested() {
                 return Err(bad_request("deployment ended"));
             }
-            observer.exchanging(true);
-            if method != Method::GET {
-                observer.changing();
-            }
+            observer.changing();
         }
         let response = self
             .net
@@ -826,7 +952,13 @@ impl<'a> Console<'a> {
             })
             .await;
         if let Some(observer) = self.observer {
-            observer.exchanging(false);
+            // A 408 says only that the console waited too long.
+            if changes
+                && matches!(&response, Ok((head, _))
+                    if (400..500).contains(&head.status) && head.status != 408)
+            {
+                observer.refused();
+            }
         }
         #[cfg(feature = "test-purchase-guard")]
         if let Some(guard) = guarded {
@@ -842,6 +974,22 @@ impl<'a> Console<'a> {
                 .await?;
         }
         let (head, body) = response?;
+        let after = head
+            .headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+            .map(|seconds: u64| Duration::from_secs(seconds));
+        if let Some(after) = after {
+            let _ = RETRY_AFTER.try_with(|deadline| {
+                let at = tokio::time::Instant::now().checked_add(after);
+                deadline.set(deadline.get().max(at));
+            });
+            let mut spacing = self.spacing();
+            spacing.retry_after = after.max(spacing.retry_after);
+        }
+        if fixed && head.status == 422 && names_invalid_fields(&body) {
+            return Err(PluginError::invalid());
+        }
         if !statuses.contains(&head.status) {
             return Err(PluginError::Provider(head.status));
         }
@@ -850,11 +998,9 @@ impl<'a> Console<'a> {
         }
         let mut deserializer = serde_json::Deserializer::from_slice(&body);
         let mut value = StrictValue::deserialize(&mut deserializer)
-            .map_err(|_| invalid_response("API returned invalid JSON"))?
+            .map_err(|_| PluginError::unreadable())?
             .0;
-        deserializer
-            .end()
-            .map_err(|_| invalid_response("API returned invalid JSON"))?;
+        deserializer.end().map_err(|_| PluginError::unreadable())?;
         let token = std::str::from_utf8(&self.credential.token)
             .map_err(|_| PluginError::BadCredential("API token is invalid".to_owned()))?;
         if let Some(password) = bootstrap {
@@ -865,14 +1011,16 @@ impl<'a> Console<'a> {
     }
 
     /// Canon change C5.11, GOSH Sandbox Security Protocol S8.3: the SHA-256 of the decimal
-    /// account `id` that the API answers for this token. A token reads every server and image of
-    /// its one account; the API has no token with a narrower read scope.
+    /// account `id` that the API answers for this token, which must also read the complete server
+    /// and image listings of that account, the scope of every daughter order.
     async fn tenant(&self) -> Result<[u8; 32], PluginError> {
         let account = self
             .request(Method::GET, "/v1/user".to_owned(), Vec::new(), None, &[200])
             .await?;
         let id = positive_id(&account["id"])
             .ok_or_else(|| invalid_response("API account response has no positive ID"))?;
+        self.servers().await?;
+        self.images().await?;
         Ok(Sha256::digest(id.to_string()).into())
     }
 
@@ -892,7 +1040,8 @@ impl<'a> Console<'a> {
         )?;
         let mut visited = BTreeSet::new();
         let mut records = Vec::new();
-        for _ in 0..100 {
+        let (mut room, mut length) = (Room::default(), 0);
+        loop {
             if !visited.insert(url.clone()) {
                 return Err(invalid_response("API pagination repeated a page"));
             }
@@ -944,6 +1093,13 @@ impl<'a> Console<'a> {
                     "API collection contains an invalid record",
                 ));
             }
+            length += data
+                .iter()
+                .map(|record| record.to_string().len())
+                .sum::<usize>();
+            if !room.holds(length) {
+                return Err(invalid_response("no free memory for the API collection"));
+            }
             records.extend(data);
             let Some(next) = next else { return Ok(records) };
             safe_link(&next)?;
@@ -958,7 +1114,6 @@ impl<'a> Console<'a> {
                 page_url(joined.as_str(), collection)?
             };
         }
-        Err(invalid_response("API pagination exceeded 100 pages"))
     }
 
     async fn inspect(&self, server_id: &str) -> Result<Value, PluginError> {
@@ -976,51 +1131,179 @@ impl<'a> Console<'a> {
         Ok(value)
     }
 
-    async fn stop(&self, machine_id: &str, wait: Inspections) -> Result<(), PluginError> {
-        let machine_id = identifier(machine_id)?;
-        let current = self.inspect(&machine_id.to_string()).await?;
-        if self.observer.is_some()
-            && self.pinned_server() == Some(machine_id)
-            && lock_state(&current)?
-        {
-            return Err(invalid_response("API server is locked; stop was not sent"));
-        }
-        if !running_state(&current)? {
-            return self.detach_pinned(machine_id, wait).await;
-        }
-        let acknowledgement = self
-            .request(
-                Method::POST,
-                format!("/v1/servers/{machine_id}/stop"),
-                Vec::new(),
-                None,
-                &[200],
-            )
-            .await?;
-        exact_server(&acknowledgement, machine_id)?;
-        self.accepted();
-        self.check_deployment()?;
-        tokio::time::sleep(wait.first).await;
-        // Technical section 22.2: inspected until stopped, with no bound of its
-        // own; an inspection that gets no answer is repeated at the next one.
+    /// One change of a server by the table of console requests (technical section 22.7). Only
+    /// what the console shows decides; the pause between two readings decides nothing.
+    ///
+    /// - Accepted: read on until `effect` shows this change or its failure. A server that is
+    ///   unlocked without the change, also at the look after the pause, fails the attempt.
+    /// - Refused: on a locked server the change goes again once the server is unlocked; on an
+    ///   unlocked one the refusal stands.
+    /// - Still open: read on beside it. The effect settles the change, else its answer does.
+    /// - No answer: read on. A server that is unlocked without the change did not take it, and
+    ///   the change goes again.
+    ///
+    async fn change<S, R>(
+        &self,
+        server_id: u64,
+        wait: Inspections,
+        send: impl Fn() -> S,
+        read: impl Fn() -> R,
+        effect: impl Fn(&Value, &Seen) -> Result<Effect, PluginError>,
+    ) -> Result<(), PluginError>
+    where
+        S: std::future::Future<Output = Result<Value, PluginError>>,
+        R: std::future::Future<Output = Result<Value, PluginError>>,
+    {
         loop {
             self.check_deployment()?;
-            match self.inspect(&machine_id.to_string()).await {
-                Err(error) if unanswered(&error) => {}
-                current => {
-                    let current = current?;
-                    if !running_state(&current)?
-                        && (self.observer.is_none()
-                            || self.pinned_server() != Some(machine_id)
-                            || !lock_state(&current)?)
-                    {
-                        self.settled();
-                        return self.detach_pinned(machine_id, wait).await;
+            let mut seen = Seen::default();
+            let sending = send();
+            tokio::pin!(sending);
+            tokio::select! {
+                biased;
+                answer = &mut sending => self.receipt(server_id, answer, &mut seen)?,
+                () = self.delay(SECOND) => {}
+            }
+            let ended = loop {
+                // Nobody uses a pinned server before its change is over, an ended order included.
+                // An ordered server is deleted instead.
+                if self.pinned_server() != Some(server_id) {
+                    self.check_deployment()?;
+                }
+                let current = read().await;
+                let reason = match current {
+                    Err(error) if error.is_unanswered() => NO_ANSWER,
+                    Err(error) => return Err(error),
+                    Ok(current) if current["locked"].as_bool() == Some(true) => {
+                        seen.locked = true;
+                        LOCKED
+                    }
+                    Ok(current) => {
+                        match effect(&current, &seen)? {
+                            Effect::Shown => {
+                                self.settled();
+                                return Ok(());
+                            }
+                            Effect::Failed(error) => break Some(error),
+                            Effect::Working => WORKING,
+                            Effect::Missing if !seen.answered => WORKING,
+                            Effect::Missing => {
+                                let busy =
+                                    matches!(seen.refusal, Some(PluginError::Provider(409 | 423)));
+                                if !busy && seen.refusal.is_some() {
+                                    break seen.refusal;
+                                }
+                                // A lost reply can precede a late lock. Check the live
+                                // state at the time of the retry before sending anything.
+                                self.pause(WORKING, wait).await;
+                                let current = self.unlocked(wait, &read).await?;
+                                match effect(&current, &seen)? {
+                                    Effect::Shown => {
+                                        self.settled();
+                                        return Ok(());
+                                    }
+                                    Effect::Failed(error) => break Some(error),
+                                    Effect::Working => continue,
+                                    Effect::Missing => {}
+                                }
+                                break seen.accepted.then(|| {
+                                    invalid_response(
+                                        "API accepted a change of the server without its effect",
+                                    )
+                                });
+                            }
+                        }
+                    }
+                };
+                if seen.answered {
+                    self.pause(reason, wait).await;
+                } else {
+                    tokio::select! {
+                        biased;
+                        answer = &mut sending => self.receipt(server_id, answer, &mut seen)?,
+                        () = self.pause(reason, wait) => {}
                     }
                 }
+            };
+            if let Some(error) = ended {
+                self.settled();
+                return Err(error);
             }
-            tokio::time::sleep(wait.every).await;
         }
+    }
+
+    /// The console's answer to a change of the server.
+    fn receipt(
+        &self,
+        server_id: u64,
+        answer: Result<Value, PluginError>,
+        seen: &mut Seen,
+    ) -> Result<(), PluginError> {
+        seen.answered = true;
+        match answer {
+            Ok(receipt) => {
+                exact_server(&receipt, server_id)?;
+                seen.accepted = true;
+            }
+            Err(error) if self.observer.is_none() => return Err(error),
+            Err(error) if error.is_unanswered() => {}
+            Err(error) => seen.refusal = Some(error),
+        }
+        Ok(())
+    }
+
+    /// The server once it is unlocked. A call without a deployment does not wait.
+    async fn unlocked<F>(
+        &self,
+        wait: Inspections,
+        read: impl Fn() -> F,
+    ) -> Result<Value, PluginError>
+    where
+        F: std::future::Future<Output = Result<Value, PluginError>>,
+    {
+        loop {
+            let current = self.answered(wait, &read).await?;
+            if !lock_state(&current)? {
+                return Ok(current);
+            }
+            if self.observer.is_none() {
+                return Err(PluginError::locked());
+            }
+            self.pause(LOCKED, wait).await;
+            self.check_deployment()?;
+        }
+    }
+
+    async fn stop(&self, machine_id: &str, wait: Inspections) -> Result<(), PluginError> {
+        let machine_id = identifier(machine_id)?;
+        let target = machine_id.to_string();
+        let read = || self.inspect(&target);
+        let current = if self.observer.is_some() && self.pinned_server() == Some(machine_id) {
+            self.unlocked(wait, read).await?
+        } else {
+            self.answered(wait, read).await?
+        };
+        if running_state(&current)? {
+            let send = || {
+                self.request(
+                    Method::POST,
+                    format!("/v1/servers/{machine_id}/stop"),
+                    Vec::new(),
+                    None,
+                    &[200],
+                )
+            };
+            self.change(machine_id, wait, send, read, |server, seen| {
+                Ok(match running_state(server)? {
+                    false => Effect::Shown,
+                    // An accepted stop runs while the guest shuts down.
+                    true if seen.accepted && !seen.locked => Effect::Working,
+                    true => Effect::Missing,
+                })
+            })
+            .await?;
+        }
+        self.detach_pinned(machine_id, wait).await
     }
 
     /// Test builds: detaches the boot image of the pinned server, which no deletion ends. An
@@ -1029,91 +1312,174 @@ impl<'a> Console<'a> {
         if self.pinned_server() != Some(server_id) {
             return Ok(());
         }
-        let mut sent = false;
+        let target = server_id.to_string();
+        let read = || self.inspect(&target);
+        let attached = |server: &Value| !server["state"]["measured_boot"]["kernel_image"].is_null();
+        if !attached(&self.unlocked(wait, read).await?) {
+            return Ok(());
+        }
+        let send = || {
+            self.request(
+                Method::POST,
+                format!("/v1/servers/{server_id}/measured-boot"),
+                br#"{"kernel_image_id":null}"#.to_vec(),
+                Some("application/json"),
+                &[200],
+            )
+        };
+        self.change(server_id, wait, send, read, |server, seen| {
+            Ok(match attached(server) {
+                false => Effect::Shown,
+                true if seen.accepted && !seen.locked => Effect::Working,
+                true => Effect::Missing,
+            })
+        })
+        .await
+    }
+
+    /// Uploads the image of an order and says whether it may have arrived twice. An upload
+    /// without an answer never holds the server: the image that the listing shows is used, and
+    /// one that it does not show is sent again. An account without a free place gets one while
+    /// images of ended orders are left; otherwise the refusal stands.
+    async fn upload_order_image(
+        &self,
+        image: &[u8],
+        name: &str,
+        sha256: &str,
+        wait: Inspections,
+    ) -> Result<(Value, bool), PluginError> {
+        self.delete_ended_images(wait).await?;
+        let mut repeated = false;
         loop {
-            self.check_deployment()?;
-            match self.inspect(&server_id.to_string()).await {
-                Err(error) if unanswered(&error) => {}
-                current => {
-                    let current = current?;
-                    if !lock_state(&current)? {
-                        if current["state"]["measured_boot"]["kernel_image"].is_null() {
-                            self.settled();
-                            return Ok(());
-                        }
-                        if !sent {
-                            let result = self
-                                .request(
-                                    Method::POST,
-                                    format!("/v1/servers/{server_id}/measured-boot"),
-                                    br#"{"kernel_image_id":null}"#.to_vec(),
-                                    Some("application/json"),
-                                    &[200],
-                                )
-                                .await?;
-                            exact_server(&result, server_id)?;
-                            self.accepted();
-                            self.check_deployment()?;
-                            sent = true;
-                            tokio::time::sleep(wait.first).await;
-                            continue;
-                        }
-                    }
+            let upload = self.upload_bytes(image, name, sha256);
+            let look = || async {
+                self.check_deployment()?;
+                self.arrived_image(name, image.len()).await
+            };
+            let error = match self.or_seen(upload, look).await {
+                Ok(receipt) => return Ok((receipt, repeated)),
+                Err(error) => error,
+            };
+            if error.is_unanswered() {
+                self.pause(NO_ANSWER, wait).await;
+                self.check_deployment()?;
+                let read = || self.arrived_image(name, image.len());
+                if let Some(arrived) = self.answered(wait, read).await? {
+                    return Ok((arrived, repeated));
                 }
+                repeated = true;
+                // A full account can leave an upload without an answer.
+                self.delete_ended_images(wait).await?;
+            } else if !matches!(error, PluginError::Provider(422))
+                || !self.delete_ended_images(wait).await?
+            {
+                return Err(error);
             }
-            tokio::time::sleep(wait.every).await;
+            self.check_deployment()?;
         }
     }
 
-    // Only a full account needs a slot. The snapshot also covers orders
-    // whose workers have not started yet after a restart.
-    async fn reclaim_order_images(&self) -> Result<bool, PluginError> {
+    /// The unused image with exactly this name and size, the newest one if there are several.
+    async fn arrived_image(&self, name: &str, size: usize) -> Result<Option<Value>, PluginError> {
         let images = self.images().await?;
-        let mut seen = BTreeSet::new();
-        let mut unused = Vec::new();
-        for image in &images {
-            let id = positive_id(&image["id"])
-                .ok_or_else(|| invalid_response("invalid boot image ID"))?;
-            if !seen.insert(id) {
-                return Err(invalid_response("duplicate boot image ID"));
-            }
-            if let (Some(false), Some(name)) = (image["in_use"].as_bool(), image["name"].as_str()) {
-                unused.push((id, name));
+        let arrived = images
+            .into_iter()
+            .filter(|image| {
+                image["name"].as_str() == Some(name)
+                    && image["size"].as_u64() == Some(size as u64)
+                    && image["in_use"].as_bool() == Some(false)
+            })
+            .max_by_key(|image| positive_id(&image["id"]));
+        if let Some(id) = arrived.as_ref().and_then(|image| positive_id(&image["id"])) {
+            self.set_image(id);
+            self.settled();
+        }
+        Ok(arrived)
+    }
+
+    /// Deletes the other images of an order whose upload went out more than once. What appears
+    /// only later is deleted with the order.
+    async fn delete_duplicates(&self, name: &str, image_id: u64) {
+        let Ok(images) = self.images().await else {
+            return;
+        };
+        for image in images {
+            let id = positive_id(&image["id"]).filter(|id| *id != image_id);
+            let unused = image["in_use"].as_bool() == Some(false);
+            if let (Some(id), true) = (id, unused && image["name"].as_str() == Some(name)) {
+                let _ = self.send_image_deletion(id).await;
             }
         }
-        let Some(labels) = self
+        self.settled();
+    }
+
+    /// Asks the console to delete an image; done once it says so or the listing lacks the image.
+    async fn send_image_deletion(&self, id: u64) -> Result<Value, PluginError> {
+        let deletion = self.request(
+            Method::DELETE,
+            format!("/v1/measured-boot-images/{id}"),
+            Vec::new(),
+            None,
+            &[204],
+        );
+        let look = || async {
+            self.check_deployment()?;
+            Ok((!self.image_present(id).await?).then_some(Value::Null))
+        };
+        self.or_seen(deletion, look).await
+    }
+
+    /// Deletes every unused image of an ended order, also one that appeared only after the order
+    /// was cleaned or before this process began; whether a place became free.
+    async fn delete_ended_images(&self, wait: Inspections) -> Result<bool, PluginError> {
+        let ended: BTreeSet<_> = self
             .observer
             .and_then(DeployProgress::reclaimable_order_labels)
-        else {
-            return Ok(false);
-        };
-        let eligible: BTreeSet<_> = labels
+            .unwrap_or_default()
             .iter()
             .filter(|label| order_hostname(label).is_ok())
             .map(|label| order_image_name(label))
             .collect();
-        for (id, name) in unused {
-            if !eligible.contains(name)
-                || UPLOADING
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .any(|n| n == name)
-            {
-                continue;
-            }
-            self.check_deployment()?;
-            self.request(
-                Method::DELETE,
-                format!("/v1/measured-boot-images/{id}"),
-                Vec::new(),
-                None,
-                &[204],
-            )
-            .await?;
-            return Ok(!self.image_present(id).await?);
+        if ended.is_empty() {
+            return Ok(false);
         }
-        Ok(false)
+        let images = self.answered(wait, || self.images()).await?;
+        let mut unused = BTreeSet::new();
+        for image in &images {
+            let id = positive_id(&image["id"])
+                .ok_or_else(|| invalid_response("invalid boot image ID"))?;
+            let uploading = |name: &str| {
+                let names = UPLOADING.lock().unwrap_or_else(|e| e.into_inner());
+                names.iter().any(|n| n == name)
+            };
+            if let (Some(false), Some(name)) = (image["in_use"].as_bool(), image["name"].as_str()) {
+                if ended.contains(name) && !uploading(name) {
+                    unused.insert(id);
+                }
+            }
+        }
+        let mut freed = false;
+        for id in unused {
+            loop {
+                self.check_deployment()?;
+                match self.send_image_deletion(id).await {
+                    Err(error) if error.is_unanswered() => {
+                        self.pause(NO_ANSWER, wait).await;
+                        self.check_deployment()?;
+                        if self.answered(wait, || self.image_present(id)).await? {
+                            continue;
+                        }
+                        freed = true;
+                    }
+                    Ok(_) | Err(PluginError::Provider(404)) => freed = true,
+                    // The console keeps this one; the next attempt asks again.
+                    Err(_) => {}
+                }
+                break;
+            }
+        }
+        self.settled();
+        Ok(freed)
     }
 
     async fn upload_bytes(
@@ -1130,7 +1496,7 @@ impl<'a> Console<'a> {
         let mut random = [0; 24];
         OsRng
             .try_fill_bytes(&mut random)
-            .map_err(|_| invalid_response("could not create upload boundary"))?;
+            .map_err(|_| bad_request("could not create upload boundary"))?;
         let boundary = format!("tee-miner-{}", hex::encode(random));
         let prefix = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{basename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
@@ -1174,7 +1540,7 @@ impl<'a> Console<'a> {
     }
 
     /// Reinstall the server's own OS before selecting the measured image.
-    /// Only a daughter needs a NoCloud seed. A miner always needs a clean disk.
+    /// Labeled orders carry their launch data in the same request.
     async fn reinstall(
         &self,
         server_id: u64,
@@ -1186,27 +1552,24 @@ impl<'a> Console<'a> {
         let wrong_label = |server: &Value| {
             seed.is_some_and(|(hostname, _)| server["hostname"].as_str() != Some(hostname))
         };
-        let current = self.target(server_id, expected_ip).await?;
-        if lock_state(&current)? || wrong_label(&current) {
-            return Err(invalid_response(
-                "API server is locked or has another order label",
-            ));
+        let read = || self.target(server_id, expected_ip);
+        let current = self.unlocked(wait, read).await?;
+        if wrong_label(&current) {
+            return Err(invalid_response("API server has another order label"));
         }
         let os_image = positive_id(&current["server_image"]["id"])
             .ok_or_else(|| invalid_response("API server has no current bootstrap OS image"))?;
-        let digest = hex::encode(Sha256::digest(envelope.as_bytes()));
-        let attached = |server: &Value| {
+        let digest: [u8; 32] = Sha256::digest(envelope.as_bytes()).into();
+        let attached = |server: &Value| -> Result<bool, PluginError> {
             let script = &server["startup_script"];
-            script["exists"].as_bool() == Some(true)
+            Ok(script["exists"].as_bool() == Some(true)
                 && script["type"].as_str() == Some("cloud_init")
                 && script["bytes"].as_u64() == Some(envelope.len() as u64)
-                && script["sha256"].as_str() == Some(digest.as_str())
+                && launch_sha256(server)? == digest)
         };
-        if seed.is_some() && attached(&current) {
-            return Ok(());
-        }
+        // Then the launch data do not show the reinstall; only its answer or its lock does.
+        let before = seed.is_none() || attached(&current)?;
         self.detach_pinned(server_id, wait).await?;
-        self.check_deployment()?;
         let password = bootstrap_password()?;
         let mut request = json!({"image_id":os_image,"password":&*password});
         if seed.is_some() {
@@ -1219,59 +1582,39 @@ impl<'a> Console<'a> {
         {
             let _secret = Zeroizing::new(secret);
         }
-        let receipt = self
-            .request_with_bootstrap(
+        let send = || {
+            self.request_with_bootstrap(
                 Method::POST,
                 format!("/v1/servers/{server_id}/reinstall"),
-                body,
+                body.clone(),
                 Some("application/json"),
                 &[200, 202],
                 Some(&password),
             )
-            .await?;
-        exact_server(&receipt, server_id)?;
-        self.accepted();
-        self.check_deployment()?;
-
-        tokio::time::sleep(wait.first).await;
-        loop {
-            self.check_deployment()?;
-            let current = match self.target(server_id, expected_ip).await {
-                Err(error) if unanswered(&error) => {
-                    self.check_deployment()?;
-                    tokio::time::sleep(wait.every).await;
-                    continue;
-                }
-                current => current?,
-            };
-            if wrong_label(&current)
-                || positive_id(&current["server_image"]["id"]) != Some(os_image)
-            {
+        };
+        self.change(server_id, wait, send, read, |server, seen| {
+            if wrong_label(server) || positive_id(&server["server_image"]["id"]) != Some(os_image) {
                 return Err(invalid_response(
                     "API server changed its order label or bootstrap image",
                 ));
             }
-            if !lock_state(&current)? {
-                if seed.is_none() {
-                    self.settled();
-                    return Ok(());
-                }
-                if current["state"]["cloud_init_installing"].as_bool() == Some(true) {
-                    tokio::time::sleep(wait.every).await;
-                    continue;
-                }
-                if attached(&current) {
-                    self.settled();
-                    return Ok(());
-                }
-                return Err(invalid_response(
-                    "API does not confirm the exact daughter R2 seed",
-                ));
-            }
-            tokio::time::sleep(wait.every).await;
-        }
+            // The guest reads only the launch data: whether the bootstrap system on the disk still
+            // installs itself (`state.cloud_init_installing`) does not matter to it. A disk that is
+            // clean twice does no harm.
+            let shown = seed.is_none() || attached(server)?;
+            Ok(if !shown || (before && !seen.accepted && !seen.locked) {
+                Effect::Missing
+            } else if seed.is_some() && !running_state(server)? {
+                Effect::Working
+            } else {
+                Effect::Shown
+            })
+        })
+        .await
     }
 
+    /// Selects the image. A selection starts no server that is off, so an unlocked server that
+    /// shows this image and is off was switched off by its guest.
     async fn select(
         &self,
         server_id: &str,
@@ -1282,54 +1625,32 @@ impl<'a> Console<'a> {
         let server_id = identifier(server_id)?;
         let image_id = identifier(image_id)?;
         let expected_ip = parse_ip(expected_ip)?;
-        if lock_state(&self.target(server_id, expected_ip).await?)? {
-            return Err(invalid_response(
-                "API server is locked; selection was not sent",
-            ));
-        }
-        self.check_deployment()?;
-        let result = self
-            .request(
+        let read = || self.target(server_id, expected_ip);
+        self.unlocked(wait, read).await?;
+        let body = serde_json::to_vec(&json!({"kernel_image_id":image_id}))
+            .map_err(|_| bad_request("API selection request is invalid"))?;
+        let send = || {
+            self.request(
                 Method::POST,
                 format!("/v1/servers/{server_id}/measured-boot"),
-                serde_json::to_vec(&json!({"kernel_image_id":image_id}))
-                    .map_err(|_| bad_request("API selection request is invalid"))?,
+                body.clone(),
                 Some("application/json"),
                 &[200],
             )
-            .await?;
-        exact_server(&result, server_id)?;
-        self.accepted();
-        self.check_deployment()?;
-        tokio::time::sleep(wait.first).await;
-        // Technical section 22: inspected until the selection is up, with no
-        // bound of its own and never reissued; an inspection that gets no
-        // answer is repeated at the next one.
-        loop {
-            self.check_deployment()?;
-            let current = match self.target(server_id, expected_ip).await {
-                Err(error) if unanswered(&error) => {
-                    tokio::time::sleep(wait.every).await;
-                    continue;
-                }
-                current => current?,
-            };
-            let unlocked = !lock_state(&current)?;
-            if unlocked {
-                self.settled();
-                // The selection has ended even if the cancelled guest already powered off.
-                self.check_deployment()?;
-            }
-            if unlocked
-                && current["state"]["running"].as_bool() == Some(true)
-                && positive_id(&current["state"]["measured_boot"]["kernel_image"]["id"])
-                    == Some(image_id)
-            {
-                return Ok(json!({"server_id":server_id,"image_id":image_id,
-                    "status":"api-state-confirmed","attestation_verified":false}));
-            }
-            tokio::time::sleep(wait.every).await;
-        }
+        };
+        self.change(server_id, wait, send, read, |server, _| {
+            let selected = positive_id(&server["state"]["measured_boot"]["kernel_image"]["id"])
+                == Some(image_id);
+            Ok(match server["state"]["running"].as_bool() {
+                Some(true) if selected => Effect::Shown,
+                Some(false) if selected => Effect::Failed(PluginError::switched_off()),
+                _ if selected => Effect::Working,
+                _ => Effect::Missing,
+            })
+        })
+        .await?;
+        Ok(json!({"server_id":server_id,"image_id":image_id,
+            "status":"api-state-confirmed","attestation_verified":false}))
     }
 
     #[cfg(test)]
@@ -1383,9 +1704,25 @@ impl<'a> Console<'a> {
         Ok(plans.clone())
     }
 
+    /// The server that an open or lost order bought: the newest one with the order's name that
+    /// is not in `known`, in the form of the console's answer.
+    async fn arrived_server(
+        &self,
+        name: &Value,
+        known: &BTreeSet<u64>,
+    ) -> Result<Option<Value>, PluginError> {
+        let servers = self.servers().await?;
+        let new = servers
+            .into_iter()
+            .filter(|server| server["hostname"] == *name && !server_absent(server))
+            .filter(|server| positive_id(&server["id"]).is_some_and(|id| !known.contains(&id)));
+        let newest = new.max_by_key(|server| positive_id(&server["id"]));
+        Ok(newest.map(|server| json!({"data":[server]})))
+    }
+
     async fn create(&self, plan: &Value, wait: Inspections) -> Result<Value, PluginError> {
         validate_plan(plan)?;
-        let plans = self.plans().await?;
+        let plans = self.answered(wait, || self.plans()).await?;
         if !plans
             .iter()
             .all(|entry| entry["key"].as_str().is_some_and(|key| !key.is_empty()))
@@ -1396,16 +1733,18 @@ impl<'a> Console<'a> {
         }
         let mut matches = plans.iter().filter(|entry| entry["key"] == plan["plan"]);
         let chosen = matches.next();
-        if chosen.is_none()
-            || matches.next().is_some()
-            || chosen.is_some_and(|entry| {
-                entry
-                    .get("available")
-                    .is_some_and(|value| value.as_bool() != Some(true))
-            })
-        {
+        if chosen.is_none() || matches.next().is_some() {
             return Err(bad_request(
-                "requested plan is unavailable or ambiguous; creation was not sent",
+                "requested plan is unknown or ambiguous; creation was not sent",
+            ));
+        }
+        // A plan that is sold out now can be available again.
+        if chosen
+            .and_then(|entry| entry.get("available"))
+            .is_some_and(|value| value.as_bool() != Some(true))
+        {
+            return Err(invalid_response(
+                "requested plan is unavailable; creation was not sent",
             ));
         }
         let mut request = plan
@@ -1420,18 +1759,32 @@ impl<'a> Console<'a> {
         if let Some(Value::String(secret)) = request.remove("password") {
             let _secret = Zeroizing::new(secret);
         }
+        // The servers that this order did not buy.
+        let mut known = BTreeSet::new();
+        if self.observer.is_some() {
+            let servers = self.answered(wait, || self.servers()).await?;
+            known.extend(
+                servers
+                    .iter()
+                    .filter_map(|server| positive_id(&server["id"])),
+            );
+        }
         self.check_deployment()?;
         self.set_step(DeployStep::Order);
-        let result = self
-            .request_with_bootstrap(
+        let order = self.repeated(wait, not_taken, || {
+            self.request_with_bootstrap(
                 Method::POST,
                 "/v1/servers".to_owned(),
-                body,
+                body.clone(),
                 Some("application/json"),
                 &[201, 202],
                 Some(&password),
             )
-            .await?;
+        });
+        let look = || self.arrived_server(&plan["name"], &known);
+        let result = self.or_seen(order, look).await?;
+        let mut observed_ips = None;
+        let mut observed_snp = false;
         let created = result["data"]
             .as_array()
             .filter(|servers| servers.len() == 1)
@@ -1440,40 +1793,30 @@ impl<'a> Console<'a> {
         let server_id = positive_id(&created["id"])
             .ok_or_else(|| invalid_response("API create receipt has no positive server ID"))?;
         self.set_machine(server_id);
-        self.accepted();
         self.check_deployment()?;
-        let mut observed_ips = None;
-        let mut observed_snp = false;
         observe_create(created, &mut observed_ips, &mut observed_snp, false)?;
-        tokio::time::sleep(wait.first).await;
+        self.pause(WORKING, wait).await;
+        let target = server_id.to_string();
         // Technical section 22: the order is inspected until the machine is up and
         // never reissued; only a refusal or a failed order ends it, and an
         // inspection that gets no answer is repeated at the next one.
         loop {
             self.check_deployment()?;
-            let mut current = match self.inspect(&server_id.to_string()).await {
-                Err(error) if unanswered(&error) => {
-                    tokio::time::sleep(wait.every).await;
+            let mut current = match self.answered(wait, || self.inspect(&target)).await {
+                Err(error) if error.is_unanswered() => {
+                    self.pause(NO_ANSWER, wait).await;
                     continue;
                 }
                 result => result?,
             };
             redact(&mut current, &password);
-            let status = current["status"]
-                .as_str()
-                .ok_or_else(|| invalid_response("API server status is invalid"))?;
-            let active = status == "active";
-            if !matches!(status, "active" | "processing") {
-                return Err(invalid_response(
-                    "API server did not enter an active provisioning state",
-                ));
-            }
+            let active = provisioned(&current)?;
             let complete = observe_create(&current, &mut observed_ips, &mut observed_snp, active)?;
             if active && complete && !lock_state(&current)? {
                 self.settled();
                 return Ok(current);
             }
-            tokio::time::sleep(wait.every).await;
+            self.pause(WORKING, wait).await;
         }
     }
 }
@@ -1488,7 +1831,7 @@ fn bootstrap_password() -> Result<Zeroizing<String>, PluginError> {
             let mut random = Zeroizing::new([0u8; 32]);
             OsRng
                 .try_fill_bytes(random.as_mut())
-                .map_err(|_| invalid_response("bootstrap credential randomness is unavailable"))?;
+                .map_err(|_| bad_request("bootstrap credential randomness is unavailable"))?;
             for byte in random.iter().copied().filter(|byte| *byte < 248) {
                 password.push(ALPHABET[usize::from(byte) % ALPHABET.len()] as char);
                 if password.len() == 32 {
@@ -1576,18 +1919,27 @@ fn existing_server(plan: &Value) -> Result<Option<u64>, PluginError> {
     }
 }
 
+fn provisioned(server: &Value) -> Result<bool, PluginError> {
+    match server["status"].as_str() {
+        Some("active") => Ok(true),
+        Some("processing") => Ok(false),
+        Some(_) => Err(invalid_response(
+            "API server did not enter an active provisioning state",
+        )),
+        None => Err(invalid_response("API server status is invalid")),
+    }
+}
+
 fn observe_create(
     server: &Value,
     observed_ips: &mut Option<BTreeSet<IpAddr>>,
     observed_snp: &mut bool,
     active: bool,
 ) -> Result<bool, PluginError> {
+    // Technical section 22: a machine without its address yet is a wait, also when active.
     let ips = match server.get("ip_addresses") {
         Some(Value::Array(values)) if !values.is_empty() => Some(addresses(server)?),
-        None | Some(Value::Null) if observed_ips.is_none() && !active => None,
-        Some(Value::Array(values)) if values.is_empty() && observed_ips.is_none() && !active => {
-            None
-        }
+        None | Some(Value::Null | Value::Array(_)) if observed_ips.is_none() => None,
         _ => return Err(invalid_response("API server IP records are invalid")),
     };
     if let Some(ips) = ips.as_ref() {
@@ -1699,10 +2051,15 @@ fn running_state(server: &Value) -> Result<bool, PluginError> {
         .ok_or_else(|| invalid_response("API server running state is invalid"))
 }
 
-/// A console request that got no answer: it timed out or its transport failed.
-fn unanswered(error: &PluginError) -> bool {
-    matches!(error, PluginError::Timeout)
-        || matches!(error, PluginError::Transport(message) if message == "provider transport failed")
+/// The API refuses an invalid request with "a message and errors keyed by field".
+fn names_invalid_fields(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .is_ok_and(|body| body["errors"].as_object().is_some_and(|e| !e.is_empty()))
+}
+
+/// The console took nothing of a request that it limited.
+fn not_taken(error: &PluginError) -> bool {
+    matches!(error, PluginError::Provider(429))
 }
 
 fn safe_link(value: &str) -> Result<(), PluginError> {

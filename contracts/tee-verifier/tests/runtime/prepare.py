@@ -22,7 +22,7 @@ def project(root, output, platform, stub_export=False, *, test_policy=True):
         shutil.copytree(root / name, output / name, ignore=exclude)
     contract = Path("contracts/tee-verifier")
     for path in (contract, *(Path("contracts") / name for name in
-                              ("common", "miner-order", "mining_root", "mining-vote"))):
+                              ("common", "miner-order", "mining_root", "mining-vote", "wallet"))):
         shutil.copytree(root / path, output / path, ignore=exclude)
     shutil.copy2(root / "Cargo.toml", output / "Cargo.toml")
     # The projection builds the verifier, so it starts from the verifier's committed lock.

@@ -38,18 +38,19 @@ struct Report {
 
 /// Stands for one chip running one measurement: `secret` is what the real key
 /// depends on besides the key request.
-struct TestChip {
+pub(super) struct TestChip {
     secret: u8,
     report: Mutex<Report>,
     /// The key requests made.
     requests: AtomicUsize,
+    requested_tcb: Mutex<Vec<[u8; 8]>>,
     /// The driver deleted the guest's message key: the device answers nothing
     /// until the VM restarts.
     no_vmpck: AtomicBool,
 }
 
 impl TestChip {
-    fn new(secret: u8) -> Arc<Self> {
+    pub(super) fn new(secret: u8) -> Arc<Self> {
         let report = Mutex::new(Report {
             current: (1, 58),
             committed: (1, 58),
@@ -66,6 +67,7 @@ impl TestChip {
             secret,
             report,
             requests: AtomicUsize::new(0),
+            requested_tcb: Mutex::default(),
             no_vmpck: AtomicBool::new(false),
         })
     }
@@ -98,6 +100,10 @@ impl Chip for TestChip {
     /// `LAUNCH_TCB` or, on firmware that is not committed, above `COMMITTED_TCB`.
     fn key(&self, platform: &[u8; 24]) -> std::io::Result<Option<Zeroizing<[u8; 32]>>> {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        self.requested_tcb
+            .lock()
+            .unwrap()
+            .push(platform[..8].try_into().unwrap());
         let fields = *self.report.lock().unwrap();
         if fields.key_error {
             return Err(std::io::ErrorKind::Other.into());
@@ -128,13 +134,13 @@ const PLATFORMS: [fn(&mut Report); 3] = [
     |report| report.platform_info[0] = 0x24,
 ];
 
-struct Disk {
+pub(super) struct Disk {
     _directory: TempDir,
     path: std::path::PathBuf,
 }
 
 impl Disk {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::sized(2 * SLOT)
     }
 
@@ -148,7 +154,7 @@ impl Disk {
         }
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         std::fs::read(&self.path).unwrap()
     }
 
@@ -179,9 +185,16 @@ impl Disk {
         self.slots().map(|slot| slot.map(|(seq, _)| seq))
     }
 
-    /// Opens the slot at `at` and seals it again with `seq`, as a host that
-    /// knows the sealing key can.
+    /// `edit` with `seq` in the header.
     fn reseal(&self, chip: &TestChip, at: usize, seq: u64) {
+        self.edit(chip, at, |header, _| {
+            header[8..16].copy_from_slice(&seq.to_be_bytes())
+        });
+    }
+
+    /// Opens the slot at `at` and seals it again as `change` leaves its header and state, as a host that
+    /// knows the sealing key can.
+    fn edit(&self, chip: &TestChip, at: usize, change: impl FnOnce(&mut [u8], &mut [u8])) {
         let mut disk = self.bytes();
         let (header, rest) = disk[at..].split_at_mut(68);
         let length = u32::from_be_bytes(header[40..44].try_into().unwrap()) as usize;
@@ -195,7 +208,7 @@ impl Disk {
         cipher
             .decrypt_in_place_detached(nonce, header, state, tag)
             .unwrap();
-        header[8..16].copy_from_slice(&seq.to_be_bytes());
+        change(header, state);
         let tag = cipher.encrypt_in_place_detached(nonce, header, state);
         rest[..16].copy_from_slice(&tag.unwrap());
         self.restore(&disk);
@@ -205,18 +218,19 @@ impl Disk {
 /// The adapter of a granted endpoint, which activates without a network as
 /// the bench adapter does.
 #[derive(Default)]
-struct Endpoint(super::bench::BenchPlugin);
+struct Endpoint(super::bench::BenchPlugin, bool);
 
 #[async_trait]
 impl ProviderPlugin for Endpoint {
     fn name(&self) -> &'static str {
-        tee_miner_provider_openai::ADAPTER
+        if self.1 {
+            "bench"
+        } else {
+            tee_miner_provider_openai::ADAPTER
+        }
     }
     fn stream_format(&self) -> tee_miner_provider_api::StreamFormat {
         self.0.stream_format()
-    }
-    fn probe_body(&self) -> Value {
-        self.0.probe_body()
     }
     fn check_profile(&self, profile: &Profile) -> Result<(), String> {
         self.0.check_profile(profile)
@@ -237,10 +251,20 @@ impl ProviderPlugin for Endpoint {
         model: &ModelEntry,
         body: Value,
         stream: bool,
+        cache_long_s: u32,
         operation: tee_miner_provider_api::OperationHandle,
     ) -> Result<Prepared, PluginError> {
         self.0
-            .prepare(net, profile, session, model, body, stream, operation)
+            .prepare(
+                net,
+                profile,
+                session,
+                model,
+                body,
+                stream,
+                cache_long_s,
+                operation,
+            )
             .await
     }
     async fn spend(
@@ -249,15 +273,18 @@ impl ProviderPlugin for Endpoint {
         profile: &Profile,
         session: &Session,
     ) -> Result<Option<Spend>, PluginError> {
+        if self.1 {
+            return Ok(Some(Spend {
+                scope: SpendScope::Key,
+                data: serde_json::value::RawValue::from_string("{}".into()).unwrap(),
+            }));
+        }
         self.0.spend(net, profile, session).await
     }
 }
 
-struct Stand {
+pub(super) struct Stand {
     key_mark: Arc<KeyMark>,
-    /// For each key set, whether slot 0 was sealed when its certificate task
-    /// began.
-    tasks: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Drop for Stand {
@@ -278,61 +305,74 @@ fn json_body(value: Value) -> Vec<u8> {
 }
 
 impl Stand {
-    async fn start(disk: &Disk, chip: &Arc<TestChip>) -> Self {
+    pub(super) async fn start(disk: &Disk, chip: &Arc<TestChip>) -> Self {
         Self::with_tools(disk, chip, &["seller", "beta"]).await
     }
 
     async fn with_tools(disk: &Disk, chip: &Arc<TestChip>, tools: &[&str]) -> Self {
         let found = Store::start(std::slice::from_ref(&disk.path), chip.clone());
-        Self::found(found, disk, tools).await
+        Self::found(found, tools).await
     }
 
     /// A start over the candidate `disks`, in the byte order of their names (section 3.5).
     async fn on(disks: &[&Disk], chip: &Arc<TestChip>) -> Self {
         let paths: Vec<_> = disks.iter().map(|disk| disk.path.clone()).collect();
         let found = Store::start(&paths, chip.clone());
-        Self::found(found, disks[0], &["seller", "beta"]).await
+        Self::found(found, &["seller", "beta"]).await
     }
 
-    async fn found(found: Found, disk: &Disk, tools: &[&str]) -> Self {
+    async fn found(found: Found, tools: &[&str]) -> Self {
+        let adapter = || Box::new(Endpoint::default()) as _;
+        Self::with(found, tools, reqwest::Client::new(), adapter).await
+    }
+
+    /// A start that reaches its providers with `client` and serves granted endpoints with
+    /// `adapter`.
+    async fn over(
+        disk: &Disk,
+        chip: &Arc<TestChip>,
+        client: reqwest::Client,
+        adapter: fn() -> Box<dyn ProviderPlugin>,
+    ) -> Self {
+        let found = Store::start(std::slice::from_ref(&disk.path), chip.clone());
+        Self::with(found, &["seller", "beta"], client, adapter).await
+    }
+
+    async fn with(
+        found: Found,
+        tools: &[&str],
+        client: reqwest::Client,
+        adapter: fn() -> Box<dyn ProviderPlugin>,
+    ) -> Self {
         let tools: Vec<String> = tools.iter().map(|tool| (*tool).to_owned()).collect();
-        let tasks = Arc::<Mutex<Vec<bool>>>::default();
-        let (record, path) = (tasks.clone(), disk.path.clone());
-        let (key_mark, _failed) = KeyMark::new(found, move |seed, mut stop| {
+        let (key_mark, _failed) = KeyMark::new(found, move |seed| {
             let profiles = json!({"v":1,"profiles":{"bench":{"plugin":"bench",
                 "origins":{"api":"https://provider.invalid"},"params":{},
                 "data_policy":"unspecified",
                 "models":{"canonical":{"provider_model":"provider/model","reported":["provider/model"]}}}}});
-            let miner = Miner::build(
+            Miner::build(
                 &json_body(profiles),
                 tools.clone(),
-                vec![
-                    Box::new(super::bench::BenchPlugin::default()),
-                    Box::new(Endpoint::default()),
-                ],
+                vec![Box::new(super::bench::BenchPlugin::default()), adapter()],
                 Arc::new(MockAttestor::default()),
-                |profile, sign| Origins::with_client(profile, sign, reqwest::Client::new()),
+                {
+                    let client = client.clone();
+                    move |profile, sign| Origins::with_client(profile, sign, client.clone())
+                },
                 seed,
-            )?;
-            let certificates = Arc::new(crate::tls::CertificateState::new(miner.tls_identity()));
-            let (record, path) = (record.clone(), path.clone());
-            let maintain: futures_util::future::BoxFuture<'static, Result<(), String>> =
-                Box::pin(async move {
-                    let mut magic = Vec::new();
-                    let disk = std::fs::File::open(path).unwrap();
-                    std::io::Read::read_to_end(&mut std::io::Read::take(disk, 8), &mut magic)
-                        .unwrap();
-                    record.lock().unwrap().push(magic == b"TMSTATE1");
-                    let _ = stop.wait_for(|stopped| *stopped).await;
-                    Ok(())
-                });
-            Ok((miner, certificates, maintain))
+            )
         });
-        Self { key_mark, tasks }
+        Self { key_mark }
     }
 
     /// A call of the operator API or of the tool API of `api`.
-    async fn call(&self, api: &str, method: Method, path: &str, body: Vec<u8>) -> Answer {
+    async fn call(
+        &self,
+        api: &str,
+        method: Method,
+        path: &str,
+        body: impl Into<axum::body::Body>,
+    ) -> Answer {
         let mut router = match api {
             "operator" => self.key_mark.clone().operator_router(),
             tool => self.key_mark.clone().tool_router(tool),
@@ -341,7 +381,7 @@ impl Stand {
             .method(method)
             .uri(path)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(body))
+            .body(body.into())
             .unwrap();
         let response = tower_service::Service::call(&mut router, request)
             .await
@@ -361,6 +401,24 @@ impl Stand {
             "valid_until":chain_time + 3600,"policy_selection":hex::encode([0x5eu8; 32])}));
         let answer = self.call("seller", Method::PUT, "/v1/tool/admitted", body);
         assert_eq!(answer.await.0, 200);
+    }
+
+    /// A request with a malformed context: `malformed` once the profile has a
+    /// session, `not_ready` without one.
+    async fn infer(&self) -> Answer {
+        let path = "/v1/infer?profile=bench&model=canonical&context=00";
+        self.call("seller", Method::POST, path, vec![]).await
+    }
+
+    /// The view starts discovery in the background. Wait for the local double to finish it.
+    async fn ready_after_view(&self, name: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while self.status().await["profiles"][name]["ready"] != true {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the restore activates the credential after the first view");
     }
 
     async fn status(&self) -> Value {
@@ -399,6 +457,13 @@ impl Stand {
         self.call("seller", Method::PUT, &path, body).await
     }
 
+    /// The two keys of the market seller program (T §10.5).
+    async fn seller_keys(&self) {
+        for purpose in ["wallet_ed25519", "tls_spki_sha256"] {
+            assert_eq!(self.key(purpose).await.0, 200, "{purpose}");
+        }
+    }
+
     async fn put(&self, tool: &str, state: &[u8]) -> Answer {
         let state = state.to_vec();
         self.call(tool, Method::PUT, "/v1/tool/state", state).await
@@ -414,7 +479,7 @@ impl Stand {
         self.call(api, Method::POST, "/v1/attest", body).await
     }
 
-    fn miner(&self) -> Arc<Miner> {
+    pub(super) fn miner(&self) -> Arc<Miner> {
         self.key_mark.current().expect("keys").miner.clone()
     }
 
@@ -436,7 +501,7 @@ impl Stand {
 }
 
 /// A first start that seals its keys at the first body of section 10.13.
-async fn sealed_stand(disk: &Disk, chip: &Arc<TestChip>) -> Stand {
+pub(super) async fn sealed_stand(disk: &Disk, chip: &Arc<TestChip>) -> Stand {
     let stand = Stand::start(disk, chip).await;
     assert!(!stand.restored());
     stand.admitted(5).await;
@@ -449,6 +514,14 @@ async fn settle() {
     for _ in 0..100 {
         tokio::task::yield_now().await;
     }
+}
+
+/// T §9.1: a server without a candidate reports that a restart loses state.
+#[tokio::test]
+async fn t9_1_no_state_disk_reports_unsealed() {
+    let stand = Stand::found(Store::start(&[], TestChip::new(1)), &["seller", "beta"]).await;
+    stand.admitted(5).await;
+    assert_eq!(stand.status().await["sealed"], false);
 }
 
 /// A cloud root disk is the only disk on the server. Re-enumerate it on restart.
@@ -480,7 +553,7 @@ async fn t3_5_cloud_root_restores_the_signing_key() {
             .collect();
         Store::start(&disks, chip.clone())
     };
-    let running = Stand::found(boot(), &disk, &["seller", "beta"]).await;
+    let running = Stand::found(boot(), &["seller", "beta"]).await;
     running.admitted(5).await;
     assert!(running.sealed().await);
     let owner = SigningKey::from_bytes(&[0x17; 32]);
@@ -490,7 +563,7 @@ async fn t3_5_cloud_root_restores_the_signing_key() {
     let key = running.sign();
     let before = running.status().await;
     drop(running);
-    let next = Stand::found(boot(), &disk, &["seller", "beta"]).await;
+    let next = Stand::found(boot(), &["seller", "beta"]).await;
     assert_eq!(next.sign(), key);
     let after = next.status().await;
     assert!(before["owner_binding"].is_object());
@@ -505,11 +578,13 @@ async fn t3_5_cloud_root_restores_the_signing_key() {
         assert_eq!(after[field], before[field], "{field}");
     }
     assert_eq!(next.state().await, (200, b"pending".to_vec()));
-    settle().await;
+    next.admitted(5).await;
+    next.ready_after_view("bench").await;
+    refused(next.infer().await, 400, "malformed");
     assert_eq!(next.status().await["profiles"]["bench"]["ready"], true);
     drop(next);
     disk.restore(&image);
-    let fresh = Stand::found(boot(), &disk, &["seller", "beta"]).await;
+    let fresh = Stand::found(boot(), &["seller", "beta"]).await;
     fresh.admitted(5).await;
     assert!(fresh.sealed().await);
     let after_reinstall = fresh.status().await;
@@ -526,8 +601,8 @@ async fn t3_5_cloud_root_restores_the_signing_key() {
 /// neither removable nor read-only, and are not the
 /// cloud-init medium, in the byte order of their kernel names; a loop disk is no disk the provider
 /// presents, and a path of a multipath NVMe disk, which the kernel hides, is none either.
-#[test]
-fn t3_5_the_candidates_leave_out_removable_read_only_and_cloud_init_disks() {
+#[tokio::test]
+async fn t3_5_the_candidates_leave_out_removable_read_only_and_cloud_init_disks() {
     let (sys_block, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     const BLANK: &[u8; 8] = &[0; 8];
     for (name, device, removable, ro, partition, head) in [
@@ -565,6 +640,26 @@ fn t3_5_the_candidates_leave_out_removable_read_only_and_cloud_init_disks() {
     std::fs::write(hidden.join("ro"), "0\n").unwrap();
     let candidates = tee_miner_provider_api::state_disk_candidates(sys_block.path()).unwrap();
     assert_eq!(candidates, ["nvme0n1", "sda", "vda", "vdb", "vde"]);
+    let chip = TestChip::new(1);
+    let first = Disk::new();
+    let state = Disk::new();
+    let expected = sealed_stand(&state, &chip).await.sign();
+    let absent = Disk::new();
+    assert_eq!(&state.bytes()[..8], b"TMSTATE1");
+    let started = Store::start(&[first.path.clone(), state.path.clone()], chip.clone());
+    let running = Stand::found(started, &["seller", "beta"]).await;
+    assert_eq!(running.sign(), expected);
+    running.admitted(5).await;
+    let late = sealed_stand(&absent, &chip).await.sign();
+    absent.reseal(&chip, 0, 20);
+    let kept = absent.bytes();
+    assert_eq!(running.put("seller", b"state").await.0, 200);
+    assert!(kept == absent.bytes());
+    drop(running);
+    assert_eq!(
+        Stand::on(&[&first, &state, &absent], &chip).await.sign(),
+        late
+    );
 }
 
 /// Section 3.5: of the candidates, the state disk is the one holding a slot that opens, the one
@@ -572,19 +667,30 @@ fn t3_5_the_candidates_leave_out_removable_read_only_and_cloud_init_disks() {
 #[tokio::test]
 async fn t3_5_the_disk_whose_slot_has_the_highest_seq_is_the_state_disk() {
     let chip = TestChip::new(1);
-    let (first, second) = (Disk::new(), Disk::new());
-    let older = sealed_stand(&first, &chip).await.sign();
-    let newer = sealed_stand(&second, &chip).await.sign();
+    let (first, second, third) = (Disk::new(), Disk::new(), Disk::new());
+    let disks = [&first, &second, &third];
+    let stand = Stand::on(&disks, &chip).await;
+    stand.admitted(5).await;
+    assert_eq!(first.seqs(), [Some(1), None]);
+    assert_eq!(second.seqs(), [None, None]);
+    assert_eq!(third.seqs(), [None, None]);
+    drop(stand);
+    first.change(0, |byte| byte ^ 1);
+    let newer = sealed_stand(&third, &chip).await.sign();
+    third.reseal(&chip, 0, 9);
+    assert_eq!(Stand::on(&disks, &chip).await.sign(), newer);
+    let older = sealed_stand(&second, &chip).await.sign();
     second.reseal(&chip, 0, 5);
     let before = first.bytes();
-    let stand = Stand::on(&[&first, &second], &chip).await;
+    let stand = Stand::on(&disks, &chip).await;
     assert_eq!(stand.sign(), newer);
     assert_eq!(stand.put("seller", b"state").await.0, 200);
-    assert_eq!(second.seqs(), [Some(5), Some(6)]);
+    assert_eq!(third.seqs(), [Some(9), Some(10)]);
+    assert_eq!(second.seqs(), [Some(5), None]);
     assert!(first.bytes() == before, "only the state disk is written");
     drop(stand);
-    first.reseal(&chip, 0, 9);
-    assert_eq!(Stand::on(&[&first, &second], &chip).await.sign(), older);
+    second.reseal(&chip, 0, 11);
+    assert_eq!(Stand::on(&disks, &chip).await.sign(), older);
 }
 
 /// Section 3.5: when no candidate holds a slot that opens, the state disk is the first candidate
@@ -617,6 +723,17 @@ async fn t3_5_without_a_slot_that_opens_the_first_candidate_is_the_state_disk() 
 #[tokio::test]
 async fn t3_5_a_first_candidate_too_small_for_slot_1_keeps_the_keys_in_memory() {
     let chip = TestChip::new(1);
+    let normal = Disk::sized(3 * 1024 * 1024);
+    let sealed = Stand::start(&normal, &chip).await;
+    sealed.admitted(5).await;
+    assert!(sealed.sealed().await);
+    assert_eq!(normal.seqs(), [Some(1), None]);
+    drop(sealed);
+    let minimal = Disk::sized(SLOT + 83);
+    let unsealed = Stand::start(&minimal, &chip).await;
+    unsealed.admitted(5).await;
+    assert!(!unsealed.sealed().await);
+    assert!(minimal.bytes().iter().all(|byte| *byte == 0));
     let (small, large) = (Disk::sized(SLOT + 83), Disk::new());
     let stand = Stand::on(&[&small, &large], &chip).await;
     stand.admitted(5).await;
@@ -655,7 +772,7 @@ async fn t3_5_a_candidate_that_cannot_be_opened_ends_the_start() {
     let directory = tempfile::tempdir().unwrap();
     let paths = [directory.path().to_owned(), sealed.path.clone()];
     let found = Store::start(&paths, chip.clone());
-    let stand = Stand::found(found, &sealed, &["seller", "beta"]).await;
+    let stand = Stand::found(found, &["seller", "beta"]).await;
     assert!(!stand.restored());
     stand.admitted(5).await;
     assert!(!stand.sealed().await);
@@ -678,7 +795,7 @@ async fn t3_5_a_disk_not_handed_to_the_miner_user_is_skipped() {
         std::path::PathBuf::from("/")
     };
     let found = Store::start(&[late_path, empty.path.clone()], chip.clone());
-    let stand = Stand::found(found, &empty, &["seller", "beta"]).await;
+    let stand = Stand::found(found, &["seller", "beta"]).await;
     assert!(!stand.restored());
     stand.admitted(5).await;
     assert!(stand.sealed().await);
@@ -690,14 +807,24 @@ async fn t3_5_a_disk_not_handed_to_the_miner_user_is_skipped() {
 async fn t6_1_a_restart_restores_every_sealed_item() {
     let (disk, chip) = (Disk::new(), TestChip::new(1));
     let owner = SigningKey::from_bytes(&[0x17; 32]);
-    let (before, acme) = {
+    let before = {
         let stand = sealed_stand(&disk, &chip).await;
         assert_eq!(stand.bind(&owner).await.0, 200);
         assert_eq!(stand.secret(&owner, "bench", 1, b"key").await.0, 200);
         assert_eq!(stand.secret(&owner, "beta/blob", 2, b"blob").await.0, 200);
         assert_eq!(stand.key("wallet").await.0, 200);
-        assert_eq!(stand.put("seller", b"own state").await.0, 200);
-        (stand.status().await, stand.miner().acme_key.to_bytes())
+        refused(stand.state().await, 404, "not_found");
+        assert_eq!(
+            stand.put("seller", b"own state").await,
+            (200, json_body(json!({})))
+        );
+        assert_eq!(stand.state().await, (200, b"own state".to_vec()));
+        assert_eq!(
+            stand.put("seller", b"replacement").await,
+            (200, json_body(json!({})))
+        );
+        assert_eq!(stand.state().await, (200, b"replacement".to_vec()));
+        stand.status().await
     };
     let bytes = disk.bytes();
     {
@@ -713,18 +840,23 @@ async fn t6_1_a_restart_restores_every_sealed_item() {
         ] {
             assert_eq!(after[field], before[field], "{field}");
         }
-        assert_eq!(stand.miner().acme_key.to_bytes(), acme);
         let blob = stand.call("beta", Method::GET, "/v1/tool/data/blob", vec![]);
         assert_eq!(blob.await, (200, b"blob".to_vec()));
-        assert_eq!(stand.state().await, (200, b"own state".to_vec()));
-        // `activate` runs again for the sealed credential.
+        assert_eq!(stand.state().await, (200, b"replacement".to_vec()));
+        // Section 6.1: before the first K3/K4 view of this start the sealed
+        // credential is not activated, neither at the restore nor by a request.
         settle().await;
-        assert_eq!(stand.status().await["profiles"]["bench"]["ready"], true);
+        refused(stand.infer().await, 503, "not_ready");
+        assert_eq!(stand.status().await["profiles"]["bench"]["ready"], false);
         // Section 9.3: attested on neither API before a body.
         for api in ["seller", "operator"] {
             refused(stand.attest(api).await, 503, "not_ready");
         }
         stand.admitted(5).await;
+        // The view alone makes the sealed credential ready.
+        stand.ready_after_view("bench").await;
+        refused(stand.infer().await, 400, "malformed");
+        assert_eq!(stand.status().await["profiles"]["bench"]["ready"], true);
         for api in ["seller", "operator"] {
             assert_eq!(stand.attest(api).await.0, 200);
         }
@@ -735,9 +867,16 @@ async fn t6_1_a_restart_restores_every_sealed_item() {
         refused(stale, 409, "stale_seq");
         assert_eq!(stand.secret(&owner, "beta/blob", 3, b"new").await.0, 200);
     }
+    // The view alone activates it, without a request.
+    let stand = Stand::start(&disk, &chip).await;
+    stand.admitted(5).await;
+    settle().await;
+    assert_eq!(stand.status().await["profiles"]["bench"]["ready"], true);
     // Keys that retire at once activate no restored credential.
-    let miner = Stand::start(&disk, &chip).await.miner();
+    let stand = Stand::start(&disk, &chip).await;
+    let miner = stand.miner();
     miner.retire();
+    stand.admitted(5).await;
     settle().await;
     assert!(miner
         .profile("bench")
@@ -749,8 +888,8 @@ async fn t6_1_a_restart_restores_every_sealed_item() {
 }
 
 /// Section 6.1, what is sealed: an `activate` that fails at the restore is
-/// called again at the next request of its profile; requests that arrive during
-/// a call share it and wait for no secret.
+/// called again at the next request of its profile; T section 10.6 step 1: no request
+/// waits for that call or for a secret.
 #[tokio::test]
 async fn t6_1_a_failed_activation_at_a_restore_is_made_again_at_the_next_request() {
     let (disk, chip) = (Disk::new(), TestChip::new(1));
@@ -770,29 +909,22 @@ async fn t6_1_a_failed_activation_at_a_restore_is_made_again_at_the_next_request
     assert_eq!(stand.put("seller", b"state").await.0, 200);
     drop(stand);
     let stand = Stand::start(&disk, &chip).await;
+    stand.admitted(5).await;
     settle().await;
     let miner = stand.miner();
     let secret = miner.secret_transaction.lock().await;
-    let infer = || {
-        stand.call(
-            "seller",
-            Method::POST,
-            "/v1/infer?profile=bench&model=canonical&context=00",
-            vec![],
-        )
-    };
+    let infer = || stand.infer();
     refused(infer().await, 503, "not_ready");
+    settle().await;
     let profile = &miner.profile("bench").unwrap();
     let mut call = profile.restored.lock().await;
-    let mut queued = [Box::pin(infer()), Box::pin(infer())];
-    for request in &mut queued {
-        assert!(request.as_mut().now_or_never().is_none());
+    for _ in 0..2 {
+        refused(infer().await, 503, "not_ready");
     }
     *call = Some(Zeroizing::new(b"key".to_vec()));
     drop(call);
-    for request in queued {
-        refused(request.await, 503, "not_ready");
-    }
+    refused(infer().await, 503, "not_ready");
+    settle().await;
     refused(infer().await, 400, "malformed");
     assert_eq!(stand.status().await["profiles"]["bench"]["ready"], true);
     assert!(profile.restored.lock().await.is_none());
@@ -801,7 +933,7 @@ async fn t6_1_a_failed_activation_at_a_restore_is_made_again_at_the_next_request
     let session = || profile.session.read().unwrap().clone().unwrap();
     let newer = session();
     *profile.restored.lock().await = Some(Zeroizing::new(b"key".to_vec()));
-    miner.activate_restored(profile).await;
+    miner.activate_restored(profile).await.unwrap();
     assert!(Arc::ptr_eq(&newer, &session()));
 }
 
@@ -871,7 +1003,7 @@ async fn t6_1_an_erased_an_older_and_a_torn_disk() {
     let stand = Stand::start(&disk, &chip).await;
     assert_eq!(stand.state().await, (200, b"older".to_vec()));
     // Every prefix of the write of "newer" into slot 0 leaves slot 1.
-    for written in [8, 16, 44, 68, 69, 400] {
+    for written in [8, 16, 44, 68, 69, 360] {
         disk.restore(&older);
         let mut torn = older.clone();
         torn[..written].copy_from_slice(&newer[..written]);
@@ -978,6 +1110,27 @@ async fn t6_1_a_disk_that_holds_slot_1_seals_and_restores() {
     // Slot 1 with this state ends at the end of the disk.
     let size = SLOT + 84 + state;
     let disk = Disk::sized(size);
+    let exact = Disk::sized(SLOT + 100 * 1024);
+    let full = sealed_stand(&exact, &chip).await;
+    assert_eq!(full.put("seller", b"").await.0, 200);
+    let count = 100 * 1024 - 84 - full.len();
+    let data = vec![0x2a; count];
+    assert_eq!(full.put("seller", b"a").await.0, 200);
+    assert_eq!(full.put("seller", &data).await.0, 200);
+    assert_eq!(full.len() + 84, 100 * 1024);
+    assert_eq!(exact.seqs(), [Some(3), Some(4)]);
+    drop(full);
+    let restored = Stand::start(&exact, &chip).await;
+    assert_eq!(restored.state().await, (200, data.clone()));
+    restored.admitted(5).await;
+    let kept = exact.bytes();
+    refused(
+        restored.put("seller", &vec![0x2a; count + 1]).await,
+        413,
+        "too_large",
+    );
+    assert_eq!(restored.state().await, (200, data));
+    assert!(exact.bytes() == kept);
     let old = {
         let stand = sealed_stand(&disk, &chip).await;
         assert_eq!(stand.put("seller", b"small").await.0, 200);
@@ -1046,12 +1199,26 @@ async fn t6_1_a_slot_past_the_end_of_the_disk_does_not_open() {
     assert_eq!(disk.bytes().len(), end - 1);
 }
 
+/// T §6.1: new keys are sealed before any use: when they become current, the disk holds them.
+#[tokio::test]
+async fn t6_1_new_keys_are_sealed_before_they_are_current() {
+    let (disk, chip) = (Disk::new(), TestChip::new(1));
+    let stand = Stand::start(&disk, &chip).await;
+    let current = async {
+        stand.key_mark.wait_ready().await.unwrap();
+        disk.seqs()
+    };
+    let (seqs, _) = tokio::join!(current, stand.admitted(5));
+    assert_eq!(seqs, [Some(1), None]);
+}
+
 #[tokio::test]
 async fn t6_1_a_newer_critical_change_erases_both_slots_and_seals_new_keys() {
     let (disk, chip) = (Disk::new(), TestChip::new(1));
     let stand = sealed_stand(&disk, &chip).await;
     assert_eq!(stand.put("seller", b"old").await.0, 200);
     let (old, bytes) = (stand.miner(), disk.bytes());
+    let previous = stand.status().await["key_manifest"].clone();
     for critical_at in [5, 4, 0] {
         stand.admitted(critical_at).await;
         assert_eq!(stand.sign(), old.keys.sign_public);
@@ -1059,6 +1226,11 @@ async fn t6_1_a_newer_critical_change_erases_both_slots_and_seals_new_keys() {
     assert!(disk.bytes() == bytes, "not a newer mark");
     stand.admitted(6).await;
     let new = stand.sign();
+    let current = stand.status().await["key_manifest"].clone();
+    for field in ["sign", "kem", "tls_spki_sha256"] {
+        assert_eq!(current[field].as_str().unwrap().len(), 64);
+        assert_ne!(previous[field], current[field], "{field}");
+    }
     assert_ne!(new, old.keys.sign_public);
     assert_eq!(stand.state().await.0, 404);
     assert!(stand.sealed().await);
@@ -1068,8 +1240,6 @@ async fn t6_1_a_newer_critical_change_erases_both_slots_and_seals_new_keys() {
     assert!(old.change(|_| Ok(())).is_ok());
     assert!(old.seal().await.is_err());
     assert!(disk.bytes() == bytes);
-    settle().await;
-    assert_eq!(*stand.tasks.lock().unwrap(), [true, true]);
     drop(stand);
     let stand = Stand::start(&disk, &chip).await;
     assert_eq!(stand.sign(), new);
@@ -1151,6 +1321,12 @@ async fn t6_1_another_platform_starts_fresh() {
 /// started so.
 #[tokio::test]
 async fn t6_1_without_committed_tcb_equal_to_launch_tcb_new_keys_stay_in_memory() {
+    let reference = Disk::new();
+    let good = TestChip::new(1);
+    let sealed = sealed_stand(&reference, &good).await;
+    assert_eq!(sealed.put("seller", b"sealed").await.0, 200);
+    assert_eq!(reference.seqs(), [Some(1), Some(2)]);
+    assert_eq!(good.requests.load(Ordering::SeqCst), 2);
     for (committed, launch) in [(TCB, NEW_TCB), (NEW_TCB, TCB)] {
         for (slots, at_start) in [(true, true), (false, true), (false, false)] {
             let (disk, chip) = (Disk::new(), TestChip::new(1));
@@ -1163,13 +1339,23 @@ async fn t6_1_without_committed_tcb_equal_to_launch_tcb_new_keys_stay_in_memory(
             if at_start {
                 chip.set(set);
             }
+            let asked = chip.requests.load(Ordering::SeqCst);
             let stand = Stand::start(&disk, &chip).await;
+            // Opening an existing slot uses the TCB in its header. A start
+            // without a slot has no opening request.
+            let opens = usize::from(slots);
+            assert_eq!(chip.requests.load(Ordering::SeqCst), asked + opens);
             assert!(!stand.restored());
             chip.set(set);
             let bytes = disk.bytes();
             stand.admitted(5).await;
             assert!(!stand.sealed().await);
             assert_eq!(stand.put("seller", b"memory").await.0, 200);
+            assert_eq!(
+                chip.requests.load(Ordering::SeqCst),
+                asked + opens,
+                "an uncommitted report must not seal a change"
+            );
             assert!(disk.bytes() == bytes, "nothing is written");
         }
     }
@@ -1228,7 +1414,17 @@ async fn t6_1_a_slot_sealed_at_a_higher_tcb_does_not_open() {
     let two = disk.bytes();
     chip.set(|report| (report.committed_tcb, report.launch_tcb) = (TCB, TCB));
     disk.restore(&one);
+    let mut expected = disk.slots().map(|slot| {
+        let (_, platform) = slot.unwrap();
+        <[u8; 8]>::try_from(&platform[..8]).unwrap()
+    });
+    expected.sort();
+    assert_ne!(expected[0], expected[1]);
+    chip.requested_tcb.lock().unwrap().clear();
     let stand = Stand::start(&disk, &chip).await;
+    let mut recorded = chip.requested_tcb.lock().unwrap().clone();
+    recorded.sort();
+    assert_eq!(recorded, expected);
     assert_eq!(stand.sign(), old);
     assert_eq!(stand.state().await, (200, b"older".to_vec()));
     assert!(stand.sealed().await);
@@ -1394,7 +1590,7 @@ async fn t6_1_a_disk_that_takes_no_write() {
     let bytes = disk.bytes();
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let read_only = || Store::open(std::fs::File::open(&disk.path).unwrap(), chip.clone()).unwrap();
-    let stand = Stand::found(read_only(), &disk, &["seller"]).await;
+    let stand = Stand::found(read_only(), &["seller"]).await;
     assert_eq!(stand.sign(), old);
     refused(stand.bind(&owner).await, 500, "internal");
     assert!(!stand.sealed().await);
@@ -1477,6 +1673,8 @@ fn t6_1_the_header_fields_come_from_the_report() {
 }
 
 mod handoff;
+mod policy_resend;
+mod rules;
 
 /// T §9.4: a seller `config` whose seal fails is not accepted: the previous
 /// accepted config and its sequence stay, and the seller is not told.
@@ -1495,7 +1693,7 @@ async fn t9_4_a_config_whose_seal_fails_keeps_the_accepted_config() {
         assert_eq!(stand.secret(&owner, "seller/config", 1, &old).await.0, 200);
     }
     let read_only = Store::open(std::fs::File::open(&disk.path).unwrap(), chip.clone()).unwrap();
-    let stand = Stand::found(read_only, &disk, &["seller"]).await;
+    let stand = Stand::found(read_only, &["seller"]).await;
     let changed = stand.miner().data_changed.subscribe();
     refused(
         stand
@@ -1513,6 +1711,22 @@ async fn t9_4_a_config_whose_seal_fails_keeps_the_accepted_config() {
         assert_eq!(identity.last_seq, 1);
     }
     assert!(!changed.has_changed().unwrap(), "the seller is not told");
+}
+
+/// T §6.1: a tool state above 1 MiB fits no sealed state, so it is refused before its rest comes.
+#[tokio::test]
+async fn t6_1_a_tool_state_above_1_mib_is_refused_while_it_still_comes() {
+    use futures_util::StreamExt;
+    let (disk, chip) = (Disk::new(), TestChip::new(1));
+    let stand = sealed_stand(&disk, &chip).await;
+    assert_eq!(stand.put("seller", b"kept").await.0, 200);
+    let start = Ok::<_, std::convert::Infallible>(vec![b' '; (1 << 20) + 1]);
+    let body = futures_util::stream::iter([start]).chain(futures_util::stream::pending());
+    let body = axum::body::Body::from_stream(body);
+    let answer = stand.call("seller", Method::PUT, "/v1/tool/state", body);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), answer).await;
+    refused(answer.expect("an answer"), 413, "too_large");
+    assert_eq!(stand.state().await.1, b"kept");
 }
 
 /// T §6.2, §10.13, §17, market P2: a signed HPKE `seller/config` envelope
@@ -1657,15 +1871,36 @@ async fn config_b_refused(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_1_a_persistent_write_error_stops_sealing_and_keeps_the_accepted_config() {
     let (disk, chip) = (Disk::new(), TestChip::new(1));
-    let (stand, a, _, observation) = config_b_refused(&disk, &chip, |store| {
+    let (seen, mut log) = tokio::sync::mpsc::unbounded_channel();
+    let (stand, a, b, observation) = config_b_refused(&disk, &chip, |store| {
+        store.observe = Some(Box::new(move |step| seen.send(step).unwrap()));
         store.fail_write_flush_and_erase = true;
     })
     .await;
+    let store = stand.miner().disk.clone().unwrap().store.clone();
+    store.lock().await.fail_write_flush_and_erase = false;
+    let mut steps = vec![];
+    while let Ok(step) = log.try_recv() {
+        steps.push(step);
+    }
+    assert!(
+        matches!(steps.as_slice(), [Step::Write(i), Step::Flush(j), Step::Write(k), Step::Flush(l)] if i==j && j==k && k==l)
+    );
     let read = stand.call("seller", Method::GET, "/v1/tool/data/config", vec![]);
     assert_eq!(read.await, (200, a));
     let status = stand.status().await;
+    assert_eq!(status["last_seq"], 1);
     assert_eq!(status["sale_capacity"], observation);
     assert_eq!(status["sealed"], false);
+    let bytes = disk.bytes();
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    assert_eq!(stand.secret(&owner, "seller/config", 2, &b).await.0, 200);
+    assert_eq!(stand.status().await["last_seq"], 2);
+    assert!(matches!(
+        log.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(bytes == disk.bytes());
 }
 
 /// T §9.4: B becomes readable only after its seal is written.
@@ -1760,6 +1995,7 @@ async fn t15_a_seller_policy_resend_is_bounded_held_in_memory_and_read_by_the_se
     {
         let stand = sealed_stand(&disk, &chip).await;
         assert_eq!(stand.bind(&owner).await.0, 200);
+        stand.seller_keys().await;
         let sealed = stand.len();
         let largest = opening(MAX_CODE_SIZE);
         let accepted = stand.secret(&owner, "seller/policy", 1, &largest).await;
@@ -1892,6 +2128,14 @@ async fn t9_2_an_identical_binding_again_writes_no_slot() {
     assert_eq!(stand.bind(&owner).await.0, 200);
     let seqs = disk.seqs();
     assert_eq!(stand.bind(&owner).await.0, 200);
+    assert_eq!(disk.seqs(), seqs);
+    let before = stand.status().await;
+    refused(
+        stand.bind(&SigningKey::from_bytes(&[0x18; 32])).await,
+        409,
+        "operator_set",
+    );
+    assert_eq!(stand.status().await["key_manifest"], before["key_manifest"]);
     assert_eq!(disk.seqs(), seqs);
 }
 
@@ -2140,6 +2384,7 @@ async fn t15_a_seller_policy_whose_seal_fails_is_not_held() {
     let owner = SigningKey::from_bytes(&[0x17; 32]);
     let stand = sealed_stand(&disk, &chip).await;
     assert_eq!(stand.bind(&owner).await.0, 200);
+    stand.seller_keys().await;
     let changed = stand.miner().data_changed.subscribe();
     failing(&stand).await;
     let opening = json_body(json!({"code_hash":"42".repeat(32),"wasm":BASE64.encode([0u8; 8])}));
@@ -2296,4 +2541,1017 @@ async fn tm05_a_change_is_answered_only_after_the_flush_of_its_slot() {
         let stand = Stand::start(&disk, &chip).await;
         assert_eq!(stand.state().await, (200, b"durable".to_vec()));
     }
+}
+
+/// T §6, §6.1, §8.1: a start without a sealed state makes keys of its own, which are none of
+/// another start's.
+#[tokio::test]
+async fn t6_1_a_fresh_start_has_new_keys_of_its_own() {
+    let mut keys = std::collections::BTreeSet::new();
+    for start in 1..=2 {
+        let stand = sealed_stand(&Disk::new(), &TestChip::new(1)).await;
+        keys.extend(crate::seal::miner_secrets(&stand.miner()).map(|key| *key));
+        assert_eq!(keys.len(), 3 * start, "sign, kem and tls");
+    }
+}
+
+/// T §6.1, §8.1: neither the sealing key nor the private TLS key, in bytes, hex or Base64, is in a
+/// byte of the disk, in an API answer or in the output of the process, also when a write of the
+/// disk fails.
+#[tokio::test]
+async fn t6_1_the_sealing_key_and_the_private_keys_are_in_no_disk_byte_answer_or_output() {
+    const CHILD: &str = "TEE_MINER_TEST_SEALING_KEY_CHILD";
+    let chip = TestChip::new(1);
+    let platform = platform(&chip.report().unwrap()).unwrap();
+    let sealing = chip.key(&platform).unwrap().unwrap();
+    let carries = |bytes: &[u8], key: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).to_lowercase();
+        bytes.windows(key.len()).any(|part| part == key)
+            || text.contains(&hex::encode(key))
+            || text.contains(&BASE64.encode(key).to_lowercase())
+    };
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::sealing::t6_1_the_sealing_key_and_the_private_keys_are_in_no_disk_byte_answer_or_output",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let output = [output.stdout, output.stderr].concat();
+        let shown = String::from_utf8_lossy(&output);
+        assert!(shown.contains("1 passed"), "{shown}");
+        assert!(!carries(&output, &sealing[..]), "{shown}");
+        return;
+    }
+    let disk = Disk::new();
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    let mut answers = Vec::new();
+    let mut previous_tls = None;
+    let mut stand = sealed_stand(&disk, &chip).await;
+    for restart in [false, true] {
+        if restart {
+            drop(stand);
+            stand = Stand::start(&disk, &chip).await;
+            stand.admitted(5).await;
+        }
+        let seq = 1 + u64::from(restart);
+        answers.push(stand.bind(&owner).await);
+        answers.push(stand.secret(&owner, "beta/blob", seq, b"blob").await);
+        answers.push(stand.put("seller", b"state").await);
+        answers.push(stand.attest("operator").await);
+        assert!(answers.iter().all(|answer| answer.0 == 200));
+        let status = stand.call("operator", Method::GET, "/v1/status", vec![]);
+        answers.push(status.await);
+        let [_, _, tls] = crate::seal::miner_secrets(&stand.miner());
+        let pin = stand.status().await["key_manifest"]["tls_spki_sha256"].clone();
+        assert!(pin.is_string());
+        if let Some((old, old_pin)) = previous_tls.take() {
+            assert!(old == tls);
+            assert_eq!(old_pin, pin);
+        }
+        let empty = sealed_stand(&Disk::new(), &chip).await;
+        assert_ne!(empty.status().await["key_manifest"]["tls_spki_sha256"], pin);
+        let [_, _, fresh] = crate::seal::miner_secrets(&empty.miner());
+        assert!(fresh != tls);
+        previous_tls = Some((tls.clone(), pin));
+        for key in [&sealing, &tls] {
+            assert!(!carries(&disk.bytes(), &key[..]));
+        }
+    }
+    let store = stand.miner().disk.clone().unwrap().store.clone();
+    store.lock().await.fail_write_flush_and_erase = true;
+    let failed = stand.put("seller", b"unwritten").await;
+    assert_eq!(failed.0, 500);
+    answers.push(failed);
+    let [_, _, tls] = crate::seal::miner_secrets(&stand.miner());
+    for (_, body) in &answers {
+        for key in [&sealing, &tls] {
+            assert!(!carries(body, &key[..]));
+        }
+    }
+}
+
+/// T §6.1, storage: every seal has a random nonce of its own, also when the state and its slot
+/// are the same as before.
+#[tokio::test]
+async fn t6_1_every_seal_carries_another_nonce() {
+    let (disk, chip) = (Disk::new(), TestChip::new(1));
+    let stand = sealed_stand(&disk, &chip).await;
+    let mut nonces = std::collections::BTreeSet::from([[0; 24]]);
+    for seal in 1..=4 {
+        assert_eq!(stand.put("seller", b"same").await.0, 200);
+        let at = if seal % 2 == 1 { SLOT } else { 0 };
+        let nonce: [u8; 24] = disk.bytes()[at + 44..at + 68].try_into().unwrap();
+        assert!(nonces.insert(nonce), "seal {seal}");
+    }
+}
+
+/// T §6.1, Start: a state that opens but does not decode to its end is not used in part. The other
+/// slot is restored whole; without one, the keys are new, no owner is bound and nothing is written.
+#[tokio::test]
+async fn t6_1_a_slot_that_opens_with_a_broken_state_is_not_used_in_part() {
+    let (disk, chip) = (Disk::new(), TestChip::new(1));
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    let old = {
+        let stand = sealed_stand(&disk, &chip).await;
+        assert_eq!(stand.bind(&owner).await.0, 200);
+        stand.sign()
+    };
+    // The last item, the count of the seller programs' states, names one that is not there.
+    let broken = |state: &mut [u8]| *state.last_mut().unwrap() = 1;
+    disk.edit(&chip, SLOT, |_, state| broken(state));
+    let stand = Stand::start(&disk, &chip).await;
+    assert_eq!(stand.sign(), old);
+    assert_eq!(stand.status().await["owner_binding"], Value::Null);
+    drop(stand);
+    disk.edit(&chip, 0, |_, state| broken(state));
+    let bytes = disk.bytes();
+    let stand = Stand::start(&disk, &chip).await;
+    assert!(!stand.restored());
+    stand.admitted(5).await;
+    assert_ne!(stand.sign(), old);
+    assert!(!stand.sealed().await);
+    assert_eq!(stand.status().await["owner_binding"], Value::Null);
+    assert!(disk.bytes() == bytes, "nothing is written");
+}
+
+/// T §8.1: an ordinary integer is at most 2^53 - 1. A secret with the `seq` 2^53 is refused and
+/// uses nothing; the one below is accepted.
+#[tokio::test]
+async fn t8_1_the_seq_of_a_secret_is_at_most_2_53_minus_1() {
+    let stand = sealed_stand(&Disk::new(), &TestChip::new(1)).await;
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    assert_eq!(stand.bind(&owner).await.0, 200);
+    let above = stand.secret(&owner, "beta/blob", 1 << 53, b"above").await;
+    refused(above, 400, "malformed");
+    let status = stand.status().await;
+    assert_eq!(
+        (&status["last_seq"], &status["tool_data"]["beta"]),
+        (&json!(0), &json!({}))
+    );
+    let most = (1u64 << 53) - 1;
+    assert_eq!(
+        stand.secret(&owner, "beta/blob", most, b"most").await.0,
+        200
+    );
+    assert_eq!(stand.status().await["last_seq"], most);
+}
+
+/// T §9.1: `tool_data` shows for each data name the `seq` of the secret that carried it.
+#[tokio::test]
+async fn t9_1_each_data_name_shows_the_seq_that_carried_it() {
+    let stand = sealed_stand(&Disk::new(), &TestChip::new(1)).await;
+    let initial = stand.status().await;
+    assert_eq!(initial["key_manifest"]["operator"], Value::Null);
+    assert_eq!(
+        initial["key_manifest"]["tools"],
+        json!({"seller":{},"beta":{}})
+    );
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    assert_eq!(stand.bind(&owner).await.0, 200);
+    let bound = stand.status().await;
+    assert_eq!(
+        bound["key_manifest"]["operator"],
+        hex::encode(owner.verifying_key().to_bytes())
+    );
+    assert_eq!(
+        bound["key_manifest"]["tools"],
+        initial["key_manifest"]["tools"]
+    );
+    assert_eq!(stand.key("tls_spki_sha256").await.0, 200);
+    assert_eq!(
+        stand.status().await["key_manifest"]["tools"],
+        json!({"seller":{"tls_spki_sha256":"33".repeat(32)},"beta":{}})
+    );
+    for (target, seq) in [
+        ("beta/blob", 1),
+        ("seller/blob", 3),
+        ("beta/other", 4),
+        ("beta/blob", 9),
+    ] {
+        assert_eq!(stand.secret(&owner, target, seq, b"data").await.0, 200);
+    }
+    refused(
+        stand.secret(&owner, "beta/blob", 8, b"old").await,
+        409,
+        "stale_seq",
+    );
+    assert_eq!(stand.key("wallet_ed25519").await.0, 200);
+    let status = stand.status().await;
+    assert_eq!(
+        status["key_manifest"]["tools"],
+        json!({"seller":{"tls_spki_sha256":"33".repeat(32),"wallet_ed25519":"33".repeat(32)},"beta":{}})
+    );
+    assert!(status["key_manifest"]["tools"]["beta"]
+        .get("wallet_ed25519")
+        .is_none());
+    let miner = stand.miner();
+    let identity = miner.identity.read().unwrap();
+    let kept = &identity.tool_data["beta"]["blob"];
+    assert_eq!((&kept.bytes[..], kept.seq), (&b"data"[..], 9));
+    assert_eq!(
+        status["tool_data"],
+        json!({"beta":{"blob":9,"other":4},"seller":{"blob":3}})
+    );
+}
+
+/// T §9.1: the status that the operator and every seller program read holds no credential, no
+/// private seller address and no wallet seed.
+#[tokio::test]
+async fn t9_1_the_status_holds_no_credential_seller_address_or_wallet_seed() {
+    let stand = sealed_stand(&Disk::new(), &TestChip::new(1)).await;
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    assert_eq!(stand.bind(&owner).await.0, 200);
+    let config = json_body(
+        json!({"address":"private.example:8701","cache_key":"5c".repeat(32),
+        "models":{"canonical":{"https://bench.example/v1":{"prices":[1,1,1],"deals":1}}}}),
+    );
+    let (credential, seed) = (&b"synthetic-credential"[..], &[0x6b; 32][..]);
+    for (target, seq, value) in [
+        ("bench", 1, credential),
+        ("seller/config", 2, &config),
+        ("seller/seed", 3, seed),
+    ] {
+        assert_eq!(stand.secret(&owner, target, seq, value).await.0, 200);
+    }
+    for api in ["operator", "seller", "beta"] {
+        let (status, body) = stand.call(api, Method::GET, "/v1/status", vec![]).await;
+        assert_eq!(status, 200);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("\"seed\":3"), "{text}");
+        for secret in [credential, b"private.example", &[0x5c; 32], seed] {
+            for form in [
+                String::from_utf8_lossy(secret).into_owned(),
+                hex::encode(secret),
+                BASE64.encode(secret),
+            ] {
+                assert!(!text.contains(&form), "{api}: {text}");
+            }
+        }
+    }
+}
+
+/// T §9.2: a first binding whose seal cannot be written is refused with `500`, carries no miner
+/// signature and leaves no owner; the miner stays unbound.
+#[tokio::test]
+async fn t9_2_a_first_binding_that_cannot_be_sealed_binds_no_owner() {
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    for fail in [true, false] {
+        let stand = sealed_stand(&Disk::new(), &TestChip::new(1)).await;
+        let store = stand.miner().disk.clone().unwrap().store.clone();
+        store.lock().await.fail_write_flush_and_erase = fail;
+        let before = stand.status().await;
+        let answer = stand.bind(&owner).await;
+        let status = stand.status().await;
+        if !fail {
+            assert_eq!(answer.0, 200);
+            assert_ne!(status["owner_binding"], Value::Null);
+            continue;
+        }
+        let body: Value = serde_json::from_slice(&answer.1).unwrap();
+        assert_eq!(answer.0, 500);
+        assert_eq!(body.as_object().unwrap().len(), 1, "{body}");
+        error_object(&body["error"], "internal");
+        assert_eq!(body["error"].get("metadata"), None);
+        assert_eq!(status["owner_binding"], Value::Null);
+        assert_eq!(status["key_manifest"], before["key_manifest"]);
+        assert_eq!(status["key_manifest"]["operator"], Value::Null);
+        let secret = stand.secret(&owner, "beta/blob", 1, b"blob").await;
+        refused(secret, 409, "no_operator");
+    }
+}
+
+/// T §10.12: `PUT /v1/tool/state` answers exactly `{}`, after its seal and also at once where the
+/// miner does not seal.
+#[tokio::test]
+async fn t10_12_a_stored_tool_state_is_answered_with_an_empty_object() {
+    let (disk, chip) = (Disk::new(), TestChip::new(1));
+    let stand = sealed_stand(&disk, &chip).await;
+    assert_eq!(stand.put("seller", b"state").await, (200, b"{}".to_vec()));
+    assert!(stand.sealed().await);
+    drop(stand);
+    // Keys of another chip stay in memory.
+    let stand = Stand::start(&disk, &TestChip::new(2)).await;
+    stand.admitted(5).await;
+    assert!(!stand.sealed().await);
+    assert_eq!(stand.put("seller", b"state").await, (200, b"{}".to_vec()));
+}
+
+/// T §15: `seller/policy` is exactly its code hash and WASM. An object with a URL, a trust root or
+/// a credential beside them is malformed and uses no `seq`.
+#[tokio::test]
+async fn t15_a_policy_object_with_another_field_is_malformed() {
+    let stand = sealed_stand(&Disk::new(), &TestChip::new(1)).await;
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    assert_eq!(stand.bind(&owner).await.0, 200);
+    stand.seller_keys().await;
+    let policy = json!({"code_hash":"5a".repeat(32),"wasm":BASE64.encode(b"\0asm")});
+    for field in ["url", "root", "credential", "chunks"] {
+        let mut policy = policy.clone();
+        policy[field] = json!("https://policy.example/v1");
+        let policy = json_body(policy);
+        let answer = stand.secret(&owner, "seller/policy", 1, &policy);
+        refused(answer.await, 400, "malformed");
+        assert_eq!(stand.status().await["last_seq"], 0, "{field}");
+        let read = stand.call("seller", Method::GET, "/v1/tool/data/policy", vec![]);
+        refused(read.await, 404, "not_found");
+    }
+    let policy = json_body(policy);
+    let answer = stand.secret(&owner, "seller/policy", 1, &policy);
+    assert_eq!(answer.await.0, 200);
+}
+
+/// T §6.1, §10.13, §18 item 12: before the first body of section 10.13 no key exists, and every
+/// endpoint of a seller program except `PUT /v1/tool/admitted` answers `503 not_ready`.
+#[tokio::test]
+async fn t10_13_before_the_first_body_every_tool_endpoint_is_not_ready() {
+    let stand = Stand::start(&Disk::new(), &TestChip::new(1)).await;
+    let endpoints = [
+        (Method::GET, "/v1/status"),
+        (Method::POST, "/v1/attest"),
+        (Method::GET, "/v1/purchase-report?profile=bench"),
+        (Method::GET, "/v1/tool/data/config"),
+        (Method::PUT, "/v1/tool/keys/wallet"),
+        (Method::POST, "/v1/infer?profile=bench&model=canonical"),
+        (Method::POST, "/v1/sandbox/qualify"),
+        (Method::POST, "/v1/offer"),
+        (Method::POST, "/v1/handover"),
+        (Method::GET, "/v1/tool/state"),
+        (Method::PUT, "/v1/tool/state"),
+        (Method::POST, "/v1/sandbox/sign"),
+        (Method::GET, "/v1/receipts/00"),
+        (Method::DELETE, "/v1/receipts/00"),
+    ];
+    for tool in ["seller", "beta"] {
+        for (method, path) in endpoints.clone() {
+            let answer = stand.call(tool, method.clone(), path, b"{}".to_vec()).await;
+            let code = serde_json::from_slice::<Value>(&answer.1).unwrap()["error"]["code"].clone();
+            assert_eq!(
+                (answer.0, code),
+                (503, json!("not_ready")),
+                "{method} {path}"
+            );
+        }
+    }
+    assert!(!stand.restored(), "no key exists");
+    stand.admitted(5).await;
+    let status = stand.call("seller", Method::GET, "/v1/status", vec![]);
+    assert_eq!(status.await.0, 200);
+}
+
+/// T §6, §6.1: only the keys and the owner's data are sealed. After a restart the receipt, the
+/// probe result, the raised slot limit and the provider session of the first start are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t6_receipts_probe_results_slot_limits_and_sessions_do_not_survive_a_restart() {
+    let (disk, chip) = (Disk::new(), TestChip::new(1));
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    let provider = Arc::new(ProviderState::default());
+    let served = provider.clone();
+    let (address, root) = https("provider.invalid", move |tls| {
+        serve_dummy(tls, served.clone())
+    })
+    .await;
+    let client = trusting("provider.invalid", address, &root);
+    let stand = Stand::over(&disk, &chip, client.clone(), || {
+        Box::new(Endpoint::default())
+    })
+    .await;
+    stand.admitted(5).await;
+    assert_eq!(stand.bind(&owner).await.0, 200);
+    assert_eq!(stand.secret(&owner, "bench", 1, b"key").await.0, 200);
+    let path = format!(
+        "/v1/infer?profile=bench&model=canonical&context={}&stream=true",
+        "07".repeat(32)
+    );
+    let body = json_body(json!({"messages":[]}));
+    let answer = stand.call("seller", Method::POST, &path, body).await;
+    assert_eq!(answer.0, 200, "{}", String::from_utf8_lossy(&answer.1));
+    let miner = stand.miner();
+    let read_slot = |offset| {
+        let mut opened = zeroize::Zeroizing::new(Vec::new());
+        disk.edit(&chip, offset, |_, state| opened.extend_from_slice(state));
+        opened
+    };
+    let profile = miner.profile("bench").unwrap();
+    let session = profile.session.read().unwrap().clone().unwrap();
+    let receipt = miner.records.lock().unwrap().entries.keys().next().cloned();
+    let receipt = format!("/v1/receipts/{}", receipt.unwrap());
+    let read = stand.call("seller", Method::GET, &receipt, vec![]);
+    assert_eq!(read.await.0, 200);
+    let fresh = Stand::over(&Disk::new(), &chip, client.clone(), || {
+        Box::new(Endpoint::default())
+    })
+    .await;
+    fresh.admitted(5).await;
+    let fresh = fresh.status().await["profiles"]["bench"].clone();
+    let max = fresh["slots"]["max"].as_u64().unwrap() as usize;
+    profile.limit.store(max - 1, Ordering::SeqCst);
+    let probe = json!({"canonical":{"ok":true,"at":1,"request_id":"00"}});
+    profile.probe.lock().unwrap().latest = probe;
+    let before = stand.status().await["profiles"]["bench"].clone();
+    assert_eq!(before["slots"]["max"], max - 1);
+    assert_ne!(before["probe"], fresh["probe"]);
+    // Commit both slots while the receipt and session are still live. The
+    // slot data must contain the tool state, but no provider runtime data.
+    for marker in [b"seller-marker-A", b"seller-marker-B"] {
+        assert_eq!(stand.put("seller", marker).await.0, 200);
+        let seq = disk.seqs();
+        let latest = if seq[0] > seq[1] { 0 } else { SLOT };
+        let payload = read_slot(latest);
+        let contains = |needle: &[u8]| payload.windows(needle.len()).any(|part| part == needle);
+        assert!(contains(marker));
+        let id = receipt.rsplit('/').next().unwrap();
+        assert!(!contains(id.as_bytes()));
+        assert!(!contains(&hex::decode(id).unwrap()));
+        assert!(!contains(b"request_id"));
+        assert!(!contains(b"session"));
+        assert!(!contains(b"slots"));
+    }
+    drop((stand, miner, profile));
+    let stand = Stand::over(&disk, &chip, client, || Box::new(Endpoint::default())).await;
+    assert!(stand.restored());
+    let read = stand.call("seller", Method::GET, &receipt, vec![]);
+    refused(read.await, 404, "not_found");
+    let after = stand.status().await["profiles"]["bench"].clone();
+    for field in ["slots", "probe"] {
+        assert_eq!(after[field], fresh[field], "{field}");
+    }
+    assert_eq!(
+        Arc::strong_count(&session),
+        1,
+        "the old session has no other owner"
+    );
+}
+
+/// A loopback HTTPS server of `host` that serves each connection with `serve`: its address and
+/// its certificate, the only root that verifies it.
+async fn https<F, Fut>(host: &str, serve: F) -> (std::net::SocketAddr, CertificateDer<'static>)
+where
+    F: Fn(tokio_rustls::server::TlsStream<tokio::net::TcpStream>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let cert = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
+    let certificate = cert.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![certificate.clone()], key.into())
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(tls));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            if let Ok(stream) = acceptor.accept(stream).await {
+                tokio::spawn(serve(stream));
+            }
+        }
+    });
+    (address, certificate)
+}
+
+/// A client that reaches `host` at `address` and trusts only `root`.
+fn trusting(host: &str, address: std::net::SocketAddr, root: &[u8]) -> reqwest::Client {
+    reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .http1_only()
+        .tls_info(true)
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(reqwest::Certificate::from_der(root).unwrap())
+        .resolve(host, address)
+        .build()
+        .unwrap()
+}
+
+/// T §9.4, §11.6: the checks of a grant hold at a restore too. A sealed grant that names another
+/// base URL than its profile, or whose endpoint has a foreign certificate, sends no request and
+/// stays not ready; the same grant unchanged is discovered again with the sealed key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t11_6_a_restored_grant_is_checked_before_its_key_is_sent() {
+    const HOST: &str = "api.provider.test";
+    const URL: &str = "https://api.provider.test/v1";
+    let (disk, chip) = (Disk::new(), TestChip::new(1));
+    let owner = SigningKey::from_bytes(&[0x17; 32]);
+    let seen = Arc::<Mutex<Vec<(String, String)>>>::default();
+    let served = seen.clone();
+    let (address, root) = https(HOST, move |tls| {
+        super::endpoint_grant::serve_provider(tls, served.clone(), Arc::default(), Arc::default())
+    })
+    .await;
+    let (_, foreign) = https(HOST, |_| async {}).await;
+    let start = |root: &[u8]| {
+        Stand::over(&disk, &chip, trusting(HOST, address, root), || {
+            Box::new(tee_miner_provider_openai::OpenAiCompatible)
+        })
+    };
+    let stand = start(&root).await;
+    stand.admitted(5).await;
+    assert_eq!(stand.bind(&owner).await.0, 200);
+    let grant = |url: &str| json_body(json!({"base_url":url,"api_key":"synthetic-user-key"}));
+    assert_eq!(stand.secret(&owner, URL, 1, &grant(URL)).await.0, 200);
+    let models = (
+        "GET /v1/models HTTP/1.1".to_owned(),
+        "Bearer synthetic-user-key".to_owned(),
+    );
+    assert_eq!(*seen.lock().unwrap(), vec![models.clone()]);
+    drop(stand);
+    for (case, ready) in [("same", true), ("foreign", false), ("moved", false)] {
+        if case == "moved" {
+            // The sealed state names another base URL for this endpoint.
+            let stand = start(&foreign).await;
+            let bytes = Zeroizing::new(grant("https://api.provider.test/v2"));
+            let credential = (URL.to_owned(), ToolData { bytes, seq: 1 });
+            let miner = stand.miner();
+            miner
+                .identity
+                .write()
+                .unwrap()
+                .credentials
+                .extend([credential]);
+            assert_eq!(stand.put("seller", b"state").await.0, 200);
+        }
+        seen.lock().unwrap().clear();
+        let stand = start(if case == "foreign" { &foreign } else { &root }).await;
+        // Section 6.1: nothing is activated before the first chain view of this start.
+        stand.admitted(5).await;
+        let miner = stand.miner();
+        // Makes the activation of the restore, or waits for the one that runs; its result is the
+        // status below.
+        let profile = miner.profile(URL).unwrap();
+        let _ = miner.activate_restored(&profile).await;
+        drop(profile.restored.lock().await);
+        assert_eq!(
+            stand.status().await["profiles"][URL]["ready"],
+            ready,
+            "{case}"
+        );
+        let sent = if ready { vec![models.clone()] } else { vec![] };
+        assert_eq!(*seen.lock().unwrap(), sent, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn t6_1_read_both_raw_slots_independently() {
+    let disk = Disk::new();
+    let chip = TestChip::new(1);
+    let stand = sealed_stand(&disk, &chip).await;
+    assert_eq!(stand.put("seller", b"one").await.0, 200);
+    let bytes = disk.bytes();
+    let mut fields = [0; 24];
+    fields[..8].copy_from_slice(&TCB);
+    fields[8] = 1;
+    fields[16] = 0x25;
+    let key = chip.key(&fields).unwrap().unwrap();
+    let cipher = XChaCha20Poly1305::new(GenericArray::from_slice(&key[..]));
+    for (offset, seq) in [(0, 1u64), (2_097_152, 2)] {
+        let slot = &bytes[offset..offset + 2_097_152];
+        assert_eq!(&slot[..8], b"TMSTATE1");
+        assert_eq!(&slot[8..16], &seq.to_be_bytes());
+        assert_eq!(&slot[16..40], &fields);
+        let length = u32::from_be_bytes(slot[40..44].try_into().unwrap()) as usize;
+        assert!((17..=slot.len() - 68).contains(&length));
+        let nonce = GenericArray::from_slice(&slot[44..68]);
+        let opens = |header: &[u8]| {
+            let mut data = slot[68..68 + length].to_vec();
+            cipher.decrypt_in_place(nonce, header, &mut data).is_ok()
+        };
+        let mut header = slot[..44].to_vec();
+        assert!(opens(&header));
+        for index in 0..44 {
+            header[index] ^= 1;
+            assert!(!opens(&header), "slot {seq} byte {index}");
+            header[index] ^= 1;
+        }
+    }
+    assert_ne!(&bytes[44..68], &bytes[2_097_196..2_097_220]);
+}
+
+#[tokio::test]
+async fn sealed_start_has_only_the_empty_seller_and_the_unqualified_model() {
+    let disk = Disk::new();
+    let chip = TestChip::new(0x56);
+    let initial = Store::start(std::slice::from_ref(&disk.path), chip);
+    let url = "https://api.example.com/v1";
+    let before = crate::now();
+    let (key_mark, _failed) = KeyMark::new(initial, move |seed| {
+        let config = json!({"v":1,"profiles":{url:{"plugin":"openai-chat-completions",
+            "origins":{"api":"https://api.example.com"},"params":{"base_path":"/v1"},
+            "max_concurrent":1,"data_policy":"unspecified",
+            "models":{"example-model":{"provider_model":"example-model","reported":["example-model"]}}}}});
+        Miner::build(
+            &json_body(config),
+            vec!["seller".into()],
+            vec![Box::new(tee_miner_provider_openai::OpenAiCompatible)],
+            Arc::new(MockAttestor::default()),
+            |profile, sign| Origins::with_client(profile, sign, reqwest::Client::new()),
+            seed,
+        )
+    });
+    let stand = Stand { key_mark };
+    stand.admitted(5).await;
+    let (code, raw) = stand
+        .call("operator", Method::GET, "/v1/status", vec![])
+        .await;
+    assert_eq!(code, 200);
+    let status: Value = serde_json::from_slice(&raw).unwrap();
+    let keys = &status["key_manifest"];
+    let mut manifest = json!({"v":2,"operator":null,"tools":{"seller":{}}});
+    for field in ["kem", "sign", "tls_spki_sha256"] {
+        let value = keys[field].as_str().unwrap();
+        assert_eq!(hex::decode(value).unwrap().len(), 32);
+        assert_eq!(value.to_ascii_lowercase(), value);
+        manifest[field] = json!(value);
+    }
+    let started = status["started_at"].as_u64().unwrap();
+    assert!((before..=crate::now()).contains(&started));
+    let slots = &status["slots"];
+    let max = slots["max"].as_u64().unwrap();
+    let connections = slots["connections"].as_u64().unwrap();
+    assert!(max > 0 && connections > 0);
+    let sorted: std::collections::BTreeMap<_, _> = manifest.as_object().unwrap().iter().collect();
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&sorted).unwrap()));
+    assert_eq!(
+        hex::decode(status["bootstrap_nonce"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        32
+    );
+    assert_eq!(status["key_manifest"], manifest);
+    assert_eq!(status["key_manifest_hash"], hash);
+    assert_eq!(status["last_seq"], 0);
+    assert_eq!(status["sealed"], true);
+    assert_eq!(
+        status,
+        json!({
+            "v":1,"version":env!("CARGO_PKG_VERSION"),"last_seq":0,"started_at":started,"sealed":true,
+            "key_manifest":manifest,"key_manifest_hash":hash,"owner_binding":null,"sale_blocked":{},"sale_capacity":null,
+            "bootstrap_nonce":status["bootstrap_nonce"],"tool_data":{"seller":{}},
+            "slots":{"max":max,"free":max,"busy":0,"connections":connections},
+            "profiles":{url:{"plugin":"openai-chat-completions","ready":false,
+              "region":null,"data_policy":"unspecified","probe":null,"key_origin":null,"key_id":null,
+              "requests":{},"models":["example-model"],"context_lengths":{"example-model":null},
+              "slots":{"max":1,"busy":0,"free":1}}}
+        })
+    );
+}
+
+#[tokio::test]
+async fn the_bootstrap_challenge_expires_across_a_sealed_restart_without_an_owner() {
+    let (disk, chip) = (Disk::new(), TestChip::new(1));
+    let owner = SigningKey::from_bytes(&[0x1b; 32]);
+    let initial = sealed_stand(&disk, &chip).await.status().await;
+    assert_eq!(initial["owner_binding"], Value::Null);
+    let stale = owner_binding::signed_operator_request(&owner, &initial);
+    let restored = Stand::start(&disk, &chip).await;
+    assert!(restored.restored());
+    let latest = restored.status().await;
+    assert_eq!(
+        latest["key_manifest"]["sign"],
+        initial["key_manifest"]["sign"]
+    );
+    assert_ne!(latest["bootstrap_nonce"], initial["bootstrap_nonce"]);
+    let answer = restored
+        .call("operator", Method::PUT, "/v1/operator", json_body(stale))
+        .await;
+    refused(answer, 400, "malformed");
+    assert_eq!(restored.status().await["owner_binding"], Value::Null);
+    assert_eq!(restored.bind(&owner).await.0, 200);
+}
+
+/// A refused key request and a driver error are both terminal for this boot.
+#[tokio::test(start_paused = true)]
+async fn neither_key_failure_is_retried_during_ten_changes_in_an_hour() {
+    let disk = Disk::new();
+    let original = sealed_stand(&disk, &TestChip::new(1)).await.sign();
+    let bytes = disk.bytes();
+    for driver_error in [false, true] {
+        let chip = TestChip::new(1);
+        chip.set(|report| {
+            report.refuse_key = !driver_error;
+            report.wrong_response = driver_error;
+        });
+        let stand = Stand::start(&disk, &chip).await;
+        assert_eq!(chip.requests.load(Ordering::SeqCst), 1);
+        stand.admitted(5).await;
+        assert_ne!(stand.sign(), original);
+        for change in 1..=10 {
+            tokio::time::advance(Duration::from_secs(360)).await;
+            assert_eq!(stand.put("seller", &[change]).await.0, 200);
+            assert_eq!(stand.state().await, (200, vec![change]));
+            assert_eq!(chip.requests.load(Ordering::SeqCst), 1);
+        }
+        assert!(!stand.sealed().await);
+        assert!(disk.bytes() == bytes);
+    }
+}
+
+#[tokio::test]
+async fn three_apis_cannot_install_an_operator_tls_pin_through_a_seller_config() {
+    let disk = Disk::new();
+    let chip = TestChip::new(1);
+    let stand = Stand::start(&disk, &chip).await;
+    assert!(!stand.restored());
+    assert_eq!(stand.status().await["key_manifest"], Value::Null);
+    stand.admitted(5).await;
+    let owner = SigningKey::from_bytes(&[0x18; 32]);
+    assert_eq!(stand.bind(&owner).await.0, 200);
+    let status = stand.status().await;
+    let before = status["key_manifest"].clone();
+    assert_eq!(
+        before["tls_spki_sha256"],
+        hex::encode(stand.miner().tls_identity().spki_sha256())
+    );
+    let initial_hash = status["key_manifest_hash"].clone();
+    assert!(initial_hash.is_string());
+    assert_eq!(stand.key("tls_spki_sha256").await.0, 200);
+    let mut expected = before.clone();
+    expected["tools"]["seller"]["tls_spki_sha256"] = json!("33".repeat(32));
+    assert_eq!(stand.status().await["key_manifest"], expected);
+    assert_eq!(
+        stand
+            .secret(&owner, "seller/tls_spki_sha256", 1, &[0x98; 32])
+            .await
+            .0,
+        200
+    );
+    let mut config = json!({"address":"seller.example:8701","cache_key":"41".repeat(32),
+        "models":{"canonical":{"https://bench.example/v1":{"prices":[1,1,1],"deals":1}}}});
+    config["tls_spki_sha256"] = json!("98".repeat(32));
+    refused(
+        stand
+            .secret(&owner, "seller/config", 2, &json_body(config.clone()))
+            .await,
+        400,
+        "malformed",
+    );
+    assert_eq!(stand.status().await["key_manifest"], expected);
+    config.as_object_mut().unwrap().remove("tls_spki_sha256");
+    assert_eq!(
+        stand
+            .secret(&owner, "seller/config", 2, &json_body(config))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(stand.status().await["key_manifest"], expected);
+    let answer = stand.attest("seller").await;
+    assert_eq!(answer.0, 200);
+    let evidence: Value = serde_json::from_slice(&answer.1).unwrap();
+    let bytes = BASE64
+        .decode(evidence["key_manifest"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
+}
+
+#[tokio::test]
+async fn the_signed_manifest_contains_the_exact_seller_keys_and_excludes_all_config_data() {
+    let stand = Stand::with_tools(&Disk::new(), &TestChip::new(1), &["seller"]).await;
+    stand.admitted(5).await;
+    let owner = SigningKey::from_bytes(&[0x91; 32]);
+    let initial = stand.status().await;
+    let sign = initial["key_manifest"]["sign"].as_str().unwrap();
+    let kem = initial["key_manifest"]["kem"].as_str().unwrap();
+    let pin = initial["key_manifest"]["tls_spki_sha256"].as_str().unwrap();
+    let mut previous = Value::Null;
+    for stage in 0..=5 {
+        match stage {
+            0 => {}
+            1 => assert_eq!(stand.bind(&owner).await.0, 200),
+            2 => assert_eq!(stand.key("tls_spki_sha256").await.0, 200),
+            3 => assert_eq!(stand.key("wallet_ed25519").await.0, 200),
+            5 => {
+                let current = stand.status().await["key_manifest"].clone();
+                let config = json!({"address":"seller.example:8701","cache_key":"41".repeat(32),
+                    "models":{"canonical":{"https://bench.example/v1":{"prices":[1,1,1],"deals":1}}}});
+                assert_eq!(
+                    stand
+                        .secret(&owner, "seller/config", 2, &json_body(config))
+                        .await
+                        .0,
+                    200
+                );
+                assert_eq!(stand.status().await["key_manifest"], current);
+            }
+            _ => assert_eq!(
+                stand.secret(&owner, "seller/notes", 1, b"private").await.0,
+                200
+            ),
+        }
+        let status = stand.status().await;
+        let operator = if stage == 0 {
+            "null".to_owned()
+        } else {
+            json!(hex::encode(owner.verifying_key().to_bytes())).to_string()
+        };
+        let tools = match stage {
+            0 | 1 => "{}".to_owned(),
+            2 => format!(r#"{{"tls_spki_sha256":"{}"}}"#, "33".repeat(32)),
+            _ => format!(
+                r#"{{"tls_spki_sha256":"{}","wallet_ed25519":"{}"}}"#,
+                "33".repeat(32),
+                "33".repeat(32)
+            ),
+        };
+        let expected = format!(
+            r#"{{"kem":"{kem}","operator":{operator},"sign":"{sign}","tls_spki_sha256":"{pin}","tools":{{"seller":{tools}}},"v":2}}"#
+        );
+        let evidence = stand.attest("seller").await;
+        assert_eq!(evidence.0, 200);
+        let document: Value = serde_json::from_slice(&evidence.1).unwrap();
+        let actual = BASE64
+            .decode(document["key_manifest"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(actual, expected.as_bytes());
+        let hash = hex::encode(Sha256::digest(&actual));
+        assert_eq!(status["key_manifest_hash"], hash);
+        if stage >= 4 {
+            assert_eq!(previous, hash);
+        } else {
+            assert_ne!(previous, hash);
+        }
+        previous = json!(hash);
+    }
+}
+
+/// The same signatures over an unchanged instance cannot substitute for the
+/// restored challenge. A later write uses a sequence greater than the disk's.
+#[tokio::test]
+async fn the_bound_sign_and_sequence_expose_an_older_sealed_copy() {
+    let owner = SigningKey::from_bytes(&[0x1b; 32]);
+    let disk = Disk::new();
+    let chip = TestChip::new(1);
+    let mut copy = Vec::new();
+    let first = sealed_stand(&disk, &chip).await;
+    assert_eq!(first.bind(&owner).await.0, 200);
+    let original = first.status().await;
+    for seq in 1..=9 {
+        assert_eq!(
+            first
+                .secret(&owner, "seller/notes", seq, &[seq as u8])
+                .await
+                .0,
+            200
+        );
+        if seq == 6 {
+            copy = disk.bytes();
+        }
+    }
+    assert_eq!(first.status().await["last_seq"], 9);
+    drop(first);
+    disk.restore(&copy);
+    let later = Stand::start(&disk, &chip).await;
+    assert!(later.restored());
+    let now = later.status().await;
+    assert_eq!(now["last_seq"], 6);
+    assert_eq!(now["owner_binding"], original["owner_binding"]);
+    assert_eq!(
+        now["key_manifest"]["sign"],
+        original["key_manifest"]["sign"]
+    );
+    for seq in 7..=9 {
+        assert_eq!(
+            later
+                .secret(&owner, "seller/notes", seq, &[seq as u8])
+                .await
+                .0,
+            200
+        );
+        assert_eq!(later.status().await["last_seq"], seq);
+    }
+    drop(later);
+    let restored = Stand::start(&disk, &chip).await.status().await;
+    assert_eq!(restored["last_seq"], 9);
+    assert_eq!(restored["key_manifest"], now["key_manifest"]);
+}
+
+#[tokio::test]
+async fn every_tool_key_write_has_an_exact_reply_and_only_a_slot_retains_the_key() {
+    let (disk, chip) = (Disk::new(), TestChip::new(1));
+    let stand = Stand::with_tools(&disk, &chip, &["a", "seller"]).await;
+    stand.admitted(5).await;
+    let owner = SigningKey::from_bytes(&[0x11; 32]);
+    assert_eq!(stand.bind(&owner).await.0, 200);
+    let path = "/v1/tool/keys/x_1";
+    for byte in [0x75, 0x68, 0x00] {
+        let value = hex::encode([byte; 32]);
+        let result = stand
+            .call("a", Method::PUT, path, json_body(json!({"value":value})))
+            .await;
+        assert_eq!(result.0, 200);
+        let reply: Value = serde_json::from_slice(&result.1).unwrap();
+        let status = stand.status().await;
+        assert_eq!(
+            status["key_manifest"]["tools"],
+            json!({"a":{"x_1":value},"seller":{}})
+        );
+        let hash = hex::encode(Sha256::digest(
+            serde_json::to_vec(&status["key_manifest"]).unwrap(),
+        ));
+        assert_eq!(reply, json!({"key_manifest_hash":hash}));
+        assert_eq!(status["key_manifest_hash"], hash);
+    }
+    let before = stand.status().await;
+    for (purpose, body) in [
+        ("X".to_owned(), json!({"value":"51".repeat(32)})),
+        ("a".repeat(33), json!({"value":"51".repeat(32)})),
+        ("x_1".to_owned(), json!({"value":"51".repeat(31)})),
+        (
+            "x_1".to_owned(),
+            json!({"value":"51".repeat(32),"extra":true}),
+        ),
+    ] {
+        refused(
+            stand
+                .call(
+                    "a",
+                    Method::PUT,
+                    &format!("/v1/tool/keys/{purpose}"),
+                    json_body(body),
+                )
+                .await,
+            400,
+            "malformed",
+        );
+        assert_eq!(stand.status().await["key_manifest"], before["key_manifest"]);
+    }
+    refused(
+        stand.call("a", Method::DELETE, path, Vec::new()).await,
+        404,
+        "not_found",
+    );
+    drop(stand);
+    for (disk, restored) in [(&disk, true), (&Disk::new(), false)] {
+        let restarted = Stand::with_tools(disk, &chip, &["a", "seller"]).await;
+        restarted.admitted(5).await;
+        assert!(restarted.restored());
+        let next = restarted.status().await;
+        if restored {
+            assert_eq!(next["key_manifest"], before["key_manifest"]);
+        } else {
+            assert_eq!(next["key_manifest"]["tools"]["a"], json!({}));
+            assert_ne!(next["key_manifest"]["sign"], before["key_manifest"]["sign"]);
+        }
+    }
+}
+
+/// A restore is visible during the gap between socket setup and admission.
+/// A new miner cannot construct a manifest from that gap's HTTP requests.
+#[tokio::test(start_paused = true)]
+async fn five_seconds_without_the_chain_body_distinguish_all_three_boot_states() {
+    for bound in [false, true] {
+        let (disk, chip) = (Disk::new(), TestChip::new(1));
+        let initial = sealed_stand(&disk, &chip).await;
+        if bound {
+            assert_eq!(
+                initial.bind(&SigningKey::from_bytes(&[0x17; 32])).await.0,
+                200
+            );
+        }
+        let before = initial.status().await;
+        drop(initial);
+        let reopened = Stand::start(&disk, &chip).await;
+        assert!(reopened.restored());
+        let current = reopened.status().await;
+        assert_eq!(current["key_manifest"]["v"], 2);
+        for key in ["sign", "kem", "tls_spki_sha256"] {
+            assert!(current["key_manifest"][key].is_string());
+            assert_eq!(current["key_manifest"][key], before["key_manifest"][key]);
+        }
+        if bound {
+            assert!(current["owner_binding"].is_object());
+            assert_eq!(current["owner_binding"], before["owner_binding"]);
+        } else {
+            assert!(current["owner_binding"].is_null());
+            assert_ne!(current["bootstrap_nonce"], before["bootstrap_nonce"]);
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            reopened.status().await["key_manifest"],
+            current["key_manifest"]
+        );
+        reopened.admitted(5).await;
+        assert_eq!(
+            reopened.status().await["key_manifest"],
+            current["key_manifest"]
+        );
+    }
+    let fresh = Stand::start(&Disk::new(), &TestChip::new(1)).await;
+    for _ in 0..5 {
+        assert!(!fresh.restored());
+        let read = fresh.call("seller", Method::GET, "/v1/status", vec![]);
+        refused(read.await, 503, "not_ready");
+        assert!(!fresh.restored());
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    fresh.admitted(5).await;
+    assert!(fresh.restored());
+    assert_eq!(fresh.status().await["key_manifest"]["v"], 2);
 }

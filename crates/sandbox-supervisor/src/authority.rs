@@ -84,6 +84,18 @@ impl Authority {
         self.state.send_replace(false);
     }
 
+    /// Ends this authority and returns its successor with the same state, cutoff and bound
+    /// (Security Protocol S5): the lease goes on, what was admitted before does not.
+    pub fn renew(&self) -> Arc<Self> {
+        let next = Arc::new(Self {
+            end_s: AtomicU64::new(self.end_s.load(Ordering::SeqCst)),
+            anchor: Mutex::new(*self.anchor.lock().unwrap_or_else(|e| e.into_inner())),
+            state: watch::channel(*self.state.borrow()).0,
+        });
+        self.revoke();
+        next
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.state.subscribe()
     }

@@ -1,187 +1,120 @@
 //! GOSH Sandbox Interfaces §§2, 4: one actual TLS 1.3 connection to a daughter supervisor's
 //! canonical Origin, shared by the seller program's parent exchange and the customer client. The
-//! certificate is validated for the Origin's IP literal under the configured roots (§4.3: no
-//! general certificate-verification bypass; §2: the decoded IP is compared to the actual
-//! certificate), the actual leaf SPKI digest is reported for the caller's comparison with the
-//! attested record, and every request goes over that one connection, with no redirect following
-//! and no other endpoint.
+//! daughter's self-signed certificate proves nothing alone (T §8.1): the actual leaf SPKI digest
+//! is reported for the caller's comparison with the attested record, and every request goes over
+//! that one connection, with no redirect following and no other endpoint.
 #![forbid(unsafe_code)]
 
 use bytes::Bytes;
+use ed25519_dalek::SigningKey;
 use http_body_util::{BodyExt, Full};
+use hyper::body::Body as _;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
 use sandbox_records::canon::Origin;
-use sandbox_records::crypto::sha256;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use tee_miner_provider_api::attested_tls::{client, spki_sha256};
+use tee_miner_provider_api::Watch;
 
-/// The first daughter profile's transport port (Interfaces §2).
-pub const PORT: u16 = 8700;
+/// Security Protocol S4, Extensions X12.1: the maximum complete encoded evidence-bearing
+/// application body of this compatible release, 2 MiB.
+pub const MAX_EVIDENCE_BODY: usize = 2_097_152;
 
-fn tls13() -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, String> {
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| "tls".to_owned())
-}
+/// The `host:port` of the Block Manager that the program reads now: the independent address of a
+/// silent connection (T §17).
+pub(crate) type Control = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// Checks the handshake signature and gives the leaf no other authority.
-#[derive(Debug)]
-struct AnyLeaf(WebPkiSupportedAlgorithms);
-
-impl ServerCertVerifier for AnyLeaf {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.0)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, dss, &self.0)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.supported_schemes()
-    }
-}
-
-/// TLS 1.3 with ordinary certificate validation under the configured roots.
+/// TLS 1.3 to a daughter with any key, which the caller compares with the attested one, and the
+/// client's own key on each connection (§4).
 pub struct Tls {
-    config: Arc<rustls::ClientConfig>,
+    manager: Control,
+    config: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
 }
 
 impl Tls {
-    pub fn new(roots: &[Vec<u8>]) -> Result<Self, String> {
-        let mut store = rustls::RootCertStore::empty();
-        for root in roots {
-            store
-                .add(root.clone().into())
-                .map_err(|_| "invalid trust root".to_owned())?;
-        }
-        Ok(Self::of(tls13()?.with_root_certificates(store)))
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            manager: Arc::new(|| None),
+            config: client(None)?,
+        })
     }
 
-    /// T §8.1: the public roots, which sign the daughters' IP certificates.
-    pub fn webpki() -> Result<Self, String> {
-        let store = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        Ok(Self::of(tls13()?.with_root_certificates(store)))
+    pub(crate) fn with_manager(mut self, manager: Control) -> Self {
+        self.manager = manager;
+        self
     }
 
-    /// The roots of a seller's own daughters: the public ones.
-    #[cfg(not(feature = "test-certificates"))]
-    pub(crate) fn daughters() -> Result<Self, String> {
-        Self::webpki()
-    }
-
-    /// T §8.1, "Test builds": the committed test CA alone, which signs the certificates of the
-    /// daughters of test builds.
-    #[cfg(feature = "test-certificates")]
-    pub(crate) fn daughters() -> Result<Self, String> {
-        Self::new(&[include_bytes!("../../tee-miner/test-ca/test-ca.der").to_vec()])
-    }
-
-    /// T §22.5: any leaf whose key signs the handshake. The caller requires the leaf to be the
-    /// attested one before it uses an answer (`module_hosting::AttestedModule`).
-    pub(crate) fn attested() -> Result<Self, String> {
-        let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
-        Ok(Self::of(
-            tls13()?
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(AnyLeaf(algorithms))),
-        ))
-    }
-
-    fn of(
-        config: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
-    ) -> Self {
-        let mut config = config.with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Tls {
-            config: Arc::new(config),
-        }
-    }
-
-    /// A new connection to `address` itself.
-    pub(crate) async fn dial(&self, address: SocketAddr) -> Result<TlsExchange, String> {
-        self.connect(address, address.ip()).await
-    }
-
-    /// A new connection to the Origin's IP literal on port 8700, only for an address that the
+    /// A new connection to the Origin's IP literal and port, only for an address that the
     /// T §8.1 public-IP eligibility admits (Interfaces §2); no other address is dialled.
-    pub async fn open(&self, origin: &Origin) -> Result<TlsExchange, String> {
+    pub async fn open(&self, origin: &Origin, key: &SigningKey) -> Result<TlsExchange, String> {
         if tee_miner_provider_api::select_public_ip([origin.0]).is_none() {
             return Err("the Origin's address is not an eligible public address".to_owned());
         }
-        self.connect(SocketAddr::new(origin.0, PORT), origin.0)
+        self.connect(SocketAddr::new(origin.0, origin.1), origin.0, key)
             .await
     }
 
-    /// Test builds only: connects to the local `address` and validates the certificate for `ip`
+    /// Test builds only: connects to the local `address` in place of the daughter at `ip`
     /// (Interfaces §2: no caller-chosen endpoint in a release).
     #[cfg(any(test, feature = "test-certificates"))]
-    pub async fn open_at(&self, address: SocketAddr, ip: IpAddr) -> Result<TlsExchange, String> {
-        self.connect(address, ip).await
+    pub async fn open_at(
+        &self,
+        address: SocketAddr,
+        ip: IpAddr,
+        key: &SigningKey,
+    ) -> Result<TlsExchange, String> {
+        self.connect(address, ip, key).await
     }
 
-    /// Connects to `address` and validates the certificate for `ip`.
-    async fn connect(&self, address: SocketAddr, ip: IpAddr) -> Result<TlsExchange, String> {
+    /// Connects to `address` as the daughter at `ip` and proves `key`. The daughter refuses an
+    /// unknown key after this, at the first request.
+    async fn connect(
+        &self,
+        address: SocketAddr,
+        ip: IpAddr,
+        key: &SigningKey,
+    ) -> Result<TlsExchange, String> {
+        let mut config = crate::client_key::proving(self.config.clone(), key);
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let tcp = tokio::net::TcpStream::connect(address)
             .await
             .map_err(|e| e.to_string())?;
+        let manager = self.manager.clone();
+        let watch = Watch::start(&tcp, "sandbox_unreachable", move || manager())
+            .map_err(|e| e.to_string())?;
         let name = rustls::pki_types::ServerName::IpAddress(ip.into());
-        let tls = tokio_rustls::TlsConnector::from(self.config.clone())
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(name, tcp)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| watch.error(e))?;
         let leaf = tls
             .get_ref()
             .1
             .peer_certificates()
             .and_then(|chain| chain.first())
             .ok_or_else(|| "no peer certificate".to_owned())?;
-        let spki = match x509_parser::parse_x509_certificate(leaf) {
-            Ok(([], cert)) => sha256(cert.public_key().raw),
-            _ => return Err("invalid peer certificate".to_owned()),
-        };
+        let spki = spki_sha256(leaf).ok_or_else(|| "invalid peer certificate".to_owned())?;
         let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| watch.error(e))?;
         tokio::spawn(connection);
         let host = match ip {
             IpAddr::V4(a) => format!("{a}:{}", address.port()),
             IpAddr::V6(a) => format!("[{a}]:{}", address.port()),
         };
-        Ok(TlsExchange { sender, spki, host })
+        Ok(TlsExchange {
+            sender,
+            spki,
+            host,
+            watch,
+        })
     }
 }
 
 /// One live connection.
 pub struct TlsExchange {
+    watch: Watch,
     sender: SendRequest<Full<Bytes>>,
     spki: [u8; 32],
     host: String,
@@ -214,16 +147,21 @@ impl TlsExchange {
         let request = request
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| e.to_string())?;
-        self.sender.ready().await.map_err(|e| e.to_string())?;
+        self.sender.ready().await.map_err(|e| self.watch.error(e))?;
         let response = self
             .sender
             .send_request(request)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.watch.error(e))?;
         let status = response.status().as_u16();
         let mut body = response.into_body();
+        // An evidence answer has a known length within its bound before any of it is kept.
+        let length = body.size_hint().exact();
+        if path.starts_with("/v1/sandbox/") && length.is_none_or(|n| n > MAX_EVIDENCE_BODY as u64) {
+            return Err("evidence answer without a length within its bound".to_owned());
+        }
         while let Some(frame) = body.frame().await {
-            if let Ok(data) = frame.map_err(|e| e.to_string())?.into_data() {
+            if let Ok(data) = frame.map_err(|e| self.watch.error(e))?.into_data() {
                 sink(&data);
             }
         }
@@ -250,68 +188,8 @@ impl crate::sandbox_run::Connection for TlsExchange {
             .ok()?;
         (status == 200).then_some(out)
     }
-}
 
-#[cfg(all(test, feature = "test-certificates"))]
-mod tests {
-    use super::*;
-    use std::net::Ipv4Addr;
-
-    const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-
-    /// A TLS server on `LOCAL` whose certificate the CA `name` with the key `ca` signs.
-    async fn server(name: &str, ca: &rcgen::KeyPair) -> SocketAddr {
-        let mut issuer = rcgen::CertificateParams::default();
-        issuer.distinguished_name = rcgen::DistinguishedName::new();
-        issuer
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, name);
-        let issuer = issuer.self_signed(ca).unwrap();
-        let key = rcgen::KeyPair::generate().unwrap();
-        let leaf = rcgen::CertificateParams::new(vec![LOCAL.to_string()])
-            .unwrap()
-            .signed_by(&key, &issuer, ca)
-            .unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![leaf.der().clone()],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-        )
-        .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let listener = tokio::net::TcpListener::bind((LOCAL, 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let Ok(tls) = acceptor.accept(tcp).await else {
-                return;
-            };
-            let service = hyper::service::service_fn(|_| async {
-                Ok::<_, hyper::Error>(http::Response::new(Full::new(Bytes::new())))
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(tls), service)
-                .await;
-        });
-        address
-    }
-
-    /// T §8.1, "Test builds": the seller reaches a daughter with a certificate of the committed
-    /// test CA and no other one, also not one of the same name.
-    #[tokio::test]
-    async fn a_test_build_trusts_the_daughters_of_the_committed_test_ca_alone() {
-        const NAME: &str = "TEE Miner LOCAL TEST CA - NOT TRUSTED";
-        let key = &include_bytes!("../../tee-miner/test-ca/test-ca-key.der")[..];
-        let ca = rcgen::KeyPair::try_from(key).unwrap();
-        let tls = Tls::daughters().unwrap();
-        let address = server(NAME, &ca).await;
-        assert!(tls.open_at(address, LOCAL).await.is_ok());
-        let address = server(NAME, &rcgen::KeyPair::generate().unwrap()).await;
-        assert!(tls.open_at(address, LOCAL).await.is_err());
+    fn is_open(&self) -> bool {
+        !self.sender.is_closed()
     }
 }

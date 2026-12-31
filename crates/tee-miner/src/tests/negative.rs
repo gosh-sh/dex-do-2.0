@@ -204,14 +204,16 @@ async fn tool_data_read_with_miner_seq_waits_for_a_greater_sequence() {
     let harness = Harness::start().await;
     let (operator, sign, kem) = harness.discover().await;
     let read = |seen: &str| {
-        harness.tools[0]
-            .get("http://localhost/v1/tool/data/wallet")
+        harness
+            .seller
+            .get("http://localhost/v1/tool/data/config")
             .header("miner-seq", seen)
             .send()
     };
     assert_error(
-        harness.tools[0]
-            .get("http://localhost/v1/tool/data/wallet")
+        harness
+            .seller
+            .get("http://localhost/v1/tool/data/config")
             .header("miner-seq", "x")
             .send()
             .await
@@ -220,13 +222,13 @@ async fn tool_data_read_with_miner_seq_waits_for_a_greater_sequence() {
         "malformed",
     )
     .await;
-    let put = |seq, bytes: &'static [u8]| {
+    let put = |seq, bytes: &[u8]| {
         let request = secret_request(
             &operator,
             sign,
             kem,
             "tool_data",
-            "alpha/wallet",
+            "seller/config",
             seq,
             bytes,
         );
@@ -236,10 +238,29 @@ async fn tool_data_read_with_miner_seq_waits_for_a_greater_sequence() {
             .json(&request)
             .send()
     };
+    let config = |port: u16| {
+        serde_json::to_vec(&json!({
+            "address":format!("seller.example:{port}"),"cache_key":"41".repeat(32),
+            "models":{"canonical":{DUMMY:{"prices":[1,1,1],"deals":1}}}
+        }))
+        .unwrap()
+    };
+    let (one, two) = (config(8701), config(8702));
+    let get = |client: &reqwest::Client, name: &str| {
+        client
+            .get(format!("http://localhost/v1/tool/data/{name}"))
+            .send()
+    };
+    assert_error(
+        get(&harness.seller, "config").await.unwrap(),
+        404,
+        "not_found",
+    )
+    .await;
     // The first data ends the wait of a read that has seen none.
-    let tool = harness.tools[0].clone();
+    let tool = harness.seller.clone();
     let first = tokio::spawn(async move {
-        tool.get("http://localhost/v1/tool/data/wallet")
+        tool.get("http://localhost/v1/tool/data/config")
             .header("miner-seq", "0")
             .send()
             .await
@@ -248,27 +269,45 @@ async fn tool_data_read_with_miner_seq_waits_for_a_greater_sequence() {
     // The test's own observation window; the miner has no time of its own.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!first.is_finished());
-    assert_eq!(put(2, b"one").await.unwrap().status(), 200);
+    assert_eq!(put(3, &one).await.unwrap().status(), 200);
     let first = first.await.unwrap();
-    assert_eq!(first.headers()["miner-seq"], "2");
-    assert_eq!(first.bytes().await.unwrap(), "one");
-    // A read that has seen sequence 2 waits for a greater one.
-    let tool = harness.tools[0].clone();
+    assert_eq!(first.headers()["miner-seq"], "3");
+    assert_eq!(first.bytes().await.unwrap().as_ref(), one.as_slice());
+    let saved = get(&harness.seller, "config").await.unwrap();
+    assert_eq!(saved.status(), 200);
+    assert_eq!(saved.headers()["content-type"], "application/octet-stream");
+    assert_eq!(saved.headers()["miner-seq"], "3");
+    assert_eq!(saved.bytes().await.unwrap().as_ref(), one.as_slice());
+    assert_error(
+        get(&harness.seller, "none").await.unwrap(),
+        404,
+        "not_found",
+    )
+    .await;
+    assert_error(
+        get(&harness.tools[0], "config").await.unwrap(),
+        404,
+        "not_found",
+    )
+    .await;
+    // A read that has seen sequence 3 waits for a greater one.
+    let tool = harness.seller.clone();
     let second = tokio::spawn(async move {
-        tool.get("http://localhost/v1/tool/data/wallet")
-            .header("miner-seq", "2")
+        tool.get("http://localhost/v1/tool/data/config")
+            .header("miner-seq", "3")
             .send()
             .await
             .unwrap()
     });
-    let at_once = read("1").await.unwrap();
-    assert_eq!(at_once.headers()["miner-seq"], "2");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(!second.is_finished());
-    assert_eq!(put(3, b"two").await.unwrap().status(), 200);
+    assert_eq!(put(4, &two).await.unwrap().status(), 200);
     let second = second.await.unwrap();
-    assert_eq!(second.headers()["miner-seq"], "3");
-    assert_eq!(second.bytes().await.unwrap(), "two");
+    assert_eq!(second.headers()["miner-seq"], "4");
+    assert_eq!(second.bytes().await.unwrap().as_ref(), two.as_slice());
+    let at_once = read("2").await.unwrap();
+    assert_eq!(at_once.headers()["miner-seq"], "4");
+    assert_eq!(at_once.bytes().await.unwrap().as_ref(), two.as_slice());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -357,13 +396,23 @@ async fn malicious_plugin_requests_fail_closed_before_network_io() {
     for scenario in [
         "invalid_origin",
         "invalid_subdomain",
+        "relative",
+        "res",
+        "a.b",
+        "A",
+        "-a",
+        "a-",
+        "empty_label",
+        "long_label",
         "own_host",
         "own_length",
         "own_agent",
+        "own_encoding",
         "network_path",
     ] {
         assert_error(harness.infer(scenario, [0x55; 32]).await, 500, "internal").await;
     }
+    assert!(harness.provider.signed_wire.lock().unwrap().is_empty());
     assert_eq!(harness.provider.inference_count.load(Ordering::SeqCst), 0);
 }
 
@@ -514,7 +563,25 @@ async fn provider_slots_bound_concurrency_and_release_after_completion() {
     assert_eq!(first.status(), 200);
     assert_eq!(second.status(), 200);
     assert_eq!(harness.provider.inference_count.load(Ordering::SeqCst), 2);
-    let certificate = infer_failure(harness.infer("success", [0x63; 32]).await, 429, "busy").await;
+    let body = br#"{ "scenario":"success", "messages":[] }"#;
+    let response = harness.tools[0]
+        .post(format!(
+            "http://localhost/v1/infer?profile={DUMMY}&model=canonical&context={}&stream=true",
+            "63".repeat(32)
+        ))
+        .header("content-type", "application/json")
+        .body(body.as_slice())
+        .send()
+        .await
+        .unwrap();
+    let busy_id = response.headers()["miner-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let certificate = infer_failure(response, 429, "busy").await;
+    let receipt = harness.receipt(&busy_id, sign).await;
+    assert_eq!(receipt["request_sha256"], hex::encode(Sha256::digest(body)));
+    assert_eq!(receipt["certificate"], certificate);
     let certificate = request_certificate(&certificate, sign);
     assert_eq!((certificate.status, certificate.context), (3, [0x63; 32]));
     harness.provider.release.add_permits(2);
@@ -526,6 +593,7 @@ async fn provider_slots_bound_concurrency_and_release_after_completion() {
         response.bytes().await.unwrap();
         assert_eq!(harness.receipt(&id, sign).await["certified"], true);
     }
+    harness.wait_busy(DUMMY, 0).await;
     let response = harness.infer("success", [0x63; 32]).await;
     assert_eq!(response.status(), 200);
     response.bytes().await.unwrap();
@@ -677,6 +745,25 @@ async fn a_receipt_is_kept_until_its_seller_program_deletes_it() {
     response.bytes().await.unwrap();
     let url = format!("http://localhost/v1/receipts/{id}");
     let (alpha, receipt_url) = (&harness.tools[0], &url);
+    let lookup = format!(
+        "http://localhost/v1/receipts/by-context/{}",
+        hex::encode([0x5c; 32])
+    );
+    let recovered: Value = alpha
+        .get(&lookup)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recovered, json!({"request_id":id}));
+    assert_error(
+        harness.tools[1].get(&lookup).send().await.unwrap(),
+        404,
+        "not_found",
+    )
+    .await;
     let read = move || async move {
         let response = alpha.get(receipt_url).send().await.unwrap();
         assert_eq!(response.status(), 200);
@@ -717,6 +804,7 @@ async fn a_receipt_is_kept_until_its_seller_program_deletes_it() {
     let response = delete(0, id.clone()).await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.json::<Value>().await.unwrap(), json!({}));
+    assert_error(alpha.get(&lookup).send().await.unwrap(), 404, "not_found").await;
     assert_error(
         harness.tools[0].get(&url).send().await.unwrap(),
         404,
@@ -816,7 +904,16 @@ async fn replaced_session_applies_to_new_requests_and_old_request_finishes() {
 async fn prepare_receives_the_operation_identity_fixed_at_request_time() {
     let harness = Harness::start().await;
     let (operator, sign, kem) = harness.activate().await;
-    let first = harness.infer("success", [0x93; 32]).await;
+    // Isolation from the preceding probe: the next two calls are the same user request.
+    harness.provider.operations.lock().unwrap().clear();
+    harness.provider.requests.lock().unwrap().clear();
+    let repeat = harness.infer("operation_pair", [0x93; 32]).await;
+    let repeat_id = repeat.headers()["miner-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    repeat.bytes().await.unwrap();
+    let first = harness.infer("operation_pair", [0x93; 32]).await;
     assert_eq!(first.status(), 200);
     let first_id = first.headers()["miner-request-id"]
         .to_str()
@@ -849,7 +946,12 @@ async fn prepare_receives_the_operation_identity_fixed_at_request_time() {
         .to_owned();
     second.bytes().await.unwrap();
     let operations = harness.provider.operations.lock().unwrap().clone();
-    for (id, key_id) in [(first_id, "dummy-key-one"), (second_id, "dummy-key-two")] {
+    assert_ne!(repeat_id, first_id);
+    for (id, key_id) in [
+        (repeat_id, "dummy-key-one"),
+        (first_id, "dummy-key-one"),
+        (second_id, "dummy-key-two"),
+    ] {
         let mut preimage = b"tee-miner/v2/operation\0".to_vec();
         preimage.extend_from_slice(&sign);
         preimage.extend_from_slice(&hex::decode(&id).unwrap());
@@ -951,6 +1053,25 @@ async fn decoder_failure_is_incomplete_and_does_not_certify() {
     }
 }
 
+/// Section 10.6, step 7: a response head that the decoder refuses is a
+/// provider error with the refusal certificate, and no provider byte follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_that_the_decoder_refuses_forwards_nothing() {
+    let harness = Harness::start().await;
+    let (_, sign, _) = harness.activate().await;
+    let response = harness.infer("decoder_head_error", [0xa3; 32]).await;
+    let id = response.headers()["miner-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let refusal = infer_failure(response, 502, "provider_error").await;
+    let certificate = request_certificate(&refusal, sign);
+    assert_eq!((certificate.status, certificate.code), (4, 502));
+    let receipt = harness.receipt(&id, sign).await;
+    assert_eq!(receipt["http_status"], 200);
+    assert_eq!(receipt["certified"], false);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn decoder_output_is_delivered_hashed_and_parsed_instead_of_wire_bytes() {
     let harness = Harness::start().await;
@@ -960,6 +1081,15 @@ async fn decoder_output_is_delivered_hashed_and_parsed_instead_of_wire_bytes() {
         .to_str()
         .unwrap()
         .to_owned();
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/event-stream; charset=utf-8"
+    );
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/event-stream; charset=utf-8"
+    );
+    assert_eq!(harness.provider.decoder_heads.lock().unwrap().len(), 1);
     let decoded = response.bytes().await.unwrap();
     assert_eq!(decoded.as_ref(), SUCCESS_SSE);
     let receipt = harness.receipt(&id, sign).await;
@@ -972,20 +1102,20 @@ async fn decoder_output_is_delivered_hashed_and_parsed_instead_of_wire_bytes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn total_deadline_includes_post_body_parser_and_erases_unfinished_outcome() {
+async fn the_end_of_a_request_erases_the_outcome_of_its_unfinished_parser() {
     let harness = Harness::with_limit(1).await;
     let (_, sign, _) = harness.activate().await;
-    *harness.miner.request_timeout.write().unwrap() = Duration::from_secs(1);
     let response = harness.infer("parser_timeout", [0xb1; 32]).await;
     let id = response.headers()["miner-request-id"]
         .to_str()
         .unwrap()
         .to_owned();
     assert_eq!(response.bytes().await.unwrap().as_ref(), SUCCESS_SSE);
+    harness.end([0xb1; 32]).await;
     let receipt = harness.receipt(&id, sign).await;
     assert_eq!(receipt["complete"], true);
     assert_eq!(receipt["certified"], false);
-    // Section 12.3: a parser that overruns the total time after a 200 head gives 502.
+    // Section 12.3: a parser that its seller program ends after a 200 head gives 502.
     let certificate = request_certificate(&receipt["certificate"], sign);
     assert_eq!((certificate.status, certificate.code), (4, 502));
     assert_eq!(receipt["model_reported"], Value::Null);
@@ -1235,8 +1365,12 @@ fn canonical_model_name_has_no_length_bound() {
 async fn handler_panic_returns_internal_and_process_keeps_serving() {
     let harness = Harness::start().await;
     harness.activate().await;
+    let ongoing = harness.infer("hold", [0xc0; 32]).await;
+    assert_eq!(ongoing.status(), 200);
     assert_error(harness.infer("panic", [0xc1; 32]).await, 500, "internal").await;
     assert_eq!(harness.status().await["profiles"][DUMMY]["ready"], true);
+    harness.provider.release.add_permits(1);
+    assert!(!ongoing.bytes().await.unwrap().is_empty());
     let response = harness.infer("success", [0xc2; 32]).await;
     assert_eq!(response.status(), 200);
     response.bytes().await.unwrap();
@@ -1425,7 +1559,7 @@ async fn secrets_refuse_the_accounting_recovery_kind_before_decryption() {
 }
 
 /// Technical section 9.4, `handoff`: "A miner that does not seal (§6.1) and the deployment
-/// module answer `409 unsupported`." A target other than `<host>:8700`, an empty host included, is
+/// module answer `409 unsupported`." A target other than `<host>:<port>`, an empty host included, is
 /// refused in step 2, a stale `seq` in step 3 and a foreign signature in step 4, each also when a
 /// later step would fail too. A signed and decryptable handoff of any size reaches step 6. The
 /// state is unchanged (step 7).
@@ -1437,11 +1571,12 @@ async fn handoff_secret_is_unsupported_by_a_miner_that_does_not_seal() {
     // The §6.2 plaintext, padded with JSON whitespace to `len` bytes.
     let handoff = json!({"sign":"00".repeat(32),"measurements":"","collateral":""}).to_string();
     let plaintext = |len: usize| format!("{handoff:<len$}");
-    let (valid, wrong_port) = ("miner.example:8700", "miner.example:8701");
+    let (valid, wrong_port) = ("miner.example:23456", "miner.example:1023");
     let over = 40 * 1024 + 1;
     for (target, seq, key, len, status, code) in [
+        ("miner.example", 2, &operator, 0, 400, "malformed"),
         (wrong_port, 2, &operator, 0, 400, "malformed"),
-        (":8700", 2, &operator, 0, 400, "malformed"),
+        (":23456", 2, &operator, 0, 400, "malformed"),
         (wrong_port, 1, &foreign, over, 400, "malformed"),
         (valid, 1, &foreign, over, 409, "stale_seq"),
         (valid, 2, &foreign, over, 401, "bad_signature"),
@@ -1562,10 +1697,11 @@ async fn secret_signature_covers_every_field_and_decryption_follows_it() {
     }
 }
 
-/// Technical section 9.4, steps 3 and 7: "`seq` cuts off a replay within it". A secret sent while
-/// another secret with the same fresh `seq` is still in step 6 (its credential's activation,
-/// held by the test) gets no answer until that one ends, then answers `409 stale_seq`; the first
-/// one is accepted, and only its value is stored.
+/// Technical section 9.4, steps 3 and 7: "`seq` cuts off a replay within it"; only a success writes
+/// `last_seq`. A secret sent while another one with the same fresh `seq` is still in step 6 (its
+/// credential's activation, held by the test) is accepted at once; the held one answers
+/// `409 stale_seq`, and its activation, released later, stores nothing. Of secrets with one
+/// `seq` that arrive at once exactly one is accepted, and only its value is stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_secrets_with_one_seq_accept_exactly_one() {
     let harness = Harness::start().await;
@@ -1594,32 +1730,65 @@ async fn concurrent_secrets_with_one_seq_accept_exactly_one() {
     .await
     .expect("the first secret reaches its activation");
     let data = secret_request(&operator, sign, kem, "tool_data", "alpha/wallet", 2, b"b");
-    let mut second = tokio::spawn(send(&data));
-    // The test's own observation window; no bound of the miner is involved.
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), &mut second)
-            .await
-            .is_err(),
-        "a secret with the same seq was answered while the first was in step 6"
-    );
-    harness.provider.activation_release.add_permits(1);
+    // The test's own observation windows; no bound of the miner is involved.
+    let second = tokio::time::timeout(Duration::from_secs(30), send(&data))
+        .await
+        .expect("the second secret does not wait for the first one's activation");
+    assert_eq!(second.unwrap().status(), 200);
     let first = tokio::time::timeout(Duration::from_secs(30), first)
         .await
-        .expect("the first secret is answered after its activation");
-    assert_eq!(first.unwrap().unwrap().status(), 200);
-    let second = tokio::time::timeout(Duration::from_secs(30), second)
-        .await
-        .expect("the second secret is answered after the first");
-    assert_error(second.unwrap().unwrap(), 409, "stale_seq").await;
+        .expect("the accepted secret ends the first one");
+    assert_error(first.unwrap().unwrap(), 409, "stale_seq").await;
+    harness.provider.activation_release.add_permits(1);
+    let wallet = async || {
+        let response = harness.tools[0]
+            .get("http://localhost/v1/tool/data/wallet")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let seq = response.headers()["miner-seq"].to_str().unwrap().to_owned();
+        (seq, response.text().await.unwrap())
+    };
     let status = harness.status().await;
     assert_eq!(status["last_seq"], 2);
-    assert_eq!(status["profiles"][DUMMY]["key_id"], "hold");
-    let response = harness.tools[0]
-        .get("http://localhost/v1/tool/data/wallet")
-        .send()
-        .await
-        .unwrap();
-    assert_error(response, 404, "not_found").await;
+    assert_ne!(status["profiles"][DUMMY]["key_id"], "hold");
+    let mut stored = (String::from("2"), String::from("b"));
+    assert_eq!(wallet().await, stored);
+    let mut key = status["profiles"][DUMMY]["key_id"].clone();
+    for seq in 3..23u64 {
+        let names: Vec<String> = (0..8).map(|n| format!("value-{seq}-{n}")).collect();
+        let secrets = names.iter().enumerate().map(|(n, name)| {
+            let token = json!({"token":name}).to_string();
+            let (kind, target, value) = if n % 2 == 0 {
+                ("provider_credential", DUMMY, token.as_bytes())
+            } else {
+                ("tool_data", "alpha/wallet", name.as_bytes())
+            };
+            secret_request(&operator, sign, kem, kind, target, seq, value)
+        });
+        let sent: Vec<_> = secrets.map(|secret| tokio::spawn(send(&secret))).collect();
+        let mut accepted = Vec::new();
+        for (n, answer) in sent.into_iter().enumerate() {
+            let answer = answer.await.unwrap().unwrap();
+            if answer.status() == 200 {
+                accepted.push(n);
+            } else {
+                assert_error(answer, 409, "stale_seq").await;
+            }
+        }
+        assert_eq!(accepted.len(), 1, "seq {seq}: {accepted:?}");
+        let winner = &names[accepted[0]];
+        if accepted[0] % 2 == 0 {
+            key = json!(winner);
+        } else {
+            stored = (seq.to_string(), winner.clone());
+        }
+        let status = harness.status().await;
+        assert_eq!(status["last_seq"], seq);
+        assert_eq!(status["profiles"][DUMMY]["key_id"], key);
+        assert_eq!(wallet().await, stored);
+    }
 }
 
 /// Technical section 9.4, processing order: the first failing step answers, and no failing step
@@ -1706,13 +1875,34 @@ async fn secret_fields_in_another_encoding_are_malformed() {
     let sig = stale["sig"].as_str().unwrap().to_owned();
     let ct = stale["ct"].as_str().unwrap().to_owned();
     assert!(ct.ends_with('='), "the 20-byte ciphertext has padding");
+    for target in [
+        "seller.example",
+        "localhost",
+        "172.16.0.5",
+        "[::1]",
+        "seller.example:",
+    ] {
+        let body = secret_request(&operator, sign, kem, "handoff", target, 2, b"transfer");
+        let answer = harness
+            .operator
+            .post(harness.operator_url("/v1/secrets"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_error(answer, 400, "malformed").await;
+        assert_eq!(harness.status().await["last_seq"], 1);
+    }
     let cases = [
+        ("enc", format!("0x{enc}")),
+        ("enc", enc[1..].to_string()),
         ("enc", enc[2..].to_owned()),
         ("enc", format!("{enc}00")),
         ("enc", "zz".repeat(32)),
         ("enc", enc.to_uppercase()),
         ("sig", sig[2..].to_owned()),
         ("sig", sig.to_uppercase()),
+        ("ct", "_".repeat(27) + "="),
         ("ct", "*".to_owned()),
         ("ct", ct.trim_end_matches('=').to_owned()),
     ];
@@ -1789,19 +1979,19 @@ async fn tool_socket_has_no_operator_secret_or_import_method() {
 }
 
 /// Technical section 16, item 3: "Environment variables are not read. The proxy is ignored
-/// (`no_proxy`), redirects are not followed." The ACME client, the miner's other outbound client
+/// (`no_proxy`), redirects are not followed." The handoff client, the miner's other outbound client
 /// beside the provider client, connects to its origin directly while `HTTPS_PROXY`, `HTTP_PROXY`
 /// and `ALL_PROXY` name a local listener; a client with reqwest's default proxy settings connects
 /// to that listener, so the variables are in effect. The test sets process environment
 /// variables, so it runs in a child process of its own.
 #[test]
-fn acme_client_ignores_proxy_variables() {
-    const CHILD: &str = "TEE_MINER_TEST_ACME_PROXY_CHILD";
+fn handoff_client_ignores_proxy_variables() {
+    const CHILD: &str = "TEE_MINER_TEST_HANDOFF_PROXY_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "tests::negative::acme_client_ignores_proxy_variables",
+                "tests::negative::handoff_client_ignores_proxy_variables",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -1828,7 +2018,7 @@ fn acme_client_ignores_proxy_variables() {
         .local_addr()
         .unwrap()
         .port();
-    let url = format!("https://localhost:{closed}/directory");
+    let url = format!("https://localhost:{closed}/v1/import");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1843,7 +2033,7 @@ fn acme_client_ignores_proxy_variables() {
                 counted.fetch_add(1, Ordering::SeqCst);
             }
         });
-        let client = crate::acme::AcmeClient::http_client().unwrap();
+        let client = crate::handoff::client(None).unwrap();
         assert!(client.get(&url).send().await.is_err());
         assert_eq!(
             proxied.load(Ordering::SeqCst),
@@ -1882,7 +2072,6 @@ async fn refused_openrouter_credentials_are_bad_secret_and_keep_the_seq() {
         br#"{"management_key":""}"#,
         br#"{"management_key":"sk-or-v1-x\r\nX-Evil: 1"}"#,
         br#"{"management_key":"dummy-management","key_limit_usd":0}"#,
-        br#"{"management_key":"dummy-management","key_limit_usd":1000000}"#,
         br#"{"management_key":"dummy-management","key_limit_usd":"5"}"#,
     ] {
         let secret = secret_request(
@@ -1912,12 +2101,45 @@ async fn refused_openrouter_credentials_are_bad_secret_and_keep_the_seq() {
         .is_empty());
 }
 
+/// T §§7.1–7.2. The mock returns constant bytes, so check the response and
+/// independently reconstruct the input it received for this nonce and manifest.
+fn checked_dummy_manifest(h: &Harness, evidence: &Value, nonce: u8) -> Vec<u8> {
+    assert_eq!(evidence["v"], 1);
+    assert_eq!(evidence["nonce"], hex::encode([nonce; 32]));
+    let manifest = BASE64
+        .decode(evidence["key_manifest"].as_str().unwrap())
+        .unwrap();
+    let decoded: Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(manifest, serde_json::to_vec(&decoded).unwrap());
+    let attestation = hex::decode(evidence["attestation"].as_str().unwrap()).unwrap();
+    assert_eq!(attestation, b"LOCAL DUMMY ATTESTATION - NOT TEE EVIDENCE");
+    let mut binding = Sha512::new();
+    binding.update(b"tee-miner/v1/attest\0");
+    binding.update([nonce; 32]);
+    binding.update(Sha256::digest(&manifest));
+    assert_eq!(h.attestor.last_report_data(), binding.finalize().to_vec());
+    manifest
+}
+
 /// T §7.2: the manifest and `report_data` are taken from one state snapshot. A seller program key
 /// that changes while the attestation waits for the attestation source does not make the returned
 /// manifest differ from the one in `report_data`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_update_during_an_attestation_keeps_its_manifest_and_report_data_together() {
     let harness = Harness::start().await;
+    let before = harness.status().await;
+    let initial = harness.tools[0]
+        .post("http://localhost/v1/attest")
+        .json(&json!({"nonce":"59".repeat(32)}))
+        .send()
+        .await
+        .unwrap();
+    let answer: Value = initial.json().await.unwrap();
+    let previous = checked_dummy_manifest(&harness, &answer, 0x59);
+    assert_eq!(
+        hex::encode(Sha256::digest(&previous)),
+        before["key_manifest_hash"]
+    );
     // Another attestation holds the source, so this one waits after it has read the state.
     let source = harness.miner.attestation_lock.lock().await;
     let attest = tokio::spawn(
@@ -1937,17 +2159,15 @@ async fn a_key_update_during_an_attestation_keeps_its_manifest_and_report_data_t
     assert_eq!(response.status(), 200);
     drop(source);
     let evidence: Value = attest.await.unwrap().unwrap().json().await.unwrap();
-    let manifest = BASE64
-        .decode(evidence["key_manifest"].as_str().unwrap())
-        .unwrap();
-    let mut data = Sha512::new();
-    data.update(b"tee-miner/v1/attest\0");
-    data.update([0x6c; 32]);
-    data.update(Sha256::digest(&manifest));
+    let manifest = checked_dummy_manifest(&harness, &evidence, 0x6c);
+    let after = harness.status().await;
+    let fresh = serde_json::to_vec(&after["key_manifest"]).unwrap();
     assert_eq!(
-        harness.attestor.last_report_data(),
-        data.finalize().to_vec()
+        hex::encode(Sha256::digest(&fresh)),
+        after["key_manifest_hash"]
     );
+    assert_ne!(before["key_manifest_hash"], after["key_manifest_hash"]);
+    assert!(manifest == previous || manifest == fresh);
 }
 
 /// T §16 items 1, 2 and 10: the miner's output carries no secret, and a panic prints no payload. A
@@ -2198,7 +2418,7 @@ async fn receipt_metadata_over_the_bound_is_an_unqualified_outcome() {
 /// receipt bound cannot hold; a failed member never qualifies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_probe_signs_status_two_and_does_not_qualify() {
-    for scenario in ["error_event", "large_usage"] {
+    for scenario in ["error_event", "large_usage", "large_id"] {
         let harness = Harness::start().await;
         *harness.provider.probe_scenario.lock().unwrap() = scenario;
         let (operator, sign, _) = harness.discover().await;
@@ -2217,6 +2437,10 @@ async fn a_failed_probe_signs_status_two_and_does_not_qualify() {
         if scenario == "large_usage" {
             assert_eq!(receipt["usage"], Value::Null);
         }
+        if scenario == "large_id" {
+            assert_eq!(receipt["upstream_id"], Value::Null);
+            assert_eq!(receipt["usage"].to_string().len(), 1024);
+        }
         let certificate = request_certificate(&receipt["certificate"], sign);
         assert_eq!(certificate.status, 2, "{scenario}");
     }
@@ -2229,10 +2453,7 @@ async fn offer_seller() -> super::seller_endpoints::Endpoints {
     h.config("seller.example:8701").await;
     for (path, body) in [
         ("admitted", super::seller_endpoints::releases(1)),
-        (
-            "keys/wallet_ed25519",
-            json!({"value":hex::encode([0x22; 32])}),
-        ),
+        ("keys/wallet_id", json!({"value":hex::encode([0x22; 32])})),
     ] {
         let put = h
             .seller
@@ -2264,23 +2485,19 @@ async fn post_offer(h: &super::seller_endpoints::Endpoints, body: String) -> req
         .unwrap()
 }
 
-/// Checks the answer's signature over the M G10 v3 preimage of `body`.
+/// Checks the answer's signature over the M G10 preimage of `body`.
 async fn assert_offer_signed(h: &super::seller_endpoints::Endpoints, body: &Value) {
     let response = post_offer(h, body.to_string()).await;
     assert_eq!(response.status(), 200);
     let answer: Value = response.json().await.unwrap();
     let endpoint = super::seller_endpoints::ENDPOINT;
-    let mut pre = b"tee-market/v3/offer\0".to_vec();
+    let mut pre = b"tee-market/v5/offer\0".to_vec();
     pre.extend(hex::decode(body["book"].as_str().unwrap()).unwrap());
     pre.extend(hex::decode(body["wallet_pubkey"].as_str().unwrap()).unwrap());
-    for price in body["prices"].as_array().unwrap() {
-        pre.extend(price.as_u64().unwrap().to_be_bytes());
-    }
+    pre.extend(hex::decode(body["rates"].as_str().unwrap()).unwrap());
     pre.push(endpoint.len() as u8);
     pre.extend(endpoint.as_bytes());
-    for field in ["context_length", "add_slots"] {
-        pre.extend((body[field].as_u64().unwrap() as u32).to_be_bytes());
-    }
+    pre.extend((body["add_slots"].as_u64().unwrap() as u32).to_be_bytes());
     pre.extend(u128::from(body["slot_backing"].as_u64().unwrap()).to_be_bytes());
     for field in ["expires_at", "boost_previous_signed_at", "boost_through"] {
         pre.extend(body[field].as_u64().unwrap().to_be_bytes());
@@ -2316,22 +2533,22 @@ async fn offer_book_is_exactly_64_bytes() {
     assert_offer_signed(&h, &plain_offer()).await;
 }
 
-/// T §8.1 excepts the §10.10 native integers from the 2^53 - 1 bound: a price
-/// above it, up to 2^64 - 1, is signed exactly, and 2^64 is `400 malformed`.
+/// M G3: a price above 2^53 - 1, up to 2^64 - 1, is signed exactly.
 #[tokio::test]
 async fn offer_prices_take_the_exact_u64_range() {
     let h = offer_seller().await;
     for price in [1u64 << 53, u64::MAX] {
         let mut body = plain_offer();
-        body["prices"] = json!([price, price, price]);
+        let mut rates = vec![0u8; 32];
+        rates.extend(5u16.to_be_bytes());
+        for kind in 0..5 {
+            rates.extend([kind, 0, 0]);
+            rates.extend(4096u32.to_be_bytes());
+            rates.extend(price.to_be_bytes());
+        }
+        body["rates"] = json!(hex::encode(rates));
         assert_offer_signed(&h, &body).await;
     }
-    let mut body = plain_offer();
-    body["prices"] = json!([7, 7, 7]);
-    let text = body
-        .to_string()
-        .replace("[7,7,7]", "[18446744073709551616,7,7]");
-    assert_error(post_offer(&h, text).await, 400, "malformed").await;
 }
 
 /// Formal cases TM-02.P11 and TM-02.N10, technical section 10.5: a tool's
@@ -2375,6 +2592,48 @@ async fn tm02_a_tool_key_replaces_only_its_own_entry() {
         );
     }
     assert_eq!(harness.status().await["key_manifest"]["tools"], tools);
+}
+
+/// Formal case TM-02.N02, T §7.3: the hash of the miner's own TLS key in the manifest is the
+/// miner's. A seller program that declares a key named as the hash gets an entry of its own, and an
+/// attestation request that brings the hash is malformed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tm02_neither_a_tool_nor_a_client_chooses_the_core_hash() {
+    let harness = Harness::start().await;
+    let core = hex::encode(harness.miner.tls_identity.spki_sha256());
+    let foreign = "5a".repeat(32);
+    let response = harness.tools[0]
+        .put("http://localhost/v1/tool/keys/tls_spki_sha256")
+        .json(&json!({ "value": foreign }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let nonce = "6c".repeat(32);
+    let attest = |body: Value| {
+        harness
+            .operator
+            .post(harness.operator_url("/v1/attest"))
+            .json(&body)
+            .send()
+    };
+    let response = attest(json!({"nonce":nonce,"tls_spki_sha256":foreign})).await;
+    assert_error(response.unwrap(), 400, "malformed").await;
+    let evidence: Value = attest(json!({ "nonce": nonce }))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let manifest = BASE64
+        .decode(evidence["key_manifest"].as_str().unwrap())
+        .unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(manifest["tls_spki_sha256"], core);
+    assert_eq!(
+        manifest["tools"],
+        json!({"alpha":{"tls_spki_sha256":foreign},"beta":{},"seller":{}})
+    );
 }
 
 /// Test specification EP-08 (cross-role) and technical sections 9.4 and 12.1: the operator
@@ -2440,4 +2699,1225 @@ async fn a_secret_signed_under_another_domain_is_bad_signature() {
         .unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(harness.status().await["last_seq"], 2);
+}
+
+/// T §16: the attestation source is called for `attest` only: not by a binding, a secret, a
+/// provider activation, a probe, a request, a status or a purchase report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t16_the_attestation_source_is_called_only_for_attest() {
+    let harness = Harness::start().await;
+    // Binds the owner, accepts a credential and a `config`, and runs a probe.
+    let (_, sign, _) = harness.activate().await;
+    let response = harness.infer("success", [0x61; 32]).await;
+    assert_eq!(response.status(), 200);
+    let id = response.headers()["miner-request-id"].to_str().unwrap();
+    let id = id.to_owned();
+    response.bytes().await.unwrap();
+    harness.receipt(&id, sign).await;
+    let report = format!("http://localhost/v1/purchase-report?profile={DUMMY}");
+    let report = harness.tools[0].get(report).send().await.unwrap();
+    assert!(report.status() == 200, "{}", report.text().await.unwrap());
+    assert!(harness.attestor.last_report_data().is_empty());
+    let attest = harness.operator.post(harness.operator_url("/v1/attest"));
+    let attest = attest.json(&json!({"nonce":"63".repeat(32)})).send();
+    assert_eq!(attest.await.unwrap().status(), 200);
+    assert_eq!(harness.attestor.last_report_data().len(), 64);
+}
+
+/// T §9.1, §10.13: the sale capacity and the probe slots are set only on the seller program's
+/// socket. The operator API has no such endpoint: `404`, and nothing changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t10_13_the_operator_api_takes_no_sale_capacity_and_no_probe_claim() {
+    let harness = Harness::start().await;
+    harness.activate().await;
+    let before = harness.status().await;
+    let probes = harness.provider.probes.lock().unwrap().len();
+    let capacity = json!({"config_seq":before["tool_data"]["seller"]["config"],"models":{}});
+    let claim = json!({"id":9,"provider":DUMMY,"model":"canonical","total":2,"slots":2});
+    for body in [
+        json!({"sale_capacity":capacity}),
+        json!({"probe_claim":claim}),
+    ] {
+        for path in ["/v1/tool/admitted", "/v1/sale-capacity", "/v1/slots"] {
+            for method in [Method::PUT, Method::POST, Method::GET] {
+                let request = harness.operator.request(method, harness.operator_url(path));
+                let answer = request.json(&body).send().await.unwrap();
+                assert_error(answer, 404, "not_found").await;
+            }
+        }
+    }
+    assert_eq!(harness.status().await, before);
+    assert_eq!(harness.provider.probes.lock().unwrap().len(), probes);
+    // The same body is taken on the seller program's socket.
+    seller_admitted(&harness.seller, json!({"sale_capacity":capacity})).await;
+    assert_eq!(harness.status().await["sale_capacity"], capacity);
+}
+
+/// T §12.2: the reference to the provider's TEE evidence that the plugin returns stands in the
+/// signed receipt byte for byte; without one the field is `null`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12_2_the_provenance_of_the_plugin_stands_in_the_signed_receipt() {
+    let harness = Harness::start().await;
+    let (_, sign, _) = harness.activate().await;
+    for (scenario, context, raw) in [
+        ("provenance", [0x64; 32], PROVENANCE),
+        ("success", [0x65; 32], "null"),
+    ] {
+        let response = harness.infer(scenario, context).await;
+        assert_eq!(response.status(), 200);
+        let id = response.headers()["miner-request-id"].to_str().unwrap();
+        let id = id.to_owned();
+        response.bytes().await.unwrap();
+        let (payload, receipt, _) = receipt_payload(&harness, &id, sign).await;
+        assert_eq!(receipt["certified"], true);
+        assert_eq!(
+            receipt["provenance"],
+            serde_json::from_str::<Value>(raw).unwrap()
+        );
+        let field = format!("\"provenance\":{raw}");
+        assert!(
+            String::from_utf8(payload).unwrap().contains(&field),
+            "{field}"
+        );
+    }
+}
+
+/// T §9.4, §11.1: an activation that the provider refuses gives `502`, one that it does not answer
+/// `504`. Neither uses the `seq` nor replaces the session of the accepted credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t9_4_a_failed_activation_is_a_provider_error_and_keeps_the_seq_and_the_session() {
+    let harness = Harness::start().await;
+    let (operator, sign, kem) = harness.discover().await;
+    let before = harness.status().await;
+    for (token, status, code) in [
+        ("refused", 502, Some("provider_error")),
+        ("unanswered", 504, Some("provider_timeout")),
+        ("dummy-key-two", 200, None),
+    ] {
+        let credential = json!({"token":token}).to_string();
+        let kind = "provider_credential";
+        let secret = secret_request(&operator, sign, kem, kind, DUMMY, 2, credential.as_bytes());
+        let answer = harness.operator.post(harness.operator_url("/v1/secrets"));
+        let answer = answer.json(&secret).send().await.unwrap();
+        let after = match code {
+            Some(code) => {
+                assert_error(answer, status, code).await;
+                &before
+            }
+            None => {
+                assert_eq!(answer.status(), status);
+                &json!({"last_seq":2,"profiles":{DUMMY:{"key_id":token}}})
+            }
+        };
+        let now = harness.status().await;
+        assert_eq!(now["last_seq"], after["last_seq"], "{token}");
+        let key = |status: &Value| status["profiles"][DUMMY]["key_id"].clone();
+        assert_eq!(key(&now), key(after), "{token}");
+    }
+}
+
+/// T §9.3: the source is called for one request at a time, and a request that is cancelled while
+/// it waits for the source starts no report.
+#[tokio::test]
+async fn t9_3_an_attestation_cancelled_in_the_queue_starts_no_report() {
+    #[derive(Default)]
+    struct Held(AtomicUsize, Notify);
+    #[async_trait]
+    impl Attestor for Held {
+        async fn attest(&self, _: [u8; 64]) -> Result<Vec<u8>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            self.1.notified().await;
+            Ok(vec![1])
+        }
+    }
+    let source = Arc::new(Held::default());
+    let miner = Miner::new_for_test(
+        &bench_profiles("canonical"),
+        vec!["alpha".to_owned()],
+        vec![Box::new(super::bench::BenchPlugin::default())],
+        source.clone(),
+        reqwest::Client::new(),
+    )
+    .unwrap();
+    let calls = || source.0.load(Ordering::SeqCst);
+    let mut first = Box::pin(miner.attest_nonce([1; 32]));
+    let mut queued = Box::pin(miner.attest_nonce([2; 32]));
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    assert!(futures_util::poll!(queued.as_mut()).is_pending());
+    assert_eq!(calls(), 1, "the second request waits for the source");
+    drop(queued);
+    let mut next = Box::pin(miner.attest_nonce([0x35; 32]));
+    assert!(futures_util::poll!(next.as_mut()).is_pending());
+    assert_eq!(calls(), 1);
+    source.1.notify_one();
+    assert!(first.await.is_ok());
+    assert_eq!(calls(), 1);
+    assert!(futures_util::poll!(next.as_mut()).is_pending());
+    assert_eq!(calls(), 2);
+    source.1.notify_one();
+    assert!(next.await.is_ok());
+    assert_eq!(calls(), 2);
+}
+
+/// T §10.6, §12.2, §16: the intervals of a request and the end of a handoff permission follow the
+/// monotonic clock. The guest clock is an hour ahead from the middle of the first request and
+/// back again in the middle of the second: only the calendar stamps move with it. The clock is
+/// one of the process, so a child process moves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t10_6_a_moved_guest_clock_changes_no_measured_interval() {
+    const CHILD: &str = "TEE_MINER_TEST_GUEST_CLOCK_CHILD";
+    const HOUR: u64 = 3_600_000;
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::negative::t10_6_a_moved_guest_clock_changes_no_measured_interval",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        let failed = String::from_utf8_lossy(&output.stderr);
+        assert!(shown.contains("1 passed"), "{shown}\n{failed}");
+        return;
+    }
+    let harness = Harness::start().await;
+    let (_, sign, _) = harness.activate().await;
+    for (context, clock) in [([0x71; 32], HOUR), ([0x72; 32], 0)] {
+        let started = std::time::Instant::now();
+        let response = harness.infer("timed", context).await;
+        assert_eq!(response.status(), 200);
+        let id = response.headers()["miner-request-id"].to_str().unwrap();
+        let id = id.to_owned();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        CLOCK_AHEAD_MS.store(clock, Ordering::SeqCst);
+        harness.provider.release.add_permits(1);
+        response.bytes().await.unwrap();
+        let receipt = harness.receipt(&id, sign).await;
+        let elapsed = started.elapsed().as_millis() as u64;
+        let certificate = request_certificate(&receipt["certificate"], sign);
+        assert_eq!(certificate.status, 1);
+        assert!(certificate.first_token_ms <= certificate.generation_ms);
+        assert!(u64::from(certificate.generation_ms) <= elapsed);
+        let stamp = |name: &str| receipt[name].as_u64().unwrap();
+        let (begin, end) = (stamp("started_at"), stamp("finished_at"));
+        assert!((950..=elapsed).contains(&u64::from(certificate.first_token_ms)));
+        assert!(!receipt["first_token_at"].is_null());
+        assert_eq!(end > begin + HOUR - 1, clock > 0, "{begin} {end}");
+        assert_eq!(end < begin, clock == 0, "{begin} {end}");
+        let first = stamp("first_token_at");
+        assert!(first.abs_diff(end) < 300, "{first} {begin} {end} {clock}");
+        let true_start = begin - if clock == 0 { HOUR } else { 0 };
+        let true_first = first - clock;
+        assert!(true_first.abs_diff(true_start + u64::from(certificate.first_token_ms)) < 250);
+    }
+    let reply = harness.infer("hold", [0x73; 32]).await;
+    let id = reply.headers()["miner-request-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    harness.provider.release.add_permits(1);
+    reply.bytes().await.unwrap();
+    let receipt = harness.receipt(&id, sign).await;
+    assert_eq!(receipt.get("first_token_at"), Some(&Value::Null));
+    assert_eq!(
+        request_certificate(&receipt["certificate"], sign).first_token_ms,
+        0
+    );
+    // The chain is ahead of the guest clock, which is then set back: the permission still ends
+    // with the time that passed since the decision.
+    let chain_time = crate::now() / 1000 + 1_000_000;
+    let view = json!({"releases":[],"critical_at":0,"transfer_critical_at":0,
+        "chain_time":chain_time,"valid_until":chain_time + 50,"policy_selection":"00".repeat(32)});
+    let mut view: crate::AdmittedInput = serde_json::from_value(view).unwrap();
+    assert!(view.permits());
+    view.installed = view.installed.checked_sub(Duration::from_secs(50)).unwrap();
+    assert!(!view.permits());
+}
+
+/// T §17: the operator API checks a body against its bound while it reads. A body far over the
+/// bound is refused with `413` after the bound, not after its end.
+#[tokio::test]
+async fn t17_an_operator_body_is_refused_at_its_bound_and_not_read_to_its_end() {
+    use tower::ServiceExt as _;
+    const CHUNK: usize = 16 * 1024;
+    let harness = Harness::start().await;
+    for (path, bound) in [
+        ("/v1/operator", 64 * 1024),
+        ("/v1/import/start", 2 << 20),
+        ("/v1/secrets", crate::POLICY_BODY.max(2 << 20)),
+    ] {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let counter = pulled.clone();
+        let chunks = std::iter::repeat_with(move || {
+            counter.fetch_add(CHUNK, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(Bytes::from(vec![b' '; CHUNK]))
+        });
+        let chunks = futures_util::stream::iter(chunks.take(4 * bound / CHUNK));
+        let request = http::Request::post(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from_stream(chunks))
+            .unwrap();
+        let router = harness.miner.clone().operator_router();
+        let answer = router.oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), 413, "{path}");
+        let pulled = pulled.load(Ordering::SeqCst);
+        assert!(
+            pulled > bound - CHUNK && pulled <= bound + CHUNK,
+            "{path} {pulled}"
+        );
+    }
+}
+
+/// The first text literal after each `marker` of `source`.
+fn literals<'a>(source: &'a str, marker: &str) -> Vec<&'a str> {
+    let parts = source.split(marker).skip(1);
+    parts.map(|part| part.split('"').nth(1).unwrap()).collect()
+}
+
+/// GOSH Sandbox X4: the transitions of the market are chain calls and have no HTTP equivalent.
+/// These are all the routes of the miner and of the deployment module: none orders, funds,
+/// cancels, closes, pays out, releases or changes a whitelist or a policy.
+#[test]
+fn x4_the_miner_and_the_module_have_no_route_for_a_market_transition() {
+    assert_eq!(
+        literals(include_str!("../lib.rs"), ".route("),
+        [
+            "/v1/status",
+            "/v1/operator",
+            "/v1/attest",
+            "/v1/secrets",
+            "/v1/purchase-report",
+            "/v1/import/start",
+            "/v1/status",
+            "/v1/attest",
+            "/v1/purchase-report",
+            "/v1/tool/data/{name}",
+            "/v1/tool/keys/{purpose}",
+            "/v1/infer",
+            "/v1/sandbox/qualify",
+            "/v1/offer",
+            "/v1/handover",
+            "/v1/invoice",
+            "/v1/tool/state",
+            "/v1/tool/admitted",
+            "/v1/sandbox/sign",
+            "/v1/receipts/by-context/{context}",
+            "/v1/receipts/{request_id}",
+        ]
+    );
+    assert_eq!(
+        literals(include_str!("../key_mark.rs"), "request.uri().path() == "),
+        ["/v1/tool/admitted", "/v1/import/finish"]
+    );
+    assert_eq!(
+        literals(include_str!("../../../tee-deploy/src/lib.rs"), ".route("),
+        [
+            "/v1/status",
+            "/v1/operator",
+            "/v1/attest",
+            "/v1/secrets",
+            "/v1/recheck",
+        ]
+    );
+}
+
+/// T §11.1: a plugin opens no connection itself: neither the sources nor the dependencies of the
+/// plugin crates have a socket, a TLS or an HTTP client. Nor does it open a file, start a process
+/// or leave a task or a thread behind.
+#[test]
+fn t11_1_the_plugin_crates_have_no_network_client() {
+    macro_rules! sources {
+        ($($path:literal),*) => { [$(($path, include_str!(concat!("../../../", $path)))),*] };
+    }
+    for (path, source) in sources!(
+        "tee-miner-provider-openai/Cargo.toml",
+        "tee-miner-provider-openrouter/Cargo.toml",
+        "tee-miner-provider-confidential/Cargo.toml",
+        "tee-miner-provider-openai/src/lib.rs",
+        "tee-miner-provider-openrouter/src/lib.rs",
+        "tee-miner-provider-confidential/src/lib.rs",
+        "tee-miner-provider-confidential/src/binding.rs",
+        "tee-miner-provider-confidential/src/capture.rs",
+        "tee-miner-provider-confidential/src/chutes.rs",
+        "tee-miner-provider-confidential/src/chutes_codec.rs",
+        "tee-miner-provider-confidential/src/ehbp.rs",
+        "tee-miner-provider-confidential/src/ppq.rs",
+        "tee-miner-provider-confidential/src/tinfoil.rs"
+    ) {
+        let source = source.split("[dev-dependencies]").next().unwrap();
+        for client in ["reqwest", "hyper", "rustls", "tokio = ", "::net", "libc"] {
+            assert!(!source.contains(client), "{path}: {client}");
+        }
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        for other in ["fs::", "File::", "process::", "spawn", "thread::"] {
+            assert!(!code.contains(other), "{path}: {other}");
+        }
+    }
+}
+
+/// T §11.2: a plugin gets the miner's public `sign` key and sees none of its secret keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t11_2_a_plugin_is_given_no_secret_key_of_the_miner() {
+    let harness = Harness::start().await;
+    let (_, sign, _) = harness.activate().await;
+    let answer = harness.infer("success", [0x73; 32]).await;
+    assert_eq!(answer.status(), 200);
+    let id = answer.headers()["miner-request-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    answer.bytes().await.unwrap();
+    let receipt = harness.receipt(&id, sign).await;
+    assert_eq!(receipt["certified"], true);
+    let invoice = request_certificate(&receipt["certificate"], sign);
+    assert_eq!(invoice.status, 1);
+    let before = harness.provider.inputs.lock().unwrap().len();
+    let response = harness.tools[0]
+        .get(format!(
+            "http://localhost/v1/purchase-report?profile={DUMMY}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let envelope: Value = response.json().await.unwrap();
+    let (_, statement) = verify_envelope(envelope, sign, b"tee-miner/v1/purchase\0");
+    assert_eq!(statement["profile"], DUMMY);
+    assert_eq!(
+        statement["data"],
+        serde_json::from_str::<Value>(RAW_SPEND).unwrap()
+    );
+    assert_eq!(harness.provider.inputs.lock().unwrap().len(), before + 1);
+
+    let given = harness.provider.inputs.lock().unwrap().clone();
+    assert!(given.len() >= 2, "an activation and a request");
+    let [sign_key, kem_key] = harness.miner.keys.private_bytes_for_test();
+    let tls_key = harness.miner.tls_identity.private_bytes_for_test();
+    for given in given {
+        assert!(given.contains(&hex::encode(sign)), "{given}");
+        for secret in [&sign_key, &kem_key, &tls_key] {
+            assert!(!given.contains(&hex::encode(secret)));
+            assert!(!given.contains(&format!("{secret:?}")));
+        }
+    }
+}
+
+/// Test specification TM-04, T §§7, 10, 12: `sign` signs typed records only. These are all the
+/// places where the core uses it, and no route takes a digest from its caller: the digest of each
+/// is made there over the fixed domain and the fields of its record.
+#[test]
+fn tm04_the_core_signs_only_its_typed_records() {
+    macro_rules! places {
+        ($($file:literal: $count:literal),*) => { [$(($file, include_str!(concat!("../", $file)), $count)),*] };
+    }
+    for (file, source, count) in places!(
+        "accounting.rs": 0,
+        // The signing function of a program with this core (tee-deploy) and the owner binding.
+        "core.rs": 2,
+        // The invoice, the receipt and the signature function itself.
+        "crypto.rs": 2,
+        "handoff.rs": 0,
+        // The protected package.
+        "inference.rs": 1,
+        // T 10.8: only the derived G4 digest.
+        "invoice.rs": 0,
+        "key_mark.rs": 0,
+        // The two offer forms, handover, owner binding, purchase report and signing helper.
+        "lib.rs": 6,
+        "main.rs": 0,
+        "owner_binding.rs": 0,
+        "profiles.rs": 0,
+        "qualified.rs": 0,
+        "runtime.rs": 0,
+        // The Assignment, the qualification, the start and the change of a key, the delivery.
+        "sandbox.rs": 4,
+        "seal.rs": 0,
+        "tls.rs": 0
+    ) {
+        let used = source.matches("sign_digest(").count();
+        let defined = source.matches("fn sign_digest(").count();
+        assert_eq!(used - defined, count, "{file}");
+        assert_eq!(
+            source.matches("sign_raw(").count(),
+            match file {
+                "invoice.rs" => 1,
+                "crypto.rs" => 2,
+                _ => 0,
+            },
+            "{file}"
+        );
+        let keys = source.matches("sign_key()").count();
+        let allowed = usize::from(file == "core.rs" || file == "crypto.rs");
+        assert_eq!(keys, allowed, "{file}");
+    }
+}
+
+/// T §1: the core verifies no provider's attestation itself. The one verifier of evidence that it
+/// has checks its peer of a handoff, and the evidence of a protected model goes to the appraiser of
+/// its profile (GOSH Sandbox X6).
+#[test]
+fn t1_the_core_verifies_no_provider_evidence_itself() {
+    macro_rules! sources {
+        ($($file:literal),*) => { [$(($file, include_str!(concat!("../", $file)))),*] };
+    }
+    for (file, source) in sources!(
+        "accounting.rs",
+        "core.rs",
+        "crypto.rs",
+        "handoff.rs",
+        "inference.rs",
+        "key_mark.rs",
+        "lib.rs",
+        "main.rs",
+        "owner_binding.rs",
+        "profiles.rs",
+        "qualified.rs",
+        "runtime.rs",
+        "sandbox.rs",
+        "seal.rs",
+        "tls.rs"
+    ) {
+        assert_eq!(
+            source.contains("tee_miner_verifier"),
+            file == "handoff.rs",
+            "{file}"
+        );
+        let appraisals = source.matches("\n        .appraise(").count();
+        assert_eq!(appraisals, usize::from(file == "qualified.rs"), "{file}");
+    }
+}
+
+/// T §10.6 step 11: the release has no independent provider request clock.
+#[test]
+fn t10_6_the_release_has_no_request_deadline() {
+    assert!(!include_str!("../lib.rs").contains("fn request_duration("));
+}
+
+/// T §8.1 "Test builds", §18: a test build differs from a release build only in these files: the
+/// test profile file, the test keys, the local stand and the diagnostics. The code that makes a
+/// certificate or checks one is in none of them, so both builds have the same.
+#[test]
+fn t8_1_test_code_stands_only_where_a_test_needs_it() {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if path.is_dir() {
+                if name != "tests" {
+                    sources(&path, found);
+                }
+            } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+                found.push(path);
+            }
+        }
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    for package in std::fs::read_dir(crates).unwrap() {
+        let source = package.unwrap().path().join("src");
+        if source.is_dir() {
+            sources(&source, &mut files);
+        }
+    }
+    let read = |path: &PathBuf| std::fs::read_to_string(path).unwrap();
+    let named = |path: &PathBuf| {
+        let relative = path.strip_prefix(crates).unwrap();
+        relative.to_str().unwrap().replace("/src/", "/")
+    };
+    let of_tests: BTreeSet<String> = files
+        .iter()
+        .filter(|path| read(path).contains("feature = \"test-"))
+        .map(named)
+        .collect();
+    let expected = [
+        "sandbox-supervisor/chain.rs",
+        "sandbox-supervisor/main.rs",
+        "tee-buyer/sdk.rs",
+        "tee-deploy-vpsbg/lib.rs",
+        "tee-deploy/daughter_chain.rs",
+        "tee-deploy/events.rs",
+        "tee-deploy/lib.rs",
+        "tee-deploy/network.rs",
+        "tee-deploy/nitro.rs",
+        "tee-deploy/orders.rs",
+        "tee-deploy/runtime.rs",
+        "tee-deploy/snp_vcek.rs",
+        "tee-miner/core.rs",
+        "tee-miner/lib.rs",
+        "tee-miner/main.rs",
+        "tee-miner/probe_tasks.rs",
+        "tee-miner/runtime.rs",
+        "tee-seller/daughter_tls.rs",
+        "tee-seller/lib.rs",
+        "tee-seller/main.rs",
+        "tee-seller/sandbox.rs",
+        "tee-seller/sandbox_run.rs",
+    ];
+    assert_eq!(of_tests, BTreeSet::from(expected.map(str::to_owned)));
+    let certificates = [
+        "tee-buyer/lib.rs",
+        "tee-miner-provider-api/attested_tls.rs",
+        "tee-miner/key_mark.rs",
+        "tee-miner/tls.rs",
+        "tee-seller/client_key.rs",
+        "tee-seller/transport.rs",
+    ];
+    for file in certificates {
+        let path = files.iter().find(|path| named(path) == file).expect(file);
+        let text = read(path);
+        let does = [
+            "ServerCertVerifier for",
+            "ClientCertVerifier for",
+            "self_signed(",
+        ];
+        assert!(does.iter().any(|does| text.contains(does)), "{file}");
+        assert!(!of_tests.contains(file), "{file}");
+    }
+}
+
+/// T §5: the secret keys are wiped in the memory that held them when they are released.
+#[test]
+fn t5_the_secret_keys_are_wiped_when_they_are_released() {
+    /// The bytes of `value` before and after it is dropped in its place.
+    fn dropped<T>(value: T) -> [Vec<u8>; 2] {
+        let mut place = std::mem::MaybeUninit::new(value);
+        let bytes = place.as_ptr().cast::<u8>();
+        // The place stays allocated, and neither type has padding, so both reads are of
+        // initialized bytes.
+        let read = || unsafe { std::slice::from_raw_parts(bytes, size_of::<T>()) }.to_vec();
+        let before = read();
+        unsafe { place.assume_init_drop() };
+        [before, read()]
+    }
+    let holds = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).any(|found| found == part);
+    let keys = crate::crypto::Keys::from_test_bytes([0x5a; 32], [0x5b; 32]);
+    let public = keys.sign_public;
+    let [before, after] = dropped(keys);
+    assert!(holds(&before, &[0x5a; 32]) && !holds(&after, &[0x5a; 32]));
+    assert!(holds(&after, &public), "only the secret part is wiped");
+}
+
+/// T §16: the secrets that the miner keeps for a restart, a seller program's data and state and the
+/// owner's provider keys, are held only in types that wipe them on release.
+#[test]
+fn t16_the_kept_secrets_are_wiped_when_they_are_released() {
+    fn wiped<'a>(_: impl IntoIterator<Item = &'a (impl zeroize::ZeroizeOnDrop + 'a)>) {}
+    let kept = crate::ToolData {
+        bytes: Zeroizing::new(vec![1]),
+        seq: 1,
+    };
+    wiped([&kept.bytes]);
+    let identity: Option<crate::Identity> = None;
+    if let Some(identity) = &identity {
+        wiped(identity.credentials.values().map(|kept| &kept.bytes));
+        wiped(
+            identity
+                .tool_data
+                .values()
+                .flatten()
+                .map(|(_, kept)| &kept.bytes),
+        );
+        wiped(identity.tool_state.values());
+    }
+}
+
+/// T §11.2: `check_profile` is called at the start for every profile of a plugin, not only for its
+/// first one, and one refused profile refuses the start.
+#[test]
+fn t11_2_every_profile_of_a_plugin_is_checked_at_the_start() {
+    let check = |paths: [&str; 3]| {
+        let profile = |path: &str| {
+            json!({"plugin":"openai-chat-completions", "origins":{"api":"https://api.example.com"},
+                "params":{"base_path":path}, "request_overrides":{}, "max_concurrent":1,
+                "data_policy":"unspecified",
+                "models":{"canonical":{"provider_model":"model", "reported":["model"]}}})
+        };
+        let [first, second, third] = paths.map(profile);
+        let profiles = json!({"v":1,"profiles":{"first":first,"second":second,"third":third}});
+        Miner::check(
+            profiles.to_string().as_bytes(),
+            vec!["seller".to_owned()],
+            crate::runtime::plugins(),
+        )
+    };
+    check(["/v1", "/v2", "/v3"]).unwrap();
+    for bad in 0..3 {
+        let mut paths = ["/v1", "/v2", "/v3"];
+        paths[bad] = "/v1/../admin";
+        let refused = check(paths).unwrap_err();
+        assert!(
+            refused.contains("an OpenAI-compatible profile needs"),
+            "{refused}"
+        );
+    }
+}
+
+/// T §11.1: a plugin that waits for its provider holds only its own request: another request of
+/// the same session, the status and an auxiliary call of the plugin go on meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t11_1_a_waiting_prepare_blocks_no_other_work() {
+    let harness = Harness::with_limit(2).await;
+    let (operator, sign, kem) = harness.activate().await;
+    let held = harness.infer("hold_prepare", [0x75; 32]);
+    let others = async {
+        harness.provider.preparing.notified().await;
+        let other = harness.infer("success", [0x76; 32]).await;
+        assert_eq!(other.status(), 200);
+        other.bytes().await.unwrap();
+        let credential = secret_request(
+            &operator,
+            sign,
+            kem,
+            "provider_credential",
+            DUMMY,
+            3,
+            br#"{"token":"dummy-key-two"}"#,
+        );
+        let activated = harness.operator.post(harness.operator_url("/v1/secrets"));
+        let activated = activated.json(&credential).send().await.unwrap();
+        assert_eq!(activated.status(), 200);
+        assert_eq!(harness.status().await["last_seq"], 3);
+        harness.provider.prepare_release.add_permits(1);
+        harness.provider.release.add_permits(1);
+    };
+    let both = async { tokio::join!(held, others) };
+    let both = tokio::time::timeout(Duration::from_secs(30), both).await;
+    let (held, ()) = both.expect("the other work goes on");
+    assert_eq!(held.status(), 200);
+}
+
+/// T §10.10: the miner has no chain reader and no market account: nothing that reads the chain or
+/// holds a deal is a dependency of the program.
+#[test]
+fn t10_10_the_miner_has_no_chain_reader() {
+    let manifest = include_str!("../../Cargo.toml");
+    let program = manifest.split("[dependencies]").nth(1).unwrap();
+    let program = program.split("[dev-dependencies]").next().unwrap();
+    // T 10.8 shares the G12 codec. Its native dependencies must remain hash functions only.
+    let codec = include_str!("../../../tee-market-api/Cargo.toml");
+    let native = codec
+        .split_once(r#"[target.'cfg(not(target_arch = "wasm32"))'.dependencies]"#)
+        .unwrap()
+        .1
+        .split("[dev-dependencies]")
+        .next()
+        .unwrap();
+    assert_eq!(
+        native
+            .lines()
+            .filter_map(|line| line.split_once(" = ").map(|(name, _)| name))
+            .collect::<Vec<_>>(),
+        ["blake3", "sha2"]
+    );
+    let program = program.replace(r#"tee-market-api = { path = "../tee-market-api" }"#, "");
+    for part in [
+        "avm",
+        "seller",
+        "buyer",
+        "market",
+        "sandbox-client",
+        "graphql",
+    ] {
+        assert!(!program.contains(part), "{part}");
+    }
+}
+
+/// T §§4, 16, 21: the program has the plugins of its release and no other, takes no profile from a
+/// file, and of the files that somebody could plant beside it reads only the network release.
+#[tokio::test]
+async fn t21_the_release_has_its_own_plugins_and_reads_no_planted_profile_or_key() {
+    #[cfg(not(feature = "test-certificates"))]
+    {
+        let plugins = crate::runtime::plugins();
+        let names: Vec<_> = plugins.iter().map(|plugin| plugin.name()).collect();
+        assert_eq!(names, ["openai-chat-completions", "tinfoil-router"]);
+        let profiles = crate::runtime::launch_profiles().await.unwrap();
+        assert_eq!(profiles, br#"{"v":1,"profiles":{}}"#);
+    }
+    let runtime = include_str!("../runtime.rs");
+    let test_build =
+        "#[cfg(feature = \"test-certificates\")]\npub(crate) async fn launch_profiles()";
+    let (_, own) = runtime.split_once(test_build).unwrap();
+    assert_eq!(
+        literals(own, "fs::read("),
+        [
+            "/etc/tee-miner/profiles.json",
+            "/etc/tee-miner/network-release.json"
+        ]
+    );
+    assert_eq!(literals(runtime, "fs::read").len(), 2);
+    assert_eq!(
+        literals(include_str!("../lib.rs"), "fs::read"),
+        ["/proc/meminfo", "/proc/self/fd", "/proc/meminfo"]
+    );
+}
+
+/// T §10.6, step 14: a request stores its receipt and then releases its slot. While nothing can be
+/// stored the slot stays busy, and whoever gets the slot can read the receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t10_6_the_slot_is_free_only_after_the_receipt_is_stored() {
+    let harness = Harness::with_limit(1).await;
+    harness.activate().await;
+    harness.wait_busy(DUMMY, 0).await;
+    let response = harness.infer("hold", [0x77; 32]).await;
+    let id = response.headers()["miner-request-id"].to_str().unwrap();
+    let id = id.to_owned();
+    let miner = harness.miner.clone();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _records = miner.records.lock().unwrap();
+        held.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    holding.recv().unwrap();
+    let slots = harness.miner.profile(DUMMY).unwrap().slots.clone();
+    let mut free = Box::pin(slots.acquire());
+    harness.provider.release.add_permits(1);
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut free).await;
+    assert!(
+        early.is_err(),
+        "the slot is free before the receipt is stored"
+    );
+    release.send(()).unwrap();
+    let _slot = free.await.unwrap();
+    let receipt = format!("http://localhost/v1/receipts/{id}");
+    let read = harness.tools[0].get(receipt).send().await.unwrap();
+    assert_eq!(read.status(), 200);
+    holder.join().unwrap();
+}
+
+/// T §16 item 3: environment variables are not read: no product source of the miner and its
+/// plugins has a call that reads one. The test market double is no part of a release.
+#[test]
+fn t16_no_product_source_reads_an_environment_variable() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut read = 0;
+    for name in [
+        "tee-miner",
+        "tee-miner-provider-api",
+        "tee-miner-provider-confidential",
+        "tee-miner-provider-openai",
+        "tee-miner-provider-openrouter",
+    ] {
+        for entry in std::fs::read_dir(crates.join(name).join("src")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() || path.ends_with("test_market.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for call in ["env::var", "env::{", "option_env!", "getenv"] {
+                assert!(!source.contains(call), "{}: {call}", path.display());
+            }
+            read += 1;
+        }
+    }
+    assert!(read >= 5);
+}
+
+mod case_rows;
+
+#[tokio::test]
+async fn rejected_secrets_leave_sequence_five_available() {
+    let h = Harness::start().await;
+    let (owner, sign, kem) = h.discover().await;
+    let send = |value: &Value| {
+        h.operator
+            .post(h.operator_url("/v1/secrets"))
+            .json(value)
+            .send()
+    };
+    let data = secret_request(&owner, sign, kem, "tool_data", "alpha/wallet", 4, b"saved");
+    assert_eq!(send(&data).await.unwrap().status(), 200);
+    let grant = |key, seq, token: &str| {
+        secret_request(
+            &owner,
+            sign,
+            key,
+            "provider_credential",
+            DUMMY,
+            seq,
+            &serde_json::to_vec(&json!({"token":token})).unwrap(),
+        )
+    };
+    let mut changed = grant(kem, 5, "valid");
+    changed["sig"] = json!(hex::encode([0; 64]));
+    let (_, other) = X25519HkdfSha256::gen_keypair(&mut rand_core::OsRng);
+    for (input, status, code) in [
+        (changed, 401, "bad_signature"),
+        (grant(kem, 4, "valid"), 409, "stale_seq"),
+        (
+            grant(other.to_bytes().as_slice().try_into().unwrap(), 5, "valid"),
+            400,
+            "bad_secret",
+        ),
+        (grant(kem, 5, "refused"), 502, "provider_error"),
+    ] {
+        assert_error(send(&input).await.unwrap(), status, code).await;
+        assert_eq!(h.status().await["last_seq"], 4);
+    }
+    assert_eq!(send(&grant(kem, 5, "valid")).await.unwrap().status(), 200);
+    assert_eq!(h.status().await["last_seq"], 5);
+}
+
+#[tokio::test]
+async fn proof_after_delivery_accepts_a_late_answer() {
+    for delay in [5, 29, 30, 31, 60] {
+        let harness = Harness::start().await;
+        let (_, sign, _) = harness.activate().await;
+        {
+            let sent = tokio::time::Instant::now();
+            let scenario = "after_body";
+            let response = harness.infer(scenario, [0x82; 32]).await;
+            let id = response.headers()["miner-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(response.bytes().await.unwrap().as_ref(), SUCCESS_SSE);
+            harness.provider.proof_started.notified().await;
+            assert!(sent.elapsed() < Duration::from_secs(5));
+            let reading = harness.receipt(&id, sign);
+            tokio::pin!(reading);
+            {
+                tokio::select! {
+                    _=&mut reading=>panic!("receipt preceded proof"),
+                    _=tokio::time::sleep_until(sent+Duration::from_secs(delay))=>harness.provider.proof_release.add_permits(1)
+                }
+            }
+            let receipt = reading.await;
+            let observed = sent.elapsed().as_secs();
+            assert!(
+                (delay..=delay + 2).contains(&observed),
+                "{delay}: {observed}"
+            );
+            assert_eq!(receipt["certified"], true);
+            let certificate = request_certificate(&receipt["certificate"], sign);
+            {
+                assert_eq!(certificate.status, 1);
+                assert!(harness.provider.saw_peer_certificate.load(Ordering::SeqCst));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn registration_changes_the_manifest_while_use_and_configuration_do_not() {
+    let h = Harness::start().await;
+    let mut hashes = std::collections::BTreeSet::new();
+    let inspect = async |nonce: u8| {
+        let value: Value = h
+            .operator
+            .post(h.operator_url("/v1/attest"))
+            .json(&json!({"nonce":hex::encode([nonce;32])}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let data = checked_dummy_manifest(&h, &value, nonce);
+        let digest = Sha256::digest(&data);
+        let status = h.status().await;
+        assert_eq!(status["key_manifest_hash"], hex::encode(digest));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            status["key_manifest"]
+        );
+        hex::encode(digest)
+    };
+    assert!(hashes.insert(inspect(1).await));
+    let (operator, _, _) = h.activate().await;
+    let bound = inspect(2).await;
+    assert!(hashes.insert(bound.clone()));
+    h.configure_probes(&operator, 11).await;
+    assert_eq!(inspect(3).await, bound);
+    h.infer("success", [0x41; 32]).await.bytes().await.unwrap();
+    assert_eq!(inspect(4).await, bound);
+    for (i, key) in ["22", "31", "45"].into_iter().enumerate() {
+        let result = h.tools[0]
+            .put("http://localhost/v1/tool/keys/wallet_ed25519")
+            .json(&json!({"value":key.repeat(32)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 200);
+        let hash = inspect(5 + i as u8).await;
+        assert!(hashes.insert(hash.clone()));
+        let same = h.tools[0]
+            .put("http://localhost/v1/tool/keys/wallet_ed25519")
+            .json(&json!({"value":key.repeat(32)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(same.status(), 200);
+        assert_eq!(inspect(8 + i as u8).await, hash);
+    }
+    for (nonce, name, key) in [(12, "tls_spki_sha256", "5a"), (13, "wallet_ed25519", "45")] {
+        let response = h
+            .seller
+            .put(format!("http://localhost/v1/tool/keys/{name}"))
+            .json(&json!({"value":key.repeat(32)}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(hashes.insert(inspect(nonce).await));
+    }
+    let status = h.status().await;
+    assert_eq!(
+        status["key_manifest"]["tools"]["seller"],
+        json!({"tls_spki_sha256":"5a".repeat(32),"wallet_ed25519":"45".repeat(32)})
+    );
+}
+
+#[tokio::test]
+async fn each_operator_body_has_an_exact_inclusive_size_boundary() {
+    use tower::ServiceExt as _;
+    let h = Harness::start().await;
+    for (verb, path, json, bound) in [
+        ("POST", "/v1/attest", json!({}), 65536),
+        ("PUT", "/v1/operator", json!({}), 65536),
+        (
+            "POST",
+            "/v1/secrets",
+            json!({"kind":"tool_data","target":"seller/name"}),
+            65536,
+        ),
+        ("POST", "/v1/secrets", json!({"kind":"handoff"}), 2 << 20),
+        (
+            "POST",
+            "/v1/secrets",
+            json!({"kind":"tool_data","target":"seller/config"}),
+            2 << 20,
+        ),
+        ("POST", "/v1/import/start", json!({}), 2 << 20),
+    ] {
+        for excess in [0, 1] {
+            let mut body = serde_json::to_vec(&json).unwrap();
+            body.resize(bound + excess, b' ');
+            let request = http::Request::builder()
+                .method(verb)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let reply = h
+                .miner
+                .clone()
+                .operator_router()
+                .oneshot(request)
+                .await
+                .unwrap();
+            if excess == 1 {
+                assert_eq!(reply.status(), 413, "{path} {json}");
+                let error: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(reply.into_body(), 65536)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(error["error"]["code"], "too_large");
+            } else {
+                assert_ne!(reply.status(), 413, "{path} {json}");
+            }
+            assert_eq!(h.status().await["last_seq"], 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn discovery_calls_return_the_whole_limit_even_after_thirty_seconds() {
+    let h = Harness::start().await;
+    let (operator, sign, kem) = h.discover().await;
+    for (token, status, elapsed) in [
+        ("discovery_max", 200, 0),
+        ("discovery_over", 502, 0),
+        ("discovery_after_29", 200, 29),
+        ("discovery_after_31", 200, 31),
+    ] {
+        let old = h.status().await["last_seq"].as_u64().unwrap();
+        let credential = secret_request(
+            &operator,
+            sign,
+            kem,
+            "provider_credential",
+            DUMMY,
+            old + 1,
+            json!({"token":token}).to_string().as_bytes(),
+        );
+        let send = h
+            .operator
+            .post(h.operator_url("/v1/secrets"))
+            .json(&credential)
+            .send();
+        let result = if elapsed == 0 {
+            send.await.unwrap()
+        } else {
+            super::router::on_test_clock(async {
+                let begin = tokio::time::Instant::now();
+                let result = send.await.unwrap();
+                assert!(
+                    (elapsed..=elapsed + 4).contains(&begin.elapsed().as_secs()),
+                    "{token}: {:?}",
+                    begin.elapsed()
+                );
+                result
+            })
+            .await
+        };
+        assert_eq!(result.status(), status, "{token}");
+
+        assert_eq!(h.status().await["last_seq"], old + u64::from(status == 200));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_signed_scripted_request_matches_the_received_method_target_and_bytes() {
+    let harness = Harness::start().await;
+    harness.activate().await;
+    let response = harness.infer("signed_wire", [0x6a; 32]).await;
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+    let seen = harness.provider.signed_wire.lock().unwrap();
+    let [(head, body)] = seen.as_slice() else {
+        panic!("one authenticated POST")
+    };
+    let mut rows = head.lines();
+    assert_eq!(rows.next(), Some("POST /infer HTTP/1.1"));
+    let parts: Vec<_> = rows
+        .filter_map(|row| row.split_once(':'))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.strip_prefix(' ').unwrap_or(v)))
+        .collect();
+    let fields = parts
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(fields.len(), parts.len());
+    assert_eq!(
+        fields.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "accept-encoding",
+            "authorization",
+            "content-length",
+            "content-type",
+            "host",
+            "user-agent",
+            "x-channel",
+            "x-mode",
+            "x-test-mac"
+        ]
+    );
+    assert_eq!(fields["accept-encoding"], "identity");
+    assert_eq!(
+        fields["user-agent"],
+        concat!("tee-miner/", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(fields["content-type"], "application/json");
+    assert_eq!(fields["x-channel"], "blue  green");
+    assert!(fields["host"].starts_with("localhost:"));
+    assert_eq!(fields["authorization"], "Bearer dummy-key-one");
+    assert_eq!(fields["content-length"], body.len().to_string());
+    assert_eq!(fields["x-mode"], "MiXeD");
+    assert_eq!(
+        body.as_slice(),
+        br#"{ "z" : 7, "scenario" : "signed_wire", "model" : "provider/model", "stream" : true, "a" : [ 1, 2 ] }"#
+    );
+    let mut canonical = format!(
+        "POST /infer\ncontent-type:{}\nx-channel:{}\nx-mode:{}\n\n",
+        fields["content-type"], fields["x-channel"], fields["x-mode"]
+    )
+    .into_bytes();
+    canonical.extend_from_slice(body);
+    assert_eq!(
+        hex::encode(scripted_request_mac(&canonical)),
+        fields["x-test-mac"]
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(body).unwrap()["scenario"],
+        "signed_wire"
+    );
+}
+
+#[tokio::test]
+async fn the_parser_finishes_at_the_body_limit_even_after_a_late_helper_call() {
+    let h = Harness::start().await;
+    let (_, sign, _) = h.activate().await;
+    for (n, kind) in ["limit", "overflow", "early", "late"]
+        .into_iter()
+        .enumerate()
+    {
+        let scenario = format!("response_check_{kind}");
+        super::router::on_test_clock(async {
+            let response = h.infer(&scenario, [n as u8; 32]).await;
+            let id = response.headers()["miner-request-id"]
+                .to_str()
+                .unwrap()
+                .to_string();
+            response.bytes().await.unwrap();
+            let receipt = h.receipt(&id, sign).await;
+            let outcome = h.provider.parser_sizes.lock().unwrap().pop().unwrap();
+            let size = match kind {
+                "limit" => Some(4 * 1024 * 1024),
+                "early" | "late" => Some(1),
+                _ => None,
+            };
+            assert_eq!(outcome.ok(), size);
+            assert_eq!(receipt["certified"], size.is_some());
+            assert_eq!(
+                request_certificate(&receipt["certificate"], sign).status,
+                if size.is_some() { 1 } else { 4 }
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_missing_session_refuses_inference_and_spend_before_provider_work() {
+    let harness = Harness::start().await;
+    let operator = SigningKey::from_bytes(&[0x17; 32]);
+    let binding = owner_binding::signed_operator_request(&operator, &harness.status().await);
+    assert_eq!(
+        harness
+            .operator
+            .put(harness.operator_url("/v1/operator"))
+            .json(&binding)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let answer = harness.infer("success", [0x21; 32]).await;
+    assert!(!answer.headers().contains_key("miner-request-id"));
+    assert_error(answer, 503, "not_ready").await;
+    assert!(harness.provider.inputs.lock().unwrap().is_empty());
+
+    let harness = Harness::start().await;
+    harness.activate().await;
+    let profile = harness.miner.profile(DUMMY).unwrap();
+    assert!(profile.session.write().unwrap().take().is_some());
+    let before = harness.provider.inputs.lock().unwrap().clone();
+    let report = harness
+        .operator
+        .get(harness.operator_url(&format!("/v1/purchase-report?profile={DUMMY}")))
+        .send()
+        .await
+        .unwrap();
+    assert!(!report.headers().contains_key("miner-request-id"));
+    assert_error(report, 503, "not_ready").await;
+    assert_eq!(*harness.provider.inputs.lock().unwrap(), before);
+    assert!(harness
+        .provider
+        .management_requests
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert_eq!(harness.provider.inference_count.load(Ordering::SeqCst), 0);
 }

@@ -11,18 +11,7 @@ pub fn ids(init: &[u8]) -> Option<Ids> {
 /// `Shared` of a contract whose init data is `ids` and whose `gosh` is
 /// `gosh` (its owner id, or its DApp id in the GOSH DApp).
 pub fn shared(init: &[u8], gosh: Hash) -> Option<Shared> {
-    let (raw, root_account) =
-        if init.len() == k1::IDS_LEN + 36 && &init[k1::IDS_LEN..k1::IDS_LEN + 4] == b"ROOT" {
-            (
-                &init[..k1::IDS_LEN],
-                init[k1::IDS_LEN + 4..].try_into().ok()?,
-            )
-        } else {
-            (init, [0; 32])
-        };
-    let mut shared = k1::shared(&gosh, &ids(raw)?);
-    shared.root_account = root_account;
-    Some(shared)
+    k1::shared_from_init(&gosh, init)
 }
 
 #[cfg(test)]

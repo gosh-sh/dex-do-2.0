@@ -162,19 +162,18 @@ fn main() {
         Some(pid) => report(format!("miner pid={pid} {}", credentials(&pid))),
         None => report("miner pid=missing".to_owned()),
     }
-    // Columns of /proc/net/tcp: sl local remote st ... uid (index 7).
-    let tcp = fs::read_to_string("/proc/net/tcp").unwrap_or_default();
-    for fields in tcp
-        .lines()
-        .skip(1)
-        .map(|line| line.split_whitespace().collect::<Vec<_>>())
-    {
-        if fields.len() > 7 && fields[3] == "0A" && fields[1].ends_with(":0050") {
-            report(format!("tcp-listen {} uid={}", fields[1], fields[7]));
-        }
-        // Port 8700 is 0x21FC.
-        if fields.len() > 7 && fields[3] == "0A" && fields[1].ends_with(":21FC") {
-            report(format!("operator-listen {} uid={}", fields[1], fields[7]));
+    // Columns of /proc/net/tcp and tcp6: sl local remote st ... uid (index 7).
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let tcp = fs::read_to_string(table).unwrap_or_default();
+        for fields in tcp
+            .lines()
+            .skip(1)
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        {
+            // Port 8700 is 0x21FC.
+            if fields.len() > 7 && fields[3] == "0A" {
+                report(format!("tcp-listen {} uid={}", fields[1], fields[7]));
+            }
         }
     }
     // T section 3.5: only the miner user opens the attestation device and the

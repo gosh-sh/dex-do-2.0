@@ -138,22 +138,24 @@ pub fn build_bclst(umbnlst: &[u64]) -> Vec<u64> {
         return bclst;
     }
 
+    let mut previous_endpoints = [None; 3];
     for i in 0..(len - 1) {
         let dl = umbnlst[i] as i128;
         let dr = umbnlst[i + 1] as i128;
-        let bc_i = boost_coef_fp(dl, dr);
-        let mut bc: u64 = if bc_i <= 0 { 0 } else { bc_i as u64 };
-
         let width_i = dr - dl;
+        // The reference assigns exactly zero for a zero/nonpositive-width
+        // bucket. Avoid evaluating its unused integral (including the padded
+        // mamaboard levels); the nonzero formula and rounding are unchanged.
         if width_i <= 0 {
-            bc = 0;
-        } else {
-            let width: u128 = width_i as u128;
-            let one: u128 = 1u128 << 32;
-            let num: u128 = (bc as u128) * one;
-            bc = (num / width) as u64;
+            bclst.push(0);
+            continue;
         }
-        bclst.push(bc);
+        let bc_i = boost_coef_fp(dl, dr, &mut previous_endpoints);
+        let bc: u64 = if bc_i <= 0 { 0 } else { bc_i as u64 };
+        let width: u128 = width_i as u128;
+        let one: u128 = 1u128 << 32;
+        let num: u128 = (bc as u128) * one;
+        bclst.push((num / width) as u64);
     }
     bclst
 }
@@ -177,9 +179,14 @@ pub fn compute_rmv(
 /// The `compute_rmv` denominator `sum(taplst[j] * bclst[j])` in `i128`;
 /// `None` on overflow. Callers check the list lengths first.
 pub fn denominator(bclst: &[u64], taplst: &[u64]) -> Option<i128> {
-    bclst.iter().zip(taplst).try_fold(0i128, |d, (&b, &t)| {
-        d.checked_add((t as i128).checked_mul(b as i128)?)
-    })
+    // Each nonnegative u64×u64 product fits u128 exactly. With no
+    // cancellation, any product or partial sum outside i128 also makes the
+    // final sum outside i128; a u128 overflow is likewise an i128 overflow.
+    // Keep the original refusal/denominator, checking the signed bound once.
+    let total = bclst.iter().zip(taplst).try_fold(0u128, |d, (&b, &t)| {
+        d.checked_add(u128::from(t) * u128::from(b))
+    })?;
+    i128::try_from(total).ok()
 }
 
 /// The rest of `compute_rmv` for a precomputed denominator: the level is
@@ -209,73 +216,100 @@ fn horner_q32<const N: usize>(f_q32: i64, coeffs: &[i64; N]) -> i64 {
     acc
 }
 
-fn mul_fp_128(a: i128, b: i128) -> i128 {
+const fn mul_fp_128(a: i128, b: i128) -> i128 {
     (a * b) >> MV_FRAC_BITS
 }
-fn div_fp_128(a: i128, b: i128) -> i128 {
+const fn div_fp_128(a: i128, b: i128) -> i128 {
     (a << MV_FRAC_BITS) / b
 }
 fn add_fp_128(a: i128, b: i128) -> i128 {
     a + b
 }
 
-fn exp_fp(x_fp: i128) -> i128 {
+const fn exp_fp(x_fp: i128) -> i128 {
     let n = (x_fp >> MV_FRAC_BITS) as usize;
-    let f = x_fp & (ONE - 1);
+    let f = (x_fp & (ONE - 1)) as u64;
     let en = E_INT[n];
-    let mut term = ONE;
-    let mut sum = ONE;
-    for k in 1..=7 {
-        term = mul_fp_128(term, f); // f^k
-        term = div_fp_128(term, (k as i128) * ONE); // f^k / k!
-        sum = add_fp_128(sum, term);
+    // The fractional argument is < 2^32; every nonnegative term is
+    // <= 2^32, its product with f fits u64, and the sum is <= 8*2^32.
+    // In Q32, (term << 32)/(k << 32) is exactly term/k. Keep each
+    // multiplication and division's original truncation, including the final
+    // wide integer-part multiplication.
+    let mut term = ONE as u64;
+    let mut sum = term;
+    let mut k = 1u64;
+    while k <= 7 {
+        term = (term * f) >> MV_FRAC_BITS;
+        term /= k;
+        sum += term;
+        k += 1;
     }
-    mul_fp_128(en, sum)
+    mul_fp_128(en, sum as i128)
 }
 
-fn bc_integral_fp(bl: i128, br: i128, xl: i128, xr: i128, yd: i128, yu: i128, k: i128) -> i128 {
-    let dx = xr - xl;
-    let k_div = div_fp_128(k, dx);
-    let expk = exp_fp(k);
-    let term1 = mul_fp_128(
-        mul_fp_128(yu - yd, dx),
-        add_fp_128(
-            exp_fp(mul_fp_128(k_div, br - xl)),
-            -exp_fp(mul_fp_128(k_div, bl - xl)),
-        ),
-    );
-    let term2 = mul_fp_128(
-        mul_fp_128(k, br - bl),
-        add_fp_128(mul_fp_128(yd, expk), -yu),
-    );
-    div_fp_128(
-        add_fp_128(term1, term2),
-        mul_fp_128(k, add_fp_128(expk, -ONE)),
-    )
+// Only these three immutable curve segments are used. Precompute the
+// exact truncated constants once at compile time, and reuse the endpoint
+// exponential only when the next interval asks for the identical input.
+// This neither combines adjacent integrals nor changes any fixed-point floor.
+struct IntegralSegment {
+    xl: i128,
+    k: i128,
+    k_div: i128,
+    scale1: i128,
+    scale2: i128,
+    denominator: i128,
+}
+impl IntegralSegment {
+    const fn new(xl: i128, xr: i128, yd: i128, yu: i128, k: i128) -> Self {
+        let dx = xr - xl;
+        let expk = exp_fp(k);
+        Self {
+            xl,
+            k,
+            k_div: div_fp_128(k, dx),
+            scale1: mul_fp_128(yu - yd, dx),
+            scale2: mul_fp_128(yd, expk) - yu,
+            denominator: mul_fp_128(k, expk - ONE),
+        }
+    }
+
+    fn integral(&self, bl: i128, br: i128, last: &mut Option<(i128, i128)>) -> i128 {
+        let left = match *last {
+            Some((x, exp)) if x == bl => exp,
+            _ => exp_fp(mul_fp_128(self.k_div, bl - self.xl)),
+        };
+        let right = exp_fp(mul_fp_128(self.k_div, br - self.xl));
+        *last = Some((br, right));
+        let term1 = mul_fp_128(self.scale1, add_fp_128(right, -left));
+        let term2 = mul_fp_128(mul_fp_128(self.k, br - bl), self.scale2);
+        div_fp_128(add_fp_128(term1, term2), self.denominator)
+    }
 }
 
-fn boost_coef_fp(dl: i128, dr: i128) -> i128 {
+const SEG1: IntegralSegment = IntegralSegment::new(MV_X1, MV_X2, MV_Y1, MV_Y2, MV_K1);
+const SEG2: IntegralSegment = IntegralSegment::new(MV_X2, MV_X3, MV_Y2, MV_Y3, MV_K2);
+const SEG3: IntegralSegment = IntegralSegment::new(MV_X3, MV_X4, MV_Y3, MV_Y4, MV_K3);
+
+fn boost_coef_fp(dl: i128, dr: i128, last: &mut [Option<(i128, i128)>; 3]) -> i128 {
     let mut bc = 0i128;
     if (MV_X1..=MV_X2).contains(&dl) {
         if (MV_X1..=MV_X2).contains(&dr) {
-            bc = bc_integral_fp(dl, dr, MV_X1, MV_X2, MV_Y1, MV_Y2, MV_K1);
+            bc = SEG1.integral(dl, dr, &mut last[0]);
         } else if MV_X2 < dr && dr <= MV_X3 {
-            bc = bc_integral_fp(dl, MV_X2, MV_X1, MV_X2, MV_Y1, MV_Y2, MV_K1)
-                + bc_integral_fp(MV_X2, dr, MV_X2, MV_X3, MV_Y2, MV_Y3, MV_K2);
+            bc = SEG1.integral(dl, MV_X2, &mut last[0]) + SEG2.integral(MV_X2, dr, &mut last[1]);
         } else if MV_X3 < dr && dr <= MV_X4 {
-            bc = bc_integral_fp(dl, MV_X2, MV_X1, MV_X2, MV_Y1, MV_Y2, MV_K1)
-                + bc_integral_fp(MV_X2, MV_X3, MV_X2, MV_X3, MV_Y2, MV_Y3, MV_K2)
-                + bc_integral_fp(MV_X3, dr, MV_X3, MV_X4, MV_Y3, MV_Y4, MV_K3);
+            bc = SEG1.integral(dl, MV_X2, &mut last[0])
+                + SEG2.integral(MV_X2, MV_X3, &mut last[1])
+                + SEG3.integral(MV_X3, dr, &mut last[2]);
         }
     } else if MV_X2 < dl && dl <= MV_X3 {
         if MV_X2 < dr && dr <= MV_X3 {
-            bc = bc_integral_fp(dl, dr, MV_X2, MV_X3, MV_Y2, MV_Y3, MV_K2);
+            bc = SEG2.integral(dl, dr, &mut last[1]);
         } else if MV_X3 < dr && dr <= MV_X4 {
-            bc = bc_integral_fp(dl, MV_X3, MV_X2, MV_X3, MV_Y2, MV_Y3, MV_K2)
-                + bc_integral_fp(MV_X3, dr, MV_X3, MV_X4, MV_Y3, MV_Y4, MV_K3);
+            bc = SEG2.integral(dl, MV_X3, &mut last[1]) + SEG3.integral(MV_X3, dr, &mut last[2]);
         }
     } else if MV_X3 < dl && dl <= MV_X4 && MV_X3 < dr && dr <= MV_X4 {
-        bc = bc_integral_fp(dl, dr, MV_X3, MV_X4, MV_Y3, MV_Y4, MV_K3);
+        bc = SEG3.integral(dl, dr, &mut last[2]);
     }
     bc
 }

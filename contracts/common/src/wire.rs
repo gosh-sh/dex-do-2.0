@@ -18,13 +18,14 @@ pub struct Verified {
     /// The `effective_at` of the latest critical `nitro` change the
     /// verifier's code includes (K4, W3).
     pub nitro_epoch: u64,
+    pub module_wallet: Option<tee_market_api::wallet_account::WalletAuthorityRef>,
 }
 
 fn write_address(a: &Address, out: &mut Vec<u8>) {
-    out.extend_from_slice(b"{\"dapp_id\":");
-    write_hex(&a.dapp_id(), out);
-    out.extend_from_slice(b",\"account_id\":");
+    out.extend_from_slice(b"{\"account_id\":");
     write_hex(&a.account_id(), out);
+    out.extend_from_slice(b",\"dapp_id\":");
+    write_hex(&a.dapp_id(), out);
     out.push(b'}');
 }
 
@@ -48,32 +49,43 @@ pub fn platform_name(p: u8) -> &'static [u8] {
 /// `VerifiedTee v1` of the verifier core, as the AVM adapter serializes it.
 pub fn tee_json(tee: &TeeResult, hw: &[u8], key_type: &[u8], tcb_status: &[u8]) -> Vec<u8> {
     let mut o = Vec::with_capacity(600);
-    o.extend_from_slice(b"{\"v\":1,\"platform\":\"");
-    o.extend_from_slice(platform_name(tee.platform));
-    o.extend_from_slice(b"\",\"hw_identity\":{\"kind\":\"");
-    o.extend_from_slice(platform_name(tee.platform));
-    o.push(b'"');
+    o.extend_from_slice(b"{\"attestation_hash\":");
+    write_hex(&[0; 32], &mut o);
+    o.extend_from_slice(b",\"collateral_expires_at\":");
+    write_num(tee.collateral_expires_at, &mut o);
+    o.extend_from_slice(b",\"hw_identity\":{");
     match tee.platform {
         platform::SNP => {
-            o.extend_from_slice(b",\"chip_id\":");
+            o.extend_from_slice(b"\"chip_id\":");
             write_hex(hw, &mut o);
             o.extend_from_slice(b",\"key_type\":");
             json::write_str(key_type, &mut o);
+            o.extend_from_slice(b",\"kind\":");
+            json::write_str(platform_name(tee.platform), &mut o);
         }
         platform::TDX => {
+            o.extend_from_slice(b"\"fmspc\":");
+            write_hex(hw.get(16..).unwrap_or(&[]), &mut o);
+            o.extend_from_slice(b",\"kind\":");
+            json::write_str(platform_name(tee.platform), &mut o);
             o.extend_from_slice(b",\"ppid\":");
             write_hex(&hw[..hw.len().min(16)], &mut o);
-            o.extend_from_slice(b",\"fmspc\":");
-            write_hex(hw.get(16..).unwrap_or(&[]), &mut o);
         }
-        _ => {}
+        _ => {
+            o.extend_from_slice(b"\"kind\":");
+            json::write_str(platform_name(tee.platform), &mut o);
+        }
     }
-    o.extend_from_slice(b"},\"release_id\":");
-    write_hex(&tee.release_id, &mut o);
+    o.extend_from_slice(b"},\"key_manifest_hash\":");
+    write_hex(&[0; 32], &mut o);
     o.extend_from_slice(b",\"miner_pubkey\":");
     write_hex(&tee.miner_pubkey, &mut o);
-    o.extend_from_slice(b",\"key_manifest_hash\":");
-    write_hex(&[0; 32], &mut o);
+    o.extend_from_slice(b",\"platform\":");
+    json::write_str(platform_name(tee.platform), &mut o);
+    o.extend_from_slice(b",\"release_id\":");
+    write_hex(&tee.release_id, &mut o);
+    o.extend_from_slice(b",\"tcb_status\":");
+    json::write_str(tcb_status, &mut o);
     o.extend_from_slice(b",\"tool_keys\":{");
     if tee.wallet_ed25519.is_some() || tee.tls_spki_sha256.is_some() {
         o.extend_from_slice(b"\"seller\":{");
@@ -92,13 +104,7 @@ pub fn tee_json(tee: &TeeResult, hw: &[u8], key_type: &[u8], tcb_status: &[u8]) 
         }
         o.push(b'}');
     }
-    o.extend_from_slice(b"},\"tcb_status\":");
-    json::write_str(tcb_status, &mut o);
-    o.extend_from_slice(b",\"collateral_expires_at\":");
-    write_num(tee.collateral_expires_at, &mut o);
-    o.extend_from_slice(b",\"attestation_hash\":");
-    write_hex(&[0; 32], &mut o);
-    o.push(b'}');
+    o.extend_from_slice(b"},\"v\":1}");
     o
 }
 
@@ -169,23 +175,23 @@ pub fn read_tee(v: &Value, sha256: impl Fn(&[u8]) -> Hash) -> Option<TeeResult> 
 /// The owner binding as contracts/tee-verifier reads and forwards it: nine
 /// fields, `binding_hash` = SHA-256 of `b.preimage()`.
 pub fn binding_json(b: &OwnerBinding, binding_hash: &Hash, out: &mut Vec<u8>) {
-    out.extend_from_slice(b"{\"v\":1,\"network\":");
+    out.extend_from_slice(b"{\"binding_hash\":");
+    write_hex(binding_hash, out);
+    out.extend_from_slice(b",\"miner_pubkey\":");
+    write_hex(&b.miner_pubkey, out);
+    out.extend_from_slice(b",\"miner_sig\":");
+    write_hex(&b.miner_sig, out);
+    out.extend_from_slice(b",\"network\":");
     write_hex(&b.network, out);
+    out.extend_from_slice(b",\"nonce\":");
+    write_hex(&b.nonce, out);
     out.extend_from_slice(b",\"owner_contract\":");
     write_address(&b.owner_contract, out);
     out.extend_from_slice(b",\"owner_pubkey\":");
     write_hex(&b.owner_pubkey, out);
-    out.extend_from_slice(b",\"miner_pubkey\":");
-    write_hex(&b.miner_pubkey, out);
-    out.extend_from_slice(b",\"nonce\":");
-    write_hex(&b.nonce, out);
-    out.extend_from_slice(b",\"binding_hash\":");
-    write_hex(binding_hash, out);
     out.extend_from_slice(b",\"owner_sig\":");
     write_hex(&b.owner_sig, out);
-    out.extend_from_slice(b",\"miner_sig\":");
-    write_hex(&b.miner_sig, out);
-    out.push(b'}');
+    out.extend_from_slice(b",\"v\":1}");
 }
 
 fn read_binding(v: &Value) -> Option<(OwnerBinding, Hash)> {
@@ -228,38 +234,64 @@ pub fn verified_body(
     nitro_epoch: u64,
 ) -> Vec<u8> {
     let mut o = Vec::with_capacity(1_200);
-    o.extend_from_slice(b"{\"tee\":");
-    o.extend_from_slice(tee_json);
-    o.extend_from_slice(b",\"submitter\":");
-    write_address(submitter, &mut o);
-    o.extend_from_slice(b",\"binding\":");
+    o.extend_from_slice(b"{\"binding\":");
     binding_json(binding, binding_hash, &mut o);
-    o.extend_from_slice(b",\"evidence\":\"");
-    o.extend_from_slice(evidence_name(evidence));
-    o.extend_from_slice(b"\",\"expires_at\":");
+    o.extend_from_slice(b",\"evidence\":");
+    json::write_str(evidence_name(evidence), &mut o);
+    o.extend_from_slice(b",\"expires_at\":");
     write_num(expires_at, &mut o);
     o.extend_from_slice(b",\"nitro_epoch\":");
     write_num(nitro_epoch, &mut o);
+    o.extend_from_slice(b",\"submitter\":");
+    write_address(submitter, &mut o);
+    o.extend_from_slice(b",\"tee\":");
+    o.extend_from_slice(tee_json);
     o.push(b'}');
     k1::abi_bytes(&o)
 }
 
 pub fn read_verified(body: &[u8], sha256: impl Fn(&[u8]) -> Hash) -> Option<Verified> {
     let v = json::abi(body)?;
-    let [tee, submitter, binding, ev, expires, epoch] = v.fields([
-        "tee",
-        "submitter",
-        "binding",
-        "evidence",
-        "expires_at",
-        "nitro_epoch",
-    ])?;
+    let ([tee, submitter, binding, ev, expires, epoch], module_wallet) = if let Some(fields) = v
+        .fields([
+            "tee",
+            "submitter",
+            "binding",
+            "evidence",
+            "expires_at",
+            "nitro_epoch",
+        ]) {
+        (fields, None)
+    } else {
+        let [tee, submitter, binding, ev, expires, epoch, reference] = v.fields([
+            "tee",
+            "submitter",
+            "binding",
+            "evidence",
+            "expires_at",
+            "nitro_epoch",
+            "module_wallet",
+        ])?;
+        let [id, generation] = reference.fields(["wallet_id", "generation"])?;
+        (
+            [tee, submitter, binding, ev, expires, epoch],
+            Some(tee_market_api::wallet_account::WalletAuthorityRef {
+                wallet_id: id.hex()?,
+                generation: generation.num()?,
+            }),
+        )
+    };
     let evidence = match ev.str()? {
         b"none" => evidence::NONE,
         b"vlek" => evidence::VLEK,
         b"module" => evidence::MODULE,
         _ => return None,
     };
+    if module_wallet.is_some_and(|m| {
+        evidence != evidence::MODULE || m.wallet_id == [0; 32] || m.generation == 0
+    }) {
+        return None;
+    }
     let (binding, binding_hash) = read_binding(binding)?;
     Some(Verified {
         tee: read_tee(tee, sha256)?,
@@ -269,23 +301,24 @@ pub fn read_verified(body: &[u8], sha256: impl Fn(&[u8]) -> Hash) -> Option<Veri
         evidence,
         expires_at: expires.num()?,
         nitro_epoch: epoch.num()?,
+        module_wallet,
     })
 }
 
 /// Body of `tee.admit` (#2, V10).
 pub fn admit_body(release_id: &Hash, measurements: &[u8], csp_ids: &[u8], module: bool) -> Vec<u8> {
     let mut o = Vec::with_capacity(measurements.len() + csp_ids.len() + 120);
-    o.extend_from_slice(b"{\"release_id\":");
-    write_hex(release_id, &mut o);
+    o.extend_from_slice(b"{\"csp_ids\":");
+    o.extend_from_slice(if csp_ids.is_empty() { b"[]" } else { csp_ids });
     o.extend_from_slice(b",\"measurements\":");
     o.extend_from_slice(measurements);
-    o.extend_from_slice(b",\"csp_ids\":");
-    o.extend_from_slice(if csp_ids.is_empty() { b"[]" } else { csp_ids });
     o.extend_from_slice(if module {
-        b",\"module\":true}"
+        b",\"module\":true,\"release_id\":"
     } else {
-        b",\"module\":false}"
+        b",\"module\":false,\"release_id\":"
     });
+    write_hex(release_id, &mut o);
+    o.push(b'}');
     k1::abi_bytes(&o)
 }
 
@@ -325,4 +358,54 @@ pub fn read_handover(body: &[u8]) -> Option<HandoverArgs> {
         ciphertext: json::hex_vec(ciphertext)?,
         miner_sig: miner_sig.hex()?,
     })
+}
+
+#[cfg(test)]
+mod ordered_output_tests {
+    use super::*;
+
+    #[test]
+    fn message_writers_emit_ordered_objects_recursively() {
+        let binding = OwnerBinding {
+            network: [1; 32],
+            owner_contract: Address::new([2; 32], [3; 32]),
+            owner_pubkey: [4; 32],
+            miner_pubkey: [5; 32],
+            nonce: [6; 32],
+            owner_sig: [7; 64],
+            miner_sig: [8; 64],
+        };
+        for platform in [platform::SNP, platform::TDX, platform::NITRO] {
+            let tee = TeeResult {
+                platform,
+                hw_identity: [0; 32],
+                release_id: [9; 32],
+                miner_pubkey: [5; 32],
+                collateral_expires_at: 123,
+                wallet_ed25519: Some([10; 32]),
+                tls_spki_sha256: Some([11; 32]),
+            };
+            let raw = tee_json(&tee, &[12; 64], b"vlek", b"UpToDate");
+            assert!(json::parse_ordered(&raw).is_some());
+            let encoded = verified_body(
+                &raw,
+                &binding.owner_contract,
+                &binding,
+                &[13; 32],
+                evidence::VLEK,
+                123,
+                0,
+            );
+            assert!(json::abi(&encoded).is_some());
+        }
+        for module in [false, true] {
+            assert!(json::abi(&admit_body(
+                &[1; 32],
+                br#"{"a":1,"b":2}"#,
+                br#"["cloud-a"]"#,
+                module,
+            ))
+            .is_some());
+        }
+    }
 }

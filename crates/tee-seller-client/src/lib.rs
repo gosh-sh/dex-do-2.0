@@ -15,25 +15,35 @@ mod sdk_tests;
 #[cfg(test)]
 mod tests;
 mod vendor;
+#[cfg(test)]
+mod vendor_answer_tests;
 
 pub use operator::{config_request, secret_request, Answer, Https, Operator, OperatorApi};
-pub use vendor::ChipVendor;
+pub use vendor::{lists_end, ChipVendor};
 
 use async_trait::async_trait;
+use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tee_miner_provider_api::daughter_locator::{FIRST_PORT, LAST_PORT};
 use tee_miner_verifier::{Collateral, EvidenceEnvelope};
 use tee_seller::{
-    method_id, policy_opening::policy_opening, tariff, Chain, ChainUpdate, Event, WalletCall,
+    address,
+    network::{code::Selected, seed},
+    policy_opening::policy_opening,
+    Chain, ChainUpdate, Event, WalletCall,
 };
 use tokio::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-/// The port of the `address` of `config`, which buyers reach (P2, T §14 step 1).
+/// The ports of a machine without launch data (T §3.4): the operator API's, and the one that its
+/// release maps for buyers.
+const OPERATOR_PORT: u16 = 8700;
 const BUYER_PORT: u16 = 8701;
 /// The verifier contract's method of V4 (V10).
 const PREPARE: &str = "tee.prepare_collateral";
@@ -64,12 +74,18 @@ pub enum Failure {
 impl Failure {
     /// The failure `text` of an HTTP answer with `status`.
     fn of(status: reqwest::StatusCode, text: String) -> Self {
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        if unanswered(status.as_u16()) {
             return Self::Transient(text);
         }
         Self::Final(text)
     }
 }
+
+/// An HTTP answer that leaves the outcome of the request unknown.
+pub(crate) fn unanswered(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
 impl From<String> for Failure {
     fn from(text: String) -> Self {
         Self::Final(text)
@@ -92,9 +108,9 @@ impl From<Failure> for String {
 #[async_trait]
 pub trait Miner: Send + Sync {
     /// T §9.3: the evidence for `nonce`, or `None` while the miner answers `503 not_ready`.
-    async fn attest(&self, ip: IpAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure>;
+    async fn attest(&self, api: SocketAddr, nonce: [u8; 32]) -> Result<Option<Value>, Failure>;
     /// T §9.4: `config` as the seller's tool data `seller/config`.
-    async fn config(&self, ip: IpAddr, config: &[u8]) -> Result<(), Failure>;
+    async fn config(&self, api: SocketAddr, config: &[u8]) -> Result<(), Failure>;
 }
 
 /// P2: the collateral of the report in `evidence` from its chip vendor, in the form of V10.
@@ -104,6 +120,7 @@ pub trait Vendor: Send + Sync {
 }
 
 /// The inputs of the client.
+#[derive(Clone)]
 pub struct Seller {
     /// The seller wallet, and its key in the network's standard wallet format, which signs the
     /// wallet's `send` (W1).
@@ -121,50 +138,110 @@ pub struct Seller {
     pub order: u64,
     /// P2: the `models` of `config`, which the seller sets.
     pub models: Value,
-    /// P2: the machine's address that the API of the cloud provider returns for a VLEK placement
-    /// (O §6.6), which has no deployment module and no `deploy.success`; else `None`.
-    pub address: Option<IpAddr>,
+    /// P2: the address that the API of the cloud provider returns for a VLEK placement (O §6.6),
+    /// with the operator API's port 8700; it has no deployment module and no `deploy.success`.
+    /// Else `None`.
+    pub address: Option<SocketAddr>,
     /// K4, T §15: the exact public executable of the verifier from the approved release, the
-    /// `verifier.wasm` that the seller program also opens; without it no selection has its opening.
+    /// `verifier.wasm`, for a selection whose code the network does not give.
     pub verifier_wasm: Option<Vec<u8>>,
 }
 
+/// P19: why a call whose execution the chain ruled out goes out again.
+const NEVER_RAN: &str = "the wallet never executed nonce";
+
 impl Seller {
-    /// K4: the `effective_at` of the `tee.policy.v1` record of the selection `data`, opened from
-    /// the approved executable whose BLAKE3 is the selection's `code_hash`; `None` without it.
-    fn effective_at(&self, data: &Value) -> Option<u64> {
-        let code_hash: [u8; 32] = hex::decode(data["code_hash"].as_str()?)
+    // M P19: a later send or expiry prompts a native check. Silence alone proves nothing.
+    async fn refusal(
+        &self,
+        chain: &dyn Chain,
+        nonce: u64,
+        to: &[u8; 64],
+        block_ms: u64,
+        numbers: &WalletNonce,
+        queued: Option<&(String, String)>,
+    ) -> Option<String> {
+        if (numbers.observed.load(Ordering::Relaxed) > nonce
+            || block_ms / 1000 > tee_seller::expire_at(nonce))
+            && chain.never_ran(&self.wallet, nonce, to).await
+        {
+            return Some(format!("{NEVER_RAN} {nonce}"));
+        }
+        let (node, hash) = queued?;
+        chain.message_status(node, hash).await
+    }
+
+    /// K4: the `effective_at` of the `tee.policy.v1` record of the selection `event`, opened from
+    /// the executable whose BLAKE3 is the selection's `code_hash`; `None` without it.
+    async fn effective_at(&self, chain: &dyn Chain, event: &Event) -> Option<u64> {
+        let code_hash: [u8; 32] = hex::decode(event.data["code_hash"].as_str()?)
             .ok()?
             .try_into()
             .ok()?;
-        let opening = policy_opening(self.verifier_wasm.as_deref()?, &code_hash)?;
+        let selected = Selected::of(&event.data, event.block_time)?;
+        let code = chain.selected_code(event.source, selected).await;
+        let code = code.as_deref().or(self.verifier_wasm.as_deref())?;
+        let opening = policy_opening(code, &code_hash)?;
         Some(opening.effective_at)
     }
 
-    /// V10: an event `name` of the Nitro verifier contract about the owner's order.
-    fn of_order(&self, event: &Event, name: &str) -> bool {
+    /// V10: an event `name` of the Nitro verifier contract about the owner's `order`.
+    fn of_order(&self, event: &Event, name: &str, order: u64) -> bool {
         let data = &event.data;
         event.source == self.nitro
             && event.name == name
-            && data["order"].as_u64() == Some(self.order)
+            && data["order"].as_u64() == Some(order)
             && data["wallet"] == hex::encode(self.wallet)
             && data["operator"] == hex::encode(self.operator)
     }
 
-    /// V10: the machine's address in the `deploy.success` of the owner's order, an IPv4 or IPv6
-    /// literal in ASCII.
-    fn machine(&self, event: &Event) -> Option<IpAddr> {
-        if !self.of_order(event, "deploy.success") {
+    /// Why `miner` at `self.address` is replaced, as the wallet's `events` in their order prove it. A
+    /// request without an answer proves nothing.
+    fn replaced(&self, miner: Option<[u8; 32]>, events: &[Event]) -> Option<&'static str> {
+        // P3: another key follows the one of this miner; a handed over key stays the same.
+        let miner = json!(miner.map(hex::encode));
+        let mut registered = events
+            .iter()
+            .filter(|e| e.source == self.wallet && e.name == "tee.registration_v2")
+            .map(|e| e.data["miner_pubkey"] == miner);
+        if registered.clone().next_back() == Some(false) && registered.any(|own| own) {
+            return Some(operator::REGISTERED);
+        }
+        // W6, V10: the wallet's next machine is on the same server, whatever its port. After one on
+        // another server the keys can have moved there (T §6.2).
+        let later = |e: &&Event| {
+            let order = e.data["order"].as_u64().unwrap_or(0);
+            order > self.order && self.of_order(e, "deploy.success", order)
+        };
+        let next = events.iter().filter(|_| self.order > 0).filter(later);
+        let next = next.min_by_key(|e| e.data["order"].as_u64())?;
+        let key = SigningKey::from_bytes(&*seed(&self.wallet_key).ok()?);
+        let at = self.opened(&key, next)?;
+        (at.ip() == self.address?.ip()).then_some(operator::REPLACED)
+    }
+
+    /// V10: the machine's address in the `deploy.success` of the owner's order, which the seller
+    /// wallet's `key` opens. An event from before the addresses were encrypted has none. Once it was
+    /// read (`delivered`), a recheck of the machine brings the address, with order 0 (T §22.6).
+    fn machine(&self, key: &SigningKey, delivered: &mut bool, event: &Event) -> Option<SocketAddr> {
+        let order = if *delivered { 0 } else { self.order };
+        if !self.of_order(event, "deploy.success", order) {
             return None;
         }
-        let address = hex::decode(event.data["address"].as_str()?).ok()?;
-        String::from_utf8(address).ok()?.parse().ok()
+        *delivered = true;
+        self.opened(key, event)
+    }
+
+    /// V10: the machine's address in the box of a `deploy.success`, which the wallet's `key` opens.
+    fn opened(&self, key: &SigningKey, event: &Event) -> Option<SocketAddr> {
+        let sealed = hex::decode(event.data["address"].as_str()?).ok()?;
+        address::open(key, address::ANSWER, &self.wallet, &sealed)
     }
 
     /// W6, T §16: the log line of an attempt summary `deploy.result` of the owner's order, with its
     /// statuses and its error code, the zero-padded ASCII `code` of V10.
     fn summary(&self, event: &Event) -> Option<String> {
-        if !self.of_order(event, "deploy.result") {
+        if !self.of_order(event, "deploy.result", self.order) {
             return None;
         }
         let data = &event.data;
@@ -179,9 +256,10 @@ impl Seller {
     }
 }
 
-/// The client of the vendors and of the operator API: HTTPS only, without redirects or a proxy.
+/// The client of the vendors and of the operator API: HTTPS only, without redirects or a proxy. A
+/// request has no time limit; a peer that is gone breaks its connection (TCP keep-alive).
 fn https_client() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    tee_miner_provider_api::watched_client()
         .use_rustls_tls()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -215,14 +293,70 @@ pub async fn run_with(
 #[derive(Default)]
 pub(crate) struct WalletNonce {
     last: AtomicU64,
+    observed: AtomicU64,
+    replacement: std::sync::Mutex<Option<Zeroizing<Vec<u8>>>>,
+    /// T §9.4: whether the miner has accepted the key that `key` gives.
+    held: AtomicBool,
     pub(crate) sending: tokio::sync::Mutex<()>,
+    /// M 3.1: how many waits for the effect of a message of this client run.
+    waits: std::sync::Mutex<usize>,
+}
+
+/// M 3.1: a wait for the effect of a message of this client, for which the events are read once per
+/// block production time instead of every 5 s.
+pub(crate) struct Hurry<'a>(&'a dyn Chain, &'a WalletNonce);
+
+impl<'a> Hurry<'a> {
+    pub(crate) fn of(chain: &'a dyn Chain, wallet: &'a WalletNonce) -> Self {
+        *wallet.waits.lock().unwrap() += 1;
+        chain.waiting_for_effect(true);
+        Self(chain, wallet)
+    }
+}
+
+impl Drop for Hurry<'_> {
+    fn drop(&mut self) {
+        let mut waits = self.1.waits.lock().unwrap();
+        *waits -= 1;
+        self.0.waiting_for_effect(*waits > 0);
+    }
 }
 
 impl WalletNonce {
+    // M 3.1 keeps the original response recipient in Seller. Only new Wallet calls
+    // use a replacement operational key.
+    fn key(&self, seller: &Seller) -> Zeroizing<Vec<u8>> {
+        self.replacement
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap_or(&seller.wallet_key)
+            .clone()
+    }
+    async fn signing_key(
+        &self,
+        seller: &Seller,
+        chain: &dyn Chain,
+    ) -> Result<Zeroizing<Vec<u8>>, sdk::Error> {
+        let key = self.key(seller);
+        let (_, current) = chain
+            .wallet_binding(seller.wallet)
+            .await
+            .map_err(sdk::Error::Unavailable)?;
+        let signer = chain.wallet_public_key(&key).map_err(sdk::Error::Invalid)?;
+        if current != Some(signer) {
+            return Err(sdk::Error::Unavailable(
+                "seller Wallet operational key cleared or replaced".into(),
+            ));
+        }
+        Ok(key)
+    }
+
     fn observe(&self, events: &[Event], wallet: &[u8; 64]) {
         for event in events {
             if event.source == *wallet && event.name == "tee.wallet.sent" {
                 if let Some(nonce) = event.data["nonce"].as_u64() {
+                    self.observed.fetch_max(nonce, Ordering::Relaxed);
                     self.last.fetch_max(nonce, Ordering::Relaxed);
                 }
             }
@@ -236,6 +370,21 @@ impl WalletNonce {
             .ok()
             .and_then(next)
     }
+}
+
+/// P2: where the seller program listens for buyers on the machine with its operator API at `api`:
+/// on a port that follows from `api`, so that a new start of the client does not move it, or on the
+/// one that the release of a machine without launch data maps.
+fn buyer_address(api: SocketAddr) -> SocketAddr {
+    let mut port = BUYER_PORT;
+    if api.port() != OPERATOR_PORT {
+        let digest = Sha256::digest(format!("tee-market/buyer-port\0{api}"));
+        let number = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
+        port = FIRST_PORT + (number % u64::from(LAST_PORT - FIRST_PORT)) as u16;
+        // One port less than there are, because the API's own port is left out.
+        port += u16::from(port >= api.port());
+    }
+    SocketAddr::new(api.ip(), port)
 }
 
 /// `run_with` that passes the new events of each chain read and that read's block time in
@@ -263,39 +412,50 @@ pub(crate) async fn run_observed(
         wallet,
     };
     // P2: the machine of the owner's order, or the address that the cloud provider's API returns.
-    let ip = match seller.address {
-        Some(ip) => ip,
-        None => loop {
-            if let Some(ip) = seller.machine(&client.next().await) {
-                break ip;
+    let api = match seller.address {
+        Some(api) => api,
+        None => {
+            // M 3.1: the paid order's delivery is awaited as the effect of an own message.
+            let _order = Hurry::of(chain, wallet);
+            let key = SigningKey::from_bytes(&*seed(&seller.wallet_key)?);
+            let mut delivered = false;
+            loop {
+                if let Some(api) = seller.machine(&key, &mut delivered, &client.next().await) {
+                    break api;
+                }
             }
-        },
+        }
     };
+    let buyers = buyer_address(api);
     if input == CollateralInput::Raw {
         // P2: the original collateral, refreshed after each registration and policy selection.
-        let mut supplied = client.collateral(ip).await?;
-        client.config(ip, json!({"collateral":supplied})).await?;
+        let mut supplied = client.collateral(api).await?;
+        let config = json!({"collateral":supplied});
+        client.config(api, buyers, config).await?;
         loop {
             let event = client.next().await;
-            let registration = event.source == seller.wallet && event.name == "tee.registration";
+            let registration = event.source == seller.wallet && event.name == "tee.registration_v2";
             let policy = event.source == seller.verifier && event.name == CODE_SELECTED;
             if registration || policy {
-                let fresh = client.collateral(ip).await?;
+                let fresh = client.collateral(api).await?;
                 if fresh != supplied {
-                    client.config(ip, json!({"collateral":fresh})).await?;
+                    let config = json!({"collateral":fresh});
+                    client.config(api, buyers, config).await?;
                     supplied = fresh;
                 }
             }
         }
     }
-    let mut entry = client.prepare(ip).await?;
+    let mut entry = client.prepare(api).await?;
     client
-        .config(ip, json!({"cache_key":hex::encode(entry.0)}))
+        .config(api, buyers, json!({"cache_key":hex::encode(entry.0)}))
         .await?;
     // K3: the recorded retirement cutoff of each release read.
     let mut retire_at = HashMap::new();
     // K4, V4: the opened `effective_at` of the latest selection, while it is still to come.
     let mut due = None;
+    // K4: the latest selection until its executable is read.
+    let mut unopened: Option<Event> = None;
     loop {
         let event = client.next().await;
         let data = &event.data;
@@ -317,12 +477,16 @@ pub(crate) async fn run_observed(
         // is in force: at once, or at its opened later `effective_at`.
         let selected = event.source == seller.verifier && event.name == CODE_SELECTED;
         if selected {
-            due = seller
-                .effective_at(data)
-                .filter(|at| *at > event.block_time);
+            (due, unopened) = (None, Some(event.clone()));
+        }
+        if let Some(selection) = &unopened {
+            if let Some(at) = seller.effective_at(chain, selection).await {
+                due = Some(at).filter(|at| *at > selection.block_time);
+                unopened = None;
+            }
         }
         if !selected && !effective {
-            if event.source != seller.wallet || event.name != "tee.registration" {
+            if event.source != seller.wallet || event.name != "tee.registration_v2" {
                 continue;
             }
             let (Some(issued_at), Some(expires_at)) =
@@ -336,10 +500,10 @@ pub(crate) async fn run_observed(
                 continue;
             }
         }
-        let next = client.prepare(ip).await?;
+        let next = client.prepare(api).await?;
         if next.0 != entry.0 {
             client
-                .config(ip, json!({"cache_key":hex::encode(next.0)}))
+                .config(api, buyers, json!({"cache_key":hex::encode(next.0)}))
                 .await?;
         }
         entry = next;
@@ -379,9 +543,9 @@ async fn read_chain(chain: &dyn Chain) -> ChainUpdate {
 
 /// The pauses between failures in a row: 1 s, then each 1 s longer.
 #[derive(Default)]
-struct Pause(Duration);
+pub struct Pause(Duration);
 impl Pause {
-    async fn next(&mut self) {
+    pub async fn next(&mut self) {
         self.0 += Duration::from_secs(1);
         tokio::time::sleep(self.0).await;
     }
@@ -456,12 +620,12 @@ impl Client<'_> {
 
     /// P2, V4: prepares the vendor's newest collateral of the machine's report through the seller
     /// wallet until the verifier contract has its entry, and gives the key and expiry.
-    async fn prepare(&mut self, ip: IpAddr) -> Result<([u8; 32], u64), String> {
+    async fn prepare(&mut self, api: SocketAddr) -> Result<([u8; 32], u64), String> {
         // P2, K4: the events read meanwhile that are not the call's own outcome, which the
         // caller then reads in their order (policy selections, registrations, retirements).
         let mut kept = Vec::new();
         loop {
-            let evidence = self.evidence(ip).await?;
+            let evidence = self.evidence(api).await?;
             let envelope = serde_json::from_value(evidence.clone())
                 .map_err(|_| "the miner's evidence is malformed")?;
             let collateral = self.fetch(&envelope).await?;
@@ -526,8 +690,8 @@ impl Client<'_> {
     }
 
     /// P2, V10: the original public collateral of the machine's fresh report.
-    async fn collateral(&mut self, ip: IpAddr) -> Result<Value, String> {
-        let evidence = self.evidence(ip).await?;
+    async fn collateral(&mut self, api: SocketAddr) -> Result<Value, String> {
+        let evidence = self.evidence(api).await?;
         let envelope =
             serde_json::from_value(evidence).map_err(|_| "the miner's evidence is malformed")?;
         let collateral = self.fetch(&envelope).await?;
@@ -536,12 +700,12 @@ impl Client<'_> {
 
     /// T §9.3, §14 step 3: the miner's evidence for a fresh nonce, asked again after the next chain
     /// read while the miner answers `503 not_ready`.
-    async fn evidence(&mut self, ip: IpAddr) -> Result<Value, String> {
+    async fn evidence(&mut self, api: SocketAddr) -> Result<Value, String> {
         let mut nonce = [0; 32];
         OsRng.fill_bytes(&mut nonce);
         let mut pause = Pause::default();
         loop {
-            match self.miner.attest(ip, nonce).await {
+            match self.miner.attest(api, nonce).await {
                 Ok(Some(evidence)) => return Ok(evidence),
                 Ok(None) => self.read().await,
                 Err(failure) => self.pass(failure, &mut pause).await?,
@@ -580,47 +744,73 @@ impl Client<'_> {
         call: &WalletCall,
         kept: &mut Vec<Event>,
     ) -> Result<Result<([u8; 32], u64), Event>, String> {
+        let fuel = tee_seller::message_fuel(call.method_id(), &[]);
+        let cost = call.cost_with_fuel(fuel).map_err(|e| e.to_string())?;
+        let mut warned = false;
         let wallet = hex::encode(self.seller.wallet);
         let verifier = hex::encode(self.seller.verifier);
         // P2: the block of a send that the node did not take, which a newer block must follow.
         let mut untaken = 0;
         'send: loop {
+            let mut own = Some(Hurry::of(self.chain, self.wallet));
             // W1, P13: the ingress nonce strictly increases above the client's clock, which a chain
             // read right before each nonce sets.
             self.read().await;
             while self.block_ms <= untaken {
                 self.read().await;
             }
-            // V4: a wallet that cannot attach the call's fixed value consumes the message and sends
-            // nothing, so no event would answer it. An unknown balance does not hold the call.
-            let needed = tariff(method_id(PREPARE)) + call.value;
-            let mut short = None;
-            while let Some(held) = self
-                .chain
-                .wallet_balance(self.seller.wallet)
-                .await
-                .filter(|held| *held < needed)
-            {
-                if short.replace(held) != Some(held) {
+            // V4: a wallet that cannot fund the entire send consumes the message and sends
+            // nothing, so no event would answer it. Read the wallet again after each update.
+            loop {
+                let short = self.chain.wallet_shortfall(self.seller.wallet, cost);
+                let (needed, held) = match short.await {
+                    Ok(None) => break,
+                    Ok(Some(short)) => short,
+                    // Without an answer the funds are not known: they are read again.
+                    Err(error) => {
+                        eprintln!("the seller wallet was not read: {error}");
+                        self.read().await;
+                        continue;
+                    }
+                };
+                if !warned {
+                    warned = true;
                     println!(
-                        "{PREPARE} waits for funds: the seller wallet holds {held} of the {needed} \
-                         SHELL base units that it attaches"
+                        "{PREPARE} waits for funds: the seller wallet lacks {} SHELL base units",
+                        needed - held
                     );
                 }
+                own = None;
                 self.read().await;
             }
+            own.get_or_insert_with(|| Hurry::of(self.chain, self.wallet));
             let sending = self.wallet.sending.lock().await;
             let nonce = self
                 .wallet
                 .next(self.clock_ms())
                 .ok_or("the wallet nonce overflows")?;
-            let key = &self.seller.wallet_key;
+            let key = match self.wallet.signing_key(self.seller, self.chain).await {
+                Ok(key) => key,
+                Err(error) => {
+                    drop(sending);
+                    drop(own);
+                    eprintln!("Seller Wallet signing paused: {error:?}");
+                    self.read().await;
+                    continue;
+                }
+            };
             // P19: a send without the node's refusal may still run, so its outcome decides it.
-            let submitted = self.chain.wallet_send(key, nonce, call.clone()).await;
+            let submitted = self
+                .chain
+                .wallet_send_with_fuel(&key, nonce, call.clone(), fuel)
+                .await;
             drop(sending);
             let queued = match submitted {
                 Err(tee_seller::SendError::Refused(error)) => {
-                    // P2: sent again at the first newer block.
+                    // P2, P19: a new nonce can repair only replay or expiry.
+                    if !tee_seller::retry_wallet_refusal(&error) {
+                        return Err(format!("{PREPARE} of nonce {nonce} was refused: {error}"));
+                    }
                     println!("{PREPARE} of nonce {nonce} was not sent: {error}");
                     untaken = self.block_ms;
                     continue;
@@ -635,13 +825,26 @@ impl Client<'_> {
             let mut sent = false;
             loop {
                 let Some(event) = self.pending.pop_front() else {
-                    // P19: a call without its outcome is never sent again on silence: absence of
-                    // its `tee.wallet.sent`, even past its expiry, does not prove non-execution.
-                    // Only the queuing node's answer that the message left its queue without
-                    // being consumed (AVM SDK `statuses-and-errors.md`) lets it go out again,
-                    // asked once per read of the event view.
-                    if let (false, Some((node, hash))) = (sent, &queued) {
-                        if let Some(error) = self.chain.message_status(node, hash).await {
+                    if !sent {
+                        if let Some(error) = self
+                            .seller
+                            .refusal(
+                                self.chain,
+                                nonce,
+                                &call.to,
+                                self.block_ms,
+                                self.wallet,
+                                queued.as_ref(),
+                            )
+                            .await
+                        {
+                            let retried = error.starts_with(NEVER_RAN)
+                                || tee_seller::retry_wallet_refusal(&error);
+                            if !retried {
+                                return Err(format!(
+                                    "{PREPARE} of nonce {nonce} was not consumed: {error}"
+                                ));
+                            }
                             println!("{PREPARE} of nonce {nonce} was not consumed: {error}");
                             untaken = self.block_ms;
                             continue 'send;
@@ -651,18 +854,13 @@ impl Client<'_> {
                     continue;
                 };
                 let (data, of_wallet) = (&event.data, event.source == self.seller.wallet);
-                if of_wallet && event.name == "tee.wallet.sent" {
-                    let of_nonce = data["nonce"].as_u64();
-                    if of_nonce == Some(nonce) && data["to"] == verifier {
-                        sent = true;
-                        continue;
-                    }
-                    if !sent && of_nonce > Some(nonce) {
-                        // W1: a higher nonce of the wallet first, so the call can no longer run.
-                        println!("{PREPARE} of nonce {nonce} can no longer run: sent again");
-                        kept.push(event);
-                        break;
-                    }
+                if of_wallet
+                    && event.name == "tee.wallet.sent"
+                    && data["nonce"].as_u64() == Some(nonce)
+                    && data["to"] == verifier
+                {
+                    sent = true;
+                    continue;
                 } else if sent
                     && event.source == self.seller.verifier
                     && event.name == "tee.collateral"
@@ -687,6 +885,9 @@ impl Client<'_> {
                         "{PREPARE} of nonce {nonce} was refused: status {}",
                         data["status"]
                     );
+                    if data["status"] == 31 {
+                        println!("release error: {PREPARE} ran out of its receiver reserve of {fuel} SHELL base units");
+                    }
                     return Ok(Err(event));
                 }
                 kept.push(event);
@@ -694,17 +895,21 @@ impl Client<'_> {
         }
     }
 
-    /// P2: `config` with the machine's address and its collateral input, the raw collateral or
+    /// P2: `config` with the address for `buyers` and its collateral input, the raw collateral or
     /// the entry's key.
-    async fn config(&mut self, ip: IpAddr, input: Value) -> Result<(), String> {
-        let mut config = json!({"address":SocketAddr::new(ip, BUYER_PORT).to_string(),
-            "models":self.seller.models});
+    async fn config(
+        &mut self,
+        api: SocketAddr,
+        buyers: SocketAddr,
+        input: Value,
+    ) -> Result<(), String> {
+        let mut config = json!({"address":buyers.to_string(),"models":self.seller.models});
         if let (Some(config), Some(input)) = (config.as_object_mut(), input.as_object()) {
             config.extend(input.clone());
         }
         let config = serde_json::to_vec(&config).map_err(|_| "config is not JSON")?;
         let mut pause = Pause::default();
-        while let Err(failure) = self.miner.config(ip, &config).await {
+        while let Err(failure) = self.miner.config(api, &config).await {
             self.pass(failure, &mut pause).await?;
         }
         Ok(())

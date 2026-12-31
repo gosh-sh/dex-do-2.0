@@ -9,7 +9,7 @@ use crate::{Error, Result};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, SocketAddr};
 
 /// Reads canonical bytes; every read demands the exact canonical form.
 pub struct Reader<'a> {
@@ -339,46 +339,32 @@ pub fn hex(o: &mut Vec<u8>, bytes: &[u8]) {
     o.push(b'"');
 }
 
-/// Interfaces §2 `Origin`: `https://` + the public IP literal + `:8700`;
-/// IPv4 in shortest dotted decimal, IPv6 in RFC 5952 form in brackets,
-/// never IPv4-mapped. Eligibility of the address is the client's and the
-/// measured service's check, not part of the syntax.
+/// Interfaces §2 `Origin`: `https://` + the public IP literal + `:` + the port
+/// 1024 to 65535; IPv4 in shortest dotted decimal, IPv6 in RFC 5952 form in
+/// brackets, never IPv4-mapped. Eligibility of the address is the client's and
+/// the measured service's check, not part of the syntax.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Origin(pub IpAddr);
+pub struct Origin(pub IpAddr, pub u16);
 
 const SCHEME: &str = "https://";
-const PORT: &str = ":8700";
 
 impl Origin {
     pub fn text(&self) -> String {
         let mut s = String::from(SCHEME);
         // Writing to a String does not fail.
-        let _ = match self.0 {
-            IpAddr::V4(a) => write!(s, "{a}"),
-            IpAddr::V6(a) => write!(s, "[{a}]"),
-        };
-        s.push_str(PORT);
+        let _ = write!(s, "{}", SocketAddr::new(self.0, self.1));
         s
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let host = text
+        let address: SocketAddr = text
             .strip_prefix(SCHEME)
-            .and_then(|t| t.strip_suffix(PORT))
+            .and_then(|t| t.parse().ok())
             .ok_or(Error::Malformed)?;
-        let ip = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-            Some(v6) => {
-                let a: Ipv6Addr = v6.parse().map_err(|_| Error::Malformed)?;
-                if a.to_ipv4_mapped().is_some() {
-                    return Err(Error::Malformed);
-                }
-                IpAddr::V6(a)
-            }
-            None => IpAddr::V4(host.parse::<Ipv4Addr>().map_err(|_| Error::Malformed)?),
-        };
-        let origin = Origin(ip);
-        // The one canonical spelling: shortest form, lowercase, compressed.
-        if origin.text() != text {
+        let origin = Origin(address.ip(), address.port());
+        let mapped = matches!(origin.0, IpAddr::V6(a) if a.to_ipv4_mapped().is_some());
+        // The one canonical spelling: shortest form, lowercase, compressed, no zone.
+        if mapped || origin.1 < 1024 || origin.text() != text {
             return Err(Error::Malformed);
         }
         Ok(origin)

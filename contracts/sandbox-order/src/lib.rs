@@ -1,22 +1,30 @@
 //! The independent Sandbox Order Contract of GOSH Sandbox §§2, 4 and 5: one
-//! customer-owned order in its own DApp, PENDING -> ACTIVE -> CLOSED or
-//! PENDING -> CLOSED.
+//! customer-owned order in its own DApp, AWAITING_FUNDING -> PENDING ->
+//! ACTIVE -> CLOSED, or customer cancellation before delivery.
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
 use alloc::vec::Vec;
 use avm_contract_sdk::*;
-use common::{addr, amount_of, avm, now, respond, shell, Out, Result, FUEL};
+#[cfg(test)]
+use common::FUEL;
+use common::{addr, amount_of, avm, now, respond, shell, Out, Result};
 use sandbox_records::crypto::{blake3, sha256, verify_strict};
 use sandbox_records::sbc3::{self, Carrier, Certificate};
+#[cfg(test)]
+use sandbox_records::OrderInit;
 use sandbox_records::{
-    AuthorizeOrder, Delivery, OrderInit, Record, SandboxReferral, SandboxRekey,
+    AuthorizeOrder, Delivery, OrderInitV2, Record, SandboxReferral, SandboxRekey,
     SandboxReleaseDaughter, Session,
 };
-use tee_market_api::{method, status, Address, PAYOUT_FEE, SHELL_CURRENCY_ID};
+use tee_market_api::{
+    method, status, Address, PAYOUT_FEE, SANDBOX_REFERRAL_FUEL, SANDBOX_REFERRAL_FUNDING,
+    SANDBOX_RELEASE_DAUGHTER_FUEL, SANDBOX_RELEASE_DAUGHTER_FUNDING, SHELL_CURRENCY_ID,
+};
 
 pub const CREATED: &str = "tee.sandbox.order_created";
+pub const FUNDED: &str = "tee.sandbox.order_funded";
 pub const DELIVERED: &str = "tee.sandbox.lease_delivered";
 pub const CLOSED: &str = "tee.sandbox.lease_closed";
 pub const RELEASE_REQUESTED: &str = "tee.sandbox.release_requested";
@@ -31,6 +39,7 @@ pub fn id(name: &str) -> u64 {
     u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
 }
 
+pub const SANDBOX_FUND: &str = "sandbox.fund";
 pub const SANDBOX_CLOSE: &str = "sandbox.close";
 pub const SANDBOX_SWEEP: &str = "sandbox.sweep";
 pub const SANDBOX_RELEASE_DAUGHTER: &str = "sandbox.release_daughter";
@@ -43,6 +52,8 @@ pub const PUBLICATION: u8 = 0;
 pub const PENDING: u8 = 1;
 pub const ACTIVE: u8 = 2;
 pub const CLOSED_PHASE: u8 = 3;
+/// V2 native deployment reserve is not lease principal.
+pub const AWAITING_FUNDING: u8 = 4;
 
 /// The order's state: the immutable facts of its funded init, including the
 /// one selected seller wallet and its K1 identity opening, and, after delivery,
@@ -67,7 +78,7 @@ pub struct State {
     /// Terms.referral_policy.covered.
     pub covered: bool,
     pub profile: sandbox_records::Profile,
-    pub minutes: u64,
+    pub seconds: u64,
     pub rent: u128,
     pub init_time: u64,
     /// Terms.seller_wallet: the only wallet whose delivery the order accepts.
@@ -104,8 +115,9 @@ pub const STATE_LEN: usize = 1
     + 8
     + 8
     + 8
-    + 3 * 32
-    + 1;
+    + 3 * 32;
+
+pub const CONFIGURED_STATE_LEN: usize = STATE_LEN + 36;
 
 /// One authorization entry: the digest and its refused byte (0 or 1).
 pub const AUTHORIZATION_LEN: usize = 33;
@@ -127,7 +139,7 @@ impl State {
         o.extend_from_slice(&self.profile.vcpu.to_le_bytes());
         o.extend_from_slice(&self.profile.ram_mib.to_le_bytes());
         o.extend_from_slice(&self.profile.disk_mib.to_le_bytes());
-        o.extend_from_slice(&self.minutes.to_le_bytes());
+        o.extend_from_slice(&self.seconds.to_le_bytes());
         o.extend_from_slice(&self.rent.to_le_bytes());
         o.extend_from_slice(&self.init_time.to_le_bytes());
         o.extend_from_slice(&self.seller_wallet);
@@ -138,8 +150,6 @@ impl State {
         o.extend_from_slice(&self.current_binding_sha256);
         o.extend_from_slice(&self.current_session_sha256);
         o.extend_from_slice(&self.current_spki_sha256);
-        // Read/drop the retired payment-receipt byte while preserving this state boundary.
-        o.push(0);
         for (a, refused) in &self.authorizations {
             o.extend_from_slice(a);
             o.push(u8::from(*refused));
@@ -147,11 +157,38 @@ impl State {
         o
     }
 
+    fn fixed_layout(b: &[u8]) -> Option<(usize, usize)> {
+        // The extra 36-byte anchor cannot be mistaken for an integral number
+        // of 33-byte authorizations. Preserve the legacy layout exactly.
+        let extra = b.len().checked_sub(STATE_LEN)?;
+        let vector_len = if extra.is_multiple_of(AUTHORIZATION_LEN) {
+            sbc3::VECTOR_LEN
+        } else if extra.checked_sub(36)?.is_multiple_of(AUTHORIZATION_LEN) {
+            sbc3::CONFIGURED_VECTOR_LEN
+        } else {
+            return None;
+        };
+        Some((STATE_LEN + vector_len - sbc3::VECTOR_LEN, vector_len))
+    }
+
+    /// Callback needs the original complete validation and authorization
+    /// count, not the owned rows. Decode the exact original fixed fields
+    /// with the typed parser and validate every fixed-width tail flag. Each
+    /// authorization digest is an unconstrained fixed hash in from_bytes.
+    fn callback_layout(b: &[u8]) -> Option<(usize, usize)> {
+        let (state_len, _) = Self::fixed_layout(b)?;
+        Self::from_bytes(b.get(..state_len)?)?;
+        let tail = b.get(state_len..)?;
+        if tail.chunks(AUTHORIZATION_LEN).any(|e| e[32] > 1) {
+            return None;
+        }
+        Some((state_len, tail.len() / AUTHORIZATION_LEN))
+    }
+
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        if b.len() < STATE_LEN
-            || !(b.len() - STATE_LEN).is_multiple_of(AUTHORIZATION_LEN)
-            || b[STATE_LEN..].chunks(AUTHORIZATION_LEN).any(|e| e[32] > 1)
-            || !matches!(b[0], PENDING | ACTIVE | CLOSED_PHASE)
+        let (state_len, vector_len) = Self::fixed_layout(b)?;
+        if b[state_len..].chunks(AUTHORIZATION_LEN).any(|e| e[32] > 1)
+            || !matches!(b[0], PENDING | ACTIVE | CLOSED_PHASE | AWAITING_FUNDING)
         {
             return None;
         }
@@ -174,13 +211,10 @@ impl State {
                 _ => None,
             }
         }
-        if !matches!(b[STATE_LEN - 1], 0 | 1) {
-            return None;
-        }
         Some(State {
             phase: b[0],
             network: a(take(32)),
-            vector: a(take(sbc3::VECTOR_LEN)),
+            vector: sbc3::Vector::parse(take(vector_len)).ok()?,
             customer_pubkey: a(take(32)),
             nonce: a(take(32)),
             init_hash: a(take(32)),
@@ -197,7 +231,7 @@ impl State {
                 ram_mib: u64::from_le_bytes(a(take(8))),
                 disk_mib: u64::from_le_bytes(a(take(8))),
             },
-            minutes: u64::from_le_bytes(a(take(8))),
+            seconds: u64::from_le_bytes(a(take(8))),
             rent: u128::from_le_bytes(a(take(16))),
             init_time: u64::from_le_bytes(a(take(8))),
             seller_wallet: a(take(64)),
@@ -208,7 +242,7 @@ impl State {
             current_binding_sha256: a(take(32)),
             current_session_sha256: a(take(32)),
             current_spki_sha256: a(take(32)),
-            authorizations: b[STATE_LEN..]
+            authorizations: b[state_len..]
                 .chunks(AUTHORIZATION_LEN)
                 .map(|e| (a(&e[..32]), e[32] == 1))
                 .collect(),
@@ -235,11 +269,17 @@ fn balance(input: &MessageInput<'_>) -> u128 {
     amount_of(input.extra, SHELL_CURRENCY_ID)
 }
 
-/// Init (GOSH Sandbox §§2, 5): only the operational external deploy with the
-/// canonical identity, the authorized customer and valid funded Terms
-/// sets PENDING and emits the created event once. An external deploy with
+/// Init (GOSH Sandbox §§2, 5): the operational external V2 deploy with the
+/// canonical stable funding identity, authorized customer and valid Terms
+/// starts AWAITING_FUNDING and emits created once. An external deploy with
 /// empty init data is the inert K2 publication.
 fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
+    initialize_mode(input, false)
+}
+
+// The historical constructor is retained only for old-state settlement test
+// fixtures. No production entrypoint can enable it.
+fn initialize_mode(input: &MessageInput<'_>, _historical_fixture: bool) -> Result<MessageOutput> {
     common::shell_only(input.message.extra())?;
     if !input.state.is_empty() {
         return Err(status::MALFORMED);
@@ -251,7 +291,26 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
     if deploy.init_data().is_empty() {
         return Ok(Out::new().finish_raw(alloc::vec![PUBLICATION]));
     }
-    let init = OrderInit::from_canonical(deploy.init_data()).map_err(|_| status::MALFORMED)?;
+    let (init, intended_payer) = if deploy.init_data().starts_with(b"{\"domain\":") {
+        let v = OrderInitV2::from_canonical(deploy.init_data()).map_err(|_| status::MALFORMED)?;
+        let payer = v
+            .funding_wallet
+            .address(&v.order)
+            .map_err(|_| status::MALFORMED)?;
+        (v.order, Some(payer))
+    } else {
+        #[cfg(test)]
+        if _historical_fixture {
+            (
+                OrderInit::from_canonical(deploy.init_data()).map_err(|_| status::MALFORMED)?,
+                None,
+            )
+        } else {
+            return Err(status::MALFORMED);
+        }
+        #[cfg(not(test))]
+        return Err(status::MALFORMED);
+    };
     let terms = &init.terms;
     if !deploy.ui_name().is_empty() {
         return Err(status::MALFORMED);
@@ -275,19 +334,32 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
         return Err(status::UNAUTHORIZED);
     }
     let rent = terms.rent().map_err(|_| status::MALFORMED)?;
-    terms.minutes.checked_mul(60).ok_or(status::MALFORMED)?;
-    if balance(input) < rent {
+    now(input)
+        .checked_add(terms.seconds)
+        .ok_or(status::MALFORMED)?;
+    if intended_payer.is_none() && balance(input) < rent {
         return Err(status::NOT_COVERED);
     }
-    let customer_wallet = sbc3::wallet(
+    let legacy_customer = sbc3::wallet(
         &init.network,
         &init.market_package_vector,
         &terms.customer_pubkey,
     )
     .map_err(|_| status::MALFORMED)?;
+    // V2 may never alias the legacy key-derived wallet; after funding this
+    // immutable address is the exact authenticated payer. No state bytes or
+    // old V1 interpretation change.
+    if intended_payer == Some(legacy_customer) {
+        return Err(status::MALFORMED);
+    }
+    let customer_wallet = intended_payer.unwrap_or(legacy_customer);
     let terms_sha256 = terms.sha256();
     let s = State {
-        phase: PENDING,
+        phase: if intended_payer.is_some() {
+            AWAITING_FUNDING
+        } else {
+            PENDING
+        },
         network: init.network,
         vector: init.market_package_vector,
         customer_pubkey: terms.customer_pubkey,
@@ -298,7 +370,7 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
         inference_policy_sha256: terms.inference_policy_sha256(),
         covered: terms.referral_policy.covered,
         profile: terms.profile,
-        minutes: terms.minutes,
+        seconds: terms.seconds,
         rent,
         init_time: now(input),
         seller_wallet: terms.seller_wallet,
@@ -324,6 +396,30 @@ fn initialize(input: &MessageInput<'_>) -> Result<MessageOutput> {
         topics: alloc::vec![me.0.to_vec(), deploy.package_id().to_vec()],
         fields_binary: fields,
     });
+    // A fresh seller reconstructs the exact signed V2 Init, including the
+    // immutable intended funding Wallet, from the existing numbered event ABI.
+    // The Init bytes were already strictly parsed and bound to this address.
+    #[cfg(test)]
+    if intended_payer.is_none() {
+        // Historical state fixtures reproduce their original event stream only.
+        out.numbered(
+            "tee.sandbox.terms",
+            me,
+            "data",
+            &terms.to_canonical(),
+            &[],
+            1,
+        )?;
+        return Ok(out.finish_raw(s.to_bytes()));
+    }
+    out.numbered(
+        "tee.sandbox.order_init",
+        me,
+        "data",
+        deploy.init_data(),
+        &[],
+        1,
+    )?;
     Ok(out.finish_raw(s.to_bytes()))
 }
 
@@ -343,6 +439,7 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
     let mut out = Out::new();
     match input.message.method_id() {
         method::RECEIVE => common::empty_json(body)?,
+        m if m == id(SANDBOX_FUND) => fund(input, &mut s, caller, &mut out)?,
         method::STREAM_INVOICE => deliver(input, &mut s, caller, &mut out)?,
         m if m == id(SANDBOX_CLOSE) => close(input, &mut s, caller, &mut out)?,
         m if m == id(SANDBOX_SWEEP) => sweep(input, &s, caller, &mut out)?,
@@ -352,6 +449,42 @@ fn process(input: &MessageInput<'_>) -> Result<MessageOutput> {
         _ => return Err(status::MALFORMED),
     }
     Ok(out.finish_raw(s.to_bytes()))
+}
+
+/// New V2 lease principal: only the exact, native internal intended stable
+/// Wallet can fund it, once, with the original rent. Ordinary RECEIVE is a
+/// distinct network top-up and cannot establish or replace custody.
+fn fund(input: &MessageInput<'_>, s: &mut State, caller: Address, out: &mut Out) -> Result<()> {
+    if tee_market_api::codec::body_bytes(input.message.body()).ok() != Some(&b"{}"[..]) {
+        return Err(status::MALFORMED);
+    }
+    if s.phase != AWAITING_FUNDING {
+        return Err(status::CLOSED);
+    }
+    let CanonicalMessage::Internal(message) = input.message else {
+        return Err(status::UNAUTHORIZED);
+    };
+    if input.message.is_callback()
+        || addr(message.source) != caller
+        || caller.0 != s.customer_wallet
+    {
+        return Err(status::UNAUTHORIZED);
+    }
+    if amount_of(input.message.extra(), SHELL_CURRENCY_ID) != s.rent || balance(input) < s.rent {
+        return Err(status::NOT_COVERED);
+    }
+    // The committed intended Wallet has now authenticated the principal;
+    // its immutable address is the actual payer, already stored at Init.
+    s.phase = PENDING;
+    out.event(
+        FUNDED,
+        &[addr(input.destination)],
+        &[
+            ("payer", EventValue::Address(avm(caller))),
+            ("rent", EventValue::U128(s.rent)),
+        ],
+    );
+    Ok(())
 }
 
 /// One ordinary W2 payment; native execution commits the transfer with its state.
@@ -419,12 +552,16 @@ fn deliver(input: &MessageInput<'_>, s: &mut State, sender: Address, out: &mut O
     {
         return Err(status::TERMS_CHANGED);
     }
-    let ends_at = s
-        .minutes
-        .checked_mul(60)
-        .and_then(|d| chain_now.checked_add(d))
-        .ok_or(status::MALFORMED)?;
-    pay(out, Address(wallet), s.rent);
+    let ends_at = chain_now.checked_add(s.seconds).ok_or(status::MALFORMED)?;
+    // Retain the entire principal and the two existing route budgets needed
+    // if the customer closes early. These remain ordinary native funds.
+    let needed = s
+        .rent
+        .checked_add(2 * PAYOUT_FEE)
+        .ok_or(status::NOT_COVERED)?;
+    if balance(input) < needed {
+        return Err(status::NOT_COVERED);
+    }
     s.phase = ACTIVE;
     s.delivery_sha256 = digest;
     s.starts_at = chain_now;
@@ -444,36 +581,79 @@ fn deliver(input: &MessageInput<'_>, s: &mut State, sender: Address, out: &mut O
             ("starts_at", EventValue::U64(chain_now)),
         ],
     );
+    out.event(
+        "tee.sandbox.delivery_carrier",
+        &[Address(me)],
+        &[("carrier", EventValue::Data(carrier.stamped().to_vec()))],
+    );
+    out.numbered("tee.sandbox.delivery", Address(me), "data", opening, &[], 1)?;
     Ok(())
 }
 
-/// Close (`sandbox.close{}`): PENDING only by the customer wallet, which gets
-/// R back; ACTIVE by the customer wallet at any time or anyone after the
-/// paid end. CLOSED once. One ordinary W2 payment returns all remaining
-/// customer-owned funds after this payment's fixed outgoing funding `PAYOUT_FEE`
-/// (M G6); nothing left sends nothing.
+/// Close (`sandbox.close{}`): AWAITING_FUNDING or PENDING only by the
+/// committed customer wallet; ACTIVE by the customer wallet at any time or
+/// anyone after the paid end. Unfunded cancellation has no rental principal.
+/// Pay the actual elapsed whole seconds (clamped), protect prepaid principal from route
+/// funding, and return the remaining customer-owned balance. No payout is made
+/// before CLOSED and no commercial settlement can be repeated.
 fn close(input: &MessageInput<'_>, s: &mut State, caller: Address, out: &mut Out) -> Result<()> {
     if tee_market_api::codec::body_bytes(input.message.body()).ok() != Some(&b"{}"[..]) {
         return Err(status::MALFORMED);
     }
     let customer = caller.0 == s.customer_wallet;
     let chain_now = now(input);
+    let funded = s.phase != AWAITING_FUNDING;
     let delivered = match s.phase {
-        PENDING if customer => false,
-        PENDING => return Err(status::UNAUTHORIZED),
+        AWAITING_FUNDING | PENDING if customer => false,
+        AWAITING_FUNDING | PENDING => return Err(status::UNAUTHORIZED),
         ACTIVE if customer || chain_now >= s.ends_at => true,
         ACTIVE => return Err(status::UNAUTHORIZED),
         _ => return Err(status::CLOSED),
     };
-    pay(out, Address(s.customer_wallet), 0);
-    let refund = balance(input).saturating_sub(PAYOUT_FEE);
-    if !delivered && refund < s.rent {
+    let paid = if delivered {
+        let duration = u128::from(s.seconds);
+        let price = s
+            .rent
+            .checked_div(duration)
+            .filter(|p| *p != 0)
+            .ok_or(status::MALFORMED)?;
+        if price.checked_mul(duration) != Some(s.rent) {
+            return Err(status::MALFORMED);
+        }
+        let used = chain_now
+            .checked_sub(s.starts_at)
+            .ok_or(status::MALFORMED)?
+            .min(s.seconds);
+        price
+            .checked_mul(u128::from(used))
+            .ok_or(status::MALFORMED)?
+    } else {
+        0
+    };
+    let rent_refund = if funded {
+        s.rent.checked_sub(paid).ok_or(status::MALFORMED)?
+    } else {
+        // The quoted rent is not custody before sandbox.fund. Only actual
+        // unused native currency is returned by the existing payout route.
+        0
+    };
+    // Only the actual nonzero seller payment needs its fixed native route.
+    let remaining = balance(input)
+        .checked_sub(paid)
+        .and_then(|b| b.checked_sub(if paid != 0 { PAYOUT_FEE } else { 0 }))
+        .ok_or(status::NOT_COVERED)?;
+    // An unused positive principal requires a customer payment; any surplus
+    // is returned by that same payment. A surplus too small to pay for its
+    // own route may remain available to the customer through existing sweep.
+    let refund = remaining.saturating_sub(PAYOUT_FEE);
+    if refund < rent_refund {
         return Err(status::NOT_COVERED);
     }
-    if refund == 0 {
-        *out = Out::new();
-    } else {
-        out.outbound[0].extra = shell(refund);
+    if paid != 0 {
+        pay(out, Address(s.seller_wallet), paid);
+    }
+    if refund != 0 {
+        pay(out, Address(s.customer_wallet), refund);
     }
     s.phase = CLOSED_PHASE;
     out.event(
@@ -482,7 +662,11 @@ fn close(input: &MessageInput<'_>, s: &mut State, caller: Address, out: &mut Out
         &[
             ("closed_at", EventValue::U64(chain_now)),
             ("delivered", EventValue::U64(delivered.into())),
+            ("ends_at", EventValue::U64(s.ends_at)),
+            ("paid", EventValue::U128(paid)),
             ("refund", EventValue::U128(refund)),
+            ("rent_refund", EventValue::U128(rent_refund)),
+            ("starts_at", EventValue::U64(s.starts_at)),
         ],
     );
     Ok(())
@@ -585,10 +769,24 @@ fn rekey(input: &MessageInput<'_>, s: &mut State, caller: Address, out: &mut Out
         &[Address(me)],
         &[
             ("binding_sha256", EventValue::Data(binding.to_vec())),
+            ("boot_sha256", EventValue::Data(record.boot_sha256.to_vec())),
+            (
+                "evidence_sha256",
+                EventValue::Data(record.evidence_sha256.to_vec()),
+            ),
             ("generation", EventValue::U64(record.generation)),
             ("session_sha256", EventValue::Data(session_sha256.to_vec())),
+            ("signature", EventValue::Data(r.signature.to_vec())),
         ],
     );
+    out.numbered(
+        "tee.sandbox.session",
+        Address(me),
+        "data",
+        &session.to_canonical(),
+        &[],
+        1,
+    )?;
     Ok(())
 }
 
@@ -617,7 +815,7 @@ fn authorize(
     }
     let session = &a.delivery.manifest;
     let inference = session.inference.ok_or(status::UNAUTHORIZED)?;
-    let buyer = sbc3::wallet(&s.network, &s.vector, &inference.buyer_wallet_pubkey)
+    let buyer = sbc3::wallet(&s.network, &s.vector, &inference.buyer_wallet.wallet_id())
         .map_err(|_| status::MALFORMED)?;
     if !s.covered || caller.0 != buyer {
         return Err(status::UNAUTHORIZED);
@@ -643,7 +841,7 @@ fn authorize(
         None if s.phase != ACTIVE => return Err(status::CLOSED),
         _ => {}
     }
-    let mut context = Vec::with_capacity(32 + sbc3::VECTOR_LEN);
+    let mut context = Vec::with_capacity(32 + s.vector.len());
     context.extend_from_slice(&s.network);
     context.extend_from_slice(&s.vector);
     let referral = SandboxReferral {
@@ -659,12 +857,23 @@ fn authorize(
     };
     // G11: the handler names this entry, so its refusal is attributed to it alone.
     let i = entry.unwrap_or(s.authorizations.len());
+    let needed = if s.phase == ACTIVE {
+        s.rent
+            .checked_add(2 * PAYOUT_FEE)
+            .and_then(|n| n.checked_add(SANDBOX_REFERRAL_FUNDING))
+            .ok_or(status::NOT_COVERED)?
+    } else {
+        SANDBOX_REFERRAL_FUNDING
+    };
+    if balance(input) < needed {
+        return Err(status::NOT_COVERED);
+    }
     out.send_with_handler(
         Address(order.book),
         id(MARKET_SANDBOX_REFERRAL),
         Vec::new(),
         common::abi_bytes(&referral.to_canonical()),
-        FUEL,
+        SANDBOX_REFERRAL_FUEL,
         referral_handler(i),
     );
     if entry.is_some() {
@@ -693,12 +902,15 @@ fn release(input: &MessageInput<'_>, s: &State, out: &mut Out) -> Result<()> {
     }
     let to =
         sbc3::operator_order(&s.network, &s.vector, &r.operator).map_err(|_| status::MALFORMED)?;
+    if balance(input) < SANDBOX_RELEASE_DAUGHTER_FUNDING {
+        return Err(status::NOT_COVERED);
+    }
     out.send_with_callback(
         Address(to),
         id(ORDER_RELEASE_DAUGHTER),
         Vec::new(),
         common::abi_bytes(&release_body(r.order)),
-        FUEL,
+        SANDBOX_RELEASE_DAUGHTER_FUEL,
     );
     out.event(
         RELEASE_REQUESTED,
@@ -728,20 +940,18 @@ fn callback(input: &MessageInput<'_>) -> MessageOutput {
     let mut out = Out::new();
     let mut state = None;
     if let (CanonicalMessage::Internal(m), Caller::Internal(from)) = (input.message, input.caller) {
-        let parsed = State::from_bytes(input.state);
-        let authorization = parsed
-            .as_ref()
-            .is_some_and(|s| (1..=s.authorizations.len() as u64).contains(&m.method_id));
+        let parsed = State::callback_layout(input.state);
+        let authorization =
+            parsed.is_some_and(|(_, count)| (1..=count as u64).contains(&m.method_id));
         if let Some(h) = m.callback.filter(|h| {
             h.status_code != 0 && (authorization || m.method_id == id(ORDER_RELEASE_DAUGHTER))
         }) {
-            if let Some(mut s) = parsed {
-                let entry = (1..=s.authorizations.len() as u64)
+            if let Some((state_len, count)) = parsed {
+                let entry = (1..=count as u64)
                     .contains(&m.method_id)
                     .then(|| m.method_id as usize - 1);
                 if let Some(i) = entry {
-                    s.authorizations[i].1 = true;
-                    state = Some(s.to_bytes());
+                    state = Some(state_len + i * AUTHORIZATION_LEN + 32);
                 }
             }
             out.event(
@@ -759,8 +969,32 @@ fn callback(input: &MessageInput<'_>) -> MessageOutput {
             );
         }
     }
-    if let Some(state) = state {
-        return respond(input, Ok(out.finish_raw(state)));
+    if let Some(at) = state {
+        let update = match input.required_state_output_mode {
+            StateOutputMode::FullReplace => {
+                let mut next = input.state.to_vec();
+                next[at] = 1;
+                StateUpdate::FullReplace(next)
+            }
+            StateOutputMode::DataPatchList => {
+                // The old whole-state diff emits the one changed flag or
+                // its canonical zero-length marker for identical state.
+                let (offset, old_len, new_bytes) = if input.state[at] == 1 {
+                    (input.state.len(), 0, Vec::new())
+                } else {
+                    (at, 1, alloc::vec![1])
+                };
+                let Ok(offset) = u32::try_from(offset) else {
+                    return MessageOutput::failure(status::FULL);
+                };
+                StateUpdate::DataPatchList(alloc::vec![StatePatch {
+                    offset,
+                    old_len,
+                    new_bytes,
+                }])
+            }
+        };
+        return out.finish_update(update);
     }
     let update = match input.required_state_output_mode {
         StateOutputMode::FullReplace => StateUpdate::FullReplace(input.state.to_vec()),

@@ -19,8 +19,7 @@ tee-miner = { path = "../tee-miner" }
 tee-deploy = { path = "../tee-deploy", features = ["test-stand"] }
 tee-deploy-vpsbg = { path = "../tee-deploy-vpsbg", features = ["test-fast-inspection"] }
 tee-miner-provider-api = { path = "../tee-miner-provider-api" }
-# `TEE_Market.md` 3.1: the proven event and the inbound message of its transaction.
-tee-event-proof = { path = "../tee-event-proof" }
+# `TEE_Market.md` 3.1: the proven events.
 # The synthetic daughter reports (`tests/sandbox/synthetic_daughter.rs`).
 tee-miner-verifier = { path = "../tee-miner-verifier" }
 async-trait.workspace = true

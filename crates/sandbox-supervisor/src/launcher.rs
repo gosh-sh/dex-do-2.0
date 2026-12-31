@@ -280,6 +280,15 @@ impl Egress {
         std::fs::write(&self.ip_forward, "1").map_err(|_| "cannot enable forwarding".to_owned())
     }
 
+    /// Adds an address to the parent's; its rule precedes the one that admits open connections.
+    fn deny(&self, parent: Ipv4Addr) -> bool {
+        let add = ["add", "element", "inet", "gosh_byop", "parent"];
+        let mut argv = vec![self.nft.display().to_string()];
+        argv.extend(add.map(str::to_owned));
+        argv.push(format!("{{ {parent} }}"));
+        run(&argv)
+    }
+
     /// Ends forwarding, then removes the rules and the namespace; each step runs even if
     /// an earlier one failed.
     fn down(&self) {
@@ -578,6 +587,14 @@ impl Workload for Runsc {
         };
         *run = Some((child, byop.is_some()));
         Ok(())
+    }
+
+    fn deny(&self, parent: Ipv4Addr) -> Result<(), String> {
+        let run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*run, Some((_, true))) && self.egress.deny(parent) {
+            return Ok(());
+        }
+        Err("cannot deny the parent's address".to_owned())
     }
 
     /// Kills every process of the sandbox, waits for the run to end and destroys the

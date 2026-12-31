@@ -1,22 +1,33 @@
 //! Independently constructed callback regressions: real AVL edits retain
 //! height eight in 54/55 offers at the FullReplace account boundary, the
-//! tallest index that 759-byte offer records permit there.
+//! tallest index that the 763-byte fresh offer records permit there.
 use super::*;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use tee_market_api::codec::Fixed;
 
-// Wire offsets without the book's leading role byte. Keep the fixture's
+// Wire offsets without the book's leading role byte, including the 32-byte root anchor. Keep the fixture's
 // checks independent of the product's book codec.
-const CONTROL_OFFERS: usize = 478;
-const CONTROL_SELLER_ROOT: usize = 482;
-const CONTROL_EXPIRY_ROOT: usize = 486;
-const CONTROL_LIABILITIES: usize = 490;
-const CONTROL_FAILURES: usize = 506;
-const CONTROL_END: usize = 510;
-const HEADER_END: usize = 4152;
-const RECORD: usize = 759;
+const CONTROL_OFFERS: usize = 634;
+const CONTROL_SELLER_ROOT: usize = 638;
+const CONTROL_EXPIRY_ROOT: usize = 642;
+const CONTROL_LIABILITIES: usize = 646;
+const CONTROL_FAILURES: usize = 662;
+const CONTROL_END: usize = 674;
+const MIN_HEADER_END: usize = 5352;
+const MIN_BOOSTS_CAPACITY: usize = 4674;
+// Independent BK10 wire calculation: a sparse payload beyond minimum padding
+// rounds up in 80-byte retained-record steps.
+fn header_end(raw_without_role: &[u8]) -> usize {
+    let len = u32::from_le_bytes(
+        raw_without_role[CONTROL_END..CONTROL_END + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    MIN_HEADER_END + len.saturating_sub(MIN_BOOSTS_CAPACITY).div_ceil(80) * 80
+}
+const RECORD: usize = 763;
 
 fn rng(n: &mut u32) -> u32 {
     *n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -56,7 +67,7 @@ fn validate(raw: &[u8]) -> (u32, u32) {
             return (0, vec![]);
         }
         assert!((n as usize) < count && seen.insert(n));
-        let base = HEADER_END + n as usize * RECORD;
+        let base = header_end(raw) + n as usize * RECORD;
         let at = base + index * 16;
         let word = |p: usize| u32::from_le_bytes(raw[p..p + 4].try_into().unwrap());
         assert_eq!(word(at + 8), parent);
@@ -67,12 +78,12 @@ fn validate(raw: &[u8]) -> (u32, u32) {
         let mut key = vec![];
         if index == 1 {
             key.extend_from_slice(
-                &u64::from_le_bytes(raw[base + 377..base + 385].try_into().unwrap()).to_be_bytes(),
+                &u64::from_le_bytes(raw[base + 381..base + 389].try_into().unwrap()).to_be_bytes(),
             );
         }
         key.extend_from_slice(&raw[base + 32..base + 96]);
-        let provider_len = word(base + 265) as usize;
-        key.extend_from_slice(&raw[base + 269..base + 269 + provider_len]);
+        let provider_len = word(base + 273) as usize;
+        key.extend_from_slice(&raw[base + 277..base + 277 + provider_len]);
         keys.push(key);
         keys.extend(rest);
         (1 + lh.max(rh), keys)
@@ -88,12 +99,12 @@ fn validate(raw: &[u8]) -> (u32, u32) {
     let mut sum = 0u128;
     for n in 0..count {
         sum += u128::from_le_bytes(
-            raw[HEADER_END + n * RECORD + 385..HEADER_END + n * RECORD + 401]
+            raw[header_end(raw) + n * RECORD + 389..header_end(raw) + n * RECORD + 405]
                 .try_into()
                 .unwrap(),
         )
     }
-    let end = HEADER_END + count * RECORD;
+    let end = header_end(raw) + count * RECORD;
     for n in 0..word(CONTROL_FAILURES) as usize {
         sum += u128::from_le_bytes(
             raw[end + n * 80 + 64..end + n * 80 + 80]
@@ -139,12 +150,8 @@ fn vector(
     let mut s = State::open(&raw).unwrap();
     let me = common::addr(c.to);
     let stream = Address::new(me.dapp_id(), [7; 32]);
-    s.append_retained(RetainedBookRecord::Deploy {
-        account: stream.account_id(),
-        counter: 1,
-        handover_backing: OFFER_DEAL_FEE,
-    })
-    .unwrap();
+    s.insert_group(stream.account_id(), 1, OFFER_DEAL_FEE, &[], None)
+        .unwrap();
     // Runtime account wrapper plus one currency is 59 bytes. This fills the
     // actual 64 KiB FullReplace input boundary as closely as fixed records permit.
     let capacity = (65_536 - 59 - raw.len() - RetainedBookRecord::LEN) / FailedDeploy::LEN;
@@ -206,8 +213,8 @@ fn vector(
         chosen.funds - tee_market_api::PAYOUT_FEE
     );
     assert_eq!(
-        &raw[1 + CONTROL_END..1 + HEADER_END],
-        &result[1 + CONTROL_END..1 + HEADER_END],
+        &raw[1 + CONTROL_END..1 + header_end(&raw[1..])],
+        &result[1 + CONTROL_END..1 + header_end(&result[1..])],
         "opaque Boosts bytes"
     );
     let output = avm_contract_sdk::encode_message_output(&out).unwrap();
@@ -254,7 +261,7 @@ pub(super) fn append(maximum: &BookState, vectors: &mut Option<std::fs::File>) {
             // Independent physical height rather than the product's cache.
             let root_at = 1 + CONTROL_SELLER_ROOT;
             let root = u32::from_le_bytes(next[root_at..root_at + 4].try_into().unwrap()) as usize;
-            let at = 1 + HEADER_END + root * RECORD + 12;
+            let at = 1 + header_end(&next[1..]) + root * RECORD + 12;
             let height = u32::from_le_bytes(next[at..at + 4].try_into().unwrap());
             if height == 8 {
                 selected = Some(next);
@@ -278,7 +285,7 @@ pub(super) fn append(maximum: &BookState, vectors: &mut Option<std::fs::File>) {
                 let next = apply(state, &raw, &c);
                 (0..count as usize)
                     .filter(|&m| {
-                        let at = 1 + HEADER_END + m * RECORD;
+                        let at = 1 + header_end(&raw[1..]) + m * RECORD;
                         next.get(at..at + RECORD) != raw.get(at..at + RECORD)
                     })
                     .count()
