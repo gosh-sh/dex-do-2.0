@@ -31,10 +31,76 @@ cargo build --locked --manifest-path bench/Cargo.toml --bin mock --target-dir "$
 cargo test --workspace --locked
 ```
 
-The seller tests of `tee-miner` start the local HTTPS provider fixture `bench/src/bin/mock.rs` from
-`$CARGO_TARGET_DIR/debug/mock`, so it is built first into the same target directory. Set
-`CARGO_TARGET_DIR` to an absolute path whose parent directory is writable: the tests also create
-their temporary files there.
+## Workspace tests
+
+```sh
+./scripts/test-workspace.sh
+```
+
+This builds the local HTTPS provider fixture first, then runs the locked workspace
+tests. The seller tests of `tee-miner` start that fixture from
+`$CARGO_TARGET_DIR/debug/mock`. No live provider credentials are needed for the
+fixture. The script defaults to `target/` under the repository root. A single
+`--target-dir PATH` (or `--target-dir=PATH`) overrides `CARGO_TARGET_DIR` for
+both compilation steps and the test process. Relative paths from either form are
+resolved from the directory you invoke the script from. The target directory's parent must be writable: the
+tests also create their temporary files there.
+
+Arguments are forwarded to `cargo test`. The wrapper selects the whole workspace
+by default, or respects an explicit package or workspace selection. For example,
+to select only the miner's tests:
+
+```sh
+./scripts/test-workspace.sh -p tee-miner
+```
+
+If the pinned toolchain and dependencies for both manifests are already cached,
+add `--offline` before any `--` separator to keep Cargo offline during both
+fixture compilation and test preparation:
+
+```sh
+./scripts/test-workspace.sh --offline -p tee-miner
+```
+
+Setting `CARGO_NET_OFFLINE=true` also applies to both Cargo commands. This
+controls Cargo's dependency resolution, not the tests' own network access.
+The local HTTPS fixture still needs loopback networking. The seller-to-miner
+end-to-end tests also need local Unix sockets. A failure to bind one prevents
+that test from exercising the seller flow.
+
+On Linux, optionally check the local socket prerequisites before compiling
+the tests (requires Python 3; opens only local listeners):
+
+```sh
+python3 scripts/check-seller-test-env.py
+```
+
+A successful preflight only confirms that the listeners can start. It does
+not run any Rust tests or verify a live provider.
+
+The fixture is built by default. When running only a test target known not to
+need it, set `DEXDO_TEST_SKIP_HTTPS_FIXTURE=1` explicitly. For example:
+
+```sh
+DEXDO_TEST_SKIP_HTTPS_FIXTURE=1 ./scripts/test-workspace.sh -p sandbox-client --test subscription \
+  codex_api_key_login_is_not_a_subscription
+```
+
+This skips only the fixture build, not the selected tests or their Cargo
+dependencies. Leave the override unset (or set to `0`) for fixture-dependent
+tests and for ordinary workspace validation.
+
+To check the wrapper itself without Rust or downloads, run:
+
+```sh
+./scripts/test-workspace-smoke.sh
+```
+
+This uses a temporary Cargo stub to check fixture ordering, target paths, argument
+forwarding, and failure handling. It does not run Rust tests. The wrapper
+always builds the fixture in the debug directory expected by the tests, even
+when a test profile flag is forwarded. Only the default Rust test profile has
+been validated end to end.
 
 Each contract is its own Cargo package with its own `Cargo.lock`; it builds and tests from its
 manifest, for example:
